@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { useNavigate, useLocation } from "react-router-dom";
+import { useNavigate, useLocation } from "react-router";
 import Dialog from "@mui/material/Dialog";
 import DialogContent from "@mui/material/DialogContent";
 import Box from "@mui/material/Box";
@@ -14,12 +14,19 @@ import MaterialSymbol from "@/components/MaterialSymbol";
 import { api } from "@/api/client";
 import { useMetamodel } from "@/hooks/useMetamodel";
 import { useTypeLabel } from "@/hooks/useResolveLabel";
+import { STATUS_COLORS } from "@/theme/tokens";
 
 interface SearchResult {
   id: string;
   name: string;
   type: string;
   subtype?: string;
+  /**
+   * The card's other name. Shown under the name because the search matches it
+   * too (#1108) — without it a row found by its alias looks like it matched
+   * nothing the reader can see.
+   */
+  alias?: string;
 }
 
 interface Props {
@@ -63,7 +70,7 @@ export default function SearchDialog({ open, onClose }: Props) {
 
   // Debounced live search
   const doSearch = useCallback(async (query: string) => {
-    if (query.trim().length < 2) {
+    if (!query.trim()) {
       setResults([]);
       setSearched(false);
       return;
@@ -85,7 +92,7 @@ export default function SearchDialog({ open, onClose }: Props) {
 
   useEffect(() => {
     if (timerRef.current) clearTimeout(timerRef.current);
-    if (search.trim().length < 2) {
+    if (!search.trim()) {
       setResults([]);
       setSearched(false);
       return;
@@ -196,7 +203,7 @@ export default function SearchDialog({ open, onClose }: Props) {
             <Box sx={{ maxHeight: "calc(70vh - 100px)", overflow: "auto" }}>
               {results.length === 0 && searched && (
                 <Box sx={{ px: 2.5, py: 3, textAlign: "center" }}>
-                  <MaterialSymbol icon="search_off" size={40} color="#999" />
+                  <MaterialSymbol icon="search_off" size={40} color={STATUS_COLORS.neutral} />
                   <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
                     {t("search.noResults")}
                   </Typography>
@@ -225,12 +232,21 @@ export default function SearchDialog({ open, onClose }: Props) {
                     <MaterialSymbol
                       icon={typeConfig?.icon || "description"}
                       size={20}
-                      color={typeConfig?.color || "#999"}
+                      color={typeConfig?.color || STATUS_COLORS.neutral}
                     />
                     <Box sx={{ flex: 1, minWidth: 0 }}>
                       <Typography variant="body2" sx={{ fontWeight: 500, wordBreak: "break-word" }}>
                         {item.name}
                       </Typography>
+                      {item.alias && (
+                        <Typography
+                          variant="caption"
+                          color="text.secondary"
+                          sx={{ display: "block", wordBreak: "break-word" }}
+                        >
+                          {item.alias}
+                        </Typography>
+                      )}
                     </Box>
                     <Chip
                       label={typeConfig ? typeLabel(typeConfig) : item.type}
@@ -249,7 +265,7 @@ export default function SearchDialog({ open, onClose }: Props) {
               })}
 
               {/* View all results footer */}
-              {search.trim().length >= 2 && results.length > 0 && (
+              {search.trim() && results.length > 0 && (
                 <Box
                   onClick={() => {
                     onClose();
@@ -280,7 +296,7 @@ export default function SearchDialog({ open, onClose }: Props) {
         )}
 
         {/* Hint when empty */}
-        {!searched && results.length === 0 && search.trim().length < 2 && (
+        {!searched && results.length === 0 && !search.trim() && (
           <>
             <Divider />
             <Box sx={{ px: 2.5, py: 3, textAlign: "center" }}>

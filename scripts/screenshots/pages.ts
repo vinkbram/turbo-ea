@@ -8,26 +8,40 @@
  * `docs/assets/img/{locale}/`.
  */
 
+import * as fs from "fs";
+import * as path from "path";
+import { fileURLToPath } from "url";
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
 export type ScreenshotAction =
-  | { type: "scroll"; target: "bottom" | "top" | string; pixels?: number }
+  // `align: "start"` puts the target element at the top of its scroll area
+  // (just under the app bar) instead of wherever scrollIntoViewIfNeeded lands.
+  | { type: "scroll"; target: "bottom" | "top" | string; pixels?: number; align?: "start" }
   | { type: "click"; selector: string; nth?: number }
+  // Right-click (context menu) — used to capture the grid cell menu.
+  | { type: "rightClick"; selector: string; nth?: number }
   | { type: "wait"; ms: number }
   | { type: "hover"; selector: string }
   // Type text into a field one key at a time (via pressSequentially) so
   // keystroke-driven widgets like MUI Autocomplete open their option popup.
-  | { type: "type"; selector: string; text: string };
+  | { type: "type"; selector: string; text: string }
+  // Wait until any of the comma-separated selectors is visible — for state
+  // that takes an unpredictable time to appear (an LLM answer, DrawIO booting
+  // inside its iframe). A timeout only warns, like the page-level `waitFor`.
+  | { type: "waitFor"; selector: string; timeout?: number };
 
 export interface PageDef {
   /** Unique identifier (used as fallback filename when locale name is missing). */
   id: string;
 
   /**
-   * Route to navigate to. Use `{{cardId}}` as a placeholder — it will be
-   * replaced at runtime with a card UUID looked up by name from the demo data.
+   * Route to navigate to. Placeholders are replaced at runtime with ids looked
+   * up in the demo data: `{{cardId:<key>}}` (CARD_LOOKUPS), `{{draftId:<key>}}`
+   * (a draft flow version of that process card), `{{diagramId:<key>}}`
+   * (DIAGRAM_LOOKUPS) and `{{riskId:<key>}}` (RISK_LOOKUPS).
    */
   route: string;
 
@@ -62,11 +76,103 @@ export const CARD_LOOKUPS = {
   sampleApp: { name: "SAP S/4HANA", type: "Application" },
   sampleInitiative: { name: "SAP S/4HANA Migration", type: "Initiative" },
   sampleProcess: { name: "Order to Cash", type: "BusinessProcess" },
+  // An L1 capability whose sub-capabilities carry the relations — used for the
+  // "+N in sub-items" roll-up shots. Chosen because its descendants span two
+  // application subtypes, so the drawer shows real grouping rather than one
+  // undifferentiated list.
+  sampleParentCapability: { name: "Service & After-Sales", type: "BusinessCapability" },
 } as const;
+
+/** Demo diagrams looked up by exact name at runtime (`{{diagramId:<key>}}`). */
+export const DIAGRAM_LOOKUPS = {
+  // Eight Application cards — seed_demo_extras.py. The 99b shot saves a colour
+  // view onto it, which is what gives view mode a legend to show.
+  landscape: "Application Landscape Overview",
+} as const;
+
+/** Demo risks looked up by reference at runtime (`{{riskId:<key>}}`). */
+export const RISK_LOOKUPS = {
+  // NIS2 OT playbook risk (seed_demo.py): a completed one-shot mitigation task
+  // plus a quarterly recurring one with completed cycles — so the mitigation
+  // panel shows both kinds and a real occurrence history.
+  nis2Playbook: "R-000006",
+} as const;
+
+// ---------------------------------------------------------------------------
+// Locale-aware label lookup
+// ---------------------------------------------------------------------------
+
+/**
+ * Locales the capture pipeline covers.
+ *
+ * Keep in sync with `SUPPORTED_LOCALES` (frontend/src/i18n/index.ts), the
+ * backend allow-lists in api/v1/{users,settings}.py, and the `locales` default
+ * in capture.ts.
+ */
+export const LOCALES = [
+  "en", "de", "fr", "es", "it", "pt", "zh", "ru", "da", "ar",
+] as const;
+
+const I18N_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "..",
+  "frontend",
+  "src",
+  "i18n",
+  "locales"
+);
+
+const nsCache = new Map<string, Record<string, string>>();
+
+/** Load (and memoise) one locale's translation namespace.  Keys are flat/dotted. */
+function loadNamespace(locale: string, ns: string): Record<string, string> {
+  const cacheKey = `${locale}/${ns}`;
+  let parsed = nsCache.get(cacheKey);
+  if (!parsed) {
+    const file = path.join(I18N_ROOT, locale, `${ns}.json`);
+    parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, string>;
+    nsCache.set(cacheKey, parsed);
+  }
+  return parsed;
+}
+
+/**
+ * Every distinct translation of one or more `namespace:key` refs, across all
+ * supported locales.
+ *
+ * Selectors OR every variant together, so the capture never needs to know which
+ * locale is active — and adding a locale to `LOCALES` is all it takes for its
+ * labels to be matched. The previous approach hardcoded the strings, which meant
+ * a new locale's tabs silently failed to click (the click is only a WARNING) and
+ * the screenshot captured whatever tab happened to be open.
+ */
+function i18nLabels(...refs: string[]): string[] {
+  const out = new Set<string>();
+  for (const ref of refs) {
+    const sep = ref.indexOf(":");
+    const ns = ref.slice(0, sep);
+    const key = ref.slice(sep + 1);
+    for (const locale of LOCALES) {
+      const value = loadNamespace(locale, ns)[key];
+      if (value) out.add(value);
+    }
+  }
+  return [...out];
+}
 
 // ---------------------------------------------------------------------------
 // Shared click-selector helpers (all locale variants for tab/button labels)
 // ---------------------------------------------------------------------------
+
+/**
+ * Escape a label for use inside a double-quoted Playwright `:has-text("…")`.
+ * Escape \ before " — the order matters so a trailing backslash can't turn into
+ * \\" and close the string literal early.
+ */
+function hasTextArg(label: string): string {
+  return label.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
 
 /** Build a comma-separated has-text selector chain for a tab across locales. */
 function tabSelector(...labels: string[]): string {
@@ -74,81 +180,105 @@ function tabSelector(...labels: string[]): string {
   // Use double-quoted :has-text(...) so labels containing apostrophes
   // (e.g. "Vue d'ensemble", "Décisions d'architecture") parse correctly.
   return labels
-    .flatMap((l) => {
-      // Escape \ before " — the order matters so a trailing backslash can't
-      // turn into \\" and close the string literal early.
-      const escaped = l.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-      return [
-        `[role='tablist'] [role='tab']:has-text("${escaped}")`,
-        `[role='tablist'] button:has-text("${escaped}")`,
-      ];
-    })
+    .flatMap((l) => [
+      `[role='tablist'] [role='tab']:has-text("${hasTextArg(l)}")`,
+      `[role='tablist'] button:has-text("${hasTextArg(l)}")`,
+    ])
     .join(", ");
 }
 
-const TAB_COMMENTS = tabSelector(
-  "Comments", "Kommentare", "Commentaires", "Comentarios",
-  "Commenti", "Comentários", "评论", "Комментарии",
-);
+const TAB_COMMENTS = tabSelector(...i18nLabels("cards:tabs.comments"));
 const TAB_TODOS = tabSelector(
-  "Todos", "Aufgaben", "Tâches", "Tareas", "Attività", "Tarefas", "待办事项", "Задачи",
+  ...i18nLabels("cards:tabs.todos", "common:todos.tabs.todos")
 );
-const TAB_STAKEHOLDERS = tabSelector(
-  "Stakeholders", "Stakeholder", "Parties prenantes", "Partes interesadas",
-  "Partes interessadas", "利益相关者", "Заинтересованные лица",
-);
-const TAB_HISTORY = tabSelector(
-  "History", "Historie", "Historique", "Historial",
-  "Cronologia", "Histórico", "历史", "История",
-);
-const TAB_BPM_DASHBOARD = tabSelector(
-  "Dashboard", "Tableau de bord", "Panel de Control", "Painel", "仪表盘", "Панель управления",
-);
-const TAB_METAMODEL_GRAPH = tabSelector(
-  "Metamodel Graph", "Metamodell-Graph", "Graphe du métamodèle",
-  "Grafo del metamodelo", "Grafo metamodello", "Grafo do metamodelo", "元模型图",
-  "Граф метамодели",
-);
-const TAB_ROLES = tabSelector(
-  "Roles", "Rollen", "Rôles", "Ruoli", "Papéis", "角色", "Роли",
-);
+const TAB_STAKEHOLDERS = tabSelector(...i18nLabels("cards:tabs.stakeholders"));
+const TAB_HISTORY = tabSelector(...i18nLabels("cards:tabs.history"));
+const TAB_BPM_DASHBOARD = tabSelector(...i18nLabels("bpm:tabs.dashboard"));
+const TAB_METAMODEL_GRAPH = tabSelector(...i18nLabels("admin:metamodel.tabs.graph"));
+const MANAGE_CATEGORIES_BUTTON = buttonSelector(...i18nLabels("admin:metamodel.categories.manage"));
+const TAB_ROLES = tabSelector(...i18nLabels("admin:users.tabs.roles"));
 const TAB_RESOURCES = tabSelector(
-  "Resources", "Ressourcen", "Ressources", "Recursos",
-  "Risorse", "资源", "Ресурсы",
+  ...i18nLabels(
+    "cards:tabs.resources",
+    "admin:settings.tabs.resources",
+    "admin:metamodel.tabs.resources"
+  )
 );
-const TAB_SOAW = tabSelector("SoAW");
+const TAB_SOAW = tabSelector(...i18nLabels("cards:tabs.soaw", "delivery:soaw.label"));
 const TAB_COMPLIANCE = tabSelector(
-  "Compliance", "Conformité", "Cumplimiento", "Conformità",
-  "Conformidade", "合规", "Соответствие",
+  ...i18nLabels("cards:tabs.compliance", "admin:compliance_tab_compliance")
 );
-const TAB_PPM_OVERVIEW = tabSelector(
-  "Overview", "Übersicht", "Vue d'ensemble", "Resumen",
-  "Panoramica", "Visão geral", "概览", "Обзор",
+const TAB_PPM_OVERVIEW = tabSelector(...i18nLabels("ppm:overview"));
+const TAB_PPM_STATUS_REPORTS = tabSelector(...i18nLabels("ppm:statusReports"));
+const TAB_PPM_BUDGET = tabSelector(...i18nLabels("ppm:budgetAndCosts"));
+const TAB_PPM_RISK = tabSelector(...i18nLabels("ppm:riskManagement"));
+const TAB_PPM_TASKS = tabSelector(...i18nLabels("ppm:tasks"));
+const TAB_PPM_GANTT = tabSelector(...i18nLabels("ppm:gantt"));
+const BTN_CREATE = i18nLabels("common:actions.create", "nav:create")
+  .map((l) => `button:has-text("${hasTextArg(l)}")`)
+  .join(", ");
+/** Build a has-text selector chain for a MUI menu item across locales. */
+function menuItemSelector(...labels: string[]): string {
+  return labels
+    .map((l) => `li[role='menuitem']:has-text("${hasTextArg(l)}")`)
+    .join(", ");
+}
+
+/** Build a has-text selector chain for a plain button across locales. */
+function buttonSelector(...labels: string[]): string {
+  return labels.map((l) => `button:has-text("${hasTextArg(l)}")`).join(", ");
+}
+
+/**
+ * Build an aria-label selector chain across locales.
+ *
+ * An icon-only button has no text to match on — MUI stamps its Tooltip's
+ * string title as the child's `aria-label` — and so does a toggle button whose
+ * label is a glyph. Same reason `tabSelector` exists: the label still comes
+ * from the locale files, never hardcoded.
+ */
+function ariaSelector(tag: string, ...labels: string[]): string {
+  return labels.map((l) => `${tag}[aria-label="${hasTextArg(l)}"]`).join(", ");
+}
+
+const TAB_MM_CALCULATIONS = tabSelector(...i18nLabels("admin:metamodel.tabs.calculations"));
+const TAB_MM_TAGS = tabSelector(...i18nLabels("admin:metamodel.tabs.tags"));
+// The card-type drawer's Permissions tab (per-card-type RBAC, discussion #1068).
+const TAB_TYPE_PERMISSIONS = tabSelector(
+  ...i18nLabels("admin:metamodel.permissionsPanel.title"),
 );
-const TAB_PPM_STATUS_REPORTS = tabSelector(
-  "Status Reports", "Statusberichte", "Rapports de statut", "Informes de estado",
-  "Rapporti di stato", "Relatórios de estado", "状态报告", "Отчёты о статусе",
-);
-const TAB_PPM_BUDGET = tabSelector(
-  "Budget & Costs", "Budget & Kosten", "Budget et coûts", "Presupuesto y costes",
-  "Budget e costi", "Orçamento e custos", "预算与成本", "Бюджет и затраты",
-);
-const TAB_PPM_RISK = tabSelector(
-  "Risk Management", "Risikomanagement", "Gestion des risques", "Gestión de riesgos",
-  "Gestione dei rischi", "Gestão de riscos", "风险管理", "Управление рисками",
-);
-const TAB_PPM_TASKS = tabSelector(
-  "Tasks", "Aufgaben", "Tâches", "Tareas",
-  "Attività", "Tarefas", "任务", "Задачи",
-);
-// "Gantt" stays Latin in en/de/fr/es/it/pt but transliterates in zh/ru.
-const TAB_PPM_GANTT = tabSelector("Gantt", "甘特图", "Гантт");
-const BTN_CREATE = [
-  "button:has-text('Create')", "button:has-text('Erstellen')",
-  "button:has-text('Créer')", "button:has-text('Crear')",
-  "button:has-text('Crea')", "button:has-text('Criar')", "button:has-text('创建')",
-  "button:has-text('Создать')",
-].join(", ");
+
+/** Top navbar "Reports" menu button, across locales. */
+const NAV_REPORTS = i18nLabels("nav:reports")
+  .map((l) => `.MuiToolbar-root button:has-text("${hasTextArg(l)}")`)
+  .join(", ");
+
+/** DrawIO has booted inside the editor's iframe and drawn its canvas. */
+const DRAWIO_READY = "iframe >> internal:control=enter-frame >> .geDiagramContainer";
+
+/** DrawIO's own "Save & Exit" button (DrawIO is not translated by us). */
+const DRAWIO_SAVE_AND_EXIT =
+  "iframe >> internal:control=enter-frame >> button:has-text(\"Save & Exit\"), " +
+  "iframe >> internal:control=enter-frame >> a:has-text(\"Save & Exit\")";
+
+/**
+ * Colour the diagram's Application cards by business criticality via the
+ * editor's palette menu (the demo diagram's eight apps span three criticality
+ * levels, whereas they are all "Invest" on TIME model). Rows are picked by
+ * position because field labels come from the metamodel, not the locale files:
+ * 0 = card colours (resets any saved rule, so the toggle below always switches
+ * the rule ON), 3 = Application › Business Criticality (after approval status
+ * and hosting type).
+ */
+const COLOR_BY_CRITICALITY: ScreenshotAction[] = [
+  { type: "click", selector: "button:has(span.material-symbols-outlined:text-is('palette'))" },
+  { type: "wait", ms: 400 },
+  { type: "click", selector: ".MuiMenu-list li[role='menuitem']", nth: 0 },
+  { type: "wait", ms: 400 },
+  { type: "click", selector: ".MuiMenu-list li[role='menuitem']", nth: 3 },
+  { type: "wait", ms: 600 },
+  { type: "click", selector: ".MuiPopover-root .MuiBackdrop-root" },
+];
 
 // ---------------------------------------------------------------------------
 // Docs screenshots (docs/assets/img/{locale}/)
@@ -159,7 +289,9 @@ export const DOC_PAGES: PageDef[] = [
   {
     id: "01_dashboard",
     route: "/",
-    waitFor: ".recharts-responsive-container",
+    // The homepage is a react-grid-layout grid of widgets; charts are ECharts
+    // canvases.
+    waitFor: ".react-grid-item canvas",
     actions: [{ type: "wait", ms: 800 }],
     filenames: {
       en: "01_dashboard",
@@ -175,7 +307,7 @@ export const DOC_PAGES: PageDef[] = [
   {
     id: "02_dashboard_bottom",
     route: "/",
-    waitFor: ".recharts-responsive-container",
+    waitFor: ".react-grid-item canvas",
     // Scroll partway down so the chart row (Cards by Type, Approval Status,
     // Data Quality, Lifecycle) is the focal point — going all the way to
     // "bottom" lands on the activity feed alone, which is not what the doc
@@ -196,24 +328,62 @@ export const DOC_PAGES: PageDef[] = [
       ru: "02_panel_upravleniya_nizhniy",
     },
   },
-
-  // ── Inventory ──────────────────────────────────────────────────────────
   {
-    id: "03_inventory",
-    route: "/inventory",
-    waitFor: ".ag-root",
-    actions: [{ type: "wait", ms: 600 }],
+    // Customize mode: the admin toggle next to the dashboard tabs turns on the
+    // drag handles, resize corners and per-widget configure / remove buttons.
+    id: "03_dashboard_customize",
+    route: "/",
+    waitFor: ".react-grid-item canvas",
+    actions: [
+      { type: "wait", ms: 800 },
+      {
+        type: "click",
+        selector: [
+          buttonSelector(...i18nLabels("common:dashboard.customize.customize")),
+          ariaSelector("button", ...i18nLabels("common:dashboard.customize.customize")),
+        ].join(", "),
+      },
+      { type: "wait", ms: 800 },
+    ],
     filenames: {
-      en: "03_inventory",
-      de: "03_inventar",
-      fr: "03_inventaire",
-      es: "03_inventario",
-      it: "03_inventario",
-      pt: "03_inventario",
-      zh: "03_inventory",
-      ru: "03_inventarizatsiya",
+      en: "03_dashboard_customize",
+      de: "03_dashboard_anpassen",
+      fr: "03_tableau_de_bord_personnaliser",
+      es: "03_panel_personalizar",
+      it: "03_dashboard_personalizza",
+      pt: "03_painel_personalizar",
+      zh: "03_dashboard_customize",
+      ru: "03_panel_upravleniya_nastroyka",
     },
   },
+  {
+    // The Data quality leaderboard ships at the bottom of the Overview
+    // dashboard; scroll to it and clip to its grid cell.
+    id: "04_dashboard_quality_leaderboard",
+    route: "/",
+    waitFor: '[data-testid="quality-leaderboard"]',
+    actions: [
+      { type: "scroll", target: '[data-testid="quality-leaderboard"]' },
+      { type: "wait", ms: 600 },
+    ],
+    clipSelector: '.react-grid-item:has([data-testid="quality-leaderboard"])',
+    filenames: {
+      en: "04_dashboard_quality_leaderboard",
+      de: "04_dashboard_qualitaets_rangliste",
+      fr: "04_tableau_de_bord_classement_qualite",
+      es: "04_panel_clasificacion_calidad",
+      it: "04_dashboard_classifica_qualita",
+      pt: "04_painel_classificacao_qualidade",
+      zh: "04_dashboard_quality_leaderboard",
+      ru: "04_panel_reyting_kachestva",
+    },
+  },
+
+  // ── Inventory ──────────────────────────────────────────────────────────
+  // NOTE: the plain `03_inventory` grid shot was removed — `23_inventory_filters`
+  // shows the same grid *plus* the filter sidebar and is what the Inventory guide
+  // actually embeds, so `03` was captured in every locale but referenced nowhere,
+  // violating the two-way pages.ts ↔ docs contract in CLAUDE.md.
 
   // ── Card Detail ────────────────────────────────────────────────────────
   {
@@ -317,11 +487,11 @@ export const DOC_PAGES: PageDef[] = [
   {
     id: "09_reports_menu",
     route: "/reports/portfolio",
-    waitFor: ".recharts-responsive-container, .MuiPaper-root",
+    waitFor: ".echart-container, .MuiPaper-root",
     actions: [
       { type: "wait", ms: 600 },
       // Click the Reports dropdown button in the nav bar to show the menu
-      { type: "click", selector: ".MuiToolbar-root button:has-text('Reports'), .MuiToolbar-root button:has-text('Berichte'), .MuiToolbar-root button:has-text('Rapports'), .MuiToolbar-root button:has-text('Informes'), .MuiToolbar-root button:has-text('Report'), .MuiToolbar-root button:has-text('Relatórios'), .MuiToolbar-root button:has-text('报告'), .MuiToolbar-root button:has-text('Отчёты')" },
+      { type: "click", selector: NAV_REPORTS },
       { type: "wait", ms: 400 },
     ],
     filenames: {
@@ -461,6 +631,51 @@ export const DOC_PAGES: PageDef[] = [
     },
   },
 
+  {
+    id: "13c_dependencies_aggregate",
+    route: "/reports/dependencies",
+    waitFor: "[value='c4']",
+    // Same path into the Layered Dependency View as 13b, then aggregate the
+    // relations so the shot shows the boxes-and-counts reading of the same
+    // landscape (discussion #1117).
+    actions: [
+      { type: "click", selector: "[value='c4']" },
+      { type: "wait", ms: 800 },
+      { type: "type", selector: "input[role='combobox']", text: "SAP S/4HANA" },
+      { type: "wait", ms: 700 },
+      { type: "click", selector: "[role='option']" },
+      { type: "wait", ms: 2500 },
+      // View options → Aggregate relations → By card type. Both controls are
+      // reached by aria-label: the first is an icon button, the second a
+      // toggle button inside the popover.
+      {
+        type: "click",
+        selector: ariaSelector("button", ...i18nLabels("reports:dependency.viewSettings")),
+      },
+      { type: "wait", ms: 400 },
+      {
+        type: "click",
+        selector: ariaSelector("button", ...i18nLabels("reports:dependency.aggregateBy_type")),
+      },
+      { type: "wait", ms: 400 },
+      // Close the popover so it does not sit over the diagram. There is no
+      // key-press action, so click its backdrop.
+      { type: "click", selector: ".MuiPopover-root .MuiBackdrop-root" },
+      // React Flow re-lays out and re-fits after the switch; let it settle.
+      { type: "wait", ms: 2500 },
+    ],
+    filenames: {
+      en: "13c_dependencies_aggregate",
+      de: "13c_abhaengigkeiten_aggregiert",
+      fr: "13c_dependances_agregees",
+      es: "13c_dependencias_agregadas",
+      it: "13c_dipendenze_aggregate",
+      pt: "13c_dependencias_agregadas",
+      zh: "13c_dependencies_aggregate",
+      ru: "13c_zavisimosti_agregirovannye",
+    },
+  },
+
   // ── BPM ────────────────────────────────────────────────────────────────
   {
     id: "14_bpm_navigator",
@@ -481,9 +696,12 @@ export const DOC_PAGES: PageDef[] = [
   {
     id: "15_bpm_dashboard",
     route: "/bpm",
-    waitFor: ".MuiPaper-root",
+    // Wait for the tablist itself: the page paints Papers before its async
+    // load renders the Tabs, so a Paper wait can fire first and the tab
+    // click then finds nothing — a silent WARNING and a duplicate shot.
+    waitFor: "[role='tablist']",
     actions: [
-      { type: "wait", ms: 400 },
+      { type: "wait", ms: 1200 },
       { type: "click", selector: TAB_BPM_DASHBOARD },
       { type: "wait", ms: 600 },
     ],
@@ -584,7 +802,7 @@ export const DOC_PAGES: PageDef[] = [
   {
     id: "19_user_menu",
     route: "/",
-    waitFor: ".recharts-responsive-container",
+    waitFor: ".echart-container",
     actions: [
       { type: "wait", ms: 400 },
       // Click the user avatar / profile button in the top-right
@@ -618,6 +836,30 @@ export const DOC_PAGES: PageDef[] = [
       pt: "20_admin_metamodelo",
       zh: "20_admin_metamodel",
       ru: "20_admin_metamodel",
+    },
+  },
+  {
+    // The category registry (EA layers): opened from the Card Types tab.
+    id: "100_admin_metamodel_categories",
+    route: "/admin/metamodel",
+    waitFor: ".MuiPaper-root",
+    actions: [
+      // The page is lazy: the app bar is a Paper too, so wait for the button.
+      { type: "waitFor", selector: MANAGE_CATEGORIES_BUTTON, timeout: 15000 },
+      { type: "wait", ms: 600 },
+      { type: "click", selector: MANAGE_CATEGORIES_BUTTON },
+      { type: "waitFor", selector: ".MuiDialog-paper" },
+      { type: "wait", ms: 600 },
+    ],
+    filenames: {
+      en: "100_admin_metamodel_categories",
+      de: "100_admin_metamodell_kategorien",
+      fr: "100_admin_metamodele_categories",
+      es: "100_admin_metamodelo_categorias",
+      it: "100_admin_metamodello_categorie",
+      pt: "100_admin_metamodelo_categorias",
+      zh: "100_admin_metamodel_categories",
+      ru: "100_admin_metamodel_kategorii",
     },
   },
   {
@@ -747,9 +989,23 @@ export const DOC_PAGES: PageDef[] = [
     waitFor: "[data-testid='card-detail'], [class*='CardDetail'], h5, h4",
     actions: [
       { type: "wait", ms: 400 },
-      // Click the AI suggest sparkle button — see DescriptionSection.tsx
+      // Click the AI suggest sparkle button — see DescriptionSection.tsx.
+      // The button only renders when /ai/status reports BOTH enabled and
+      // configured (aiSuggestEnabledFor in hooks/useAiStatus.ts), so the
+      // capture instance needs a provider URL + model set, or this click is a
+      // silent WARNING and the shot is plain card detail — which is exactly
+      // how this file shipped as a byte-identical copy of 04_card_detail.png.
       { type: "click", selector: "[data-testid='ai-suggest-button']" },
-      { type: "wait", ms: 800 },
+      // A small local model on CPU plus the web search takes anywhere from a
+      // few seconds to a minute; wait for the answer rather than a fixed time.
+      {
+        type: "waitFor",
+        selector: buttonSelector(
+          ...i18nLabels("common:ai.applyDescription", "common:ai.applySuggestions")
+        ),
+        timeout: 120000,
+      },
+      { type: "wait", ms: 500 },
     ],
     filenames: {
       en: "27_ai_suggest_panel",
@@ -816,6 +1072,34 @@ export const DOC_PAGES: PageDef[] = [
       ru: "30_admin_nastroyki_veb_portaly",
     },
   },
+  // The edit dialog of the demo's card-list portal (the Application Catalogue,
+  // seeded first and so listed last), scrolled to its card filters.
+  {
+    id: "102_admin_web_portal_card_filters",
+    route: "/admin/settings?tab=web-portals",
+    waitFor: ".MuiPaper-root",
+    actions: [
+      { type: "waitFor", selector: "button:has(span.material-symbols-outlined:text-is('edit'))" },
+      { type: "click", selector: "button:has(span.material-symbols-outlined:text-is('edit'))", nth: -1 },
+      { type: "waitFor", selector: ".MuiDialog-root span.material-symbols-outlined:text-is('filter_alt')" },
+      {
+        type: "scroll",
+        target: ".MuiDialog-root span.material-symbols-outlined:text-is('filter_alt')",
+        align: "start",
+      },
+      { type: "wait", ms: 600 },
+    ],
+    filenames: {
+      en: "102_admin_web_portal_card_filters",
+      de: "102_admin_webportal_kartenfilter",
+      fr: "102_admin_portail_web_filtres_fiches",
+      es: "102_admin_portal_web_filtros_tarjetas",
+      it: "102_admin_portale_web_filtri_schede",
+      pt: "102_admin_portal_web_filtros_cartoes",
+      zh: "102_admin_web_portal_card_filters",
+      ru: "102_admin_veb_portal_filtry_kartochek",
+    },
+  },
 
   // ── Admin Settings: ServiceNow ──────────────────────────────────────────
   {
@@ -857,7 +1141,7 @@ export const DOC_PAGES: PageDef[] = [
   {
     id: "33_report_data_quality",
     route: "/reports/data-quality",
-    waitFor: ".MuiPaper-root, .recharts-responsive-container",
+    waitFor: ".MuiPaper-root, .echart-container",
     actions: [{ type: "wait", ms: 800 }],
     filenames: {
       en: "33_report_data_quality",
@@ -875,7 +1159,7 @@ export const DOC_PAGES: PageDef[] = [
   {
     id: "34_report_cost",
     route: "/reports/cost",
-    waitFor: ".recharts-responsive-container, [class*='Cost']",
+    waitFor: ".echart-container, [class*='Cost']",
     actions: [{ type: "wait", ms: 800 }],
     filenames: {
       en: "34_report_cost",
@@ -894,7 +1178,9 @@ export const DOC_PAGES: PageDef[] = [
     id: "35_report_matrix",
     route: "/reports/matrix",
     waitFor: ".MuiPaper-root",
-    actions: [{ type: "wait", ms: 800 }],
+    // Longer than most: the filter bar and the gap tiles settle after the
+    // metamodel and the matrix payload have both landed.
+    actions: [{ type: "wait", ms: 1200 }],
     filenames: {
       en: "35_report_matrix",
       de: "35_bericht_matrix",
@@ -906,7 +1192,6 @@ export const DOC_PAGES: PageDef[] = [
       ru: "35_otchet_matritsa",
     },
   },
-
   // ── Saved Reports ───────────────────────────────────────────────────────
   {
     id: "36_saved_reports",
@@ -947,9 +1232,12 @@ export const DOC_PAGES: PageDef[] = [
   {
     id: "38_metamodel_graph",
     route: "/admin/metamodel",
-    waitFor: ".MuiPaper-root",
+    // Wait for the tablist itself: the page paints Papers before its async
+    // load renders the Tabs, so a Paper wait can fire first and the tab
+    // click then finds nothing — a silent WARNING and a duplicate shot.
+    waitFor: "[role='tablist']",
     actions: [
-      { type: "wait", ms: 400 },
+      { type: "wait", ms: 1200 },
       { type: "click", selector: TAB_METAMODEL_GRAPH },
       { type: "wait", ms: 600 },
     ],
@@ -969,9 +1257,12 @@ export const DOC_PAGES: PageDef[] = [
   {
     id: "39_admin_roles",
     route: "/admin/users",
-    waitFor: ".MuiPaper-root",
+    // Wait for the tablist itself: the page paints Papers before its async
+    // load renders the Tabs, so a Paper wait can fire first and the tab
+    // click then finds nothing — a silent WARNING and a duplicate shot.
+    waitFor: "[role='tablist']",
     actions: [
-      { type: "wait", ms: 400 },
+      { type: "wait", ms: 1200 },
       { type: "click", selector: TAB_ROLES },
       { type: "wait", ms: 600 },
     ],
@@ -1005,11 +1296,33 @@ export const DOC_PAGES: PageDef[] = [
     },
   },
   {
+    // The board with the Initiative hierarchy switched on. Grouped by
+    // Platform, the demo's programs and their projects share a group, so the
+    // tree nests; grouped by Organization they mostly sit in different ones.
+    id: "101_ppm_portfolio_hierarchy",
+    route: "/ppm?groupBy=Platform&hierarchy=1",
+    waitFor: "[data-depth]",
+    actions: [{ type: "wait", ms: 800 }],
+    filenames: {
+      en: "101_ppm_portfolio_hierarchy",
+      de: "101_ppm_portfolio_hierarchie",
+      fr: "101_ppm_portefeuille_hierarchie",
+      es: "101_ppm_portafolio_jerarquia",
+      it: "101_ppm_portafoglio_gerarchia",
+      pt: "101_ppm_portfolio_hierarquia",
+      zh: "101_ppm_portfolio_hierarchy",
+      ru: "101_ppm_portfel_ierarkhiya",
+    },
+  },
+  {
     id: "41_ppm_overview",
     route: "/ppm/{{cardId:sampleInitiative}}",
-    waitFor: ".MuiPaper-root",
+    // Wait for the tablist itself: the page paints Papers before its async
+    // load renders the Tabs, so a Paper wait can fire first and the tab
+    // click then finds nothing — a silent WARNING and a duplicate shot.
+    waitFor: "[role='tablist']",
     actions: [
-      { type: "wait", ms: 400 },
+      { type: "wait", ms: 1200 },
       { type: "click", selector: TAB_PPM_OVERVIEW },
       { type: "wait", ms: 600 },
     ],
@@ -1027,9 +1340,12 @@ export const DOC_PAGES: PageDef[] = [
   {
     id: "42_ppm_status_reports",
     route: "/ppm/{{cardId:sampleInitiative}}",
-    waitFor: ".MuiPaper-root",
+    // Wait for the tablist itself: the page paints Papers before its async
+    // load renders the Tabs, so a Paper wait can fire first and the tab
+    // click then finds nothing — a silent WARNING and a duplicate shot.
+    waitFor: "[role='tablist']",
     actions: [
-      { type: "wait", ms: 400 },
+      { type: "wait", ms: 1200 },
       { type: "click", selector: TAB_PPM_STATUS_REPORTS },
       { type: "wait", ms: 600 },
     ],
@@ -1047,9 +1363,12 @@ export const DOC_PAGES: PageDef[] = [
   {
     id: "43_ppm_budget_costs",
     route: "/ppm/{{cardId:sampleInitiative}}",
-    waitFor: ".MuiPaper-root",
+    // Wait for the tablist itself: the page paints Papers before its async
+    // load renders the Tabs, so a Paper wait can fire first and the tab
+    // click then finds nothing — a silent WARNING and a duplicate shot.
+    waitFor: "[role='tablist']",
     actions: [
-      { type: "wait", ms: 400 },
+      { type: "wait", ms: 1200 },
       { type: "click", selector: TAB_PPM_BUDGET },
       { type: "wait", ms: 600 },
     ],
@@ -1067,9 +1386,12 @@ export const DOC_PAGES: PageDef[] = [
   {
     id: "44_ppm_risk_management",
     route: "/ppm/{{cardId:sampleInitiative}}",
-    waitFor: ".MuiPaper-root",
+    // Wait for the tablist itself: the page paints Papers before its async
+    // load renders the Tabs, so a Paper wait can fire first and the tab
+    // click then finds nothing — a silent WARNING and a duplicate shot.
+    waitFor: "[role='tablist']",
     actions: [
-      { type: "wait", ms: 400 },
+      { type: "wait", ms: 1200 },
       { type: "click", selector: TAB_PPM_RISK },
       { type: "wait", ms: 600 },
     ],
@@ -1087,9 +1409,12 @@ export const DOC_PAGES: PageDef[] = [
   {
     id: "45_ppm_task_board",
     route: "/ppm/{{cardId:sampleInitiative}}",
-    waitFor: ".MuiPaper-root",
+    // Wait for the tablist itself: the page paints Papers before its async
+    // load renders the Tabs, so a Paper wait can fire first and the tab
+    // click then finds nothing — a silent WARNING and a duplicate shot.
+    waitFor: "[role='tablist']",
     actions: [
-      { type: "wait", ms: 400 },
+      { type: "wait", ms: 1200 },
       { type: "click", selector: TAB_PPM_TASKS },
       { type: "wait", ms: 600 },
     ],
@@ -1107,9 +1432,12 @@ export const DOC_PAGES: PageDef[] = [
   {
     id: "46_ppm_gantt",
     route: "/ppm/{{cardId:sampleInitiative}}",
-    waitFor: ".MuiPaper-root",
+    // Wait for the tablist itself: the page paints Papers before its async
+    // load renders the Tabs, so a Paper wait can fire first and the tab
+    // click then finds nothing — a silent WARNING and a duplicate shot.
+    waitFor: "[role='tablist']",
     actions: [
-      { type: "wait", ms: 400 },
+      { type: "wait", ms: 1200 },
       { type: "click", selector: TAB_PPM_GANTT },
       { type: "wait", ms: 800 },
     ],
@@ -1147,6 +1475,125 @@ export const DOC_PAGES: PageDef[] = [
       pt: "47_bpm_fluxo_processo",
       zh: "47_bpm_process_flow",
       ru: "47_bpm_potok_protsessa",
+    },
+  },
+
+  // ── BPMN modeler — Create element menu ───────────────────────────────────
+  {
+    id: "89_bpm_create_element_menu",
+    route: "/bpm/processes/{{cardId:sampleProcess}}/flow",
+    waitFor: ".djs-palette",
+    actions: [
+      { type: "wait", ms: 2000 },
+      // The `…` palette entry from bpmn-js-create-append-anything. Its action
+      // name is `create`, which is what the module's own positioning code
+      // queries for — see BpmnModeler.tsx.
+      { type: "click", selector: '.djs-palette [data-action="create"]' },
+      { type: "wait", ms: 800 },
+    ],
+    filenames: {
+      en: "89_bpm_create_element_menu",
+      de: "89_bpm_menue_element_erstellen",
+      fr: "89_bpm_menu_creer_element",
+      es: "89_bpm_menu_crear_elemento",
+      it: "89_bpm_menu_crea_elemento",
+      pt: "89_bpm_menu_criar_elemento",
+      zh: "89_bpm_create_element_menu",
+      ru: "89_bpm_menyu_sozdat_element",
+    },
+  },
+
+  // ── BPMN modeler — Properties panel on a message start event ─────────────
+  {
+    id: "90_bpm_properties_panel",
+    route: "/bpm/processes/{{cardId:sampleProcess}}/flow",
+    waitFor: '[data-testid="bpmn-properties-panel"]',
+    actions: [
+      { type: "wait", ms: 2000 },
+      // A step in the middle of the canvas: the leftmost shapes of the demo
+      // flow sit behind the palette, which swallows the click that selects
+      // them. This one carries real documentation in the demo data, which is
+      // the panel's headline capability — nothing else in the app can author
+      // an element's documentation.
+      { type: "click", selector: '[data-element-id="Task_CreditCheck"]' },
+      { type: "wait", ms: 500 },
+      // bpmn-js's own panel is English-only (localising it is a follow-up),
+      // so the group header matches in every locale.
+      {
+        type: "click",
+        selector: '.bio-properties-panel-group-header:has-text("Documentation")',
+      },
+      { type: "wait", ms: 600 },
+    ],
+    filenames: {
+      en: "90_bpm_properties_panel",
+      de: "90_bpm_eigenschaftenpanel",
+      fr: "90_bpm_panneau_proprietes",
+      es: "90_bpm_panel_propiedades",
+      it: "90_bpm_pannello_proprieta",
+      pt: "90_bpm_painel_propriedades",
+      zh: "90_bpm_properties_panel",
+      ru: "90_bpm_panel_svoystv",
+    },
+  },
+
+  // ── BPMN modeler — Linked process group on a step ───────────────────────
+  {
+    id: "92_bpm_called_process",
+    // A *draft*, not the published flow: the four card links are stored on the
+    // draft, so the group only carries its five rows when one is open.
+    route: "/bpm/processes/{{cardId:sampleProcess}}/flow?versionId={{draftId:sampleProcess}}",
+    waitFor: '[data-testid="bpmn-properties-panel"]',
+    actions: [
+      { type: "wait", ms: 2500 },
+      // The demo Order-to-Cash flow's credit check is a call activity whose
+      // calledElement is the Credit Check process — the "Linked cards" group
+      // shows the resolved name with Open / Choose / Clear on its Business
+      // Process row, above the four card rows. The same group is on every
+      // step; a call activity is the clearest example.
+      { type: "click", selector: '[data-element-id="Task_CreditCheck"]' },
+      { type: "wait", ms: 800 },
+      // Expand the group — keyed on its id, since its label is localised.
+      {
+        type: "click",
+        selector: '[data-group-id="group-turboea__calledProcess"] .bio-properties-panel-group-header',
+      },
+      { type: "wait", ms: 600 },
+    ],
+    filenames: {
+      en: "92_bpm_called_process",
+      de: "92_bpm_aufgerufener_prozess",
+      fr: "92_bpm_processus_appele",
+      es: "92_bpm_proceso_invocado",
+      it: "92_bpm_processo_richiamato",
+      pt: "92_bpm_processo_invocado",
+      zh: "92_bpm_called_process",
+      ru: "92_bpm_vyzyvaemyy_protsess",
+    },
+  },
+
+  // ── BPMN starter templates, incl. the two-pool Collaboration template ────
+  {
+    id: "91_bpm_collaboration_template",
+    route: "/cards/{{cardId:sampleProcess}}?tab=1&subtab=1",
+    waitFor: ".MuiPaper-root",
+    actions: [
+      { type: "wait", ms: 1500 },
+      {
+        type: "click",
+        selector: buttonSelector(...i18nLabels("bpm:flowTab.newDraftFromTemplate")),
+      },
+      { type: "wait", ms: 800 },
+    ],
+    filenames: {
+      en: "91_bpm_collaboration_template",
+      de: "91_bpm_kollaborationsvorlage",
+      fr: "91_bpm_modele_collaboration",
+      es: "91_bpm_plantilla_colaboracion",
+      it: "91_bpm_template_collaborazione",
+      pt: "91_bpm_template_colaboracao",
+      zh: "91_bpm_collaboration_template",
+      ru: "91_bpm_shablon_kollaboratsiya",
     },
   },
 
@@ -1405,15 +1852,788 @@ export const DOC_PAGES: PageDef[] = [
       {
         type: "click",
         selector: tabSelector(
-          "Workspace transfer", "Workspace-Transfer", "Transfert d'espace de travail",
-          "Transferencia de espacio de trabajo", "Trasferimento workspace",
-          "Transferência de workspace", "工作区迁移", "Перенос рабочей области",
+          ...i18nLabels("admin:settings.tabs.workspaceTransfer")
         ),
       },
       { type: "wait", ms: 600 },
     ],
     filenames: {
       en: "58_workspace_transfer",
+      de: "58_workspace_transfer",
+      fr: "58_transfert_espace_travail",
+      es: "58_transferencia_espacio_trabajo",
+      it: "58_trasferimento_workspace",
+      pt: "58_transferencia_workspace",
+      zh: "58_workspace_transfer",
+      ru: "58_perenos_rabochey_oblasti",
+    },
+  },
+
+  // ── Card Detail: relations rolled up from sub-items ─────────────────────
+  // Both shots use locale-independent selectors: the Relations accordion is
+  // found by its Material Symbols ligature ("hub" is the icon's text content),
+  // and the roll-up chip by its `info` colour class — the only info-coloured
+  // chip in the section. Label text would need all 8 locales.
+  {
+    id: "59_card_subitem_chip",
+    route: "/cards/{{cardId:sampleParentCapability}}",
+    waitFor: "[data-testid='card-detail'], [class*='CardDetail'], h5, h4",
+    actions: [
+      { type: "wait", ms: 600 },
+      {
+        type: "click",
+        selector:
+          ".MuiAccordionSummary-root:has(span.material-symbols-outlined:text-is('hub'))",
+      },
+      { type: "wait", ms: 800 },
+      {
+        type: "scroll",
+        target: ".MuiAccordionSummary-root:has(span.material-symbols-outlined:text-is('hub'))",
+      },
+      { type: "wait", ms: 400 },
+    ],
+    filenames: {
+      en: "59_card_subitem_chip",
+      de: "59_karte_unterelemente_chip",
+      fr: "59_fiche_sous_elements_puce",
+      es: "59_ficha_subelementos_etiqueta",
+      it: "59_scheda_sottoelementi_chip",
+      pt: "59_ficha_subelementos_chip",
+      zh: "59_card_subitem_chip",
+      ru: "59_kartochka_podelementy_chip",
+    },
+  },
+  {
+    id: "60_card_subitem_relations",
+    route: "/cards/{{cardId:sampleParentCapability}}",
+    waitFor: "[data-testid='card-detail'], [class*='CardDetail'], h5, h4",
+    actions: [
+      { type: "wait", ms: 600 },
+      {
+        type: "click",
+        selector:
+          ".MuiAccordionSummary-root:has(span.material-symbols-outlined:text-is('hub'))",
+      },
+      { type: "wait", ms: 800 },
+      // Info-coloured chips are the roll-ups, one per relation group, in group
+      // order: Objective, Initiative, Application, … — index 2 is the
+      // Applications roll-up, the richest one on this demo card.
+      { type: "click", selector: ".MuiChip-outlinedInfo", nth: 2 },
+      { type: "wait", ms: 900 },
+    ],
+    filenames: {
+      en: "60_card_subitem_relations",
+      de: "60_karte_unterelemente_beziehungen",
+      fr: "60_fiche_sous_elements_relations",
+      es: "60_ficha_subelementos_relaciones",
+      it: "60_scheda_sottoelementi_relazioni",
+      pt: "60_ficha_subelementos_relacoes",
+      zh: "60_card_subitem_relations",
+      ru: "60_kartochka_podelementy_svyazi",
+    },
+  },
+
+  // ── Admin Settings: Resources (repository-wide file & link management) ──
+  // Wait for the AG Grid root rather than a Paper: the grid mounts after the
+  // /resources + /resources/stats round-trips, and the stat tiles above it
+  // are Papers that would satisfy a `.MuiPaper-root` wait too early.
+  {
+    id: "61_admin_settings_resources",
+    route: "/admin/settings?tab=resources",
+    waitFor: ".ag-root",
+    actions: [{ type: "wait", ms: 900 }],
+    filenames: {
+      en: "61_admin_settings_resources",
+      de: "61_admin_einstellungen_ressourcen",
+      fr: "61_admin_parametres_ressources",
+      es: "61_admin_config_recursos",
+      it: "61_admin_impostazioni_risorse",
+      pt: "61_admin_config_recursos",
+      zh: "61_admin_settings_resources",
+      ru: "61_admin_nastroyki_resursy",
+    },
+  },
+
+  // ── Audit log → Security & admin sub-tab (sign-ins, failures, lockouts) ──
+  {
+    id: "62_admin_audit_log_security",
+    route: "/admin/settings?tab=audit-log&view=security",
+    waitFor: ".ag-root",
+    actions: [{ type: "wait", ms: 900 }],
+    filenames: {
+      en: "62_admin_audit_log_security",
+      de: "62_admin_audit_log_sicherheit",
+      fr: "62_admin_journal_audit_securite",
+      es: "62_admin_registro_auditoria_seguridad",
+      it: "62_admin_registro_audit_sicurezza",
+      pt: "62_admin_registro_auditoria_seguranca",
+      zh: "62_admin_audit_log_security",
+      ru: "62_admin_zhurnal_audita_bezopasnost",
+    },
+  },
+
+  // ── Inventory cell context menu (Show matching / Filter out) ────────────
+  {
+    id: "62_inventory_cell_menu",
+    route: "/inventory?type=Application",
+    waitFor: ".ag-root",
+    actions: [
+      { type: "wait", ms: 900 },
+      // Right-click a Name cell on the second row — opens the cell context
+      // menu (Show matching / Filter out / Copy value).
+      {
+        type: "rightClick",
+        selector: ".ag-row[row-index='1'] .ag-cell[col-id='core_name']",
+      },
+      { type: "wait", ms: 500 },
+    ],
+    filenames: {
+      en: "62_inventory_cell_menu",
+      de: "62_inventar_kontextmenue",
+      fr: "62_inventaire_menu_contextuel",
+      es: "62_inventario_menu_contextual",
+      it: "62_inventario_menu_contestuale",
+      pt: "62_inventario_menu_contextual",
+      zh: "62_inventory_cell_menu",
+      ru: "62_inventarizatsiya_kontekstnoe_menyu",
+    },
+  },
+
+  // ── TurboLens: Dashboard ────────────────────────────────────────────────
+  // /turbolens honours ?tab=, so no locale-dependent click is needed. The
+  // overview KPIs are computed from card data — no AI run required.
+  // The data quality breakdown panel (#1334): a click on the header's
+  // score pill docks it, found by its test id so no label text is needed.
+  {
+    id: "63_card_data_quality_breakdown",
+    route: "/cards/{{cardId:sampleApp}}",
+    waitFor: "[data-testid='data-quality-pill']",
+    actions: [
+      { type: "wait", ms: 600 },
+      { type: "click", selector: "[data-testid='data-quality-pill']" },
+      { type: "wait", ms: 900 },
+    ],
+    filenames: {
+      en: "63_card_data_quality_breakdown",
+      de: "63_karte_datenqualitaet_aufschluesselung",
+      fr: "63_fiche_qualite_donnees_detail",
+      es: "63_ficha_calidad_datos_desglose",
+      it: "63_scheda_qualita_dati_dettaglio",
+      pt: "63_ficha_qualidade_dados_detalhamento",
+      zh: "63_card_data_quality_breakdown",
+      ru: "63_kartochka_kachestvo_dannyh_detalizatsiya",
+    },
+  },
+  {
+    id: "75_turbolens_dashboard",
+    route: "/turbolens?tab=dashboard",
+    waitFor: ".MuiPaper-root",
+    actions: [{ type: "wait", ms: 1200 }],
+    filenames: {
+      en: "75_turbolens_dashboard",
+      de: "75_turbolens_uebersicht",
+      fr: "75_turbolens_tableau_de_bord",
+      es: "75_turbolens_panel",
+      it: "75_turbolens_dashboard",
+      pt: "75_turbolens_painel",
+      zh: "75_turbolens_dashboard",
+      ru: "75_turbolens_panel_upravleniya",
+    },
+  },
+
+  // ── TurboLens: Architecture AI (phase 0) ────────────────────────────────
+  // Phase 0 is a plain form (requirement + objective picker), rendered before
+  // any AI call, so this is deterministic without a provider.
+  {
+    id: "76_turbolens_architect",
+    route: "/turbolens?tab=architect",
+    waitFor: ".MuiPaper-root",
+    actions: [{ type: "wait", ms: 1500 }],
+    filenames: {
+      en: "76_turbolens_architect",
+      de: "76_turbolens_architekt",
+      fr: "76_turbolens_architecte",
+      es: "76_turbolens_arquitecto",
+      it: "76_turbolens_architetto",
+      pt: "76_turbolens_arquiteto",
+      zh: "76_turbolens_architect",
+      ru: "76_turbolens_arkhitektor",
+    },
+  },
+
+  // ── TurboLens: Analysis history ─────────────────────────────────────────
+  // seed_demo_security seeds a completed analysis run, so the table is not empty.
+  {
+    id: "77_turbolens_history",
+    route: "/turbolens?tab=history",
+    waitFor: ".MuiPaper-root",
+    actions: [{ type: "wait", ms: 1200 }],
+    filenames: {
+      en: "77_turbolens_history",
+      de: "77_turbolens_historie",
+      fr: "77_turbolens_historique",
+      es: "77_turbolens_historial",
+      it: "77_turbolens_cronologia",
+      pt: "77_turbolens_historico",
+      zh: "77_turbolens_history",
+      ru: "77_turbolens_istoriya",
+    },
+  },
+
+  // ── GRC: Risk matrix ────────────────────────────────────────────────────
+  // Complements 53_grc_risk_register, which deliberately scrolls 420px PAST
+  // the KPI tiles and the matrix to reach the grid. This captures the top.
+  {
+    id: "78_risk_matrix",
+    route: "/grc?tab=risk",
+    waitFor: ".MuiPaper-root",
+    actions: [{ type: "wait", ms: 1200 }],
+    filenames: {
+      en: "78_risk_matrix",
+      de: "78_risikomatrix",
+      fr: "78_matrice_risques",
+      es: "78_matriz_riesgos",
+      it: "78_matrice_rischi",
+      pt: "78_matriz_riscos",
+      zh: "78_risk_matrix",
+      ru: "78_matritsa_riskov",
+    },
+  },
+
+  // ── Notification preferences dialog ─────────────────────────────────────
+  // Opened from the user menu. The avatar button is matched by its Material
+  // Symbols ligature, which is locale-independent (same trick as 19_user_menu).
+  {
+    id: "81_notification_preferences",
+    route: "/",
+    waitFor: ".echart-container, .MuiPaper-root",
+    actions: [
+      { type: "wait", ms: 600 },
+      {
+        type: "click",
+        selector:
+          ".MuiToolbar-root button:has(span.material-symbols-outlined:text-is('account_circle'))",
+      },
+      { type: "wait", ms: 500 },
+      {
+        type: "click",
+        selector: menuItemSelector(
+          ...i18nLabels("nav:userMenu.notificationSettings")
+        ),
+      },
+      { type: "wait", ms: 900 },
+    ],
+    filenames: {
+      en: "81_notification_preferences",
+      de: "81_benachrichtigungseinstellungen",
+      fr: "81_preferences_notifications",
+      es: "81_preferencias_notificaciones",
+      it: "81_preferenze_notifiche",
+      pt: "81_preferencias_notificacoes",
+      zh: "81_notification_preferences",
+      ru: "81_nastroyki_uvedomleniy",
+    },
+  },
+
+  // ── Admin: Calculation editor ───────────────────────────────────────────
+  // Deliberately the editor dialog, not the list: nothing seeds Calculation
+  // rows, so the list renders its empty state. The dialog is what the
+  // 300-line admin/calculations.md actually explains.
+  {
+    id: "83_admin_calculation_editor",
+    route: "/admin/metamodel",
+    // Wait for the tablist, not a Paper: the metamodel page paints Papers
+    // before its async type load renders the Tabs, so a Paper wait fires too
+    // early and the tab click finds nothing (a silent WARNING).
+    waitFor: "[role='tablist']",
+    actions: [
+      { type: "wait", ms: 1200 },
+      { type: "click", selector: TAB_MM_CALCULATIONS },
+      { type: "wait", ms: 700 },
+      {
+        type: "click",
+        selector: buttonSelector(...i18nLabels("admin:calculations.newCalculation")),
+      },
+      { type: "wait", ms: 900 },
+    ],
+    filenames: {
+      en: "83_admin_calculation_editor",
+      de: "83_admin_berechnung_editor",
+      fr: "83_admin_editeur_calcul",
+      es: "83_admin_editor_calculo",
+      it: "83_admin_editor_calcolo",
+      pt: "83_admin_editor_calculo",
+      zh: "83_admin_calculation_editor",
+      ru: "83_admin_redaktor_vychisleniy",
+    },
+  },
+
+  // ── Admin: Tags ─────────────────────────────────────────────────────────
+  {
+    id: "84_admin_tags",
+    route: "/admin/metamodel",
+    waitFor: "[role='tablist']",
+    actions: [
+      { type: "wait", ms: 1200 },
+      { type: "click", selector: TAB_MM_TAGS },
+      { type: "wait", ms: 900 },
+    ],
+    filenames: {
+      en: "84_admin_tags",
+      de: "84_admin_tags",
+      fr: "84_admin_etiquettes",
+      es: "84_admin_etiquetas",
+      it: "84_admin_tag",
+      pt: "84_admin_etiquetas",
+      zh: "84_admin_tags",
+      ru: "84_admin_tegi",
+    },
+  },
+
+  // ── Admin: per-card-type permissions ───────────────────────────────────
+  {
+    id: "85_admin_card_type_permissions",
+    route: "/admin/metamodel",
+    // Same reasoning as 83: wait for the tablist, not a Paper — the type cards
+    // render only after the async metamodel load.
+    waitFor: "[role='tablist']",
+    actions: [
+      { type: "wait", ms: 1200 },
+      // Open the first card type's drawer. Clicking by position rather than by
+      // name keeps the entry locale-independent.
+      { type: "click", selector: ".MuiCard-root", nth: 0 },
+      { type: "wait", ms: 700 },
+      { type: "click", selector: TAB_TYPE_PERMISSIONS },
+      { type: "wait", ms: 700 },
+    ],
+    filenames: {
+      en: "85_admin_card_type_permissions",
+      de: "85_admin_kartentyp_berechtigungen",
+      fr: "85_admin_autorisations_type_fiche",
+      es: "85_admin_permisos_tipo_ficha",
+      it: "85_admin_autorizzazioni_tipo_scheda",
+      pt: "85_admin_permissoes_tipo_card",
+      zh: "85_admin_card_type_permissions",
+      ru: "85_admin_razresheniya_tipa_kartochki",
+    },
+  },
+
+  // ── Admin: Extensions (Store + Installed) ──────────────────────────────
+  {
+    id: "93_admin_extensions_store",
+    // Store is the default tab once localStorage is cleared (capturePage does
+    // that), so no click is needed. The catalogue is fetched server-side from
+    // the public store; an air-gapped instance shows the offline hint instead.
+    route: "/admin/extensions",
+    waitFor: ".MuiCardActionArea-root, .MuiAlert-root",
+    actions: [
+      { type: "wait", ms: 2500 },
+      // Scroll past the page intro so the tabs, category chips and the first
+      // sections of tiles are in frame (anchored on the tab bar, since the
+      // intro's height varies with the language).
+      { type: "scroll", target: "[role='tablist']", align: "start" },
+      { type: "wait", ms: 400 },
+    ],
+    filenames: {
+      en: "93_admin_extensions_store",
+      de: "93_admin_erweiterungen_store",
+      fr: "93_admin_extensions_boutique",
+      es: "93_admin_extensiones_tienda",
+      it: "93_admin_estensioni_store",
+      pt: "93_admin_extensoes_loja",
+      zh: "93_admin_extensions_store",
+      ru: "93_admin_rasshireniya_magazin",
+    },
+  },
+  {
+    id: "93a_admin_extensions_installed",
+    // The instance-ID chip sits in the page header, above both tabs.
+    route: "/admin/extensions?tab=installed",
+    waitFor: "[role='tablist']",
+    actions: [{ type: "wait", ms: 1500 }],
+    filenames: {
+      en: "93a_admin_extensions_installed",
+      de: "93a_admin_erweiterungen_installiert",
+      fr: "93a_admin_extensions_installees",
+      es: "93a_admin_extensiones_instaladas",
+      it: "93a_admin_estensioni_installate",
+      pt: "93a_admin_extensoes_instaladas",
+      zh: "93a_admin_extensions_installed",
+      ru: "93a_admin_rasshireniya_ustanovlennye",
+    },
+  },
+
+  // ── Admin: platform migration (LeanIX importer) ─────────────────────────
+  {
+    id: "94_admin_migration_leanix",
+    route: "/admin/settings?tab=migration",
+    waitFor: "[role='tablist']",
+    actions: [
+      // The New-migration button stays disabled until GET /migration/sources
+      // has answered.
+      { type: "wait", ms: 1500 },
+      { type: "click", selector: buttonSelector(...i18nLabels("admin:migration.newButton")) },
+      { type: "wait", ms: 800 },
+    ],
+    filenames: {
+      en: "94_admin_migration_leanix",
+      de: "94_admin_migration_leanix",
+      fr: "94_admin_migration_leanix",
+      es: "94_admin_migracion_leanix",
+      it: "94_admin_migrazione_leanix",
+      pt: "94_admin_migracao_leanix",
+      zh: "94_admin_migration_leanix",
+      ru: "94_admin_migratsiya_leanix",
+    },
+  },
+
+  // ── Admin Settings: modules, email, MCP ─────────────────────────────────
+  {
+    id: "95_admin_settings_modules",
+    route: "/admin/settings",
+    waitFor: ".MuiPaper-root",
+    actions: [
+      { type: "wait", ms: 800 },
+      // Centre the PPM toggle so BPM sits above it and GRC below.
+      {
+        type: "scroll",
+        target: i18nLabels("admin:settings.ppm.title")
+          .map((l) => `h6:has-text("${hasTextArg(l)}")`)
+          .join(", "),
+      },
+      { type: "wait", ms: 400 },
+    ],
+    filenames: {
+      en: "95_admin_settings_modules",
+      de: "95_admin_einstellungen_module",
+      fr: "95_admin_parametres_modules",
+      es: "95_admin_config_modulos",
+      it: "95_admin_impostazioni_moduli",
+      pt: "95_admin_config_modulos",
+      zh: "95_admin_settings_modules",
+      ru: "95_admin_nastroyki_moduli",
+    },
+  },
+  // The Gamified data quality toggle (#1334 follow-up), centred like the
+  // modules shot; the capture run turns the setting on first so the chip reads On.
+  {
+    id: "95c_admin_settings_gamification",
+    route: "/admin/settings",
+    waitFor: ".MuiPaper-root",
+    actions: [
+      { type: "wait", ms: 800 },
+      {
+        type: "scroll",
+        target: i18nLabels("admin:settings.gamification.title")
+          .map((l) => `h6:has-text("${hasTextArg(l)}")`)
+          .join(", "),
+      },
+      { type: "wait", ms: 400 },
+    ],
+    filenames: {
+      en: "95c_admin_settings_gamification",
+      de: "95c_admin_einstellungen_gamification",
+      fr: "95c_admin_parametres_gamification",
+      es: "95c_admin_config_gamificacion",
+      it: "95c_admin_impostazioni_gamification",
+      pt: "95c_admin_config_gamificacao",
+      zh: "95c_admin_settings_gamification",
+      ru: "95c_admin_nastroyki_gamifikatsiya",
+    },
+  },
+  {
+    id: "95a_admin_settings_email",
+    route: "/admin/settings",
+    waitFor: ".MuiPaper-root",
+    actions: [
+      { type: "wait", ms: 800 },
+      {
+        type: "scroll",
+        target: i18nLabels("admin:settings.email.title")
+          .map((l) => `h6:has-text("${hasTextArg(l)}")`)
+          .join(", "),
+      },
+      { type: "wait", ms: 300 },
+      // Open the sending-method select (SMTP / SMTP OAuth / Microsoft Graph).
+      {
+        type: "click",
+        selector: i18nLabels("admin:settings.email.method.smtpBasic")
+          .map((l) => `[role='combobox']:has-text("${hasTextArg(l)}")`)
+          .join(", "),
+      },
+      { type: "wait", ms: 500 },
+    ],
+    filenames: {
+      en: "95a_admin_settings_email",
+      de: "95a_admin_einstellungen_email",
+      fr: "95a_admin_parametres_email",
+      es: "95a_admin_config_correo",
+      it: "95a_admin_impostazioni_email",
+      pt: "95a_admin_config_email",
+      zh: "95a_admin_settings_email",
+      ru: "95a_admin_nastroyki_pochta",
+    },
+  },
+  {
+    id: "95b_admin_settings_mcp",
+    // The MCP block is the last section of the AI tab. Without SSO configured
+    // (the demo has none) it shows the SSO prerequisite and a disabled switch —
+    // which is the state the MCP guide's step 4 describes.
+    route: "/admin/settings?tab=ai",
+    waitFor: i18nLabels("admin:settings.mcp.title")
+      .map((l) => `h6:has-text("${hasTextArg(l)}")`)
+      .join(", "),
+    actions: [
+      { type: "scroll", target: "bottom" },
+      { type: "wait", ms: 600 },
+    ],
+    filenames: {
+      en: "95b_admin_settings_mcp",
+      de: "95b_admin_einstellungen_mcp",
+      fr: "95b_admin_parametres_mcp",
+      es: "95b_admin_config_mcp",
+      it: "95b_admin_impostazioni_mcp",
+      pt: "95b_admin_config_mcp",
+      zh: "95b_admin_settings_mcp",
+      ru: "95b_admin_nastroyki_mcp",
+    },
+  },
+
+  // ── Saving a report ─────────────────────────────────────────────────────
+  {
+    id: "96_save_report_dialog",
+    route: "/reports/portfolio",
+    waitFor: "[role='combobox']",
+    // Same configuration as 10_report_portfolio, then the Save-report icon
+    // button (an IconButton whose Tooltip title becomes its aria-label).
+    actions: [
+      { type: "wait", ms: 800 },
+      { type: "click", selector: "[role='combobox']", nth: 0 },
+      { type: "wait", ms: 300 },
+      { type: "click", selector: "li[data-value='rel:Organization']" },
+      { type: "wait", ms: 300 },
+      { type: "click", selector: "[role='combobox']", nth: 1 },
+      { type: "wait", ms: 300 },
+      { type: "click", selector: "li[data-value='timeModel']" },
+      { type: "wait", ms: 1200 },
+      { type: "click", selector: ariaSelector("button", ...i18nLabels("reports:shell.saveReport")) },
+      // The dialog renders a thumbnail of the report before it settles.
+      { type: "wait", ms: 1500 },
+    ],
+    filenames: {
+      en: "96_save_report_dialog",
+      de: "96_bericht_speichern_dialog",
+      fr: "96_dialogue_enregistrer_rapport",
+      es: "96_dialogo_guardar_informe",
+      it: "96_dialogo_salva_report",
+      pt: "96_dialogo_salvar_relatorio",
+      zh: "96_save_report_dialog",
+      ru: "96_dialog_sokhraneniya_otcheta",
+    },
+  },
+
+  // ── Risk detail: mitigation tasks ───────────────────────────────────────
+  {
+    id: "97_risk_mitigation_tasks",
+    route: "/grc/risks/{{riskId:nis2Playbook}}",
+    waitFor: i18nLabels("grc:risks.tasks.section.title")
+      .map((l) => `h6:has-text("${hasTextArg(l)}")`)
+      .join(", "),
+    actions: [
+      { type: "wait", ms: 1000 },
+      // Expand the recurring task's occurrence history (tasks are listed with
+      // the open recurring one first).
+      {
+        type: "click",
+        selector: ariaSelector("button", ...i18nLabels("grc:risks.tasks.actions.showHistory")),
+        nth: 0,
+      },
+      { type: "wait", ms: 600 },
+      // Move the pointer off the button so its tooltip is not in the shot.
+      { type: "hover", selector: "h6" },
+      {
+        type: "scroll",
+        target: i18nLabels("grc:risks.tasks.section.title")
+          .map((l) => `h6:has-text("${hasTextArg(l)}")`)
+          .join(", "),
+        align: "start",
+      },
+      { type: "wait", ms: 400 },
+    ],
+    filenames: {
+      en: "97_risk_mitigation_tasks",
+      de: "97_risiko_massnahmen",
+      fr: "97_risque_taches_attenuation",
+      es: "97_riesgo_tareas_mitigacion",
+      it: "97_rischio_attivita_mitigazione",
+      pt: "97_risco_tarefas_mitigacao",
+      zh: "97_risk_mitigation_tasks",
+      ru: "97_risk_zadachi_snizheniya",
+    },
+  },
+
+  // ── Inventory: mass edit, grouping, import ──────────────────────────────
+  {
+    id: "98_inventory_mass_edit",
+    route: "/inventory?type=Application",
+    waitFor: ".ag-root",
+    actions: [
+      { type: "wait", ms: 1200 },
+      { type: "click", selector: ".ag-row[row-index='0'] .ag-selection-checkbox input" },
+      { type: "click", selector: ".ag-row[row-index='1'] .ag-selection-checkbox input" },
+      { type: "click", selector: ".ag-row[row-index='2'] .ag-selection-checkbox input" },
+      { type: "wait", ms: 400 },
+      { type: "click", selector: buttonSelector(...i18nLabels("inventory:massEdit.title")) },
+      { type: "wait", ms: 600 },
+      // Pick TIME model as the field, then open its value list — the dialog
+      // stays readable behind the short menu (the field list is taller than
+      // the viewport and would hide it).
+      { type: "click", selector: ".MuiDialog-root [role='combobox']" },
+      { type: "wait", ms: 400 },
+      { type: "click", selector: "li[data-value='attr_timeModel']" },
+      { type: "wait", ms: 500 },
+      { type: "click", selector: ".MuiDialog-root [role='combobox']", nth: 1 },
+      { type: "wait", ms: 500 },
+    ],
+    filenames: {
+      en: "98_inventory_mass_edit",
+      de: "98_inventar_massenbearbeitung",
+      fr: "98_inventaire_modification_masse",
+      es: "98_inventario_edicion_masiva",
+      it: "98_inventario_modifica_massiva",
+      pt: "98_inventario_edicao_massa",
+      zh: "98_inventory_mass_edit",
+      ru: "98_inventarizatsiya_massovoe_redaktirovanie",
+    },
+  },
+  {
+    id: "98a_inventory_group_by",
+    // Grouping comes from the URL; expand_group opens one group and leaves the
+    // others collapsed with their counts. Migrate is small enough (4 demo
+    // apps) that every group header stays in frame.
+    route: "/inventory?type=Application&group_by=attr_timeModel&expand_group=migrate",
+    waitFor: ".ag-root",
+    actions: [{ type: "wait", ms: 1500 }],
+    filenames: {
+      en: "98a_inventory_group_by",
+      de: "98a_inventar_gruppierung",
+      fr: "98a_inventaire_regroupement",
+      es: "98a_inventario_agrupacion",
+      it: "98a_inventario_raggruppamento",
+      pt: "98a_inventario_agrupamento",
+      zh: "98a_inventory_group_by",
+      ru: "98a_inventarizatsiya_gruppirovka",
+    },
+  },
+  {
+    id: "98b_inventory_import",
+    route: "/inventory?type=Application",
+    waitFor: ".ag-root",
+    actions: [
+      { type: "wait", ms: 800 },
+      {
+        type: "click",
+        selector: [
+          buttonSelector(...i18nLabels("common:actions.import")),
+          ariaSelector("button", ...i18nLabels("common:actions.import")),
+        ].join(", "),
+      },
+      { type: "wait", ms: 600 },
+    ],
+    filenames: {
+      en: "98b_inventory_import",
+      de: "98b_inventar_import",
+      fr: "98b_inventaire_import",
+      es: "98b_inventario_importacion",
+      it: "98b_inventario_importazione",
+      pt: "98b_inventario_importacao",
+      zh: "98b_inventory_import",
+      ru: "98b_inventarizatsiya_import",
+    },
+  },
+
+  // ── Diagram editor, sync drawer, view mode with legend ──────────────────
+  // These need DrawIO served same-origin at /drawio/ (the nginx image does;
+  // see README for a vite-preview setup). DrawIO's own UI follows the browser
+  // language, so its chrome stays English in every locale.
+  {
+    id: "99_diagram_editor",
+    route: "/diagrams/{{diagramId:landscape}}/edit",
+    waitFor: "iframe",
+    actions: [
+      { type: "waitFor", selector: DRAWIO_READY, timeout: 30000 },
+      { type: "wait", ms: 2500 },
+      ...COLOR_BY_CRITICALITY,
+      { type: "wait", ms: 2500 },
+    ],
+    filenames: {
+      en: "99_diagram_editor",
+      de: "99_diagramm_editor",
+      fr: "99_editeur_diagramme",
+      es: "99_editor_diagrama",
+      it: "99_editor_diagramma",
+      pt: "99_editor_diagrama",
+      zh: "99_diagram_editor",
+      ru: "99_redaktor_diagramm",
+    },
+  },
+  {
+    id: "99a_diagram_sync_drawer",
+    route: "/diagrams/{{diagramId:landscape}}/edit",
+    waitFor: "iframe",
+    actions: [
+      { type: "waitFor", selector: DRAWIO_READY, timeout: 30000 },
+      { type: "wait", ms: 2500 },
+      {
+        type: "click",
+        selector: buttonSelector(...i18nLabels("diagrams:editor.toolbar.sync")),
+      },
+      { type: "wait", ms: 2000 },
+    ],
+    filenames: {
+      en: "99a_diagram_sync_drawer",
+      de: "99a_diagramm_synchronisierung",
+      fr: "99a_diagramme_synchronisation",
+      es: "99a_diagrama_sincronizacion",
+      it: "99a_diagramma_sincronizzazione",
+      pt: "99a_diagrama_sincronizacao",
+      zh: "99a_diagram_sync_drawer",
+      ru: "99a_diagramma_sinkhronizatsiya",
+    },
+  },
+  {
+    id: "99b_diagram_viewer_legend",
+    // View mode shows a legend only for a colour view that was saved with the
+    // diagram, so this entry applies the view in the editor, saves through
+    // DrawIO's own Save & Exit and lands in the viewer. It therefore writes to
+    // the demo diagram — run it once (`--only 99b`) before a full capture so
+    // 16_diagrams shows the same thumbnail in every locale.
+    route: "/diagrams/{{diagramId:landscape}}/edit",
+    waitFor: "iframe",
+    actions: [
+      { type: "waitFor", selector: DRAWIO_READY, timeout: 30000 },
+      { type: "wait", ms: 2500 },
+      ...COLOR_BY_CRITICALITY,
+      { type: "wait", ms: 1500 },
+      { type: "click", selector: DRAWIO_SAVE_AND_EXIT },
+      {
+        type: "waitFor",
+        selector: i18nLabels("diagrams:viewer.title")
+          .map((l) => `iframe[title="${hasTextArg(l)}"]`)
+          .join(", "),
+        timeout: 20000,
+      },
+      { type: "wait", ms: 5000 },
+    ],
+    filenames: {
+      en: "99b_diagram_viewer_legend",
+      de: "99b_diagramm_ansicht_legende",
+      fr: "99b_diagramme_vue_legende",
+      es: "99b_diagrama_vista_leyenda",
+      it: "99b_diagramma_vista_legenda",
+      pt: "99b_diagrama_visualizacao_legenda",
+      zh: "99b_diagram_viewer_legend",
+      ru: "99b_diagramma_prosmotr_legenda",
     },
   },
 
@@ -1428,7 +2648,7 @@ export const MARKETING_PAGES: PageDef[] = [
   {
     id: "dashboard",
     route: "/",
-    waitFor: ".recharts-responsive-container",
+    waitFor: ".echart-container",
     actions: [{ type: "wait", ms: 800 }],
     viewport: { width: 1200, height: 700 },
     filenames: { en: "dashboard" },
@@ -1543,7 +2763,7 @@ export const MARKETING_PAGES: PageDef[] = [
   {
     id: "portfolio-report",
     route: "/reports/portfolio",
-    waitFor: ".recharts-responsive-container",
+    waitFor: ".echart-container",
     actions: [{ type: "wait", ms: 800 }],
     viewport: { width: 800, height: 500 },
     filenames: { en: "portfolio-report" },
@@ -1559,7 +2779,7 @@ export const MARKETING_PAGES: PageDef[] = [
   {
     id: "lifecycle-roadmap",
     route: "/reports/lifecycle",
-    waitFor: ".recharts-responsive-container, [class*='Lifecycle']",
+    waitFor: ".echart-container, [class*='Lifecycle']",
     actions: [{ type: "wait", ms: 800 }],
     viewport: { width: 800, height: 500 },
     filenames: { en: "lifecycle-roadmap" },
@@ -1575,7 +2795,7 @@ export const MARKETING_PAGES: PageDef[] = [
   {
     id: "cost-treemap",
     route: "/reports/cost",
-    waitFor: ".recharts-responsive-container, [class*='Cost']",
+    waitFor: ".echart-container, [class*='Cost']",
     actions: [{ type: "wait", ms: 800 }],
     viewport: { width: 800, height: 500 },
     filenames: { en: "cost-treemap" },
@@ -1591,7 +2811,7 @@ export const MARKETING_PAGES: PageDef[] = [
   {
     id: "data-quality",
     route: "/reports/data-quality",
-    waitFor: ".MuiPaper-root, .recharts-responsive-container",
+    waitFor: ".MuiPaper-root, .echart-container",
     actions: [{ type: "wait", ms: 800 }],
     viewport: { width: 800, height: 500 },
     filenames: { en: "data-quality" },

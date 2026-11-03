@@ -1,7 +1,8 @@
-import { useState, useEffect } from "react";
-import { useNavigate } from "react-router-dom";
+import { useState, useEffect, type KeyboardEvent } from "react";
+import { useNavigate } from "react-router";
 import Box from "@mui/material/Box";
 import Drawer from "@mui/material/Drawer";
+import Portal from "@mui/material/Portal";
 import Typography from "@mui/material/Typography";
 import IconButton from "@mui/material/IconButton";
 import Chip from "@mui/material/Chip";
@@ -10,14 +11,19 @@ import Alert from "@mui/material/Alert";
 import Tooltip from "@mui/material/Tooltip";
 import { useTranslation } from "react-i18next";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import CardLogoAvatar from "@/components/CardLogoAvatar";
 import ApprovalStatusBadge from "@/components/ApprovalStatusBadge";
 import LifecycleBadge from "@/components/LifecycleBadge";
 import AiSuggestPanel, { type AiApplyPayload } from "@/components/AiSuggestPanel";
 import { useMetamodel } from "@/hooks/useMetamodel";
-import { useResolveLabel, useTypeLabel } from "@/hooks/useResolveLabel";
-import { useAiStatus } from "@/hooks/useAiStatus";
+import { useTypeLabel } from "@/hooks/useResolveLabel";
+import { useCardSubtypeLabel } from "@/hooks/useCardSubtypeLabel";
+import { useAiStatus, aiSuggestEnabledFor } from "@/hooks/useAiStatus";
 import { api } from "@/api/client";
 import { DataQualityPill } from "@/features/cards/sections";
+import { GainFlight } from "@/features/cards/gamification/GainFlight";
+import { useSaveOrigin, useScoreGain } from "@/features/cards/gamification/useScoreGain";
+import { useGamificationEnabled } from "@/hooks/useGamificationEnabled";
 import CardDetailContent from "@/features/cards/CardDetailContent";
 import type {
   Card,
@@ -48,19 +54,37 @@ interface Props {
   cardId: string | null;
   open: boolean;
   onClose: () => void;
+  /**
+   * Leave the page beside the panel usable: no backdrop, no scroll lock, no
+   * focus trap, nothing marked `aria-hidden`, and a click outside the panel
+   * reaches the page instead of closing it. Escape inside the panel and the
+   * close button still close it. The Inventory sets it so a user can keep
+   * scrolling, filtering and clicking other rows while a card is previewed
+   * (#1289). Off by default — every other caller (and the extension SDK)
+   * keeps the modal drawer.
+   */
+  nonModal?: boolean;
 }
 
-export default function CardDetailSidePanel({ cardId, open, onClose }: Props) {
+export default function CardDetailSidePanel({ cardId, open, onClose, nonModal = false }: Props) {
   const navigate = useNavigate();
   const { t } = useTranslation("common");
   const { getType } = useMetamodel();
   const typeLabel = useTypeLabel();
-  const rl = useResolveLabel();
+  const resolveSubtypeLabel = useCardSubtypeLabel();
 
   const [card, setCard] = useState<Card | null>(null);
   const [error, setError] = useState("");
   const [perms, setPerms] =
     useState<CardEffectivePermissions["effective"]>(DEFAULT_PERMISSIONS);
+  // Gamified data quality: the panel's header is already sticky, so the pill
+  // plays the gain (the orb flies to it from the saved section) and no
+  // separate score bar is needed.
+  const gamification = useGamificationEnabled();
+  const [saveOrigin, reportSaveOrigin] = useSaveOrigin();
+  const scoreGain = useScoreGain(card?.id, card?.data_quality, gamification, saveOrigin);
+  const [pillEl, setPillEl] = useState<HTMLElement | null>(null);
+  const [impactNonce, setImpactNonce] = useState<number | null>(null);
 
   const { aiStatus } = useAiStatus();
   const [aiResponse, setAiResponse] = useState<AiSuggestResponse | null>(null);
@@ -89,19 +113,9 @@ export default function CardDetailSidePanel({ cardId, open, onClose }: Props) {
   const typeConfig = card ? getType(card.type) : null;
   // Resolve the subtype key (e.g. "aiModel") to its translated metamodel label
   // (e.g. "AI Model"), mirroring CardDetail.tsx's header.
-  const subtypeLabel =
-    card?.subtype && typeof card.subtype === "string"
-      ? (() => {
-          const st = typeConfig?.subtypes?.find((s) => s.key === card.subtype);
-          return st ? rl(st.label, st.translations) : card.subtype;
-        })()
-      : null;
+  const subtypeLabel = card ? resolveSubtypeLabel(card.type, card.subtype) : "";
   const isArchived = card?.status === "ARCHIVED";
-  const aiEnabled =
-    !!card &&
-    aiStatus.enabled &&
-    aiStatus.configured &&
-    aiStatus.enabled_types.includes(card.type);
+  const aiEnabled = aiSuggestEnabledFor(aiStatus, card?.type);
 
   const handleAiSuggest = async () => {
     if (!card) return;
@@ -134,18 +148,8 @@ export default function CardDetailSidePanel({ cardId, open, onClose }: Props) {
     setAiResponse(null);
   };
 
-  return (
-    <Drawer
-      anchor="right"
-      open={open}
-      onClose={onClose}
-      PaperProps={{
-        sx: {
-          width: { xs: "100%", sm: 560, md: 640 },
-          overflow: "auto",
-        },
-      }}
-    >
+  const content = (
+    <>
       {/* Header */}
       <Box
         sx={{
@@ -173,24 +177,14 @@ export default function CardDetailSidePanel({ cardId, open, onClose }: Props) {
             <MaterialSymbol icon="close" size={20} />
           </IconButton>
           {card && typeConfig && (
-            <Box
-              sx={{
-                width: 32,
-                height: 32,
-                borderRadius: 1.5,
-                bgcolor: typeConfig.color + "18",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                flexShrink: 0,
-              }}
-            >
-              <MaterialSymbol
-                icon={typeConfig.icon}
-                size={20}
-                color={typeConfig.color}
-              />
-            </Box>
+            <CardLogoAvatar
+              cardId={card.id}
+              logoUpdatedAt={card.logo_updated_at}
+              typeIcon={typeConfig.icon}
+              typeColor={typeConfig.color}
+              size={32}
+              radius={1.5}
+            />
           )}
           <Box sx={{ flex: 1, minWidth: 0 }}>
             {card ? (
@@ -229,7 +223,15 @@ export default function CardDetailSidePanel({ cardId, open, onClose }: Props) {
                 order: { xs: 1, sm: 0 },
               }}
             >
-              <DataQualityPill value={card.data_quality} />
+              <DataQualityPill
+                value={card.data_quality}
+                cardId={card.id}
+                cardType={card.type}
+                animate={gamification}
+                gain={scoreGain}
+                impactNonce={impactNonce}
+                onRootRef={setPillEl}
+              />
               <LifecycleBadge lifecycle={card.lifecycle} />
               <ApprovalStatusBadge status={card.approval_status} />
             </Box>
@@ -248,7 +250,15 @@ export default function CardDetailSidePanel({ cardId, open, onClose }: Props) {
       </Box>
 
       {/* Content */}
-      <Box sx={{ p: 2 }}>
+      {/*
+        Isolated so the header above keeps its sticky guarantee. The Paper is the
+        scroll container and the header only holds zIndex 1, so any section that
+        uses a zIndex of its own would otherwise paint over it while scrolling --
+        the lifecycle timeline did exactly that. Containing the whole content
+        subtree settles it for every section, present and future, rather than
+        trading zIndex numbers with each one.
+      */}
+      <Box sx={{ p: 2, isolation: "isolate" }}>
         {error && (
           <Alert severity="error" sx={{ mb: 2 }}>
             {error}
@@ -257,9 +267,11 @@ export default function CardDetailSidePanel({ cardId, open, onClose }: Props) {
         {!card && !error && <LinearProgress />}
         {card && (
           <CardDetailContent
+            key={card.id}
             card={card}
             perms={perms}
             onCardUpdate={setCard}
+            onSaveOrigin={reportSaveOrigin}
             showBpmTabs={false}
             onAiSuggest={
               aiEnabled && perms.can_edit && !isArchived && !aiResponse
@@ -285,6 +297,56 @@ export default function CardDetailSidePanel({ cardId, open, onClose }: Props) {
           />
         )}
       </Box>
+      {gamification && scoreGain?.originAnchor && (
+        <GainFlight
+          key={scoreGain.nonce}
+          gain={scoreGain}
+          targetEl={pillEl}
+          onImpact={setImpactNonce}
+        />
+      )}
+    </>
+  );
+
+  const paperSx = {
+    width: { xs: "100%", sm: 560, md: 640 },
+    overflow: "auto",
+  };
+
+  if (nonModal) {
+    // MUI's own non-modal drawer, not a temporary one with its backdrop hidden:
+    // a temporary drawer is a Modal, and a Modal marks every sibling of its
+    // portal `aria-hidden` whatever its props say — the page a user is meant
+    // to keep working in would be invisible to a screen reader.
+    // The Portal keeps the panel out of the caller's layout, as the modal
+    // drawer is; the content unmounts on close, as the modal drawer's does.
+    return (
+      <Portal>
+        <Drawer
+          anchor="right"
+          variant="persistent"
+          open={open}
+          slotProps={{ transition: { unmountOnExit: true } }}
+          PaperProps={{
+            // No Modal ⇒ no built-in Escape handling. Only a keydown that
+            // started inside the panel reaches here, and a nested dialog, menu
+            // or autocomplete that consumed its own Escape stops it first.
+            onKeyDown: (e: KeyboardEvent) => {
+              if (e.key === "Escape" && !e.defaultPrevented) onClose();
+            },
+            // The persistent variant is flat; give it the modal drawer's lift.
+            sx: { ...paperSx, boxShadow: 16 },
+          }}
+        >
+          {content}
+        </Drawer>
+      </Portal>
+    );
+  }
+
+  return (
+    <Drawer anchor="right" open={open} onClose={onClose} PaperProps={{ sx: paperSx }}>
+      {content}
     </Drawer>
   );
 }

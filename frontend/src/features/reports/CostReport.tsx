@@ -1,8 +1,9 @@
-import { useEffect, useState, useMemo, useCallback } from "react";
+import { useEffect, useState, useMemo, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import Box from "@mui/material/Box";
 import Breadcrumbs from "@mui/material/Breadcrumbs";
 import Checkbox from "@mui/material/Checkbox";
+import Chip from "@mui/material/Chip";
 import Link from "@mui/material/Link";
 import ListItemText from "@mui/material/ListItemText";
 import TextField from "@mui/material/TextField";
@@ -17,20 +18,29 @@ import TableHead from "@mui/material/TableHead";
 import TableRow from "@mui/material/TableRow";
 import TableSortLabel from "@mui/material/TableSortLabel";
 import Tooltip from "@mui/material/Tooltip";
-import { Treemap, ResponsiveContainer, Tooltip as RTooltip } from "recharts";
+import type { ECharts } from "echarts/core";
+import EChart, { EXPORT_DPR, type EChartClickParams } from "@/components/charts/EChart";
+import { useEChartsTheme, type EChartsThemeValue } from "@/components/charts/echartsTheme";
 import ReportShell from "./ReportShell";
+import { buildCostTreemapOption, chartTileRect, type CostTreemapItem } from "./costTreemapOption";
 import SaveReportDialog from "./SaveReportDialog";
 import MetricCard from "./MetricCard";
 import { useMetamodel } from "@/hooks/useMetamodel";
+import { useReadableCardTypes } from "@/hooks/useReadableCardTypes";
 import { useSavedReport } from "@/hooks/useSavedReport";
+import { applyScope, useCardScope } from "@/hooks/useCardScope";
+import CardScopeFilter from "@/components/CardScopeFilter";
 import { useThumbnailCapture } from "@/hooks/useThumbnailCapture";
-import { useCurrency, type CurrencyFormatter } from "@/hooks/useCurrency";
-import { useIsRtl } from "@/hooks/useIsRtl";
+import { useCurrency } from "@/hooks/useCurrency";
 import { useAuth } from "@/hooks/useAuth";
 import { useTypeLabel, useFieldLabel, useOptionLabel } from "@/hooks/useResolveLabel";
 import CardDetailSidePanel from "@/components/CardDetailSidePanel";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import { FIELD_TYPE_COLORS, RAG_COLORS, STATUS_COLORS } from "@/theme/tokens";
 import { api } from "@/api/client";
+import { useAbortableEffect } from "@/hooks/useLatestRequest";
+import { facetValues, pickGroupableFields, resolveFacetField } from "@/lib/fieldFacets";
+import { fiscalYearLabel } from "@/lib/fiscalYear";
 import type { CardType, FieldDef, RelationType } from "@/types";
 
 interface CostItem {
@@ -38,6 +48,27 @@ interface CostItem {
   name: string;
   cost: number;
   attributes?: Record<string, unknown>;
+}
+
+interface CostTreemapResponse {
+  items: CostItem[];
+  total: number;
+  /** The current fiscal year — the only one the report shows. */
+  fiscal_year?: number;
+  /** Month (1-12) the workspace's fiscal year starts in. */
+  fiscal_year_start?: number;
+}
+
+/** The fiscal year the figures are for, as the server named it. */
+interface FiscalYear {
+  year: number;
+  start: number;
+}
+
+function fiscalYearOf(r: CostTreemapResponse): FiscalYear | null {
+  return r.fiscal_year != null && r.fiscal_year_start != null
+    ? { year: r.fiscal_year, start: r.fiscal_year_start }
+    : null;
 }
 
 interface AggregateOption {
@@ -112,51 +143,109 @@ function pickCostFields(schema: { fields: FieldDef[] }[]): FieldDef[] {
 }
 
 /* ------------------------------------------------------------------ */
-/*  Treemap helpers                                                     */
+/*  One treemap panel                                                  */
 /* ------------------------------------------------------------------ */
 
-const COLORS = ["#1565c0", "#1976d2", "#1e88e5", "#2196f3", "#42a5f5", "#64b5f6", "#90caf9", "#bbdefb", "#0d47a1", "#1565c0"];
-
-function treemapColor(index: number): string {
-  return COLORS[index % COLORS.length];
+interface CostTreemapPanelProps {
+  /** The aggregate source this panel breaks down; absent for the root panel. */
+  source?: SourceRef;
+  /** The panel's own total, each tile's share is read against. */
+  total: number;
+  /** The panel's cards that cost anything, largest first. */
+  data: CostTreemapItem[];
+  /** The chart's height in px. */
+  panelHeight: number;
+  /** Whether the root panel says a click drills. */
+  showDrillHint: boolean;
+  /** Whether a tile click drills — the pointer cursor. */
+  clickable: boolean;
+  /** The chart chrome, with the reading direction. */
+  chrome: EChartsThemeValue;
+  fmt: { format: (v: number) => string };
+  onTileClick: (p: EChartClickParams) => void;
 }
 
-const TreemapContent = ({
-  x, y, width, height, name, cost, index, id, costFmt, onCellClick, clickable, isRtl,
-}: {
-  x: number; y: number; width: number; height: number; name: string; cost: number; index: number;
-  id?: string;
-  costFmt: CurrencyFormatter;
-  onCellClick?: (id: string, name: string) => void;
-  clickable?: boolean;
-  isRtl?: boolean;
-}) => {
-  if (width < 4 || height < 4) return null;
-  const showLabel = width > 50 && height > 30;
-  const showCost = width > 70 && height > 45;
-  const handleClick = id && onCellClick ? () => onCellClick(id, name) : undefined;
-  // In RTL, anchor the cell labels at the top-right corner so they read correctly.
-  const labelX = isRtl ? x + width - 6 : x + 6;
-  const textDir = isRtl ? { textAnchor: "end" as const, direction: "rtl" as const } : {};
-  return (
-    <g
-      onClick={handleClick}
-      style={clickable && handleClick ? { cursor: "pointer" } : undefined}
-    >
-      <rect x={x} y={y} width={width} height={height} fill={treemapColor(index)} stroke="#fff" strokeWidth={2} rx={3} />
-      {showLabel && (
-        <text x={labelX} y={y + 16} fontSize={11} fontWeight={600} fill="#fff" style={{ pointerEvents: "none" }} {...textDir}>
-          {name.length > Math.floor(width / 7) ? name.slice(0, Math.floor(width / 7) - 1) + "\u2026" : name}
-        </text>
-      )}
-      {showCost && (
-        <text x={labelX} y={y + 30} fontSize={10} fill="rgba(255,255,255,0.8)" style={{ pointerEvents: "none" }} {...textDir}>
-          {costFmt.format(cost)}
-        </text>
-      )}
-    </g>
+/**
+ * One panel of the report: its header (or the drill hint), then the treemap
+ * or the empty state. Each tile's label prints what its rectangle fits (a
+ * name, a name and a cost, or nothing — `tileLabelTier`), read from the
+ * panel's own chart while ECharts renders it.
+ */
+function CostTreemapPanel({
+  source,
+  total,
+  data,
+  panelHeight,
+  showDrillHint,
+  clickable,
+  chrome,
+  fmt,
+  onTileClick,
+}: CostTreemapPanelProps) {
+  const { t } = useTranslation(["reports", "common"]);
+  const chartRef = useRef<ECharts | null>(null);
+  const onInit = useCallback((chart: ECharts) => {
+    chartRef.current = chart;
+  }, []);
+  // The label formatter calls this while ECharts renders each tile, after it
+  // laid the tile out — so a resize, which ECharts re-lays and re-renders by
+  // itself, re-reads the real rectangles with no React work.
+  const tileRect = useCallback((dataIndex: number) => chartTileRect(chartRef.current, dataIndex), []);
+
+  // Memoised: a new option replaces the chart's whole option and replays its
+  // animation, so it is rebuilt only when the data, the theme or the drill
+  // affordance change — never on a resize, which ECharts handles by itself.
+  const option = useMemo(
+    () =>
+      buildCostTreemapOption(data, {
+        chrome,
+        isRtl: chrome.isRtl,
+        format: (v) => fmt.format(v),
+        panelTotal: total,
+        percentOfTotal: (pct) => t("cost.percentOfTotalValue", { pct }),
+        clickable,
+        tileRect,
+      }),
+    [data, chrome, fmt, total, t, clickable, tileRect],
   );
-};
+
+  return (
+    <Paper variant="outlined" sx={{ p: 1 }}>
+      {source ? (
+        <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", px: 1, pb: 0.5 }}>
+          <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
+            {source.label}
+          </Typography>
+          <Typography variant="caption" color="text.secondary">
+            {fmt.format(total)}
+          </Typography>
+        </Box>
+      ) : (
+        showDrillHint && (
+          <Typography variant="caption" color="text.secondary" sx={{ display: "block", px: 1, pt: 0.5 }}>
+            {t("cost.drillDown.hint")}
+          </Typography>
+        )
+      )}
+      {data.length === 0 ? (
+        <Box sx={{ py: 6, textAlign: "center" }}>
+          <Typography color="text.secondary" variant="body2">{t("cost.noCostData")}</Typography>
+        </Box>
+      ) : (
+        // Drawn at the export's pixel ratio so the PPTX / PNG capture of
+        // the canvas stays crisp.
+        <EChart
+          option={option}
+          style={{ height: panelHeight }}
+          devicePixelRatio={EXPORT_DPR}
+          ariaLabel={source ? source.label : t("cost.title")}
+          onClick={onTileClick}
+          onInit={onInit}
+        />
+      )}
+    </Paper>
+  );
+}
 
 /* ------------------------------------------------------------------ */
 /*  Main component                                                     */
@@ -165,11 +254,13 @@ const TreemapContent = ({
 export default function CostReport() {
   const { t } = useTranslation(["reports", "common"]);
   const { types, relationTypes, loading: ml } = useMetamodel();
+  // Report type pickers offer only the types the user may see.
+  const readableTypes = useReadableCardTypes("module");
   const typeLabel = useTypeLabel();
   const fieldLabel = useFieldLabel();
   const optLabel = useOptionLabel();
   const { fmt } = useCurrency();
-  const isRtl = useIsRtl();
+  const chartTheme = useEChartsTheme();
   const { user } = useAuth();
   const canViewCostsGlobally = !!(
     user?.permissions?.["*"] || user?.permissions?.["costs.view"]
@@ -197,12 +288,57 @@ export default function CostReport() {
   // Drill-down stack. Empty = root. Each frame swaps the treemap to the related
   // cards contributing to that frame's parent. Re-queried via parent_card_id.
   const [drillStack, setDrillStack] = useState<DrillFrame[]>([]);
+  // The server decides the year: costs are annual and a card carries one
+  // figure, so the report shows the current fiscal year and only names it.
+  const [fiscalYear, setFiscalYear] = useState<FiscalYear | null>(null);
+
+  // Narrow the treemap to chosen cards and everything beneath them (#954),
+  // at the root level only: a drill switches to the *related* card type, so a
+  // hierarchy scope over the root type is meaningless there. Same reasoning
+  // the group-by control already applies when `drillFrame` is set.
+  //
+  // No `hierarchy` here on purpose — `/reports/cost-treemap` drops zero-cost
+  // cards and returns only the drill level, so walking its payload would miss
+  // descendants under a zero-cost parent.
+  const scope = useCardScope({
+    typeKey: cardTypeKey,
+    enabled: drillStack.length === 0,
+  });
+  const { scopeIds, setScopeIds, effectiveScopeIds } = scope;
+
+  /** Changing the scope invalidates any drill built on the old root set. */
+  const applyScopeChange = useCallback(
+    (ids: string[]) => {
+      setScopeIds(ids);
+      setDrillStack([]);
+    },
+    [setScopeIds],
+  );
+
+  const typeDef = useMemo(() => types.find((t) => t.key === cardTypeKey), [types, cardTypeKey]);
+  const costFields = useMemo(() => {
+    const raw = typeDef ? pickCostFields(typeDef.fields_schema) : [];
+    return raw.map((f) => ({ ...f, label: fieldLabel(f) }));
+  }, [typeDef, fieldLabel]);
+
+  // Auto-select cost field when card type changes — only when the current one
+  // is not on the type, so a restored field the type does carry is kept.
+  // Declared before the restore below on purpose: effects run in declaration
+  // order, so on mount this effect's pick (made from the starting type's
+  // fields) is queued first and the restored type + field overwrite it.
+  useEffect(() => {
+    if (costFields.length > 0 && !costFields.some((f) => f.key === costField)) {
+      setCostField(costFields[0].key);
+    }
+  }, [costFields]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Load saved report config
   useEffect(() => {
     const cfg = saved.consumeConfig();
     if (cfg) {
-      if (cfg.cardTypeKey) setCardTypeKey(cfg.cardTypeKey as string);
+      const restoredType =
+        typeof cfg.cardTypeKey === "string" && cfg.cardTypeKey ? cfg.cardTypeKey : undefined;
+      if (restoredType) setCardTypeKey(restoredType);
       if (cfg.costField) setCostField(cfg.costField as string);
       if (Array.isArray(cfg.costSources)) {
         setCostSources(cfg.costSources as string[]);
@@ -220,18 +356,26 @@ export default function CostReport() {
             .filter((f): f is DrillFrame => f !== null)
         : [];
       setDrillStack(restored);
+      // Set for the restored type, so the scope is read as that type's from
+      // the render the type lands on.
+      if (Array.isArray(cfg.scopeIds)) {
+        setScopeIds(
+          (cfg.scopeIds as unknown[]).filter((v): v is string => typeof v === "string"),
+          restoredType,
+        );
+      }
     }
   }, [saved.loadedConfig]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const getConfig = () => ({
     cardTypeKey, costField, costSources, groupBy, view, sortK, sortD,
-    drillStack,
+    drillStack, scopeIds,
   });
 
   // Auto-persist config to localStorage
   useEffect(() => {
     saved.persistConfig(getConfig());
-  }, [cardTypeKey, costField, costSources, groupBy, view, sortK, sortD, drillStack]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [cardTypeKey, costField, costSources, groupBy, view, sortK, sortD, drillStack, scopeIds]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Reset all parameters to defaults
   const handleReset = useCallback(() => {
@@ -244,35 +388,26 @@ export default function CostReport() {
     setSortK("cost");
     setSortD("desc");
     setDrillStack([]);
+    setScopeIds([]);
   }, [saved]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const typeDef = useMemo(() => types.find((t) => t.key === cardTypeKey), [types, cardTypeKey]);
-  const costFields = useMemo(() => {
-    const raw = typeDef ? pickCostFields(typeDef.fields_schema) : [];
-    return raw.map((f) => ({ ...f, label: fieldLabel(f) }));
-  }, [typeDef, fieldLabel]);
-
-  // Auto-select cost field when card type changes
-  useEffect(() => {
-    if (costFields.length === 1) {
-      setCostField(costFields[0].key);
-    } else if (costFields.length > 0 && !costFields.some((f) => f.key === costField)) {
-      setCostField(costFields[0].key);
-    }
-  }, [costFields]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const groupableFields = useMemo(() => {
+  // The table's group-by: single selects with options and yes/no fields (a
+  // multi-select cannot put a card in exactly one group). A yes/no field is
+  // given Yes / No options, so its groups are named rather than "true".
+  const groupableFields = useMemo<FieldDef[]>(() => {
     if (!typeDef) return [];
-    const out: FieldDef[] = [];
-    for (const s of typeDef.fields_schema) for (const f of s.fields) {
-      if (f.type === "single_select") out.push({
-        ...f,
-        label: fieldLabel(f),
-        options: f.options?.map((o) => ({ ...o, label: optLabel(o) })),
-      });
-    }
-    return out;
-  }, [typeDef, fieldLabel, optLabel]);
+    const yesNo = { yes: t("common:labels.yes"), no: t("common:labels.no") };
+    return pickGroupableFields(typeDef.fields_schema).map((f) =>
+      resolveFacetField(
+        {
+          ...f,
+          label: fieldLabel(f),
+          options: f.options?.map((o) => ({ ...o, label: optLabel(o) })),
+        },
+        yesNo,
+      ),
+    );
+  }, [typeDef, fieldLabel, optLabel, t]);
 
   // Aggregate options: every (related-type, cost-field) pair reachable via any relation
   // type involving the current card type. The relation label is intentionally NOT shown —
@@ -281,7 +416,8 @@ export default function CostReport() {
   // reachable via several relation types, the backend de-dupes at link-resolution time.
   const aggregateOptions = useMemo<AggregateOption[]>(() => {
     if (!typeDef) return [];
-    const typeMap = new Map<string, CardType>(types.map((tp) => [tp.key, tp]));
+    // Only types the user may see can be summed into a visible card's cost.
+    const typeMap = new Map<string, CardType>(readableTypes.map((tp) => [tp.key, tp]));
     const reachable = new Set<string>();
     for (const rt of relationTypes as RelationType[]) {
       if (rt.is_hidden) continue;
@@ -312,15 +448,16 @@ export default function CostReport() {
     }
     out.sort((a, b) => a.label.localeCompare(b.label));
     return out;
-  }, [typeDef, types, relationTypes, cardTypeKey, typeLabel, fieldLabel, t]);
+  }, [typeDef, readableTypes, relationTypes, cardTypeKey, typeLabel, fieldLabel, t]);
 
-  // Drop any selected pair that's no longer offered (e.g. after switching card type).
+  // Drop any selected pair that's no longer offered (e.g. after switching card
+  // type, or restored from a saved config) — once the metamodel says what is.
   useEffect(() => {
-    if (costSources.length === 0) return;
+    if (ml || costSources.length === 0) return;
     const valid = new Set(aggregateOptions.map((o) => o.value));
     const filtered = costSources.filter((s) => valid.has(s));
     if (filtered.length !== costSources.length) setCostSources(filtered);
-  }, [aggregateOptions]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [aggregateOptions, costSources, ml]);
 
   const activeAggregates = useMemo(
     () => aggregateOptions.filter((o) => costSources.includes(o.value)),
@@ -331,51 +468,65 @@ export default function CostReport() {
   // cards linked to the parent of the deepest frame.
   const drillFrame = drillStack.length > 0 ? drillStack[drillStack.length - 1] : null;
 
-  useEffect(() => {
-    if (!canViewCostsGlobally) {
-      setRawItems([]);
-      setDrillPanels(null);
-      return;
-    }
-    if (drillFrame) {
-      // One round-trip per source so the panels render independently.
-      const sources = drillFrame.sources;
-      const parentId = drillFrame.cardId;
-      Promise.all(sources.map((s) => {
-        const p = new URLSearchParams({
-          type: s.typeKey,
-          cost_field: s.fieldKey,
-          parent_card_id: parentId,
-        });
-        return api.get<{ items: CostItem[]; total: number }>(`/reports/cost-treemap?${p}`);
-      })).then((rs) => {
+  // Two branches writing two different states, one of them a fan-out — drilling
+  // in and back out quickly used to let the slower branch land last and show
+  // the wrong panels (#882). The same signal aborts every leg of the fan-out.
+  useAbortableEffect(
+    async ({ signal, isCurrent }) => {
+      if (!canViewCostsGlobally) {
+        // Nothing loaded: a later grant shows the spinner, not an empty report.
+        setRawItems(null);
+        setDrillPanels(null);
+        return;
+      }
+      if (drillFrame) {
+        // One round-trip per source so the panels render independently.
+        const sources = drillFrame.sources;
+        const parentId = drillFrame.cardId;
+        const rs = await Promise.all(
+          sources.map((s) => {
+            const p = new URLSearchParams({
+              type: s.typeKey,
+              cost_field: s.fieldKey,
+              parent_card_id: parentId,
+            });
+            return api.get<CostTreemapResponse>(`/reports/cost-treemap?${p}`, { signal });
+          }),
+        );
+        if (!isCurrent()) return;
         setDrillPanels(rs.map((r, i) => ({ source: sources[i], items: r.items })));
         setRawItems(null);
-      });
-    } else {
-      const p = new URLSearchParams({ type: cardTypeKey });
-      if (activeAggregates.length > 0) {
-        for (const a of activeAggregates) p.append("aggregate", a.value);
+        setFiscalYear((prev) => (rs.length > 0 ? fiscalYearOf(rs[0]) : null) ?? prev);
       } else {
-        p.set("cost_field", costField);
-      }
-      api.get<{ items: CostItem[]; total: number }>(`/reports/cost-treemap?${p}`).then((r) => {
+        const p = new URLSearchParams({ type: cardTypeKey });
+        if (activeAggregates.length > 0) {
+          for (const a of activeAggregates) p.append("aggregate", a.value);
+        } else {
+          p.set("cost_field", costField);
+        }
+        const r = await api.get<CostTreemapResponse>(`/reports/cost-treemap?${p}`, { signal });
+        if (!isCurrent()) return;
         setRawItems(r.items);
         setDrillPanels(null);
-      });
-    }
-  }, [cardTypeKey, costField, activeAggregates, drillFrame, canViewCostsGlobally]);
+        setFiscalYear((prev) => fiscalYearOf(r) ?? prev);
+      }
+    },
+    [cardTypeKey, costField, activeAggregates, drillFrame, canViewCostsGlobally],
+  );
 
   // Unify root and drilled data into a list of panels: depth-0 has one
   // anonymous panel; drilled levels have one labelled panel per source.
   const panels = useMemo<{ source?: SourceRef; items: CostItem[] }[]>(() => {
     if (drillPanels) return drillPanels;
-    if (rawItems) return [{ items: rawItems }];
+    // Scoped here and nowhere else, so the metric cards, treemap, groups and
+    // the table footer total can never disagree with each other.
+    if (rawItems) return [{ items: applyScope(rawItems, scope.closure) }];
     return [];
-  }, [drillPanels, rawItems]);
+  }, [drillPanels, rawItems, scope.closure]);
 
-  // Per-panel totals (no time-travel filtering — costs reflect the current
-  // state of the cards, not their state at an earlier point in time).
+  // Per-panel totals. The server already left out every card that is not live
+  // in the current fiscal year — related cards an aggregate sums included — so
+  // there is nothing to filter here.
   const panelsWithTotals = useMemo(() => {
     return panels.map((p) => ({
       source: p.source,
@@ -399,7 +550,8 @@ export default function CostReport() {
     for (const o of groupedField.options ?? []) optionMap.set(o.key, o.label);
     const map = new Map<string, { label: string; items: CostItem[]; cost: number }>();
     for (const item of items) {
-      const val = String((item.attributes as Record<string, unknown>)?.[groupBy] ?? "");
+      const raw = (item.attributes as Record<string, unknown> | undefined)?.[groupBy];
+      const val = facetValues(groupedField, raw)[0] ?? "";
       const label = optionMap.get(val) || val || t("cost.unspecified");
       const g = map.get(label) || { label, items: [], cost: 0 };
       g.items.push(item);
@@ -414,6 +566,13 @@ export default function CostReport() {
     const tp = types.find((tp) => tp.key === cardTypeKey);
     const tpLabel = typeLabel(tp) || cardTypeKey;
     params.push({ label: t("common:labels.type"), value: tpLabel });
+    // Always stated: every figure on the page is for this one fiscal year.
+    if (fiscalYear) {
+      params.push({
+        label: t("cost.fiscalYear"),
+        value: fiscalYearLabel(fiscalYear.year, fiscalYear.start, t),
+      });
+    }
     if (activeAggregates.length > 0) {
       params.push({
         label: t("cost.costSource"),
@@ -428,6 +587,12 @@ export default function CostReport() {
       params.push({ label: t("cost.groupBy"), value: gLabel });
     }
     if (view === "table") params.push({ label: t("common.view"), value: t("common.table") });
+    if (effectiveScopeIds.length > 0) {
+      params.push({
+        label: t("common.scope"),
+        value: t("cost.scopeCount", { count: effectiveScopeIds.length }),
+      });
+    }
     if (drillStack.length > 0) {
       params.push({
         label: t("cost.drillDown.path"),
@@ -435,7 +600,7 @@ export default function CostReport() {
       });
     }
     return params;
-  }, [cardTypeKey, types, costField, costFields, activeAggregates, groupBy, groupableFields, view, drillStack, t, typeLabel]);
+  }, [cardTypeKey, types, costField, costFields, activeAggregates, groupBy, groupableFields, view, drillStack, effectiveScopeIds, fiscalYear, t, typeLabel]);
 
   // Drill is offered at depth 0 whenever at least one aggregate source is
   // active. With multiple sources, depth 1 renders one chart per source so
@@ -460,6 +625,27 @@ export default function CostReport() {
     setDrillStack((s) => [...s, { cardId: id, cardName: name, sources: drillSources }]);
   }, [drillFrame, drillSources]);
 
+  // A tile hands back the datum it was built from; one without a card id
+  // (a row naming no card) is inert.
+  const handleTileClick = useCallback((p: EChartClickParams) => {
+    const d = p.data as { id?: string; name?: string } | undefined;
+    if (d?.id) handleRectClick(d.id, d.name ?? "");
+  }, [handleRectClick]);
+
+  // One treemap per panel: tiles sized by cost, sorted desc so the top driver
+  // leads. Each panel reads its tiles' shares against its own total, so a
+  // multi-source drill (Provider costs next to IT Component costs) compares
+  // every card with its own scale. `CostTreemapPanel` builds the option.
+  const panelCharts = useMemo(() => panelsWithTotals.map((p) => {
+    // A card that costs nothing has no tile, so a panel of them is empty,
+    // not a blank chart.
+    const data = p.items
+      .filter((d) => d.cost > 0)
+      .sort((a, b) => b.cost - a.cost)
+      .map((d, i) => ({ name: d.name, cost: d.cost, id: d.id, index: i }));
+    return { source: p.source, total: p.total, data };
+  }), [panelsWithTotals]);
+
   const rootTypeLabel = useMemo(() => {
     const tp = types.find((tp) => tp.key === cardTypeKey);
     return typeLabel(tp) || cardTypeKey;
@@ -467,9 +653,9 @@ export default function CostReport() {
 
   if (!canViewCostsGlobally) {
     return (
-      <ReportShell title={t("cost.title")} icon="payments" iconColor="#2e7d32" view={view} onViewChange={setView}>
+      <ReportShell title={t("cost.title")} icon="payments" iconColor={RAG_COLORS.green} view={view} onViewChange={setView}>
         <Box sx={{ py: 8, textAlign: "center", display: "flex", flexDirection: "column", alignItems: "center", gap: 1 }}>
-          <MaterialSymbol icon="lock" size={32} color="#9e9e9e" />
+          <MaterialSymbol icon="lock" size={32} color={STATUS_COLORS.neutral} />
           <Typography variant="h6" color="text.secondary">
             {t("cost.permissionDeniedTitle")}
           </Typography>
@@ -488,16 +674,6 @@ export default function CostReport() {
   const topDriver = sortedAllItems.length > 0 ? sortedAllItems[0] : null;
   const avgCost = items.length > 0 ? total / items.length : 0;
 
-  // Build per-panel treemap data (rectangles sized by cost, sorted desc so
-  // the top driver is visually leading).
-  const panelChartData = panelsWithTotals.map((p) => ({
-    source: p.source,
-    total: p.total,
-    data: [...p.items]
-      .sort((a, b) => b.cost - a.cost)
-      .map((d, i) => ({ name: d.name, size: d.cost, cost: d.cost, id: d.id, index: i })),
-  }));
-
   const sort = (k: string) => { setSortD(sortK === k && sortD === "asc" ? "desc" : "asc"); setSortK(k); };
   const sorted = [...items].sort((a, b) => {
     const d = sortD === "asc" ? 1 : -1;
@@ -505,31 +681,11 @@ export default function CostReport() {
     return a.name.localeCompare(b.name) * d;
   });
 
-  // Tooltip is parameterised by the panel's own total so per-panel %-of-total
-  // is meaningful in multi-source drill (where panels may have different
-  // scales, e.g. Provider costs vs IT Component costs). Recharts clones the
-  // element it receives via ``content``, injecting ``active`` and ``payload``.
-  const Tip = ({ active, payload, panelTotal }: {
-    active?: boolean;
-    payload?: { payload: { name: string; cost: number; size: number } }[];
-    panelTotal: number;
-  }) => {
-    if (!active || !payload?.[0]) return null;
-    const d = payload[0].payload;
-    return (
-      <Paper sx={{ p: 1.5 }} elevation={3}>
-        <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>{d.name}</Typography>
-        <Typography variant="caption" display="block">{fmt.format(d.cost)}</Typography>
-        <Typography variant="caption" color="text.secondary">{panelTotal > 0 ? t("cost.percentOfTotal", { pct: ((d.cost / panelTotal) * 100).toFixed(1) }) : ""}</Typography>
-      </Paper>
-    );
-  };
-
   return (
     <ReportShell
       title={t("cost.title")}
       icon="payments"
-      iconColor="#2e7d32"
+      iconColor={RAG_COLORS.green}
       view={view}
       onViewChange={setView}
       chartRef={chartRef}
@@ -541,8 +697,22 @@ export default function CostReport() {
       toolbar={
         <>
           <TextField select size="small" label={t("cost.cardType")} value={cardTypeKey} onChange={(e) => { setCardTypeKey(e.target.value); setDrillStack([]); }} sx={{ minWidth: 150 }}>
-            {types.filter((tp) => !tp.is_hidden).map((tp) => <MenuItem key={tp.key} value={tp.key}>{typeLabel(tp)}</MenuItem>)}
+            {readableTypes.filter((tp) => !tp.is_hidden).map((tp) => <MenuItem key={tp.key} value={tp.key}>{typeLabel(tp)}</MenuItem>)}
           </TextField>
+          {/* Hidden while drilled: at depth >= 1 the cards are of the related
+              type, so a scope over the root type has nothing to say. */}
+          {drillStack.length === 0 && (
+            <CardScopeFilter
+              types={cardTypeKey}
+              value={effectiveScopeIds}
+              onChange={applyScopeChange}
+              labelAll={t("cost.scopeAll")}
+              labelCount={(count) => t("cost.scopeCount", { count })}
+              dialogTitle={t("cost.scopeDialogTitle")}
+              helperText={t("cost.scopeHelper")}
+              tooltip={t("cost.scopeTooltip")}
+            />
+          )}
           {aggregateOptions.length > 0 && (
             <Box sx={{ display: "inline-flex", alignItems: "center", gap: 0.5 }}>
               <TextField
@@ -555,7 +725,6 @@ export default function CostReport() {
                   setCostSources(typeof v === "string" ? v.split(",").filter(Boolean) : (v as string[]));
                   setDrillStack([]);
                 }}
-                InputLabelProps={{ shrink: true }}
                 SelectProps={{
                   multiple: true,
                   displayEmpty: true,
@@ -602,16 +771,29 @@ export default function CostReport() {
 
           {view === "table" && !drillFrame && groupableFields.length > 0 && (
             <TextField select size="small" label={t("cost.groupBy")} value={groupBy} onChange={(e) => setGroupBy(e.target.value)} sx={{ minWidth: 150 }}>
-              <MenuItem value="">{t("cost.none")}</MenuItem>
+              <MenuItem value="">{t("common:labels.none")}</MenuItem>
               {groupableFields.map((f) => <MenuItem key={f.key} value={f.key}>{f.label}</MenuItem>)}
             </TextField>
+          )}
+
+          {fiscalYear && (
+            <Tooltip title={t("cost.fiscalYearHelp")} arrow placement="bottom">
+              <Chip
+                variant="outlined"
+                icon={<MaterialSymbol icon="calendar_month" size={18} />}
+                label={t("cost.fiscalYearIndicator", {
+                  fy: fiscalYearLabel(fiscalYear.year, fiscalYear.start, t),
+                })}
+                data-testid="cost-fiscal-year"
+              />
+            </Tooltip>
           )}
         </>
       }
     >
       {/* Summary strip */}
       <Box sx={{ display: "flex", gap: 2, mb: 3, flexWrap: "wrap" }}>
-        <MetricCard label={t("cost.totalCost")} value={fmt.format(total)} icon="payments" iconColor="#2e7d32" color="#2e7d32" />
+        <MetricCard label={t("cost.totalCost")} value={fmt.format(total)} icon="payments" iconColor={RAG_COLORS.green} color={RAG_COLORS.green} />
         <MetricCard label={t("cost.items")} value={items.length} icon="inventory_2" />
         <MetricCard label={t("cost.average")} value={fmt.format(avgCost)} icon="calculate" />
         {topDriver && (
@@ -620,7 +802,7 @@ export default function CostReport() {
             value={topDriver.name}
             subtitle={`${fmt.format(topDriver.cost)} (${total > 0 ? ((topDriver.cost / total) * 100).toFixed(0) : 0}%)`}
             icon="trending_up"
-            iconColor="#e65100"
+            iconColor={FIELD_TYPE_COLORS.cost}
           />
         )}
       </Box>
@@ -668,7 +850,7 @@ export default function CostReport() {
       {view === "chart" ? (
         items.length === 0 ? (
           <Box sx={{ py: 8, textAlign: "center" }}>
-            <Typography color="text.secondary">{t("cost.noData")}</Typography>
+            <Typography color="text.secondary">{t("cost.noCostData")}</Typography>
           </Box>
         ) : (
           <Box
@@ -677,64 +859,25 @@ export default function CostReport() {
               gap: 2,
               // Drilled multi-source levels lay out as 2 columns on md+, 1 on
               // narrow viewports. Single-panel always uses 1 column.
-              gridTemplateColumns: panelChartData.length > 1
+              gridTemplateColumns: panelCharts.length > 1
                 ? { xs: "1fr", md: "repeat(2, minmax(0, 1fr))" }
                 : "1fr",
             }}
           >
-            {panelChartData.map((panel, idx) => {
-              const panelHeight = panelChartData.length > 1 ? 360 : 450;
-              const panelTotal = panel.total;
-              return (
-                <Paper key={panel.source ? panel.source.label : `root-${idx}`} variant="outlined" sx={{ p: 1 }}>
-                  {panel.source ? (
-                    <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", px: 1, pb: 0.5 }}>
-                      <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
-                        {panel.source.label}
-                      </Typography>
-                      <Typography variant="caption" color="text.secondary">
-                        {fmt.format(panelTotal)}
-                      </Typography>
-                    </Box>
-                  ) : (
-                    canDrill && drillStack.length === 0 && (
-                      <Typography
-                        variant="caption"
-                        color="text.secondary"
-                        sx={{ display: "block", px: 1, pt: 0.5 }}
-                      >
-                        {t("cost.drillDown.hint")}
-                      </Typography>
-                    )
-                  )}
-                  {panel.data.length === 0 ? (
-                    <Box sx={{ py: 6, textAlign: "center" }}>
-                      <Typography color="text.secondary" variant="body2">{t("cost.noData")}</Typography>
-                    </Box>
-                  ) : (
-                    <ResponsiveContainer width="100%" height={panelHeight}>
-                      <Treemap
-                        data={panel.data}
-                        dataKey="size"
-                        stroke="#fff"
-                        animationDuration={300}
-                        content={
-                          <TreemapContent
-                            x={0} y={0} width={0} height={0} name="" cost={0} index={0}
-                            costFmt={fmt}
-                            onCellClick={handleRectClick}
-                            clickable={canDrill}
-                            isRtl={isRtl}
-                          />
-                        }
-                      >
-                        <RTooltip content={<Tip panelTotal={panelTotal} />} />
-                      </Treemap>
-                    </ResponsiveContainer>
-                  )}
-                </Paper>
-              );
-            })}
+            {panelCharts.map((panel, idx) => (
+              <CostTreemapPanel
+                key={panel.source ? panel.source.label : `root-${idx}`}
+                source={panel.source}
+                total={panel.total}
+                data={panel.data}
+                panelHeight={panelCharts.length > 1 ? 360 : 450}
+                showDrillHint={canDrill && drillStack.length === 0}
+                clickable={canDrill}
+                chrome={chartTheme}
+                fmt={fmt}
+                onTileClick={handleTileClick}
+              />
+            ))}
           </Box>
         )
       ) : (
@@ -744,7 +887,7 @@ export default function CostReport() {
               <TableRow>
                 <TableCell><TableSortLabel active={sortK === "name"} direction={sortK === "name" ? sortD : "asc"} onClick={() => sort("name")}>{t("common:labels.name")}</TableSortLabel></TableCell>
                 <TableCell align="right"><TableSortLabel active={sortK === "cost"} direction={sortK === "cost" ? sortD : "asc"} onClick={() => sort("cost")}>{t("cost.cost")}</TableSortLabel></TableCell>
-                <TableCell align="right">{t("cost.percentTotal")}</TableCell>
+                <TableCell align="right">{t("cost.percentOfTotal")}</TableCell>
               </TableRow>
             </TableHead>
             <TableBody>

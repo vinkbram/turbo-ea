@@ -1,8 +1,9 @@
 import { useEffect, useState, useMemo } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
+import LinkifiedText from "@/components/LinkifiedText";
 import Button from "@mui/material/Button";
 import Chip from "@mui/material/Chip";
 import Card from "@mui/material/Card";
@@ -26,11 +27,14 @@ import DialogContent from "@mui/material/DialogContent";
 import DialogActions from "@mui/material/DialogActions";
 import { useTheme } from "@mui/material/styles";
 import MaterialSymbol from "@/components/MaterialSymbol";
-import { useFieldLabel } from "@/hooks/useResolveLabel";
 import { useMetamodel } from "@/hooks/useMetamodel";
+import { useSurveyFieldLabel } from "@/lib/surveyFieldLabel";
+import DeleteSurveyDialog from "@/features/admin/DeleteSurveyDialog";
 import { useDateFormat } from "@/hooks/useDateFormat";
 import { api } from "@/api/client";
+import { usePageSubject } from "@/hooks/usePageTitle";
 import type { Survey, SurveyResponseDetail, SurveyField } from "@/types";
+import { brand, RAG_COLORS } from "@/theme/tokens";
 
 /** True when a value is a list of related-card references ({id, name}). */
 function isRelationRefList(val: unknown): val is { id: string; name: string }[] {
@@ -41,7 +45,24 @@ function isRelationRefList(val: unknown): val is { id: string; name: string }[] 
 }
 
 /** Resolve a value to its display label using field options when available. */
-function formatValue(val: unknown, field?: SurveyField, boolLabels?: { yes: string; no: string }): string {
+function formatValue(
+  val: unknown,
+  field?: SurveyField,
+  boolLabels?: { yes: string; no: string },
+  formatDate?: (iso: string) => string,
+): string {
+  if (field?.kind === "stakeholder") {
+    if (!Array.isArray(val) || val.length === 0) return "—";
+    return val
+      .map((p) =>
+        p && typeof p === "object" ? String((p as { display_name?: string }).display_name ?? "") : String(p),
+      )
+      .join(", ");
+  }
+  if (field?.kind === "lifecycle") {
+    if (typeof val !== "string" || !val) return "—";
+    return formatDate ? formatDate(val) : val;
+  }
   if (field?.kind === "relation" || isRelationRefList(val)) {
     if (!isRelationRefList(val) || val.length === 0) return "—";
     return val.map((r) => r.name).join(", ");
@@ -66,9 +87,9 @@ function formatValue(val: unknown, field?: SurveyField, boolLabels?: { yes: stri
 
 export default function SurveyResults() {
   const { t } = useTranslation(["admin", "common"]);
-  const fieldLabel = useFieldLabel();
   const theme = useTheme();
   const { types } = useMetamodel();
+  const surveyFieldLabel = useSurveyFieldLabel();
   const boolLabels = { yes: t("surveyResults.boolTrue"), no: t("surveyResults.boolFalse") };
 
   // Relation values render as colour-coded pills (by the related card type's
@@ -93,7 +114,7 @@ export default function SurveyResults() {
         component="span"
         sx={emphasize ? { color: "info.main", fontWeight: 600 } : undefined}
       >
-        {formatValue(val, field, boolLabels)}
+        {formatValue(val, field, boolLabels, formatDate)}
       </Typography>
     );
   };
@@ -102,6 +123,7 @@ export default function SurveyResults() {
   const navigate = useNavigate();
 
   const [survey, setSurvey] = useState<Survey | null>(null);
+  usePageSubject(survey?.name);
   const [responses, setResponses] = useState<SurveyResponseDetail[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -110,6 +132,7 @@ export default function SurveyResults() {
   const [applying, setApplying] = useState(false);
   const [closing, setClosing] = useState(false);
   const [detailResp, setDetailResp] = useState<SurveyResponseDetail | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   const fetchData = async () => {
     if (!id) return;
@@ -213,7 +236,8 @@ export default function SurveyResults() {
   }
 
   if (!survey) {
-    return <Alert severity="error">{t("surveyResults.notFound")}</Alert>;
+    // The fetch's own message when it failed; "not found" only for an empty answer.
+    return <Alert severity="error">{error || t("surveyResults.notFound")}</Alert>;
   }
 
   return (
@@ -225,12 +249,12 @@ export default function SurveyResults() {
             <MaterialSymbol icon="arrow_back" size={22} />
           </IconButton>
         </Tooltip>
-        <MaterialSymbol icon="assignment" size={28} color="#1976d2" />
+        <MaterialSymbol icon="assignment" size={28} color={brand.primary} />
         <Typography variant="h5" sx={{ fontWeight: 700, flex: 1 }}>
           {survey.name}
         </Typography>
         <Chip
-          label={survey.status.charAt(0).toUpperCase() + survey.status.slice(1)}
+          label={t(`surveysAdmin.status.${survey.status}`, { defaultValue: survey.status })}
           size="small"
           color={survey.status === "active" ? "info" : survey.status === "closed" ? "success" : "default"}
         />
@@ -246,11 +270,27 @@ export default function SurveyResults() {
             {closing ? t("surveyResults.closing") : t("surveyResults.closeSurvey")}
           </Button>
         )}
+        <Button
+          variant="outlined"
+          color="error"
+          size="small"
+          onClick={() => setConfirmDelete(true)}
+          startIcon={<MaterialSymbol icon="delete" size={18} />}
+          sx={{ textTransform: "none" }}
+        >
+          {t("common:actions.delete")}
+        </Button>
       </Box>
+
+      <DeleteSurveyDialog
+        survey={confirmDelete ? survey : null}
+        onClose={() => setConfirmDelete(false)}
+        onDeleted={() => navigate("/admin/surveys")}
+      />
 
       {survey.description && (
         <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-          {survey.description}
+          <LinkifiedText text={survey.description} />
         </Typography>
       )}
 
@@ -385,7 +425,7 @@ export default function SurveyResults() {
                     )}
                   </TableCell>
                   <TableCell>
-                    {r.applied && <MaterialSymbol icon="check_circle" size={18} color="#2e7d32" />}
+                    {r.applied && <MaterialSymbol icon="check_circle" size={18} color={RAG_COLORS.green} />}
                   </TableCell>
                   <TableCell>
                     {r.responded_at && (
@@ -443,7 +483,7 @@ export default function SurveyResults() {
                       <TableRow key={field.key}>
                         <TableCell>
                           <Typography variant="body2" sx={{ fontWeight: 600 }}>
-                            {field.kind === "relation" ? field.label : fieldLabel(field)}
+                            {surveyFieldLabel(field)}
                           </Typography>
                         </TableCell>
                         <TableCell>{renderCellValue(resp.current_value, field, false)}</TableCell>
@@ -472,8 +512,19 @@ export default function SurveyResults() {
                   variant="contained"
                   onClick={async () => {
                     setApplying(true);
+                    setError("");
                     try {
-                      await api.post(`/surveys/${id}/apply`, { response_ids: [detailResp.id] });
+                      // A refused answer comes back as a 200 with an `errors`
+                      // row, not as a failed request: keep the dialog open and
+                      // say why, or the admin reads a silent no-op as applied.
+                      const result = await api.post<{
+                        applied: number;
+                        errors: { response_id: string; error: string }[];
+                      }>(`/surveys/${id}/apply`, { response_ids: [detailResp.id] });
+                      if (result.errors.length > 0) {
+                        setError(result.errors.map((e) => e.error).join(", "));
+                        return;
+                      }
                       setDetailResp(null);
                       await fetchData();
                     } catch (e) {

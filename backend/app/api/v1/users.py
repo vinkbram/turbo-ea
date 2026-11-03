@@ -1,21 +1,29 @@
 from __future__ import annotations
 
+import copy
 import uuid
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
-from app.api.v1.auth import _get_sso_config
 from app.core.security import hash_password
 from app.database import get_db
 from app.models.role import Role
 from app.models.sso_invitation import SsoInvitation
-from app.models.user import DEFAULT_NOTIFICATION_PREFERENCES, DEFAULT_UI_PREFERENCES, User
+from app.models.user import (
+    DEFAULT_NOTIFICATION_PREFERENCES,
+    DEFAULT_UI_PREFERENCES,
+    NOTIFICATION_TYPE_SPECS,
+    User,
+)
+from app.services import audit_changes, audit_labels, audit_log
+from app.services.extensions import notification_channels, notification_types
 from app.services.permission_service import PermissionService
+from app.services.sso_service import get_sso_config
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -49,10 +57,24 @@ class UserUpdate(BaseModel):
 class NotificationPreferencesUpdate(BaseModel):
     in_app: dict[str, bool] | None = None
     email: dict[str, bool] | None = None
+    # Extension-delivered channels, namespaced under "channels" so a channel
+    # key can never collide with a core one. Keys for channels that are not
+    # currently registered are IGNORED, not rejected: the dialog sends the
+    # whole object, so a 400 for a channel that de-registered between the GET
+    # and the PATCH would stop the user saving their in-app settings too.
+    # Stored values for such channels are preserved, so an opt-in survives a
+    # license lapse and reappears when the extension comes back.
+    channels: dict[str, dict[str, bool]] | None = None
 
 
 class UiPreferencesUpdate(BaseModel):
-    dashboard_default_tab: Literal["overview", "workspace", "admin"] | None = None
+    # The key of the dashboard the homepage opens on — a built-in one
+    # (``overview``, ``workspace``, ``admin``) or an admin's own. Not checked
+    # against the table: a pin on a dashboard deleted or hidden later is
+    # ignored by the frontend's stale-preference guard, like a tab it cannot see.
+    dashboard_default_tab: str | None = Field(
+        None, min_length=1, max_length=60, pattern=r"^[a-z0-9_-]+$"
+    )
     # Enabled Draw.io "More Shapes" libraries the user chose to remember, in the
     # order Draw.io reports them (e.g. ["general", "uml", "archimate3"]). Restored
     # as the embedded editor's `libs` URL param so the selection survives sessions.
@@ -93,7 +115,33 @@ def _user_response(u: User) -> dict:
         "ui_preferences": u.ui_preferences or DEFAULT_UI_PREFERENCES,
         "created_at": u.created_at.isoformat() if u.created_at else None,
         "last_login": u.last_login.isoformat() if u.last_login else None,
+        # Lockout state (5 failed sign-ins lock an account for 15 minutes), so
+        # the Users screen can show a Locked chip and offer Unlock. Admin-only
+        # payload: never in ``_user_response_lite``.
+        "locked_until": u.locked_until.isoformat() if u.locked_until else None,
+        "failed_login_attempts": u.failed_login_attempts or 0,
     }
+
+
+# The account fields whose old/new values an ``admin.user.updated`` row carries.
+# Never the password: its change is recorded as a masked marker instead.
+USER_AUDIT_FIELDS = ("role", "is_active", "email", "display_name", "auth_provider", "locale")
+
+
+def _user_target(u: User) -> tuple[str, str, str]:
+    return ("user", str(u.id), u.email)
+
+
+async def _role_label(db: AsyncSession, key: str | None) -> str | None:
+    """A role named the way the Users screen names it, for an audit row; the key
+    itself when no role (or label) answers to it, ``None`` for ``None``."""
+    return (await audit_labels.role_labels(db, [key])).get(key, key) if key else key
+
+
+def _labelled_role_change(change: dict, labels: dict[str, str]) -> dict:
+    """An ``{"old", "new"}`` role change with each side's key replaced by its label
+    (``labels`` from ``audit_labels.role_labels``; an unknown key reads as itself)."""
+    return {side: labels.get(change[side], change[side]) for side in ("old", "new")}
 
 
 def _user_response_lite(u: User) -> dict:
@@ -213,7 +261,7 @@ async def resend_invitation_by_invitation(
     user_result = await db.execute(select(User).where(User.email == inv.email))
     matching_user = user_result.scalar_one_or_none()
 
-    sso_cfg = await _get_sso_config(db)
+    sso_cfg = await get_sso_config(db)
     sso_enabled = sso_cfg.get("enabled", False)
     title, message, link = _build_invite_email(
         app_title=_get_app_title(),
@@ -227,7 +275,11 @@ async def resend_invitation_by_invitation(
         import logging
 
         logging.getLogger(__name__).exception("Failed to resend invitation email to %s", inv.email)
-        raise HTTPException(502, f"Failed to send invitation email: {exc}") from exc
+        raise HTTPException(
+            502,
+            "Failed to send invitation email. Check the email settings and "
+            "server logs for details.",
+        ) from exc
 
     if not sent:
         raise HTTPException(
@@ -236,6 +288,15 @@ async def resend_invitation_by_invitation(
             "settings before resending.",
         )
 
+    await audit_log.record(
+        db,
+        action="admin.user.invitation.resent",
+        category="admin",
+        actor=current_user,
+        subject_email=inv.email,
+        target=("invitation", str(inv.id), inv.email),
+    )
+    await db.commit()
     return {"email_sent": True, "sent_to": inv.email}
 
 
@@ -255,6 +316,15 @@ async def delete_invitation(
     if not inv:
         raise HTTPException(404, "Invitation not found")
 
+    await audit_log.record(
+        db,
+        action="admin.user.invitation.deleted",
+        category="admin",
+        actor=current_user,
+        subject_email=inv.email,
+        target=("invitation", str(inv.id), inv.email),
+        context={"role": await _role_label(db, inv.role)},
+    )
     await db.delete(inv)
     await db.commit()
 
@@ -263,7 +333,34 @@ async def delete_invitation(
 async def get_notification_preferences(
     current_user: User = Depends(get_current_user),
 ):
-    return current_user.notification_preferences or DEFAULT_NOTIFICATION_PREFERENCES
+    """Stored opt-ins, plus what the dialog needs to render itself.
+
+    ``types`` is served rather than hardcoded in the frontend because the two
+    lists had already drifted: fourteen emitted types appeared in neither, so
+    they could not be configured at all. The dialog renders one row per entry
+    here, so adding a type to ``NOTIFICATION_TYPE_SPECS`` is all it takes.
+    """
+    prefs = current_user.notification_preferences or DEFAULT_NOTIFICATION_PREFERENCES
+    return {
+        **prefs,
+        "available_channels": notification_channels.channel_descriptors(),
+        "types": [
+            {
+                "key": spec.key,
+                "in_app_default": spec.in_app_default,
+                "email_default": spec.email_default,
+                "in_app_only": spec.in_app_only,
+                "email_locked": spec.email_locked,
+            }
+            for spec in NOTIFICATION_TYPE_SPECS
+            if spec.user_configurable
+        ]
+        # Types a live extension declared in its manifest (SDK 1.11), after
+        # core's own so the dialog keeps its familiar order. These carry a
+        # ``label`` resolved for the viewer's locale — core has no i18n key
+        # for a type it did not define — and the owning ``extension_key``.
+        + notification_types.type_descriptors(current_user.locale),
+    }
 
 
 @router.patch("/me/notification-preferences")
@@ -272,12 +369,30 @@ async def update_notification_preferences(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    prefs = dict(current_user.notification_preferences or DEFAULT_NOTIFICATION_PREFERENCES)
+    # deepcopy, not dict(): the column default shares its inner per-channel
+    # dicts with DEFAULT_NOTIFICATION_PREFERENCES, so a nested in-place write
+    # here would edit the module constant for the life of the process.
+    prefs = copy.deepcopy(current_user.notification_preferences or DEFAULT_NOTIFICATION_PREFERENCES)
 
     if body.in_app is not None:
         prefs["in_app"] = {**prefs.get("in_app", {}), **body.in_app}
     if body.email is not None:
         prefs["email"] = {**prefs.get("email", {}), **body.email}
+    if body.channels is not None:
+        live = set(notification_channels.registered_channel_keys())
+        known_types = {spec.key for spec in NOTIFICATION_TYPE_SPECS if spec.user_configurable}
+        known_types |= set(notification_types.registered_type_keys())
+        stored = dict(prefs.get("channels") or {})
+        for channel_key, values in body.channels.items():
+            if channel_key not in live:
+                continue
+            stored[channel_key] = {
+                **stored.get(channel_key, {}),
+                # Bounded to the types the dialog actually offers, so this
+                # surface cannot be used to grow the JSONB blob arbitrarily.
+                **{t: v for t, v in values.items() if t in known_types},
+            }
+        prefs["channels"] = stored
 
     current_user.notification_preferences = prefs
     await db.commit()
@@ -353,6 +468,28 @@ async def bulk_update_users(
     if not users:
         raise HTTPException(404, "No matching users found")
 
+    # Self-lockout guard. Distinct from the last-admin guard below: that one asks
+    # "does *an* admin remain?", this one asks "are you demoting or deactivating
+    # *yourself*?" — a mistake that stays possible with other admins around, and
+    # one only another admin can undo. ``current_user.role`` is the DB column, so
+    # an impersonation session cannot dodge it. Hard 400 rather than the
+    # skip-with-reason shape used by bulk-delete: this endpoint returns a bare
+    # list of users, and the UI already excludes the caller before it gets here.
+    if current_user.id in {u.id for u in users}:
+        if data.get("is_active") is False:
+            raise HTTPException(
+                400,
+                "Your own account is in the selection. You cannot deactivate your "
+                "own account — deselect it first.",
+            )
+        if current_user.role == "admin" and data.get("role", "admin") != "admin":
+            raise HTTPException(
+                400,
+                "Your own account is in the selection. You cannot change your own "
+                "role away from admin — ask another administrator, or deselect "
+                "yourself first.",
+            )
+
     # Guard against losing the last admin via bulk role change or deactivation.
     # We evaluate the *post-change* state and refuse if zero active admins
     # would remain.
@@ -380,10 +517,50 @@ async def bulk_update_users(
                 "Keep at least one user with the admin role and active status.",
             )
 
+    changed: list[tuple[str, dict]] = []
     for u in users:
+        before = {field: getattr(u, field) for field in data}
         for field, value in data.items():
             setattr(u, field, value)
+        user_changes = audit_log.diff(before, data)
+        if user_changes:
+            changed.append((u.email, user_changes))
 
+    # Re-applying values every selected user already holds changes nothing,
+    # and "nothing changed" is not an audit event.
+    if changed:
+        labels = await audit_labels.role_labels(
+            db,
+            [
+                side
+                for _, c in changed
+                if "role" in c
+                for side in (c["role"]["old"], c["role"]["new"])
+            ],
+        )
+        items = []
+        for email, user_changes in changed:
+            for field, change in user_changes.items():
+                if field == "role":
+                    change = _labelled_role_change(change, labels)
+                items.append(
+                    audit_changes.item(
+                        "user.changed",
+                        user=email,
+                        field=field,
+                        old=change["old"],
+                        new=change["new"],
+                    )
+                )
+        await audit_log.record(
+            db,
+            action="admin.user.bulk_updated",
+            category="admin",
+            actor=current_user,
+            target=("users", None, None),
+            context={"count": len(users)},
+            items=[*audit_changes.cap_items(items)],
+        )
     await db.commit()
 
     refreshed = await db.execute(select(User).where(User.id.in_(target_uuids)))
@@ -438,6 +615,20 @@ async def bulk_delete_users(
             "Bulk delete would remove the last admin user. "
             "Keep at least one user with the admin role.",
         )
+
+    await audit_log.record(
+        db,
+        action="admin.user.bulk_deleted",
+        category="admin",
+        actor=current_user,
+        target=("users", None, None),
+        context={"count": len(deletable), "skipped": len(skipped)},
+        items=[
+            *audit_changes.cap_items(
+                [audit_changes.item("user.deleted", user=u.email) for u in deletable]
+            )
+        ],
+    )
 
     deleted_count = 0
     for u in deletable:
@@ -520,7 +711,7 @@ async def create_user(
     # explicit value (e.g. the import flow forwarding the `auth_provider`
     # column from the sheet), honour it; otherwise fall back to the legacy
     # heuristic (local iff a password is supplied).
-    sso_cfg = await _get_sso_config(db)
+    sso_cfg = await get_sso_config(db)
     sso_enabled = sso_cfg.get("enabled", False)
 
     if body.auth_provider == "local":
@@ -586,6 +777,21 @@ async def create_user(
         )
         db.add(sso_inv)
 
+    # Flush first so the row has its id for the audit target.
+    await db.flush()
+    await audit_log.record(
+        db,
+        action="admin.user.created",
+        category="admin",
+        actor=current_user,
+        subject_email=email,
+        target=_user_target(u),
+        context={
+            "role": await _role_label(db, body.role),
+            "auth_provider": auth_provider,
+            "invited": body.send_email,
+        },
+    )
     await db.commit()
     await db.refresh(u)
 
@@ -617,13 +823,14 @@ async def create_user(
                     "be sent. The account was created — configure an email "
                     "sending method in admin settings and re-send manually if needed."
                 )
-        except Exception as exc:
+        except Exception:
             import logging
 
             logging.getLogger(__name__).exception("Failed to send invitation email to %s", email)
             response["email_sent"] = False
             response["email_error"] = (
-                f"The account was created, but the invitation email could not be sent: {exc}"
+                "The account was created, but the invitation email could not be "
+                "sent. Check the email settings and server logs for details."
             )
 
     return response
@@ -673,6 +880,11 @@ async def update_user(
         raise HTTPException(404, "User not found")
 
     data = body.model_dump(exclude_unset=True)
+    # Read before ``password`` is popped below. An administrator setting someone
+    # else's password is an admin action, not this one.
+    changes_own_password = is_self and "password" in data
+    sets_password = "password" in data
+    before = {field: getattr(u, field) for field in USER_AUDIT_FIELDS}
 
     # Non-admin can only update own display_name, password, and locale
     if not is_admin:
@@ -684,6 +896,18 @@ async def update_user(
         role_result = await db.execute(select(Role).where(Role.key == data["role"]))
         if not role_result.scalar_one_or_none():
             raise HTTPException(400, f"Unknown role '{data['role']}'")
+        # Self-demotion guard, checked before the last-admin count so the more
+        # specific message wins. An admin who drops their own role loses the
+        # admin UI in the same request, and only another admin can give it back
+        # — the fact that other admins happen to exist does not make that a
+        # recoverable mistake for the person who made it. Re-sending your own
+        # current role is a no-op and stays allowed.
+        if is_self and u.role == "admin" and data["role"] != "admin":
+            raise HTTPException(
+                400,
+                "Cannot change your own role away from admin. "
+                "Ask another administrator to change it for you.",
+            )
         # Prevent last admin from losing admin role
         if u.role == "admin" and data["role"] != "admin":
             admin_count = await db.execute(
@@ -691,6 +915,13 @@ async def update_user(
             )
             if (admin_count.scalar() or 0) <= 1:
                 raise HTTPException(400, "Cannot remove the last admin role")
+
+    # Deactivating yourself signs you out of administration exactly like a
+    # self-demotion does, so it is refused on the same grounds. Role-independent
+    # and mirrors "Cannot delete your own account" below: only ``admin.users``
+    # holders can reach this field at all (non-admin self-updates 403 above).
+    if is_self and data.get("is_active") is False:
+        raise HTTPException(400, "Cannot deactivate your own account.")
 
     if "email" in data:
         existing = await db.execute(
@@ -732,6 +963,84 @@ async def update_user(
     for field, value in data.items():
         setattr(u, field, value)
 
+    if changes_own_password:
+        await audit_log.record(
+            db, action="auth.password.changed", category="auth", actor=current_user
+        )
+    after = {field: getattr(u, field) for field in USER_AUDIT_FIELDS}
+    changes = audit_log.diff(before, after, keys=USER_AUDIT_FIELDS)
+    if sets_password and not changes_own_password:
+        # An administrator set someone else's password: say so, never what to.
+        changes["password"] = {"old": audit_log.MASK, "new": audit_log.MASK}
+    # A user editing their own profile (name, locale) is not an administrative
+    # act, so only an ``admin.users`` holder's edit is recorded — their own
+    # profile included. The self-service password change above is its own row.
+    if changes and is_admin:
+        if "role" in changes:
+            # Named the way the Users screen names them, not by key.
+            labels = await audit_labels.role_labels(
+                db, [changes["role"]["old"], changes["role"]["new"]]
+            )
+            changes["role"] = _labelled_role_change(changes["role"], labels)
+        await audit_log.record(
+            db,
+            action="admin.user.updated",
+            category="admin",
+            actor=current_user,
+            subject_email=u.email,
+            target=_user_target(u),
+            changes=changes,
+        )
+    await db.commit()
+    return _user_response(u)
+
+
+@router.post("/{user_id}/unlock")
+async def unlock_user(
+    user_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Admin only — lift a sign-in lockout before it expires.
+
+    Five failed password attempts lock an account for 15 minutes
+    (``auth.login``). This clears the failure counter and the lock so the user
+    can sign in again at once, and records ``admin.user.unlocked`` with what
+    was cleared.
+    """
+    await PermissionService.require_permission(db, current_user, "admin.users")
+
+    try:
+        uid = uuid.UUID(user_id)
+    except ValueError as exc:
+        raise HTTPException(404, "User not found") from exc
+    result = await db.execute(select(User).where(User.id == uid))
+    u = result.scalar_one_or_none()
+    if not u:
+        raise HTTPException(404, "User not found")
+
+    # Only what was actually cleared is reported. Unlocking an account that
+    # holds no lock and no failed attempts is a no-op: it answers 200 as before
+    # but records nothing.
+    changes = audit_log.diff(
+        {
+            "failed_login_attempts": u.failed_login_attempts or 0,
+            "locked_until": u.locked_until.isoformat() if u.locked_until else None,
+        },
+        {"failed_login_attempts": 0, "locked_until": None},
+    )
+    u.failed_login_attempts = 0
+    u.locked_until = None
+    if changes:
+        await audit_log.record(
+            db,
+            action="admin.user.unlocked",
+            category="admin",
+            actor=current_user,
+            subject_email=u.email,
+            target=_user_target(u),
+            changes=changes,
+        )
     await db.commit()
     return _user_response(u)
 
@@ -769,6 +1078,18 @@ async def delete_user(
     # reports, notifications, survey responses), so PostgreSQL handles the
     # fan-out. Also remove any pending SSO invitation for the same email so
     # the row doesn't survive and re-grant the role on next SSO login.
+    await audit_log.record(
+        db,
+        action="admin.user.deleted",
+        category="admin",
+        actor=current_user,
+        subject_email=u.email,
+        target=_user_target(u),
+        context={
+            "role": await _role_label(db, u.role),
+            "display_name": u.display_name,
+        },
+    )
     await db.execute(delete(SsoInvitation).where(SsoInvitation.email == u.email))
     await db.delete(u)
     await db.commit()

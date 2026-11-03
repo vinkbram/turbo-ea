@@ -2,6 +2,10 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { renderHook, waitFor, act } from "@testing-library/react";
 
 vi.mock("@/api/client", () => ({
+  // `api` is consumed by loadUiExtensions(), which useAuth fires and forgets
+  // after login; without this export the extension host's property access
+  // rejects as an unhandled error and fails the whole vitest run.
+  api: { get: vi.fn().mockResolvedValue([]), post: vi.fn(), put: vi.fn(), delete: vi.fn() },
   auth: {
     login: vi.fn(),
     register: vi.fn(),
@@ -18,6 +22,7 @@ vi.mock("@/api/client", () => ({
 }));
 
 import { auth, setToken, clearToken, setAuthenticated } from "@/api/client";
+import { registerExtension, getRegisteredExtensions } from "@/lib/extensionHost";
 import { useAuth } from "./useAuth";
 
 beforeEach(() => {
@@ -98,6 +103,10 @@ describe("useAuth", () => {
       expect(result.current.user).not.toBeNull();
     });
 
+    // Simulate the previous user's extension having registered a plugin.
+    registerExtension("prev-user-ext", { key: "prev-user-ext", sdkVersion: "1.3" });
+    expect(getRegisteredExtensions()).toHaveLength(1);
+
     await act(async () => {
       await result.current.logout();
     });
@@ -105,6 +114,8 @@ describe("useAuth", () => {
     expect(auth.logout).toHaveBeenCalled();
     expect(clearToken).toHaveBeenCalled();
     expect(result.current.user).toBeNull();
+    // The extension host is reset so the next login re-loads its own bundles.
+    expect(getRegisteredExtensions()).toHaveLength(0);
   });
 
   it("clears auth state when loadUser fails", async () => {
@@ -116,5 +127,59 @@ describe("useAuth", () => {
 
     expect(setAuthenticated).toHaveBeenCalledWith(false);
     expect(result.current.user).toBeNull();
+  });
+});
+
+describe("useAuth — SSO landing support", () => {
+  const USER = {
+    id: "1",
+    email: "sso@example.com",
+    display_name: "SSO User",
+    role: "member",
+    permissions: { "ppm.view": true },
+  };
+
+  it("resolves ssoCallback with the signed-in user, so the caller can check permissions", async () => {
+    vi.mocked(auth.ssoCallback).mockResolvedValue({ access_token: "tok" });
+    vi.mocked(auth.me).mockResolvedValue(USER);
+
+    const { result } = renderHook(() => useAuth());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    let signedIn: unknown;
+    await act(async () => {
+      signedIn = await result.current.ssoCallback("code", "https://app/auth/callback");
+    });
+
+    expect(signedIn).toMatchObject({ id: "1", permissions: { "ppm.view": true } });
+  });
+
+  it("resolves ssoCallback with null when the profile fetch fails", async () => {
+    vi.mocked(auth.ssoCallback).mockResolvedValue({ access_token: "tok" });
+    vi.mocked(auth.me).mockRejectedValue(new Error("Unauthorized"));
+
+    const { result } = renderHook(() => useAuth());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    let signedIn: unknown = "unset";
+    await act(async () => {
+      signedIn = await result.current.ssoCallback("code", "https://app/auth/callback");
+    });
+
+    expect(signedIn).toBeNull();
+  });
+
+  it("drops any remembered deep link on logout", async () => {
+    vi.mocked(auth.me).mockResolvedValue(USER);
+    sessionStorage.setItem("turboea_sso_return_path", "/ppm");
+
+    const { result } = renderHook(() => useAuth());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    await act(async () => {
+      await result.current.logout();
+    });
+
+    expect(sessionStorage.getItem("turboea_sso_return_path")).toBeNull();
   });
 });

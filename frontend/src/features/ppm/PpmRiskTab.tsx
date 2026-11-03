@@ -1,7 +1,9 @@
 import { useState, useEffect } from "react";
+import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Paper from "@mui/material/Paper";
 import Typography from "@mui/material/Typography";
+import LinkifiedText from "@/components/LinkifiedText";
 import Button from "@mui/material/Button";
 import IconButton from "@mui/material/IconButton";
 import Table from "@mui/material/Table";
@@ -25,6 +27,9 @@ import Autocomplete from "@mui/material/Autocomplete";
 import { useTranslation } from "react-i18next";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { api } from "@/api/client";
+import { useSubmitOnce } from "@/hooks/useSubmitOnce";
+import { useFullScreenDialog } from "@/hooks/useFullScreenDialog";
+import { RAG_COLORS } from "@/theme/tokens";
 import type { PpmRisk } from "@/types";
 
 interface UserOption {
@@ -34,9 +39,9 @@ interface UserOption {
 }
 
 function scoreColor(score: number): string {
-  if (score >= 15) return "#d32f2f";
-  if (score >= 6) return "#ed6c02";
-  return "#2e7d32";
+  if (score >= 15) return RAG_COLORS.red;
+  if (score >= 6) return RAG_COLORS.amber;
+  return RAG_COLORS.green;
 }
 
 const STATUS_COLORS: Record<string, "default" | "error" | "warning" | "success" | "info"> = {
@@ -55,10 +60,17 @@ interface Props {
 
 export default function PpmRiskTab({ initiativeId, risks, onRefresh }: Props) {
   const { t } = useTranslation("ppm");
+  const fullScreen = useFullScreenDialog();
   const [dialog, setDialog] = useState<{ open: boolean; item?: PpmRisk }>({
     open: false,
   });
   const [users, setUsers] = useState<UserOption[]>([]);
+  // A failed save, shown in the dialog; a failed delete, shown above the table.
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  // The save is in flight: Save is disabled, and a second click that lands
+  // before that re-render is ignored.
+  const { busy: saving, run: submit } = useSubmitOnce();
   const [form, setForm] = useState({
     title: "",
     description: "",
@@ -72,6 +84,9 @@ export default function PpmRiskTab({ initiativeId, risks, onRefresh }: Props) {
   useEffect(() => {
     api.get<UserOption[]>("/users").then(setUsers).catch(() => {});
   }, []);
+
+  const errorText = (err: unknown) =>
+    err instanceof Error ? err.message : t("common:errors.generic");
 
   const openRisks = risks.filter((r) => r.status === "open").length;
   const highRisks = risks.filter((r) => r.risk_score >= 15).length;
@@ -98,26 +113,40 @@ export default function PpmRiskTab({ initiativeId, risks, onRefresh }: Props) {
         status: "open",
       });
     }
+    setSaveError(null);
     setDialog({ open: true, item });
   };
 
-  const handleSave = async () => {
-    const payload = {
-      ...form,
-      description: form.description || null,
-      mitigation: form.mitigation || null,
-    };
-    if (dialog.item) {
-      await api.patch(`/ppm/risks/${dialog.item.id}`, payload);
-    } else {
-      await api.post(`/ppm/initiatives/${initiativeId}/risks`, payload);
-    }
-    setDialog({ open: false });
-    onRefresh();
-  };
+  const handleSave = () =>
+    submit(async () => {
+      const payload = {
+        ...form,
+        description: form.description || null,
+        mitigation: form.mitigation || null,
+      };
+      try {
+        if (dialog.item) {
+          await api.patch(`/ppm/risks/${dialog.item.id}`, payload);
+        } else {
+          await api.post(`/ppm/initiatives/${initiativeId}/risks`, payload);
+        }
+      } catch (err) {
+        setSaveError(errorText(err));
+        return;
+      }
+      // Stryker disable next-line ObjectLiteral: a dialog state without `open` is closed
+      setDialog({ open: false });
+      onRefresh();
+    });
 
   const handleDelete = async (id: string) => {
-    await api.delete(`/ppm/risks/${id}`);
+    setDeleteError(null);
+    try {
+      await api.delete(`/ppm/risks/${id}`);
+    } catch (err) {
+      setDeleteError(errorText(err));
+      return;
+    }
     onRefresh();
   };
 
@@ -127,8 +156,10 @@ export default function PpmRiskTab({ initiativeId, risks, onRefresh }: Props) {
       <Paper
         sx={{
           display: "flex",
-          gap: 4,
-          px: 3,
+          flexWrap: "wrap",
+          gap: { xs: 2, sm: 4 },
+          rowGap: 1,
+          px: { xs: 2, sm: 3 },
           py: 1.5,
           mb: 2,
           alignItems: "center",
@@ -173,9 +204,20 @@ export default function PpmRiskTab({ initiativeId, risks, onRefresh }: Props) {
         </Button>
       </Box>
 
+      {deleteError && (
+        // Stryker disable next-line ObjectLiteral: spacing is presentation
+        <Alert severity="error" sx={{ mb: 2 }} onClose={() => setDeleteError(null)}>
+          {deleteError}
+        </Alert>
+      )}
+
       {/* Table */}
-      <TableContainer component={Paper} variant="outlined">
-        <Table size="small">
+      <TableContainer
+        component={Paper}
+        variant="outlined"
+        sx={{ WebkitOverflowScrolling: "touch" }}
+      >
+        <Table size="small" sx={{ minWidth: { xs: 900, md: "auto" } }}>
           <TableHead>
             <TableRow>
               <TableCell>{t("riskTitle")}</TableCell>
@@ -203,9 +245,11 @@ export default function PpmRiskTab({ initiativeId, risks, onRefresh }: Props) {
                   </Typography>
                   {risk.description && (
                     <Typography variant="caption" color="text.secondary">
-                      {risk.description.length > 80
-                        ? `${risk.description.slice(0, 80)}...`
-                        : risk.description}
+                      {risk.description.length > 80 ? (
+                        `${risk.description.slice(0, 80)}...`
+                      ) : (
+                        <LinkifiedText text={risk.description} />
+                      )}
                     </Typography>
                   )}
                 </TableCell>
@@ -217,7 +261,8 @@ export default function PpmRiskTab({ initiativeId, risks, onRefresh }: Props) {
                     size="small"
                     sx={{
                       bgcolor: scoreColor(risk.risk_score),
-                      color: "#fff",
+                      // Stryker disable next-line StringLiteral: the ink is presentation
+                color: "common.white",
                       fontWeight: 700,
                       minWidth: 32,
                     }}
@@ -238,16 +283,21 @@ export default function PpmRiskTab({ initiativeId, risks, onRefresh }: Props) {
                 </TableCell>
                 <TableCell>
                   <Typography variant="caption" noWrap sx={{ maxWidth: 200, display: "block" }}>
-                    {risk.mitigation || "\u2014"}
+                    {risk.mitigation ? <LinkifiedText text={risk.mitigation} /> : "\u2014"}
                   </Typography>
                 </TableCell>
                 <TableCell>
                   <Box display="flex" gap={0.5}>
-                    <IconButton size="small" onClick={() => handleOpen(risk)}>
+                    <IconButton
+                      size="small"
+                      aria-label={t("common:actions.edit")}
+                      onClick={() => handleOpen(risk)}
+                    >
                       <MaterialSymbol icon="edit" size={16} />
                     </IconButton>
                     <IconButton
                       size="small"
+                      aria-label={t("common:actions.delete")}
                       onClick={() => handleDelete(risk.id)}
                     >
                       <MaterialSymbol icon="delete" size={16} />
@@ -276,11 +326,18 @@ export default function PpmRiskTab({ initiativeId, risks, onRefresh }: Props) {
           onClose={() => setDialog({ open: false })}
           maxWidth="sm"
           fullWidth
+          fullScreen={fullScreen}
         >
           <DialogTitle>
             {dialog.item ? t("editRisk") : t("addRisk")}
           </DialogTitle>
           <DialogContent>
+            {saveError && (
+              // Stryker disable next-line ObjectLiteral: spacing is presentation
+              <Alert severity="error" sx={{ mb: 1 }}>
+                {saveError}
+              </Alert>
+            )}
             <Box display="flex" flexDirection="column" gap={2} mt={1}>
               <TextField
                 label={t("riskTitle")}
@@ -290,7 +347,7 @@ export default function PpmRiskTab({ initiativeId, risks, onRefresh }: Props) {
                 size="small"
               />
               <TextField
-                label={t("common:description", "Description")}
+                label={t("common:labels.description")}
                 value={form.description}
                 onChange={(e) =>
                   setForm({ ...form, description: e.target.value })
@@ -361,8 +418,9 @@ export default function PpmRiskTab({ initiativeId, risks, onRefresh }: Props) {
                 size="small"
               />
               <FormControl size="small">
-                <InputLabel>{t("riskStatus")}</InputLabel>
+                <InputLabel id="ppm-risk-status-label">{t("riskStatus")}</InputLabel>
                 <Select
+                  labelId="ppm-risk-status-label"
                   value={form.status}
                   label={t("riskStatus")}
                   onChange={(e) =>
@@ -387,7 +445,7 @@ export default function PpmRiskTab({ initiativeId, risks, onRefresh }: Props) {
             <Button
               variant="contained"
               onClick={handleSave}
-              disabled={!form.title}
+              disabled={!form.title || saving}
             >
               {t("common:actions.save", "Save")}
             </Button>

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import Alert from "@mui/material/Alert";
 import Dialog from "@mui/material/Dialog";
 import DialogTitle from "@mui/material/DialogTitle";
 import DialogContent from "@mui/material/DialogContent";
@@ -11,7 +12,11 @@ import Typography from "@mui/material/Typography";
 import Box from "@mui/material/Box";
 import CircularProgress from "@mui/material/CircularProgress";
 import { useTranslation } from "react-i18next";
+import { DateField } from "@/components/DateField";
 import { api } from "@/api/client";
+import { todayIsoDate } from "@/lib/dates";
+import { useFullScreenDialog } from "@/hooks/useFullScreenDialog";
+import { RAG_COLORS } from "@/theme/tokens";
 import type { PpmStatusReport, PpmHealthValue } from "@/types";
 
 interface Props {
@@ -21,11 +26,60 @@ interface Props {
   onSaved: () => void;
 }
 
-const RAG_COLORS: Record<string, string> = {
-  onTrack: "#2e7d32",
-  atRisk: "#ed6c02",
-  offTrack: "#d32f2f",
+const HEALTH_FILL: Record<PpmHealthValue, string> = {
+  onTrack: RAG_COLORS.green,
+  atRisk: RAG_COLORS.amber,
+  offTrack: RAG_COLORS.red,
 };
+
+/** One RAG picker. Module scope: defined inline it was a fresh component type
+ * on every render, remounting all three groups on each keystroke. */
+function HealthToggle({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: PpmHealthValue;
+  onChange: (v: PpmHealthValue) => void;
+}) {
+  const { t } = useTranslation("ppm");
+  return (
+    <Box sx={{ minWidth: 0 }}>
+      <Typography variant="caption" fontWeight={600} mb={0.5} display="block">
+        {label}
+      </Typography>
+      <ToggleButtonGroup
+        value={value}
+        exclusive
+        onChange={(_, v) => v && onChange(v)}
+        size="small"
+        sx={{ width: { xs: "100%", sm: "auto" } }}
+      >
+        {(["onTrack", "atRisk", "offTrack"] as const).map((v) => (
+          <ToggleButton
+            key={v}
+            value={v}
+            sx={{
+              flex: { xs: 1, sm: "none" },
+              px: { xs: 0.5, sm: 1.5 },
+              fontSize: { xs: "0.7rem", sm: "0.8125rem" },
+              lineHeight: 1.2,
+              "&.Mui-selected": {
+                bgcolor: HEALTH_FILL[v],
+                // Stryker disable next-line StringLiteral: the ink is presentation
+      color: "common.white",
+                "&:hover": { bgcolor: HEALTH_FILL[v] },
+              },
+            }}
+          >
+            {t(`health_${v}`)}
+          </ToggleButton>
+        ))}
+      </ToggleButtonGroup>
+    </Box>
+  );
+}
 
 export default function StatusReportDialog({
   initiativeId,
@@ -34,10 +88,11 @@ export default function StatusReportDialog({
   onSaved,
 }: Props) {
   const { t } = useTranslation("ppm");
+  const fullScreen = useFullScreenDialog();
   const isEdit = !!report;
 
   const [reportDate, setReportDate] = useState(
-    report?.report_date || new Date().toISOString().slice(0, 10),
+    report?.report_date || todayIsoDate(),
   );
   const [scheduleHealth, setScheduleHealth] = useState<PpmHealthValue>(
     (report?.schedule_health as PpmHealthValue) || "onTrack",
@@ -54,6 +109,7 @@ export default function StatusReportDialog({
   );
   const [nextSteps, setNextSteps] = useState(report?.next_steps || "");
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const handleSave = async () => {
     setSaving(true);
@@ -73,68 +129,44 @@ export default function StatusReportDialog({
         await api.post(`/ppm/initiatives/${initiativeId}/reports`, payload);
       }
       onSaved();
-    } catch {
-      // ignore
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t("common:errors.generic"));
     } finally {
       setSaving(false);
     }
   };
 
-  const HealthToggle = ({
-    label,
-    value,
-    onChange,
-  }: {
-    label: string;
-    value: PpmHealthValue;
-    onChange: (v: PpmHealthValue) => void;
-  }) => (
-    <Box>
-      <Typography variant="caption" fontWeight={600} mb={0.5} display="block">
-        {label}
-      </Typography>
-      <ToggleButtonGroup
-        value={value}
-        exclusive
-        onChange={(_, v) => v && onChange(v)}
-        size="small"
-      >
-        {(["onTrack", "atRisk", "offTrack"] as const).map((v) => (
-          <ToggleButton
-            key={v}
-            value={v}
-            sx={{
-              px: 1.5,
-              "&.Mui-selected": {
-                bgcolor: RAG_COLORS[v],
-                color: "#fff",
-                "&:hover": { bgcolor: RAG_COLORS[v] },
-              },
-            }}
-          >
-            {t(`health_${v}`)}
-          </ToggleButton>
-        ))}
-      </ToggleButtonGroup>
-    </Box>
-  );
-
   return (
-    <Dialog open onClose={onClose} maxWidth="md" fullWidth>
+    <Dialog
+      open
+      onClose={onClose}
+      maxWidth="md"
+      fullWidth
+      fullScreen={fullScreen}
+    >
       <DialogTitle>{isEdit ? t("editReport") : t("addReport")}</DialogTitle>
       <DialogContent>
+        {error && (
+          // Stryker disable next-line ObjectLiteral: spacing is presentation
+          <Alert severity="error" sx={{ mb: 1 }}>
+            {error}
+          </Alert>
+        )}
         <Box display="flex" flexDirection="column" gap={2.5} mt={1}>
-          <TextField
+          <DateField
             label={t("reportDate")}
-            type="date"
             value={reportDate}
-            onChange={(e) => setReportDate(e.target.value)}
+            onChange={(v) => setReportDate(v)}
             size="small"
-            slotProps={{ inputLabel: { shrink: true } }}
             sx={{ maxWidth: 200 }}
           />
 
-          <Box display="flex" gap={3} flexWrap="wrap">
+          <Box
+            display="flex"
+            flexDirection={{ xs: "column", sm: "row" }}
+            gap={{ xs: 1.5, sm: 3 }}
+            flexWrap="wrap"
+          >
             <HealthToggle
               label={t("health_schedule")}
               value={scheduleHealth}

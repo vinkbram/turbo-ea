@@ -1,7 +1,6 @@
-export type DashboardTabKey = "overview" | "workspace" | "admin";
-
 export interface UiPreferences {
-  dashboard_default_tab?: DashboardTabKey;
+  /** Key of the dashboard the homepage opens on (a built-in or custom one). */
+  dashboard_default_tab?: string;
   // Enabled Draw.io "More Shapes" libraries the user chose to remember, in the
   // order Draw.io reports them. Restored as the embedded editor's `libs` param.
   diagram_libraries?: string[];
@@ -22,9 +21,19 @@ export interface User {
   created_at?: string;
   last_login?: string;
   permissions?: Record<string, boolean>;
+  /** Per-card-type overrides of the four type-scoped inventory permissions for
+   *  this user's effective role: `{typeKey: {permission: allowed}}`. Carries only
+   *  the cells an admin actually set — an absent cell inherits `permissions`.
+   *  Always empty for the admin (wildcard) role (discussion #1068). */
+  type_permissions?: Record<string, Record<string, boolean>>;
   ui_preferences?: UiPreferences | null;
   impersonated_role?: string | null;
   impersonated_role_label?: string | null;
+  /** Admin listing only (`GET /users`): set while five failed passwords keep
+   *  the account locked; a past value means the lock has lapsed. */
+  locked_until?: string | null;
+  /** Admin listing only: consecutive failed sign-ins since the last success. */
+  failed_login_attempts?: number;
 }
 
 export interface AppRole {
@@ -54,6 +63,9 @@ export interface StakeholderRoleDefinitionFull {
   color: string;
   permissions: Record<string, boolean>;
   is_archived: boolean;
+  /** Whether holding this role fills the card's data-quality stakeholders slot.
+   *  Off for passive roles — the built-in Observer ships with it disabled. */
+  counts_for_quality: boolean;
   sort_order: number;
   stakeholder_count?: number;
   created_at?: string;
@@ -98,6 +110,10 @@ export interface SsoConfig {
   extra_auth_params?: Record<string, string>;
   registration_enabled?: boolean;
   local_login_available?: boolean;
+  /** Instance sits behind an authenticating reverse proxy (#1006). */
+  proxy_auth?: boolean;
+  /** Where logout sends the browser so the proxy session ends too. */
+  proxy_logout_url?: string;
 }
 
 export interface SsoInvitation {
@@ -112,6 +128,19 @@ export interface StakeholderRoleDef {
   key: string;
   label: string;
   allowed_types: string[] | null;
+  /** Absent on the JSONB fallback and the hardcoded default roles. */
+  color?: string | null;
+  translations?: MetamodelTranslations;
+}
+
+/**
+ * Minimal stakeholder-role payload returned by
+ * `GET /stakeholder-roles?type_key=…` — powers the per-role
+ * "Stakeholders: <role>" inventory columns.
+ */
+export interface StakeholderRoleOption {
+  key: string;
+  label: string;
   translations?: MetamodelTranslations;
 }
 
@@ -140,21 +169,30 @@ export interface FieldOption {
   // dialog opened (so its key is locked). Stripped before persisting — never
   // sent to or stored by the backend.
   _original?: boolean;
+  // Transient, editor-only: a stable React key for the option's row, so a
+  // reordered row keeps its own input state (#1292). Stripped like `_original`.
+  _rowId?: number;
 }
+
+export type BuiltInFieldType =
+  | "text"
+  | "multiline_text"
+  | "number"
+  | "cost"
+  | "boolean"
+  | "date"
+  | "single_select"
+  | "multiple_select"
+  | "url"
+  | "percentage";
 
 export interface FieldDef {
   key: string;
   label: string;
-  type:
-    | "text"
-    | "multiline_text"
-    | "number"
-    | "cost"
-    | "boolean"
-    | "date"
-    | "single_select"
-    | "multiple_select"
-    | "url";
+  // A built-in type, or an extension-contributed custom type namespaced
+  // `ext.{key}.*` (e.g. `ext.plus.rating`). The `& {}` keeps autocomplete on the
+  // built-ins while still accepting the open custom-type strings.
+  type: BuiltInFieldType | (string & {});
   options?: FieldOption[];
   required?: boolean;
   weight?: number;
@@ -162,6 +200,27 @@ export interface FieldDef {
   group?: string;
   column?: 0 | 1;
   translations?: TranslationMap;
+  // Collapsible helper text shown under the field during data entry, authored
+  // in the field editor by any metamodel admin (core since 2.174.0, #1297).
+  // `help` is the base (English) string; `helpTranslations` maps locale →
+  // localized help.
+  help?: string;
+  helpTranslations?: TranslationMap;
+  // Optional visual "badge" chip shown next to the field label, and the basis
+  // for a per-section badge filter on the card. Purely a display/UX affordance
+  // — ungated, so any metamodel field (core or extension) may set it. `badge`
+  // is the base (English) string; `badgeTranslations` maps locale → localized
+  // badge.
+  badge?: string;
+  badgeTranslations?: TranslationMap;
+  // Free-form per-field configuration for extension-contributed field types
+  // (e.g. a rating field's `{ min, max }`). Ignored by built-in types.
+  config?: Record<string, unknown>;
+  // Stamped `<extension key>` on fields contributed by an extension manifest
+  // (see backend field_contributions). Such fields are re-synced from the
+  // manifest on enable/update, so the admin UI shows their config/help
+  // read-only ("Managed by <ext>") rather than offering edits that won't stick.
+  ext?: string;
   // Set on built-in relation attribute "dimensions" (e.g. usageType,
   // flowDirection): the field definition is locked, but its options can be
   // managed. Custom relation dimensions are fully editable.
@@ -176,6 +235,13 @@ export interface SubtypeDef {
   label: string;
   translations?: TranslationMap;
   hidden_fields?: string[];
+  /**
+   * Mandatory relation sides this subtype does not need (#1296), as side keys
+   * (`sideKey` in `lib/relationSort.ts`: a cross-type relation type's bare
+   * key, `<key>__out` / `<key>__in` for a self-referencing one). An exempted
+   * side neither blocks approval nor counts against data quality.
+   */
+  optional_relations?: string[];
 }
 
 export interface SectionDef {
@@ -185,6 +251,10 @@ export interface SectionDef {
   columns?: 1 | 2;
   groups?: string[];
   translations?: TranslationMap;
+  // Localized labels for subsection (group) headers, keyed by the raw group
+  // name → { locale → label }. Display-only and ungated; any metamodel section
+  // (core or extension) may supply it so group headers aren't English-only.
+  groupTranslations?: Record<string, TranslationMap>;
 }
 
 export interface StakeholderRoleDefinition {
@@ -218,14 +288,60 @@ export interface CardType {
   category?: string;
   has_hierarchy: boolean;
   has_successors: boolean;
+  /** Whether editors may upload a per-card logo for cards of this type
+   *  (discussion #1024). Governs upload and display, never the stored image. */
+  allow_card_logo: boolean;
   subtypes?: SubtypeDef[];
+  /** Vocabulary for labelling a parent→child link on a hierarchical type
+   *  (discussion #1100). Same shape as a `single_select`'s options, so it gets
+   *  colours, translations and the `OptionChip` renderer for free. Empty (or
+   *  absent) means the feature renders nowhere for this type. */
+  hierarchy_labels?: FieldOption[];
   fields_schema: SectionDef[];
   stakeholder_roles?: StakeholderRoleDefinition[];
   section_config?: Record<string, SectionConfig>;
+  reference_config?: ReferenceConfig;
+  /** Per-role overrides of the type-scoped inventory permissions
+   *  (`{roleKey: {permission: allowed}}`) — admin-only, edited on the type
+   *  drawer's Permissions tab (discussion #1068). */
+  role_permissions?: Record<string, Record<string, boolean>>;
   built_in: boolean;
   is_hidden: boolean;
   sort_order: number;
   translations?: MetamodelTranslations;
+  /** Seed default color for built-in types (null for custom types) — powers
+   * the admin "reset to default color" affordance (discussion #740). */
+  default_color?: string | null;
+}
+
+/** One row of the card-type permission matrix (`GET /metamodel/types/{key}/permissions`).
+ *  `inherited` is what the role grants landscape-wide; `overrides` is what this
+ *  type stores. A permission missing from `overrides` inherits. */
+export interface CardTypePermissionRole {
+  key: string;
+  label: string;
+  color: string;
+  is_system: boolean;
+  /** Admin (`{"*": true}`) — never overridable, rendered locked. */
+  is_wildcard: boolean;
+  inherited: Record<string, boolean>;
+  overrides: Record<string, boolean>;
+}
+
+export interface CardTypePermissionMatrix {
+  /** The four overridable actions, in display order, with their registry descriptions. */
+  actions: { key: string; description: string }[];
+  roles: CardTypePermissionRole[];
+}
+
+/** Per-type human-readable card ID config (discussion #811). When enabled
+ * (`mode: "auto"`) the system generates `{prefix}{number}`; the number is always
+ * auto and the prefix is set by the admin. */
+export interface ReferenceConfig {
+  mode?: "off" | "auto";
+  prefix?: string;
+  start?: number;
+  padding?: number;
 }
 
 export interface RelationType {
@@ -270,20 +386,46 @@ export interface Card {
   name: string;
   description?: string;
   parent_id?: string;
+  /** Label on this card's link to its parent, from the type's
+   *  `hierarchy_labels` vocabulary. Cleared by the server whenever the card
+   *  loses its parent. */
+  parent_label?: string | null;
   lifecycle?: Record<string, string>;
   attributes?: Record<string, unknown>;
   status: string;
   approval_status: string;
   data_quality: number;
   external_id?: string;
+  reference?: string | null;
   alias?: string;
   archived_at?: string;
   created_by?: string;
   updated_by?: string;
   created_at?: string;
+  /** Channel behind the create / last change: web | mcp | api | ext | system (null = before tracking). */
+  created_via?: string | null;
+  updated_via?: string | null;
+  /** Display names of created_by / updated_by — only on GET /cards/{id}. */
+  created_by_name?: string | null;
+  updated_by_name?: string | null;
   updated_at?: string;
+  /** When this card's custom logo was last written, or null when it has none —
+   *  or when its type has logos switched off, so no client-side rule is needed
+   *  to fall back to the type icon. Doubles as the image URL's cache-buster. */
+  logo_updated_at?: string | null;
   tags: TagRef[];
   stakeholders: StakeholderRef[];
+}
+
+/** Structured 409 detail raised on a sibling-name collision (card create /
+ *  rename / re-parent). `message` carries the legacy English prose; the
+ *  other fields let the UI link to the existing card (#927). */
+export interface SiblingNameConflictDetail {
+  code: "sibling_name_conflict";
+  message: string;
+  existing_card_id: string;
+  existing_card_name: string;
+  type_key: string;
 }
 
 export interface Calculation {
@@ -295,11 +437,50 @@ export interface Calculation {
   formula: string;
   is_active: boolean;
   execution_order: number;
+  /** Treat an empty numeric field as 0 instead of failing. Opt-in per calculation. */
+  blanks_as_zero?: boolean;
+  /** Advisory: things the formula will do that are probably not intended, and
+   *  that raise no error at runtime (e.g. a PLUCK key missing `attributes.`). */
+  warnings?: string[];
   last_error?: string;
   last_run_at?: string;
   created_by?: string;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface CalculationRunCardRef {
+  id: string;
+  name: string;
+}
+
+/** One distinct error message from a manual run, and the cards it was raised on.
+ *  Grouped rather than one row per card: a wrong formula fails the same way on
+ *  every card, so the count is what matters, not a repeated list. */
+export interface CalculationRunFailureGroup {
+  error: string;
+  count: number;
+  cards: CalculationRunCardRef[];
+  /** More cards hit this error than `cards` lists. */
+  cards_truncated: boolean;
+}
+
+export interface CalculationRunCalculation {
+  calculation_id: string;
+  name: string;
+  target_field: string;
+  succeeded: number;
+  failed: number;
+  failures: CalculationRunFailureGroup[];
+}
+
+/** Result of POST /calculations/recalculate/{type_key}. */
+export interface CalculationRunReport {
+  cards_processed: number;
+  calculations_succeeded: number;
+  calculations_failed: number;
+  /** Only calculations that actually ran, in execution order. */
+  calculations: CalculationRunCalculation[];
 }
 
 export interface EAPrinciple {
@@ -344,12 +525,22 @@ export interface HierarchyNode {
   id: string;
   name: string;
   type: string;
+  /** The node's subtype key; card detail groups the children by it (#1269). */
+  subtype?: string | null;
+  /** This node's OWN link label — the label on the edge from its parent down
+   *  to it. On a `children` node that is the edge from the card under view; on
+   *  an `ancestor` node it is the edge one level above that ancestor. */
+  parent_label?: string | null;
 }
 
 export interface HierarchyData {
   ancestors: HierarchyNode[];
   children: HierarchyNode[];
   level: number;
+  /** The label on THIS card's link to its own parent — what the Parent chip
+   *  renders. Deliberately top-level rather than read off the last ancestor,
+   *  whose own `parent_label` describes its link one level further up. */
+  parent_label?: string | null;
 }
 
 export interface CardListResponse {
@@ -357,12 +548,28 @@ export interface CardListResponse {
   total: number;
   page: number;
   page_size: number;
+  /** `ids=` mode only: requested ids that exist but are hidden from the
+   *  caller by a card-type View deny (as opposed to deleted). */
+  withheld_ids?: string[];
 }
 
 export interface RelationRef {
   id: string;
   type: string;
   name: string;
+  subtype?: string;
+}
+
+/**
+ * The far end of a relation as the inventory grid indexes it: enough to
+ * render the cell text *and* to open the card, which is why the id is kept.
+ * Lives here rather than in InventoryPage so the filter sidebar can type its
+ * prop without importing from the page that renders it.
+ */
+export interface RelatedCardRef {
+  id: string;
+  name: string;
+  type: string;
 }
 
 export interface Relation {
@@ -377,6 +584,75 @@ export interface Relation {
   created_at?: string;
 }
 
+/**
+ * Descendant relation roll-up (discussion #863) — cards related to this
+ * card's descendants rather than to the card itself. Surfaced read-only in a
+ * drawer behind the "+N in sub-items" chip on the Relations section; these
+ * rows are deliberately absent from the inventory grid, matrix report and
+ * exports, where they would double counts.
+ */
+export interface DescendantRelationSummaryEntry {
+  relation_type_key: string;
+  /** Which end of the type the card sits at; a self-referencing type rolls up twice. */
+  direction: "outgoing" | "incoming";
+  count: number;
+}
+
+export interface DescendantRelationVia {
+  id: string;
+  name: string;
+  type: string;
+}
+
+export interface DescendantRelationRow {
+  id: string;
+  name: string;
+  type: string;
+  subtype?: string | null;
+  lifecycle?: Record<string, string>;
+  via: DescendantRelationVia[];
+}
+
+export interface DescendantRelationsResponse {
+  rows: DescendantRelationRow[];
+  total: number;
+  /** Distinct sub-items across the whole result set, not just this page. */
+  via_total: number;
+}
+
+/** One slot of a card's data-quality score (`GET /cards/{id}/data-quality`, #1334). */
+export interface DataQualityFactor {
+  kind: "field" | "description" | "lifecycle" | "relation" | "tag_group" | "stakeholders";
+  /** Field key, relation type key, tag group id, or the bucket name. */
+  key: string;
+  weight: number;
+  filled: boolean;
+  /** The score the card would reach with this slot filled too; null once it counts. */
+  score_if_filled: number | null;
+  /** How many points filling this slot adds to the score; null once it counts. */
+  gain: number | null;
+  /** Field: the section it sits in. */
+  section?: string | null;
+  /** Relation: which end this card is on, and the other end's card type. */
+  side?: "source" | "target" | null;
+  other_type_key?: string | null;
+  label?: string | null;
+  /** Tag group: its name. */
+  name?: string | null;
+}
+
+/** Why a card scores what it scores, factor by factor (#1334). */
+export interface DataQualityBreakdown {
+  score: number;
+  /** The weighted ratio before empty required fields pin the score at 0. */
+  ungated_score: number;
+  total_weight: number;
+  filled_weight: number;
+  /** Keys of the empty required fields holding the score at 0. */
+  blocked_by_required: string[];
+  factors: DataQualityFactor[];
+}
+
 export interface Comment {
   id: string;
   card_id: string;
@@ -385,9 +661,16 @@ export interface Comment {
   content: string;
   parent_id?: string;
   created_at?: string;
+  /** Channel behind the create / last change: web | mcp | api | ext | system (null = before tracking). */
+  created_via?: string | null;
+  updated_via?: string | null;
   updated_at?: string;
   replies: Comment[];
 }
+
+/** Computed provenance of a todo — which module produced it. Derived
+ *  server-side from existing columns (see derive_origin in todo_service). */
+export type TodoOrigin = "ppm" | "risk" | "adr" | "soaw" | "bpm" | "extension" | "manual";
 
 export interface Todo {
   id: string;
@@ -401,6 +684,8 @@ export interface Todo {
   assigned_to?: string;
   assignee_name?: string;
   created_by?: string;
+  creator_name?: string;
+  origin?: TodoOrigin;
   due_date?: string;
   created_at?: string;
   // Recurrence (card todos). series_id groups occurrences of one
@@ -409,6 +694,11 @@ export interface Todo {
   recurrence_unit?: RecurrenceUnit;
   recurrence_interval?: number;
   lead_time_days?: number;
+  // External-tracker mirror (extension todos bridge). Read-only over REST —
+  // set only by vendor-signed extensions holding the core.todos.write grant.
+  external_ref?: string;
+  external_url?: string;
+  external_source?: string;
 }
 
 export interface TagGroup {
@@ -530,6 +820,191 @@ export interface DashboardData {
 }
 
 // ---------------------------------------------------------------------------
+// Editable homepage dashboards
+// ---------------------------------------------------------------------------
+
+/** Every widget type a dashboard may hold. Mirrors `WIDGET_TYPES` in
+ *  `backend/app/services/dashboard_defaults.py` (pinned by `registry.test.ts`). */
+export type WidgetType =
+  | "kpi"
+  | "chart"
+  | "recent_activity"
+  | "browse_by_type"
+  | "needs_attention"
+  | "my_favorites"
+  | "my_saved_reports"
+  | "my_roles"
+  | "my_todos"
+  | "my_pending_surveys"
+  | "my_created"
+  | "my_cards_activity"
+  | "top_contributors"
+  | "stakeholder_coverage"
+  | "idle_users"
+  | "approval_pipeline"
+  | "system_activity"
+  | "unassigned_todos"
+  | "stakeholder_directory"
+  | "quality_leaderboard";
+
+/** How the Data quality leaderboard ranks people. */
+export type LeaderboardRankBy = "average_quality" | "card_count";
+
+/** One person on the Data quality leaderboard (`GET /dashboards/leaderboard`).
+ *  The user is `{id, display_name}` only — the least-privilege payload. */
+export interface QualityLeaderboardRow {
+  /** Ties on the ranked figure share a rank (1, 2, 2, 4). */
+  rank: number;
+  user: { id: string; display_name: string };
+  /** Distinct readable cards the person holds a counted role on. */
+  cards: number;
+  /** Average data quality of those cards, 0–100, one decimal. */
+  average_quality: number;
+}
+
+export interface QualityLeaderboardResult {
+  rows: QualityLeaderboardRow[];
+  /** How many people reach `min_cards`, before `top` cuts the list. */
+  total_people: number;
+  rank_by: LeaderboardRankBy;
+  min_cards: number;
+  card_types: string[];
+  roles: string[];
+  counting_roles_only: boolean;
+  top: number;
+}
+
+export interface WidgetLayout {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  minW?: number;
+  minH?: number;
+}
+
+export interface DashboardWidget {
+  id: string;
+  type: WidgetType;
+  title: string | null;
+  config: Record<string, unknown>;
+  layout: WidgetLayout;
+}
+
+export interface Dashboard {
+  id: string;
+  key: string;
+  name: string;
+  translations: Record<string, string>;
+  description: string | null;
+  icon: string | null;
+  built_in: boolean;
+  is_hidden: boolean;
+  sort_order: number;
+  widgets: DashboardWidget[];
+  /** Present for managers only. `[]` means every role. */
+  allowed_roles?: string[];
+  can_manage: boolean;
+}
+
+/** `share` = the narrowed count as a percentage of the same query without its
+ *  approval / lifecycle / flag filters (no `metric_field`). */
+export type DashboardMetric = "count" | "sum" | "avg" | "share";
+
+/** `type`, `subtype`, `approval_status`, `lifecycle_phase`,
+ *  `data_quality_bucket`, `created_month`, `field:<key>`, `eol_coverage`,
+ *  `stakeholders`, `phase_month:<phase>`, `related:<rt>[__out|__in]`, or —
+ *  on a sankey side only — `card`. */
+export type DashboardDimension = string;
+
+export interface DashboardQuery {
+  card_type?: string | null;
+  group_by?: DashboardDimension | null;
+  group_by_2?: DashboardDimension | null;
+  metric?: DashboardMetric | null;
+  metric_field?: string | null;
+  approval_status?: string | null;
+  lifecycle_phase?: string | null;
+  subtype?: string | null;
+  relation_type?: string | null;
+  /** Comma-separated health / governance flags, canonical (sorted, unique):
+   *  `orphaned`, `stale`, `with_stakeholders`, `without_stakeholders`,
+   *  `eol_linked`, `eol_manual`, `eol_missing`, `related:<rt>`,
+   *  `unrelated:<rt>`. */
+  flags?: string | null;
+}
+
+export type DashboardChartKind =
+  | "bar"
+  | "column"
+  | "line"
+  | "pie"
+  | "donut"
+  | "gauge"
+  | "heatmap"
+  | "treemap"
+  | "sankey"
+  | "stacked_column";
+
+export interface DashboardKeyRow {
+  key: string;
+  value: number;
+}
+
+export interface DashboardFlowRow {
+  source: string;
+  target: string;
+  value: number;
+}
+
+export interface DashboardCellRow {
+  x: string;
+  y: string;
+  value: number;
+}
+
+export type DashboardQueryRow = DashboardKeyRow | DashboardFlowRow | DashboardCellRow;
+
+export interface DashboardQueryResult {
+  dimension: DashboardDimension | null;
+  dimension_2: DashboardDimension | null;
+  rows: DashboardQueryRow[];
+  total: number;
+  /** Card names of the keys of a card-keyed dimension (`related:`, a sankey
+   *  side on `card`), resolved through the caller's read scope. */
+  labels?: Record<string, string>;
+  /** Present when the metric sums or averages a cost field. */
+  fiscal_year?: number;
+  fiscal_year_start?: number;
+  /** Present when a card-keyed result kept only its `top` largest cards:
+   *  `cards` is how many more were folded into Other (a count or sum), or
+   *  dropped (an average or share, where a merged Other would be wrong). */
+  folded?: { top: number; cards: number };
+}
+
+export interface DashboardKpiTrend {
+  current?: number;
+  previous: number | null;
+  delta_abs: number | null;
+  delta_pct: number | null;
+  comparison_days: number;
+  snapshot_date?: string | null;
+}
+
+export interface DashboardKpi {
+  value: number;
+  trend: DashboardKpiTrend | null;
+  /** Count of the same query without its narrowing filters (count metric only). */
+  base?: number;
+  fiscal_year?: number;
+  fiscal_year_start?: number;
+}
+
+export interface DashboardKpiHistory {
+  points: { date: string; value: number }[];
+}
+
+// ---------------------------------------------------------------------------
 // Notifications
 // ---------------------------------------------------------------------------
 
@@ -540,7 +1015,16 @@ export type NotificationType =
   | "approval_status_changed"
   | "soaw_sign_requested"
   | "soaw_signed"
-  | "survey_request";
+  | "survey_request"
+  | "app_update_available"
+  | "app_updated"
+  | "extension_available"
+  | "extension_update_available"
+  | "extension_updated"
+  | "extension_notice"
+  // An installed extension may declare types of its own (`ext.<key>.<name>`,
+  // backend SDK 1.11); keep the union open so the bell can carry them untouched.
+  | (string & {});
 
 export interface Notification {
   id: string;
@@ -564,9 +1048,73 @@ export interface NotificationListResponse {
   page_size: number;
 }
 
+/** Cached result of the daily "is there a newer release?" check. */
+export interface UpdateStatus {
+  current_version: string;
+  latest_version: string | null;
+  release_url: string | null;
+  release_notes: string;
+  checked_at: string | null;
+  error: string | null;
+  update_available: boolean;
+  enabled: boolean;
+}
+
+/** Changelog for the versions this instance was last upgraded across. */
+export interface WhatsNewResponse {
+  version: string;
+  from_version: string | null;
+  notes: string;
+}
+
+/** Notes for one specific version — the one a notification announced.
+ *
+ *  `source` says where they came from: `changelog` is the copy bundled in the
+ *  image (every installed version), `github` the cached body for a release not
+ *  installed yet, `none` when neither can describe this version. */
+export interface ReleaseNotesResponse {
+  version: string;
+  from_version: string | null;
+  notes: string;
+  source: "changelog" | "github" | "none";
+  release_url: string | null;
+  is_installed: boolean;
+  current_version: string;
+}
+
+/** One row of the notification preferences dialog, as the server describes it. */
+export interface NotificationTypeSpec {
+  key: string;
+  in_app_default: boolean;
+  email_default: boolean;
+  /** Never leaves the bell: the email switch renders off and disabled. */
+  in_app_only: boolean;
+  /** Always mails: the email switch renders on and disabled. */
+  email_locked: boolean;
+  /** Present on a row an extension declared: its label resolved server-side
+   *  for the viewer's locale (core has no i18n key for it), and the owner. */
+  label?: string;
+  extension_key?: string;
+}
+
+/** A notification channel an installed extension currently delivers on. */
+export interface NotificationChannelDescriptor {
+  key: string;
+  extension_key: string;
+}
+
 export interface NotificationPreferences {
   in_app: Record<string, boolean>;
   email: Record<string, boolean>;
+  /** Per-extension-channel opt-ins, namespaced so a channel key can never
+   *  collide with a core one. Always opt-in-off. */
+  channels?: Record<string, Record<string, boolean>>;
+  /** Channels the backend reports as live — the half that decides whether a
+   *  column renders at all. */
+  available_channels?: NotificationChannelDescriptor[];
+  /** Rows to render. Server-owned, so the list can no longer drift from what
+   *  the backend actually emits. */
+  types?: NotificationTypeSpec[];
 }
 
 // ---------------------------------------------------------------------------
@@ -611,6 +1159,9 @@ export interface SoAW {
   sections: Record<string, SoAWSectionData>;
   created_by?: string;
   created_at?: string;
+  /** Channel behind the create / last change: web | mcp | api | ext | system (null = before tracking). */
+  created_via?: string | null;
+  updated_via?: string | null;
   updated_at?: string;
   revision_number: number;
   parent_id: string | null;
@@ -632,6 +1183,9 @@ export interface ArchitectureDecision {
   consequences: string | null;
   alternatives_considered: string | null;
   related_decisions: string[];
+  // Extension attributes bag — keys are namespaced `ext.*` (e.g. `ext.savings`).
+  // Frozen once the ADR is signed; written by ADR panel extensions (SDK 1.3).
+  attributes?: Record<string, unknown>;
   created_by: string | null;
   creator_name?: string | null;
   signatories: SoAWSignatory[];
@@ -640,6 +1194,9 @@ export interface ArchitectureDecision {
   parent_id: string | null;
   linked_cards?: { id: string; name: string; type: string }[];
   created_at: string | null;
+  /** Channel behind the create / last change: web | mcp | api | ext | system (null = before tracking). */
+  created_via?: string | null;
+  updated_via?: string | null;
   updated_at: string | null;
 }
 
@@ -656,13 +1213,87 @@ export interface FileAttachment {
 }
 
 // ---------------------------------------------------------------------------
+// Repository-wide resources (Admin → Settings → Resources)
+//
+// The union of the two card-owned resource kinds: `file` rows come from
+// `file_attachments`, `link` rows from `documents`. Served by `GET /resources`.
+// ---------------------------------------------------------------------------
+
+export type ResourceKind = "file" | "link";
+
+export interface RepositoryResource {
+  id: string;
+  kind: ResourceKind;
+  card_id: string;
+  card_name: string;
+  card_type: string;
+  card_archived: boolean;
+  name: string;
+  /** File category (files) or link type (links) — both are `resource_types` keys. */
+  category: string | null;
+  /** Files only. */
+  mime_type: string | null;
+  /** Files only, in bytes. */
+  size: number | null;
+  /** Links only. */
+  url: string | null;
+  created_by: string | null;
+  creator_name: string | null;
+  created_at: string | null;
+}
+
+export interface ResourceListPage {
+  items: RepositoryResource[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface ResourceBucket {
+  key: string | null;
+  count: number;
+  bytes: number;
+}
+
+export interface ResourceCardTypeBucket {
+  key: string;
+  file_count: number;
+  link_count: number;
+  bytes: number;
+}
+
+export interface ResourceLargestFile {
+  id: string;
+  name: string;
+  size: number;
+  card_id: string;
+  card_name: string;
+}
+
+export interface ResourceStats {
+  file_count: number;
+  link_count: number;
+  total_bytes: number;
+  card_count: number;
+  by_category: ResourceBucket[];
+  by_link_type: ResourceBucket[];
+  by_card_type: ResourceCardTypeBucket[];
+  largest_files: ResourceLargestFile[];
+}
+
+export interface ResourceBulkDeleteResult {
+  deleted: number;
+  skipped: { id: string; kind: ResourceKind; reason: string }[];
+}
+
+// ---------------------------------------------------------------------------
 // Surveys
 // ---------------------------------------------------------------------------
 
-/** A card reference linked through a survey relation field. */
-export interface SurveyRelationRef {
+/** A person listed by a survey stakeholder-role field. */
+export interface SurveyPersonRef {
   id: string;
-  name: string;
+  display_name: string;
 }
 
 export interface SurveyField {
@@ -674,20 +1305,51 @@ export interface SurveyField {
   action: "maintain" | "confirm";
   translations?: TranslationMap;
   section_translations?: TranslationMap;
-  // Relation fields: when kind === "relation" the field surveys a relationship
-  // rather than an attribute. The respondent's value is a list of SurveyRelationRef.
-  kind?: "attribute" | "relation";
+  // Per-field settings for custom (ext.*) field types + collapsible help text,
+  // enriched from the live metamodel by the response-form endpoint so the survey
+  // form can render the same rating widget / guidance as the card detail.
+  config?: Record<string, unknown>;
+  help?: string;
+  helpTranslations?: TranslationMap;
+  // What the field surveys. Absent (or "attribute") = a card attribute.
+  // "relation": a relationship; the value is a list of SurveyRelationRef.
+  // "lifecycle": one lifecycle phase date (`phase`); the value is an ISO date.
+  // "stakeholder": the people holding one stakeholder role (`role`); the value
+  // is a list of SurveyPersonRef.
+  kind?: "attribute" | "relation" | "lifecycle" | "stakeholder";
   relation_type_key?: string;
   direction?: "outgoing" | "incoming";
   related_type_key?: string;
+  phase?: "plan" | "phaseIn" | "active" | "phaseOut" | "endOfLife";
+  role?: string;
+}
+
+/** Unit of a survey staleness window. Days and months only — weeks add
+ *  nothing over days, and years are just months. Mirrors STALENESS_UNITS in
+ *  backend/app/services/card_flags.py. */
+export type StalenessUnit = "days" | "months";
+
+/** "Not updated in the last N days/months". Stored relative rather than as a
+ *  resolved date, so a survey re-sent later re-reads the landscape as it is
+ *  then rather than as it was when the survey was authored. */
+export interface StalenessWindow {
+  value: number;
+  unit: StalenessUnit;
 }
 
 export interface SurveyTargetFilters {
+  /** The related CARD type the picked `related_ids` belong to. */
   related_type?: string;
+  /** Narrow the target to ONE relationship. Several relation types may connect
+   *  the same pair of card types, so "owned by Acme" is a different target set
+   *  from "used by Acme". Absent = related through any of them, which is what
+   *  every survey written before this field means. */
+  relation_type_key?: string;
   related_ids?: string[];
   card_ids?: string[];
   tag_ids?: string[];
   attribute_filters?: { key: string; op: string; value: string }[];
+  not_updated_for?: StalenessWindow;
 }
 
 export interface Survey {
@@ -732,13 +1394,32 @@ export interface SurveyPreviewTarget {
   card_id: string;
   card_name: string;
   card_type: string;
-  users: { user_id: string; display_name: string; email: string; role: string }[];
+  /** One entry per user, carrying every targeted role they hold on this card
+   *  (sorted server-side). Role **keys** — resolve them for display. */
+  users: { user_id: string; display_name: string; email: string; roles: string[] }[];
 }
 
 export interface SurveyPreviewResult {
+  /** Cards that will actually be surveyed — matched the filters AND have a
+   *  stakeholder in one of the target roles. A subset of `total_matched`. */
   total_cards: number;
+  /** Cards the filters matched, recipient or not. */
+  total_matched: number;
+  /** Distinct people across every target card. */
   total_users: number;
+  /** Survey requests `send` will create — one per (card, user), so a person on
+   *  several cards counts once in `total_users` and once per card here. */
+  total_requests: number;
   targets: SurveyPreviewTarget[];
+}
+
+/** What deleting a survey takes with it (`GET /surveys/{id}/delete-impact`). */
+export interface SurveyDeleteImpact {
+  status: Survey["status"];
+  requests: number;
+  pending: number;
+  answered: number;
+  applied: number;
 }
 
 export interface MySurveyItem {
@@ -762,6 +1443,12 @@ export interface SurveyRespondForm {
     subtype?: string;
     type_translations?: MetamodelTranslations;
     subtype_translations?: TranslationMap;
+    /** Whether the respondent may open the card (server-computed: a
+     *  stakeholder's per-card view grant is not visible to the route table). */
+    can_view?: boolean;
+    /** Every phase the card holds, surveyed or not, so a proposed date can be
+     *  checked for order against phases the survey did not ask about. */
+    lifecycle?: Record<string, string | null>;
   };
   fields: (SurveyField & { current_value: unknown })[];
   existing_responses: Record<string, { current_value: unknown; new_value: unknown; confirmed: boolean }>;
@@ -791,6 +1478,26 @@ export interface EolCycle {
   discontinued?: string | boolean | null;
   codename?: string | null;
   link?: string | null;
+}
+
+/**
+ * The resolved end-of-life picture for one card, from
+ * `GET /eol/card-status`. Cards carrying no EOL data at all are absent from
+ * that response rather than present with a null status.
+ */
+export interface EolCardStatus {
+  status: "eol" | "approaching" | "supported" | "unknown";
+  source: "api" | "manual";
+  eol_product?: string | null;
+  eol_cycle?: string | null;
+  /** ISO date, or null when upstream reports only a boolean. */
+  eol_date?: string | null;
+  support_date?: string | null;
+  latest?: string | null;
+}
+
+export interface EolCardStatusResponse {
+  items: Record<string, EolCardStatus>;
 }
 
 export interface EolProductMatch {
@@ -827,6 +1534,9 @@ export interface DiagramSummary {
   created_by_name?: string | null;
   is_favorite?: boolean;
   created_at?: string;
+  /** Channel behind the create / last change: web | mcp | api | ext | system (null = before tracking). */
+  created_via?: string | null;
+  updated_via?: string | null;
   updated_at?: string;
 }
 
@@ -844,6 +1554,11 @@ export interface DiagramGroup {
 // Web Portals
 // ---------------------------------------------------------------------------
 
+export type PortalAccessMode = "public" | "sso";
+
+/** Which board a portal publishes: the card grid, the PPM portfolio, or the Process House. */
+export type PortalView = "cards" | "ppm_portfolio" | "process_navigator";
+
 export interface WebPortal {
   id: string;
   name: string;
@@ -854,9 +1569,28 @@ export interface WebPortal {
   display_fields?: string[];
   card_config?: Record<string, unknown>;
   is_published: boolean;
+  view?: PortalView;
+  access_mode: PortalAccessMode;
+  allowed_email_domains?: string[] | null;
   created_by?: string;
   created_at?: string;
   updated_at?: string;
+}
+
+// Always-public gate metadata returned by GET /web-portals/public/{slug}/gate.
+// Carries only the access mode + (for SSO) the config needed to start the IdP
+// redirect — never the portal's data.
+export interface PortalGate {
+  access_mode: PortalAccessMode;
+  name: string;
+  sso?: {
+    provider?: string;
+    provider_name?: string;
+    client_id?: string;
+    authorization_endpoint?: string;
+    scopes?: string;
+    extra_auth_params?: Record<string, string>;
+  };
 }
 
 export interface PortalTypeInfo {
@@ -892,12 +1626,76 @@ export interface PublicPortal {
   slug: string;
   description?: string;
   card_type: string;
+  // Optional so a payload from an older backend still resolves to "cards".
+  view?: PortalView;
   filters?: Record<string, unknown>;
   display_fields?: string[];
   card_config?: Record<string, unknown>;
   type_info: PortalTypeInfo | null;
   relation_types: PortalRelationType[];
   tag_groups: PortalTagGroup[];
+}
+
+/**
+ * A named thing a portal references by an opaque, per-response token.
+ *
+ * Used for Organizations, which the published Process House filters on
+ * client-side within one payload — so no real card id is published for them.
+ */
+export interface PortalRef {
+  token: string;
+  name: string;
+}
+
+/** One node of the published Process House. */
+export interface PortalProcess {
+  id: string;
+  name: string;
+  subtype?: string;
+  parent_id?: string | null;
+  description?: string | null;
+  lifecycle?: Record<string, string>;
+  /** Only the four colour-overlay keys and `sortOrder` — never a custom field. */
+  attributes?: Record<string, unknown>;
+  org_tokens?: string[];
+  /** Whether a *published* BPMN version exists. Drafts are never published. */
+  has_flow?: boolean;
+  step_count?: number;
+}
+
+export interface PortalProcessMap {
+  row_order: string[];
+  organizations: PortalRef[];
+  items: PortalProcess[];
+}
+
+/** One step of a published BPMN flow, as a portal serves it. */
+export interface PortalProcessStep {
+  bpmn_element_id: string;
+  element_type: string;
+  name?: string;
+  documentation?: string;
+  lane_name?: string;
+  is_automated: boolean;
+  sequence_order: number;
+  /** Event sub-type (`message`, `timer`, …) and the Message / Signal / Error name it refers to. */
+  event_definition_type?: string | null;
+  definition_name?: string | null;
+  /** Populated only when the portal enables `show_element_links`. Names, never ids. */
+  application_name?: string | null;
+  data_object_name?: string | null;
+  it_component_name?: string | null;
+  /** The process a call activity invokes — a name only, like the others. */
+  called_process_name?: string | null;
+  organizations?: PortalRef[];
+}
+
+export interface PortalProcessFlow {
+  revision?: number | null;
+  published_at?: string | null;
+  bpmn_xml?: string | null;
+  svg_thumbnail?: string | null;
+  steps: PortalProcessStep[];
 }
 
 export interface PortalCard {
@@ -923,6 +1721,10 @@ export interface PortalCard {
     display_name: string;
   }[];
   updated_at?: string;
+  /** Present only when the portal's card type allows logos — the image itself
+   *  comes from the unauthenticated /cards/{id}/logo route, so an anonymous
+   *  visitor renders it with no token. */
+  logo_updated_at?: string | null;
 }
 
 export interface PortalCardListResponse {
@@ -936,16 +1738,6 @@ export interface PortalCardListResponse {
 // BPM — BPMN 2.0 Diagrams, Process Elements, Assessments
 // ---------------------------------------------------------------------------
 
-export interface ProcessDiagramData {
-  id: string;
-  process_id: string;
-  bpmn_xml: string;
-  svg_thumbnail?: string;
-  version: number;
-  created_by?: string;
-  created_at?: string;
-}
-
 export interface ProcessElement {
   id: string;
   process_id: string;
@@ -956,13 +1748,43 @@ export interface ProcessElement {
   lane_name?: string;
   is_automated: boolean;
   sequence_order: number;
+  /** Event sub-type (`message`, `timer`, `signal`, `error`, …); null on plain events and non-events. */
+  event_definition_type?: string | null;
+  /** Name of the Message / Signal / Error the element refers to (also on send/receive tasks). */
+  definition_name?: string | null;
   application_id?: string;
   application_name?: string;
   data_object_id?: string;
   data_object_name?: string;
   it_component_id?: string;
   it_component_name?: string;
+  /** The step's raw process reference from the XML (parser-derived): a call
+   *  activity's `calledElement`, else `turboea:processRef`. A card uuid
+   *  resolves into `business_process_id`; anything else is a foreign reference
+   *  from another tool, shown as a hint until the process is picked. */
+  called_element?: string | null;
+  /** The Business Process the step links to — every step but a data artefact. */
+  business_process_id?: string | null;
+  business_process_name?: string | null;
+  /** M:N — a step can be linked to several Organization cards. */
+  organizations?: { id: string; name: string }[];
   custom_fields?: Record<string, unknown>;
+}
+
+/** A message flow between two pools of a process's BPMN diagram. */
+export interface ProcessMessageFlow {
+  id: string;
+  process_id: string;
+  bpmn_element_id: string;
+  name?: string | null;
+  source_ref: string;
+  target_ref: string;
+  source_name?: string | null;
+  target_name?: string | null;
+  sequence_order: number;
+  /** The Interface card the exchange realises — informative, no relation is derived. */
+  interface_id?: string | null;
+  interface_name?: string | null;
 }
 
 export interface ProcessAssessment {
@@ -1006,13 +1828,16 @@ export interface BpmnTemplate {
 export interface ProcessFlowVersion {
   id: string;
   process_id: string;
-  status: "draft" | "pending" | "published" | "archived";
+  status: "draft" | "pending" | "published" | "archived" | "withdrawn";
   revision: number;
   bpmn_xml?: string;
   svg_thumbnail?: string;
   created_by?: string;
   created_by_name?: string;
   created_at?: string;
+  /** Channel behind the create / last change: web | mcp | api | ext | system (null = before tracking). */
+  created_via?: string | null;
+  updated_via?: string | null;
   submitted_by?: string;
   submitted_by_name?: string;
   submitted_at?: string;
@@ -1020,11 +1845,20 @@ export interface ProcessFlowVersion {
   approved_by_name?: string;
   approved_at?: string;
   archived_at?: string;
+  withdrawn_by?: string;
+  withdrawn_by_name?: string;
+  withdrawn_at?: string;
+  withdrawal_reason?: string;
+  /** Set on a draft that was opened by withdrawing that revision — drives the
+   *  Withdrawn pill and the provenance caption in the Drafts tab. */
+  from_withdrawn_revision?: number | null;
   based_on_id?: string;
   draft_element_links?: Record<string, {
     application_id?: string;
     data_object_id?: string;
     it_component_id?: string;
+    business_process_id?: string;
+    organization_ids?: string[];
     custom_fields?: Record<string, unknown>;
   }>;
 }
@@ -1033,6 +1867,9 @@ export interface ProcessFlowPermissions {
   can_view_drafts: boolean;
   can_edit_draft: boolean;
   can_approve: boolean;
+  /** Both gates already applied server-side: controlled publishing on AND the
+   *  bpm.withdraw_flows / card.bpm_withdraw permission held. */
+  can_withdraw: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -1182,6 +2019,7 @@ export interface PpmBudgetLine {
   initiative_id: string;
   fiscal_year: number;
   category: "capex" | "opex";
+  description: string | null;
   amount: number;
   created_at: string;
   updated_at: string;
@@ -1225,9 +2063,59 @@ export interface PpmGanttItem {
   opex_actual: number;
   group_id: string | null;
   group_name: string | null;
+  /** Under a `subtype:<key>` grouping, the initiative that names its group (header only). */
+  group_anchor?: boolean;
   latest_report: PpmStatusReport | null;
   latest_report_id: string | null;
   stakeholders: PpmGanttStakeholder[];
+  rollup?: PpmRollup | null;
+}
+
+/**
+ * What a parent row on the PPM board shows in place of costs or dates it has
+ * not got. The planned pair is set only when the parent has no budget line of
+ * its own and some initiative beneath it has, the actual pair only when it has
+ * no cost line of its own and some initiative beneath it has (and, on a
+ * portal, either only when the portal shows costs); the dates only when it has
+ * neither a start nor an end date.
+ */
+export interface PpmRollup {
+  descendant_count: number;
+  capex_planned?: number | null;
+  capex_actual?: number | null;
+  opex_planned?: number | null;
+  opex_actual?: number | null;
+  start_date?: string | null;
+  end_date?: string | null;
+}
+
+/** One fiscal year beneath an initiative; `year` is null for undated cost lines. */
+export interface PpmRollupYear {
+  year: number | null;
+  capex_budget: number;
+  opex_budget: number;
+  capex_actual: number;
+  opex_actual: number;
+}
+
+/**
+ * `GET /ppm/initiatives/{id}/rollup`: always over the descendants alone.
+ * `has_budget_lines` / `has_cost_lines` describe the initiative itself;
+ * `by_year` is ascending with the undated entry last.
+ */
+export interface PpmRollupOut {
+  descendant_count: number;
+  capex_planned: number;
+  capex_actual: number;
+  opex_planned: number;
+  opex_actual: number;
+  total_planned: number;
+  total_actual: number;
+  start_date: string | null;
+  end_date: string | null;
+  has_budget_lines: boolean;
+  has_cost_lines: boolean;
+  by_year: PpmRollupYear[];
 }
 
 export type PpmHealthValue = "onTrack" | "atRisk" | "offTrack";
@@ -1306,6 +2194,89 @@ export interface PpmTaskComment {
 export interface PpmGroupOption {
   type_key: string;
   type_label: string;
+  // The metamodel entity, so the label can be resolved without the metamodel.
+  translations?: MetamodelTranslations;
+  icon?: string | null;
+  color?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// PPM portfolio board — the narrow shape the board component actually renders.
+//
+// Deliberately NOT `PpmGanttItem`: the account-less portal board is served by a
+// separate, least-privilege payload that withholds identifiers, people and (per
+// the portal's configuration) costs and narrative. Mirroring the backend's
+// two-model split here means the view can only read what both callers supply.
+// `PpmGanttItem` and friends are structurally assignable to these.
+// ---------------------------------------------------------------------------
+
+export interface PpmPortfolioPerson {
+  display_name: string;
+  role_key?: string | null;
+}
+
+export interface PpmPortfolioReport {
+  report_date: string;
+  schedule_health: string;
+  cost_health: string;
+  scope_health: string;
+  reporter?: { display_name: string } | null;
+  summary?: string | null;
+  accomplishments?: string | null;
+  next_steps?: string | null;
+}
+
+export interface PpmPortfolioItem {
+  id: string;
+  name: string;
+  subtype: string | null;
+  /**
+   * The parent initiative, set only when the parent is itself a row on this
+   * board — never a hidden or archived card's id, and on a portal never one
+   * the portal does not publish.
+   */
+  parent_id?: string | null;
+  start_date: string | null;
+  end_date: string | null;
+  /** Opaque on the public board; a card UUID on the authenticated one. */
+  group_id: string | null;
+  group_name: string | null;
+  /**
+   * Under a `subtype:<key>` grouping, the initiative that names its group: the
+   * board shows it as the group header and its figures as the group's bottom
+   * line, never as a row.
+   */
+  group_anchor?: boolean;
+  capex_planned?: number | null;
+  capex_actual?: number | null;
+  opex_planned?: number | null;
+  opex_actual?: number | null;
+  stakeholders: PpmPortfolioPerson[];
+  latest_report: PpmPortfolioReport | null;
+  /** Derived costs and dates for a parent without its own (see `PpmRollup`). */
+  rollup?: PpmRollup | null;
+}
+
+export interface PpmPortfolioDashboard {
+  total_initiatives: number;
+  total_budget?: number | null;
+  health_schedule: PpmHealthCounts;
+}
+
+export interface PpmPortfolioGroupOption {
+  type_key: string;
+  label: string;
+  translations?: MetamodelTranslations;
+  icon?: string | null;
+  color?: string | null;
+}
+
+/** The public portal's one-round-trip portfolio payload. */
+export interface PortalPpmPortfolio {
+  group_by: string | null;
+  group_options: PpmPortfolioGroupOption[];
+  dashboard: PpmPortfolioDashboard;
+  items: PpmPortfolioItem[];
 }
 
 export interface PpmDashboardData {
@@ -1417,18 +2388,6 @@ export type ComplianceStatus =
  */
 export type RegulationKey = string;
 
-/** The 6 historical built-in regulation keys, used only as a fallback
- *  when the dynamic list isn't loaded yet (e.g. on initial paint before
- *  bootstrap arrives). */
-export const BUILTIN_REGULATION_KEYS = [
-  "eu_ai_act",
-  "gdpr",
-  "nis2",
-  "dora",
-  "soc2",
-  "iso27001",
-] as const;
-
 export interface ComplianceRegulation {
   id: string;
   key: string;
@@ -1451,6 +2410,23 @@ export type ResourceTypeKind = "link_type" | "file_category";
  * or disabled but not deleted. `icon` is a Material Symbol name used by link
  * types; file categories leave it null.
  */
+/**
+ * An EA layer a card type sits in (`card_types.category` names one by `key`).
+ * The four built-in layers are locked: label, colour and translations cannot
+ * change and they cannot be deleted; their place in the order can.
+ */
+export interface CardTypeCategory {
+  id: string;
+  /** What `CardType.category` stores — the label as first typed. Immutable. */
+  key: string;
+  label: string;
+  color: string;
+  sort_order: number;
+  built_in: boolean;
+  /** `{locale: label}` — resolve with `categoryLabel` / `useCategoryLabel`. */
+  translations: TranslationMap;
+}
+
 export interface ResourceType {
   id: string;
   kind: ResourceTypeKind;
@@ -1530,7 +2506,7 @@ export type RiskCategory =
   | "reputational"
   | "strategic";
 
-export type RiskSourceType = "manual" | "compliance";
+export type RiskSourceType = "manual" | "compliance" | "extension";
 
 export type RiskLevel = "critical" | "high" | "medium" | "low";
 
@@ -1585,6 +2561,9 @@ export interface Risk {
 
   created_by: string | null;
   created_at: string | null;
+  /** Channel behind the create / last change: web | mcp | api | ext | system (null = before tracking). */
+  created_via?: string | null;
+  updated_via?: string | null;
   updated_at: string | null;
 
   cards: RiskCardLink[];
@@ -1846,11 +2825,6 @@ export interface ArchSolutionOption {
   impactPreview: ArchOptionImpact;
 }
 
-export interface ArchOptionsResult {
-  summary?: string;
-  options: ArchSolutionOption[];
-}
-
 // --- Capability mapping (Phase 3a dependency-aware) ---
 
 export interface CapabilityMapping {
@@ -1978,18 +2952,6 @@ export interface CardArchiveDeleteRequest {
   cascade_all_related?: boolean;
 }
 
-export interface CardArchiveResponse {
-  primary: Card;
-  affected_children_ids: string[];
-  affected_related_card_ids: string[];
-}
-
-export interface CardDeleteResponse {
-  deleted_card_ids: string[];
-  affected_children_ids: string[];
-  affected_related_card_ids: string[];
-}
-
 export interface RestoreImpactPassenger {
   id: string;
   name: string;
@@ -2002,11 +2964,29 @@ export interface RestoreImpact {
   passengers: RestoreImpactPassenger[];
 }
 
-export interface CardRestoreRequest {
-  also_restore_card_ids?: string[];
-}
-
 export interface CardRestoreResponse {
   primary: Card;
   restored_passenger_ids: string[];
 }
+
+/**
+ * The colour legend of a published diagram (`GET /diagrams/public/{slug}`).
+ * Aggregate only — labels, colours and counts, never a card's identity. The
+ * `card_fields` shape carries a trimmed card type per rule, in the shape
+ * `viewSource.ts` already consumes.
+ */
+export type PublicDiagramLegend =
+  | { kind: "approval_status"; coloured: number }
+  | {
+      kind: "card_fields";
+      coloured: number;
+      rules: Array<{
+        type_key: string;
+        field_key: string;
+        has_missing: boolean;
+        /** A card carries several values of this multi-select rule. Absent
+         *  from a server that predates it, which reads as no. */
+        has_multiple?: boolean;
+      }>;
+      types: CardType[];
+    };

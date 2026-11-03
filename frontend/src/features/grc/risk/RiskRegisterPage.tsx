@@ -10,29 +10,43 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import { AgGridReact } from "ag-grid-react";
 import type {
   ColDef,
   ICellRendererParams,
   RowClickedEvent,
 } from "ag-grid-community";
-import "ag-grid-community/styles/ag-grid.css";
-import "ag-grid-community/styles/ag-theme-quartz.css";
+import { gridThemeDark, gridThemeLight } from "@/lib/agGridSetup";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import Chip from "@mui/material/Chip";
 import Grid from "@mui/material/Grid";
 import Paper from "@mui/material/Paper";
+import { useTheme } from "@mui/material/styles";
 import Stack from "@mui/material/Stack";
 import ToggleButton from "@mui/material/ToggleButton";
 import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Typography from "@mui/material/Typography";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import OriginChip from "@/components/OriginChip";
 import StakeholderHoverCard from "@/components/StakeholderHoverCard";
+import { useColumnFreeze } from "@/components/grid/useColumnFreeze";
+import { useColumnOrder } from "@/components/grid/useColumnOrder";
+import { colIdOf, isOrderableColumn } from "@/components/grid/columnOrder";
+import type { ColumnOrderItem } from "@/components/grid/ColumnOrderSection";
+import { useCellContextMenu } from "@/components/grid/useCellContextMenu";
+import { useFacetColumnSync } from "@/components/grid/useFacetColumnSync";
+import { arrayFacetBinding } from "@/components/grid/facetColumnSync";
+import { dateColumnFilterDef } from "@/lib/dateColumnFilter";
+import { todayIsoDate } from "@/lib/dates";
 import MetricCard from "@/features/reports/MetricCard";
-import { api, ApiError } from "@/api/client";
+import { api, ApiError, isAbortError } from "@/api/client";
+import { useAuthContext } from "@/hooks/AuthContext";
+import { hasPermission } from "@/components/RequirePermission";
+import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { useLatestRequest } from "@/hooks/useLatestRequest";
 import type {
   MitigationTask,
   Risk,
@@ -46,13 +60,23 @@ import Tooltip from "@mui/material/Tooltip";
 import { useThemeMode } from "@/hooks/useThemeMode";
 import { useDateFormat } from "@/hooks/useDateFormat";
 import { useIsRtl } from "@/hooks/useIsRtl";
+import { useMetamodel } from "@/hooks/useMetamodel";
+import { typeLabel } from "@/hooks/useResolveLabel";
+import { cardChipSx, groupCardsByType } from "./affectedCards";
 import CreateRiskDialog from "./CreateRiskDialog";
 import RiskImportDialog from "./RiskImportDialog";
 import RiskFilterSidebar, {
+  CardFilterOption,
+  CATEGORIES,
   EMPTY_RISK_FILTERS,
+  LEVELS,
   OwnerOption,
   RiskFilters,
+  STATUSES,
 } from "./RiskFilterSidebar";
+import { type GroupAxis, type GroupedRow } from "@/components/grid/rowGrouping";
+import { GroupByMenuButton, useRowGrouping } from "@/components/grid/useRowGrouping";
+import { RAG_COLORS, SEVERITY_COLORS, brand } from "@/theme/tokens";
 import RiskMatrix, { RiskMatrixSelection } from "./RiskMatrix";
 import { emptySeed, RiskDialogSeed, riskLevelChipColor } from "./riskDefaults";
 
@@ -88,6 +112,8 @@ export const RISK_GRID_COLUMNS: Array<{ id: string; labelKey: string }> = [
   { id: "reference", labelKey: "risks.col.reference" },
   { id: "title", labelKey: "risks.col.title" },
   { id: "category", labelKey: "risks.col.category" },
+  { id: "source_type", labelKey: "risks.col.source" },
+  { id: "created_via", labelKey: "risks.col.origin" },
   { id: "initial_level", labelKey: "risks.col.initialLevel" },
   { id: "residual_level", labelKey: "risks.col.residualLevel" },
   { id: "status", labelKey: "risks.col.status" },
@@ -106,14 +132,23 @@ const RISK_PREFS_STORAGE_KEY = "turboea_grc_risks_prefs";
 interface RiskPrefs {
   filtersCollapsed: boolean;
   visibleColumns: string[];
+  /** colIds frozen to the leading edge via the header pin. */
+  frozenColumns: string[];
+  /** colId order, owned by `useColumnOrder` (header drag + Columns tab). */
+  columnOrder: string[];
   sortModel: { colId: string; sort: "asc" | "desc" }[];
+  /** Active group-by axis key (see the groupAxes memo), or null. */
+  groupBy: string | null;
 }
 
 function loadRiskPrefs(): RiskPrefs {
   const defaults: RiskPrefs = {
     filtersCollapsed: false,
     visibleColumns: ALL_RISK_COLUMN_IDS,
+    frozenColumns: [],
+    columnOrder: [],
     sortModel: [],
+    groupBy: null,
   };
   try {
     const raw = localStorage.getItem(RISK_PREFS_STORAGE_KEY);
@@ -133,6 +168,18 @@ function loadRiskPrefs(): RiskPrefs {
               ]),
             )
           : ALL_RISK_COLUMN_IDS,
+      frozenColumns: Array.isArray(parsed.frozenColumns)
+        ? parsed.frozenColumns.filter(
+            (id): id is string =>
+              typeof id === "string" && ALL_RISK_COLUMN_IDS.includes(id),
+          )
+        : [],
+      columnOrder: Array.isArray(parsed.columnOrder)
+        ? parsed.columnOrder.filter(
+            (id): id is string =>
+              typeof id === "string" && ALL_RISK_COLUMN_IDS.includes(id),
+          )
+        : [],
       sortModel: Array.isArray(parsed.sortModel)
         ? parsed.sortModel.filter(
             (s): s is { colId: string; sort: "asc" | "desc" } =>
@@ -141,6 +188,7 @@ function loadRiskPrefs(): RiskPrefs {
               (s.sort === "asc" || s.sort === "desc"),
           )
         : [],
+      groupBy: typeof parsed.groupBy === "string" ? parsed.groupBy : null,
     };
   } catch {
     return defaults;
@@ -160,11 +208,19 @@ function saveRiskPrefs(p: RiskPrefs) {
 // ---------------------------------------------------------------------------
 
 export default function RiskRegisterPage() {
-  const { t } = useTranslation("grc");
+  const { t, i18n } = useTranslation("grc");
+  const { types: metamodelTypes } = useMetamodel();
   const navigate = useNavigate();
   const { mode } = useThemeMode();
+  const theme = useTheme();
+  // A card whose type the metamodel does not know gets a neutral swatch.
+  const unknownTypeColor = theme.palette.text.secondary;
   const isRtl = useIsRtl();
   const { formatDate } = useDateFormat();
+  const { user } = useAuthContext();
+  // Create / Import write through `risks.manage`; a viewer gets the register
+  // without the buttons rather than a 403 after filling the dialog in.
+  const canManage = hasPermission(user?.permissions, "risks.manage");
   const gridRef = useRef<AgGridReact<Risk> | null>(null);
 
   const [rows, setRows] = useState<Risk[]>([]);
@@ -173,6 +229,12 @@ export default function RiskRegisterPage() {
   const [error, setError] = useState<string | null>(null);
 
   const [filters, setFilters] = useState<RiskFilters>({ ...EMPTY_RISK_FILTERS });
+  // Read by the facet bindings' stable callbacks (see useFacetColumnSync).
+  const filtersRef = useRef(filters);
+  filtersRef.current = filters;
+  // Only the free-text search goes to the server debounced; the discrete
+  // filters re-query at once (CLAUDE.md, search boxes).
+  const [debouncedSearch, searchPending] = useDebouncedValue(filters.search, 300);
   const initialPrefs = useMemo(loadRiskPrefs, []);
   const [sidebarCollapsed, setSidebarCollapsedRaw] = useState(
     initialPrefs.filtersCollapsed,
@@ -184,17 +246,71 @@ export default function RiskRegisterPage() {
   const [sortModel, setSortModel] = useState<
     { colId: string; sort: "asc" | "desc" }[]
   >(initialPrefs.sortModel);
+  const [frozenColumns, setFrozenColumns] = useState<string[]>(
+    initialPrefs.frozenColumns,
+  );
+  const [columnOrderIds, setColumnOrderIds] = useState<string[]>(
+    initialPrefs.columnOrder,
+  );
+  const [groupBy, setGroupByRaw] = useState<string | null>(initialPrefs.groupBy);
 
   const persistRiskPrefs = useCallback(
     (next: Partial<RiskPrefs>) => {
       saveRiskPrefs({
         filtersCollapsed: sidebarCollapsed,
         visibleColumns: Array.from(visibleColumns),
+        frozenColumns,
+        columnOrder: columnOrderIds,
         sortModel,
+        groupBy,
         ...next,
       });
     },
-    [sidebarCollapsed, visibleColumns, sortModel],
+    [sidebarCollapsed, visibleColumns, frozenColumns, columnOrderIds, sortModel, groupBy],
+  );
+
+  const setGroupBy = useCallback(
+    (next: string | null) => {
+      setGroupByRaw(next);
+      persistRiskPrefs({ groupBy: next });
+    },
+    [persistRiskPrefs],
+  );
+
+  // Per-column freeze toggles in the header, persisted with the other grid
+  // prefs (this grid stores a slice of state, not a full AG Grid snapshot).
+  const columnFreeze = useColumnFreeze<Risk>(gridRef, {
+    frozen: frozenColumns,
+    onFrozenChange: (next) => {
+      setFrozenColumns(next);
+      persistRiskPrefs({ frozenColumns: next });
+    },
+  });
+
+  // Column order — from the Columns tab's drag handles and from dragging a
+  // column header, which both land here (see `handleDragStopped`).
+  const columnOrder = useColumnOrder<Risk>(gridRef, {
+    order: columnOrderIds,
+    onOrderChange: (next) => {
+      setColumnOrderIds(next);
+      persistRiskPrefs({ columnOrder: next });
+    },
+  });
+
+  // One drag can move a column *and* pin it; capture both at drag end.
+  const handleDragStopped = useCallback(() => {
+    columnOrder.syncFromGrid();
+    columnFreeze.syncFrozenFromGrid();
+  }, [columnOrder, columnFreeze]);
+
+  // The Columns tab's drag handles write straight through — the hook only
+  // reconciles what the grid reports, it doesn't own the sidebar's edits.
+  const handleColumnOrderChange = useCallback(
+    (next: string[]) => {
+      setColumnOrderIds(next);
+      persistRiskPrefs({ columnOrder: next });
+    },
+    [persistRiskPrefs],
   );
 
   const setSidebarCollapsed = useCallback(
@@ -239,49 +355,126 @@ export default function RiskRegisterPage() {
       .catch(() => setAvailableOwners([]));
   }, []);
 
+  // ── Filter options for the sidebar's Card type / Affected cards
+  //    sections, derived from the loaded rows exactly the way the
+  //    Decisions panel derives its lists (DecisionsPanel.tsx). Rows are
+  //    fetched with the active filters applied, so current selections are
+  //    unioned in — an active filter must never hide its own checkbox. ──
+  const availableCardTypes = useMemo(() => {
+    const keys = new Set<string>();
+    for (const r of rows) for (const c of r.cards ?? []) keys.add(c.card_type);
+    for (const k of filters.cardTypes) keys.add(k);
+    return [...keys]
+      .map((key) => {
+        const mt = metamodelTypes.find((x) => x.key === key);
+        return {
+          key,
+          label: mt ? typeLabel(mt, i18n.language) : key,
+          color: mt?.color ?? unknownTypeColor,
+        };
+      })
+      .sort((a, b) => a.label.localeCompare(b.label, i18n.language));
+  }, [rows, filters.cardTypes, metamodelTypes, i18n.language, unknownTypeColor]);
+
+  const availableCards = useMemo(() => {
+    const seen = new Map<string, CardFilterOption>();
+    const add = (id: string, name: string, type: string) => {
+      if (seen.has(id)) return;
+      const mt = metamodelTypes.find((x) => x.key === type);
+      seen.set(id, { id, name, type, color: mt?.color ?? unknownTypeColor });
+    };
+    for (const r of rows) {
+      for (const c of r.cards ?? []) {
+        // Selected card types narrow the card list, per the ADR sidebar.
+        if (filters.cardTypes.length > 0 && !filters.cardTypes.includes(c.card_type)) {
+          continue;
+        }
+        add(c.card_id, c.card_name, c.card_type);
+      }
+    }
+    for (const sel of filters.cards) add(sel.id, sel.name, sel.type);
+    return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name, i18n.language));
+  }, [rows, filters.cards, filters.cardTypes, metamodelTypes, i18n.language, unknownTypeColor]);
+
   // ── Shared URLSearchParams builder. Multi-valued filters ride as
   //    repeat keys (``?status=identified&status=analysed``) — both the
   //    list and metrics endpoints accept them. ─────────────────────
   const buildFilterParams = useCallback(
     (base: Record<string, string> = {}) => {
       const params = new URLSearchParams(base);
-      if (filters.search.trim()) params.set("search", filters.search.trim());
+      if (debouncedSearch.trim()) params.set("search", debouncedSearch.trim());
       filters.statuses.forEach((s) => params.append("status", s));
       filters.categories.forEach((c) => params.append("category", c));
       filters.levels.forEach((l) => params.append("level", l));
       filters.sources.forEach((s) => params.append("source_type", s));
       filters.owners.forEach((o) => params.append("owner_id", o));
+      // Affected cards: any-of within each of the two dimensions, AND
+      // between them (the backend ANDs the two subquery predicates).
+      filters.cards.forEach((c) => params.append("card_id", c.id));
+      filters.cardTypes.forEach((k) => params.append("card_type", k));
       if (filters.overdueOnly) params.set("overdue", "true");
       return params;
     },
-    [filters],
+    // Keyed on the individual slices (not `filters`) so a keystroke in the
+    // search box, which replaces the object, does not re-query before the
+    // debounce settles.
+    [
+      debouncedSearch,
+      filters.statuses,
+      filters.categories,
+      filters.levels,
+      filters.sources,
+      filters.owners,
+      filters.cards,
+      filters.cardTypes,
+      filters.overdueOnly,
+    ],
   );
 
-  const reload = useCallback(async () => {
-    setLoading(true);
-    try {
-      const params = buildFilterParams({ page: "1", page_size: "1000" });
-      const data = await api.get<RiskListPage>(`/risks?${params}`);
-      setRows(data.items);
-    } catch (e) {
-      if (e instanceof ApiError) setError(e.message);
-    } finally {
-      setLoading(false);
-    }
-  }, [buildFilterParams]);
+  // Both fetches are keyed on user-controlled filters, so a reply for the
+  // previous filter set must never overwrite the current one (#882): each
+  // goes through `useLatestRequest`, which aborts the predecessor and drops
+  // a late reply.
+  const { run: runList } = useLatestRequest();
+  const { run: runMetrics } = useLatestRequest();
 
-  const reloadMetrics = useCallback(async () => {
-    try {
-      const params = buildFilterParams();
-      const qs = params.toString();
-      const m = await api.get<RiskMetrics>(
-        qs ? `/risks/metrics?${qs}` : "/risks/metrics",
-      );
-      setMetrics(m);
-    } catch {
-      setMetrics(null);
-    }
-  }, [buildFilterParams]);
+  const reload = useCallback(
+    () =>
+      runList(async ({ signal, isCurrent }) => {
+        setLoading(true);
+        try {
+          const params = buildFilterParams({ page: "1", page_size: "1000" });
+          const data = await api.get<RiskListPage>(`/risks?${params}`, { signal });
+          if (!isCurrent()) return;
+          setRows(data.items);
+        } catch (e) {
+          if (!isCurrent() || isAbortError(e)) return;
+          if (e instanceof ApiError) setError(e.message);
+        } finally {
+          if (isCurrent()) setLoading(false);
+        }
+      }),
+    [runList, buildFilterParams],
+  );
+
+  const reloadMetrics = useCallback(
+    () =>
+      runMetrics(async ({ signal, isCurrent }) => {
+        try {
+          const params = buildFilterParams();
+          const qs = params.toString();
+          const m = await api.get<RiskMetrics>(
+            qs ? `/risks/metrics?${qs}` : "/risks/metrics",
+            { signal },
+          );
+          if (isCurrent()) setMetrics(m);
+        } catch (e) {
+          if (!isCurrent() || isAbortError(e)) return;
+          setMetrics(null);
+        }
+      }),
+    [runMetrics, buildFilterParams],
+  );
 
   useEffect(() => {
     reload();
@@ -309,6 +502,119 @@ export default function RiskRegisterPage() {
     });
   }, [rows, matrixSelection, matrixView]);
 
+  // ── Group-by (collapsible group headers — shared hook, discussion #933).
+  //    Status / category / level axes use the sidebar's canonical lists;
+  //    the owner axis derives its vocabulary from the loaded rows. ──
+  const groupAxes = useMemo<GroupAxis<Risk>[]>(() => {
+    const owners = new Map<string, string>();
+    for (const r of rows) {
+      if (r.owner_id) owners.set(r.owner_id, r.owner_name ?? r.owner_id);
+    }
+    return [
+      {
+        key: "status",
+        label: t("risks.col.status"),
+        groupKeyOf: (r) => r.status,
+        vocab: STATUSES.map((s) => ({ key: s, label: t(`risks.status.${s}`) })),
+      },
+      {
+        key: "category",
+        label: t("risks.col.category"),
+        groupKeyOf: (r) => r.category,
+        vocab: CATEGORIES.map((c) => ({ key: c, label: t(`risks.category.${c}`) })),
+      },
+      {
+        key: "initial_level",
+        label: t("risks.col.initialLevel"),
+        groupKeyOf: (r) => r.initial_level,
+        vocab: LEVELS.map((l) => ({
+          key: l,
+          label: t(`risks.level.${l}`),
+          color: SEVERITY_COLORS[l],
+        })),
+      },
+      {
+        key: "residual_level",
+        label: t("risks.col.residualLevel"),
+        groupKeyOf: (r) => r.residual_level,
+        vocab: LEVELS.map((l) => ({
+          key: l,
+          label: t(`risks.level.${l}`),
+          color: SEVERITY_COLORS[l],
+        })),
+      },
+      {
+        key: "owner",
+        label: t("risks.col.owner"),
+        groupKeyOf: (r) => r.owner_id,
+        vocab: [...owners]
+          .map(([id, name]) => ({ key: id, label: name }))
+          .sort((a, b) => a.label.localeCompare(b.label, i18n.language)),
+      },
+    ];
+  }, [rows, t, i18n.language]);
+
+  // No row selection on this grid, so the header checkbox is hidden — here
+  // grouping is a reading aid (collapse the noise, see counts per bucket).
+  const grouping = useRowGrouping<Risk>(gridRef, {
+    rows: filteredRows,
+    axes: groupAxes,
+    groupBy,
+    selectable: false,
+  });
+
+  // "Show matching" also selects the value in the filter sidebar.
+  //
+  // The Initial/Residual level columns are deliberately NOT bound: the
+  // sidebar's Level facet filters a risk's *current* level (residual when
+  // set, else initial — see `risks.py`), a different predicate from either
+  // column, so mirroring one into it would silently widen the result set and
+  // make a saved view describe something the user never asked for. They keep
+  // plain column filters.
+  const facetBindings = useMemo(
+    () => ({
+      category: arrayFacetBinding<GroupedRow<Risk>>({
+        get: () => filtersRef.current.categories,
+        set: (v) =>
+          setFilters((p) => ({ ...p, categories: v as RiskFilters["categories"] })),
+      }),
+      status: arrayFacetBinding<GroupedRow<Risk>>({
+        get: () => filtersRef.current.statuses,
+        set: (v) => setFilters((p) => ({ ...p, statuses: v as RiskFilters["statuses"] })),
+      }),
+      source_type: arrayFacetBinding<GroupedRow<Risk>>({
+        get: () => filtersRef.current.sources,
+        set: (v) => setFilters((p) => ({ ...p, sources: v as RiskFilters["sources"] })),
+      }),
+      owner_name: arrayFacetBinding<GroupedRow<Risk>>({
+        // The facet keys on the user id; the cell (and its column filter)
+        // carries the display name.
+        toFacetValue: (ctx) => ctx.data?.owner_id ?? null,
+        get: () => filtersRef.current.owners,
+        set: (v) => setFilters((p) => ({ ...p, owners: v })),
+      }),
+    }),
+    [],
+  );
+  const facetSync = useFacetColumnSync<GroupedRow<Risk>>(gridRef, {
+    bindings: facetBindings,
+    facetState: filters,
+  });
+
+  // Right-click / long-press cell menu (Show matching, Filter out, …).
+  const cellMenu = useCellContextMenu<GroupedRow<Risk>>(gridRef, {
+    suppressForRow: grouping.isGroupRow,
+    // The affected-cards column joins card names with "; ".
+    splitValues: (ctx) =>
+      ctx.colId === "cards" && ctx.displayValue
+        ? ctx.displayValue
+            .split("; ")
+            .filter(Boolean)
+            .map((v) => ({ label: v, filter: v }))
+        : null,
+    facetSync: facetSync.cellMenu,
+  });
+
   const matrixForView = metrics
     ? matrixView === "initial"
       ? metrics.initial_matrix
@@ -322,7 +628,7 @@ export default function RiskRegisterPage() {
     navigate(`/grc/risks/${risk.id}`);
   };
 
-  const today = useMemo(() => new Date().toISOString().slice(0, 10), []);
+  const today = useMemo(() => todayIsoDate(), []);
 
   // ── AG Grid wiring ───────────────────────────────────────────────
   const levelWeight: Record<RiskLevel, number> = useMemo(
@@ -337,8 +643,9 @@ export default function RiskRegisterPage() {
       sortable: true,
       filter: true,
       resizable: true,
+      headerComponentParams: columnFreeze.headerComponentParams,
     }),
-    [],
+    [columnFreeze.headerComponentParams],
   );
 
   const columnDefs: ColDef<Risk>[] = useMemo(
@@ -371,6 +678,31 @@ export default function RiskRegisterPage() {
               label={t(`risks.category.${p.value}`)}
             />
           ) : null,
+      },
+      {
+        // Where the risk came from: entered by hand, promoted from a
+        // compliance finding, or filed by an extension.
+        field: "source_type",
+        headerName: t("risks.col.source"),
+        width: 130,
+        filter: "agSetColumnFilter",
+        valueFormatter: (p) => (p.value ? t(`risks.source.${p.value}`) : ""),
+        cellRenderer: (p: ICellRendererParams<Risk, string>) =>
+          p.value ? (
+            <Chip size="small" variant="outlined" label={t(`risks.source.${p.value}`)} />
+          ) : null,
+      },
+      {
+        // The channel the risk was created through — an AI agent (MCP), the
+        // API, an extension; the chip shows nothing for the web UI.
+        field: "created_via",
+        headerName: t("risks.col.origin"),
+        width: 110,
+        filter: "agSetColumnFilter",
+        valueFormatter: (p) => (p.value ? t(`common:origin.${p.value}`) : ""),
+        cellRenderer: (p: ICellRendererParams<Risk, string | null>) => (
+          <OriginChip origin={p.value} />
+        ),
       },
       {
         field: "initial_level",
@@ -447,7 +779,8 @@ export default function RiskRegisterPage() {
         field: "target_resolution_date",
         headerName: t("risks.col.target"),
         width: 140,
-        filter: "agDateColumnFilter",
+        // Custom comparator — the stock one can't parse ISO-string cells.
+        ...dateColumnFilterDef,
         valueFormatter: (p) => (p.value ? formatDate(p.value as string) : "—"),
         cellStyle: (p) => {
           if (!p.data) return null;
@@ -457,15 +790,16 @@ export default function RiskRegisterPage() {
             d < today
             && !["closed", "accepted", "mitigated"].includes(p.data.status);
           return overdue
-            ? { color: "var(--mui-palette-error-main, #d32f2f)", fontWeight: 600 }
+            ? { color: RAG_COLORS.red, fontWeight: 600 }
             : null;
         },
       },
       {
         headerName: t("risks.col.cards"),
         colId: "cards",
-        width: 260,
-        minWidth: 200,
+        width: 320,
+        minWidth: 220,
+        autoHeight: true,
         filter: "agTextColumnFilter",
         // String value so the built-in text filter matches card names.
         valueGetter: (p) =>
@@ -486,7 +820,8 @@ export default function RiskRegisterPage() {
         field: "updated_at",
         headerName: t("risks.col.updatedAt"),
         width: 140,
-        filter: "agDateColumnFilter",
+        // Custom comparator — the stock one can't parse ISO-string cells.
+        ...dateColumnFilterDef,
         // Default-sort only when the user hasn't picked their own. The
         // grid's `initialState` (below) wins if there's a saved sort.
         sort: sortModel.length === 0 ? "desc" : undefined,
@@ -501,12 +836,29 @@ export default function RiskRegisterPage() {
   // or `colId`) to RISK_GRID_COLUMNS membership.
   const visibleColumnDefs = useMemo<ColDef<Risk>[]>(
     () =>
-      columnDefs.map((c) => {
-        const id = c.field ?? c.colId ?? "";
-        return { ...c, hide: id ? !visibleColumns.has(id) : false };
-      }),
-    [columnDefs, visibleColumns],
+      columnOrder.applyOrder(
+        columnFreeze.applyFrozen(
+          columnDefs.map((c) => {
+            const id = c.field ?? c.colId ?? "";
+            return { ...c, hide: id ? !visibleColumns.has(id) : false };
+          }),
+        ),
+      ),
+    [columnDefs, visibleColumns, columnFreeze, columnOrder],
   );
+
+  // Feeds the Columns tab's "Column order" section: only the columns actually
+  // on screen, built from the grid's own defs so the ids can never drift from
+  // what AG Grid reports back.
+  const columnOrderItems = useMemo<ColumnOrderItem[]>(() => {
+    const labels = new Map(RISK_GRID_COLUMNS.map((c) => [c.id, t(c.labelKey)]));
+    return visibleColumnDefs
+      .filter((c) => !c.hide && isOrderableColumn(c))
+      .map((c) => {
+        const id = colIdOf(c);
+        return { colId: id, label: labels.get(id) ?? id };
+      });
+  }, [visibleColumnDefs, t]);
 
   const onSortChanged = useCallback(() => {
     const api = gridRef.current?.api;
@@ -553,7 +905,7 @@ export default function RiskRegisterPage() {
             label={t("risks.kpi.total")}
             value={metrics?.total ?? 0}
             icon="shield"
-            color="#1976d2"
+            color={brand.primary}
           />
         </Grid>
         <Grid item xs={6} md={2.4}>
@@ -561,8 +913,8 @@ export default function RiskRegisterPage() {
             label={t("risks.kpi.critical")}
             value={metrics?.by_level?.critical ?? 0}
             icon="error"
-            color="#d32f2f"
-            iconColor="#d32f2f"
+            color={SEVERITY_COLORS.critical}
+            iconColor={SEVERITY_COLORS.critical}
           />
         </Grid>
         <Grid item xs={6} md={2.4}>
@@ -570,8 +922,8 @@ export default function RiskRegisterPage() {
             label={t("risks.kpi.overdue")}
             value={metrics?.overdue ?? 0}
             icon="schedule"
-            color="#f57c00"
-            iconColor="#f57c00"
+            color={RAG_COLORS.amber}
+            iconColor={RAG_COLORS.amber}
           />
         </Grid>
         <Grid item xs={6} md={2.4}>
@@ -579,17 +931,17 @@ export default function RiskRegisterPage() {
             label={t("risks.kpi.createdMonth")}
             value={metrics?.created_this_month ?? 0}
             icon="trending_up"
-            color="#2e7d32"
-            iconColor="#2e7d32"
+            color={RAG_COLORS.green}
+            iconColor={RAG_COLORS.green}
           />
         </Grid>
         <Grid item xs={6} md={2.4}>
           <MetricCard
             label={t("risks.kpi.avgLevel")}
-            value={topLvl ?? "—"}
+            value={topLvl ? t(`risks.level.${topLvl}`) : "—"}
             icon="assessment"
-            color="#6a1b9a"
-            iconColor="#6a1b9a"
+            color={theme.palette.secondary.dark}
+            iconColor={theme.palette.secondary.dark}
           />
         </Grid>
       </Grid>
@@ -668,9 +1020,17 @@ export default function RiskRegisterPage() {
           width={sidebarWidth}
           onWidthChange={setSidebarWidth}
           availableOwners={availableOwners}
+          availableCardTypes={availableCardTypes}
+          availableCards={availableCards}
           visibleColumns={visibleColumns}
           onVisibleColumnsChange={setVisibleColumns}
+          frozenColumns={columnFreeze.frozenColumns}
+          onToggleFrozen={columnFreeze.toggleFrozen}
           onResetColumns={resetVisibleColumns}
+          columnOrderItems={columnOrderItems}
+          columnOrder={columnOrder.orderedIds}
+          onColumnOrderChange={handleColumnOrderChange}
+          onResetColumnOrder={columnOrder.resetOrder}
         />
 
         <Box sx={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column" }}>
@@ -696,6 +1056,7 @@ export default function RiskRegisterPage() {
                 })}
                 sx={{ bgcolor: "action.hover", fontWeight: 500 }}
               />
+              <GroupByMenuButton axes={groupAxes} groupBy={groupBy} onChange={setGroupBy} />
             </Stack>
             <Stack direction="row" spacing={1}>
               <Button
@@ -715,55 +1076,80 @@ export default function RiskRegisterPage() {
               >
                 {t("common:actions.export", { defaultValue: "Export" })}
               </Button>
-              <Button
-                variant="outlined"
-                color="inherit"
-                startIcon={<MaterialSymbol icon="upload" size={18} />}
-                onClick={() => setImportOpen(true)}
-                sx={{ textTransform: "none" }}
-              >
-                {t("common:actions.import", { defaultValue: "Import" })}
-              </Button>
-              <Button
-                variant="contained"
-                startIcon={<MaterialSymbol icon="add" size={18} />}
-                onClick={() => setDialogSeed(emptySeed())}
-                sx={{ textTransform: "none" }}
-              >
-                {t("common:actions.create", { defaultValue: "Create" })}
-              </Button>
+              {canManage && (
+                <Button
+                  variant="outlined"
+                  color="inherit"
+                  startIcon={<MaterialSymbol icon="upload" size={18} />}
+                  onClick={() => setImportOpen(true)}
+                  sx={{ textTransform: "none" }}
+                >
+                  {t("common:actions.import", { defaultValue: "Import" })}
+                </Button>
+              )}
+              {canManage && (
+                <Button
+                  variant="contained"
+                  startIcon={<MaterialSymbol icon="add" size={18} />}
+                  onClick={() => setDialogSeed(emptySeed())}
+                  sx={{ textTransform: "none" }}
+                >
+                  {t("common:actions.create", { defaultValue: "Create" })}
+                </Button>
+              )}
             </Stack>
           </Stack>
           <Box
-            className={mode === "dark" ? "ag-theme-quartz-dark" : "ag-theme-quartz"}
-            sx={{ flex: 1, width: "100%", minHeight: 0 }}
+            ref={columnFreeze.containerRef}
+            {...cellMenu.containerProps}
+            sx={{
+              flex: 1,
+              width: "100%",
+              minHeight: 0,
+              ...columnFreeze.sx,
+              ...cellMenu.sx,
+              ...grouping.sx,
+            }}
           >
             <AgGridReact<Risk>
+              theme={mode === "dark" ? gridThemeDark : gridThemeLight}
               key={isRtl ? "rtl" : "ltr"}
               enableRtl={isRtl}
               ref={gridRef}
-              rowData={filteredRows}
+              rowData={grouping.rowData}
               columnDefs={visibleColumnDefs}
               defaultColDef={defaultColDef}
-              loading={loading}
+              loading={loading || searchPending}
               animateRows
-              getRowId={(p) => p.data.id}
-              getRowStyle={(p) =>
-                p.data?.status === "closed" || p.data?.status === "accepted"
+              {...grouping.gridProps}
+              getRowId={(p) => grouping.groupRowId(p.data)}
+              getRowStyle={(p) => {
+                // Headers are member clones — don't dim one whose
+                // representative happens to be closed/accepted.
+                if (grouping.isGroupRow(p.data as GroupedRow<Risk>)) return undefined;
+                return p.data?.status === "closed" || p.data?.status === "accepted"
                   ? { opacity: 0.65 }
-                  : undefined
-              }
+                  : undefined;
+              }}
               initialState={
                 sortModel.length > 0 ? { sort: { sortModel } } : undefined
               }
               onSortChanged={onSortChanged}
+              onDragStopped={handleDragStopped}
+              onFilterChanged={grouping.handleFilterChanged}
+              onModelUpdated={grouping.handleModelUpdated}
               onRowClicked={(e: RowClickedEvent<Risk>) => {
+                if (grouping.isGroupRow(e.data as GroupedRow<Risk>)) return;
                 if (e.data) navigate(`/grc/risks/${e.data.id}`);
               }}
+              {...cellMenu.gridProps}
             />
+            {grouping.stickyHeader}
           </Box>
         </Box>
       </Box>
+
+      {cellMenu.menu}
 
       <CreateRiskDialog
         open={Boolean(dialogSeed)}
@@ -793,49 +1179,74 @@ function topLevel(byLevel: Record<string, number> | undefined): string | null {
   return null;
 }
 
-/** Renders the M:N affected cards as a compact stack of chips —
- *  first 2 names inline, an ``+N`` overflow chip with the full list in a
- *  tooltip when there are more. Keeps the column width tight and the
- *  information scent high.
+/** Renders the M:N affected cards exactly like the Decisions grid's Cards
+ *  column (`AdrGrid.tsx`): solid chips filled with each card type's colour,
+ *  the card name as label, wrapping inside an auto-height cell. Cards are
+ *  ordered by card type then alphabetically (discussion #876); the tooltip
+ *  spells the full set out grouped under type headings and only appears
+ *  when there are more than two cards, matching AdrGrid's threshold.
  */
 function StackedCards({ cards }: { cards: RiskCardLink[] }) {
-  const VISIBLE = 2;
-  const visible = cards.slice(0, VISIBLE);
-  const overflow = cards.slice(VISIBLE);
+  const { i18n } = useTranslation("grc");
+  const { types } = useMetamodel();
+
+  const groups = useMemo(
+    () => groupCardsByType(cards, types, i18n.language),
+    [cards, types, i18n.language],
+  );
+
   return (
-    <Stack direction="row" spacing={0.5} alignItems="center" sx={{ overflow: "hidden" }}>
-      {visible.map((c) => (
-        <Tooltip key={c.card_id} title={`${c.card_name} · ${c.card_type}`}>
-          <Chip
-            size="small"
-            variant="outlined"
-            label={c.card_name}
-            sx={{
-              maxWidth: 110,
-              "& .MuiChip-label": {
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              },
-            }}
-          />
-        </Tooltip>
-      ))}
-      {overflow.length > 0 && (
-        <Tooltip
-          title={
-            <Box component="ul" sx={{ m: 0, pl: 2 }}>
-              {overflow.map((c) => (
-                <li key={c.card_id}>
-                  {c.card_name} · {c.card_type}
-                </li>
-              ))}
+    <Tooltip
+      enterDelay={400}
+      disableHoverListener={cards.length <= 2}
+      title={
+        <Box sx={{ m: 0 }}>
+          {groups.map((group) => (
+            <Box key={group.typeKey} sx={{ mb: 0.5 }}>
+              <Typography variant="caption" fontWeight={700} component="div">
+                {group.label}
+              </Typography>
+              <Box component="ul" sx={{ m: 0, pl: 2 }}>
+                {group.cards.map((c) => (
+                  <li key={c.card_id}>{c.card_name}</li>
+                ))}
+              </Box>
             </Box>
-          }
-        >
-          <Chip size="small" color="primary" label={`+${overflow.length}`} />
-        </Tooltip>
-      )}
-    </Stack>
+          ))}
+        </Box>
+      }
+    >
+      <Box
+        sx={{
+          display: "flex",
+          gap: 0.5,
+          alignItems: "center",
+          flexWrap: "wrap",
+          overflow: "hidden",
+          py: 0.5,
+        }}
+      >
+        {groups.flatMap((group) =>
+          group.cards.map((c) => (
+            <Chip
+              key={c.card_id}
+              label={c.card_name}
+              size="small"
+              sx={{
+                ...cardChipSx(group.color),
+                fontSize: 11,
+                height: 20,
+                maxWidth: 120,
+                "& .MuiChip-label": {
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  px: 0.75,
+                },
+              }}
+            />
+          )),
+        )}
+      </Box>
+    </Tooltip>
   );
 }

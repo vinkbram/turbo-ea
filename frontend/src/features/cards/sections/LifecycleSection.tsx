@@ -1,26 +1,36 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
 import Accordion from "@mui/material/Accordion";
 import AccordionSummary from "@mui/material/AccordionSummary";
 import AccordionDetails from "@mui/material/AccordionDetails";
-import TextField from "@mui/material/TextField";
 import Button from "@mui/material/Button";
 import IconButton from "@mui/material/IconButton";
+import Tooltip from "@mui/material/Tooltip";
 import { useTheme } from "@mui/material/styles";
 import { useTranslation } from "react-i18next";
+import { DateField } from "@/components/DateField";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { PHASE_ICONS } from "@/components/LifecycleBadge";
-import { PHASES, getPhaseLabels } from "@/features/cards/sections/cardDetailUtils";
+import { PHASES, getPhaseLabels, lifecycleOrderIssues } from "@/lib/lifecyclePhases";
 import { useDateFormat } from "@/hooks/useDateFormat";
+import { todayIsoDate } from "@/lib/dates";
+import { useSyncedExpanded } from "@/hooks/useSyncedExpanded";
+import { focusFirstControl, useEditRequest } from "@/hooks/useEditRequest";
+import {
+  SECTION_SCROLL_MARGIN,
+  sectionAnchor,
+  type SectionEditRequest,
+} from "@/features/cards/dataQualityJump";
 import type { Card } from "@/types";
+import { LIFECYCLE_PHASE_COLORS } from "@/theme/tokens";
 
-const PHASE_PALETTE: Record<string, string> = {
-  plan: "#9e9e9e",
-  phaseIn: "#1976d2",
-  active: "#2e7d32",
-  phaseOut: "#ed6c02",
-  endOfLife: "#c62828",
+/** What a caller wants said about one phase, beyond its date. */
+export type PhaseAnnotation = {
+  /** Rendered under the phase, in both the timeline and the edit row. */
+  note?: React.ReactNode;
+  /** Marks the phase as differing from some baseline the caller knows about. */
+  highlighted?: boolean;
 };
 
 // ── Section: Lifecycle ──────────────────────────────────────────
@@ -29,24 +39,80 @@ function LifecycleSection({
   onSave,
   canEdit = true,
   initialExpanded = true,
+  onDirtyChange,
+  phaseAnnotation,
+  expandOn,
+  editOn,
 }: {
   card: Card;
   onSave: (u: Record<string, unknown>) => Promise<void>;
   canEdit?: boolean;
   initialExpanded?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
+  /**
+   * Optional per-phase annotation. A caller that knows something this
+   * component cannot — that a date differs from a stored baseline, say —
+   * marks the phase and hangs its own control under it. Deliberately generic:
+   * the component renders what it is given and knows nothing about why.
+   */
+  phaseAnnotation?: (phase: string) => PhaseAnnotation | null | undefined;
+  /** A new value expands the section (a data-quality jump). */
+  expandOn?: number;
+  /** A data-quality jump: open in edit mode, on the first undated phase. */
+  editOn?: SectionEditRequest;
 }) {
   const { t } = useTranslation(["cards", "common"]);
   const theme = useTheme();
   const { formatDate } = useDateFormat();
   const phaseLabels = getPhaseLabels(t);
+  const [expanded, setExpanded] = useSyncedExpanded(initialExpanded, expandOn);
   const [editing, setEditing] = useState(false);
   const [lifecycle, setLifecycle] = useState<Record<string, string>>(
     card.lifecycle || {}
   );
+  const rootRef = useRef<HTMLDivElement>(null);
 
+  // A data-quality jump opens the edit row, then focuses the first phase still
+  // without a date once that row has rendered.
+  const [focusPending, setFocusPending] = useState(false);
+  useEditRequest(editOn, canEdit, () => {
+    setEditing(true);
+    setFocusPending(true);
+  });
+  useLayoutEffect(() => {
+    if (!editing || !focusPending) return;
+    const phase = PHASES.find((p) => !lifecycle[p]);
+    if (phase) focusFirstControl(rootRef.current?.querySelector(`[data-phase="${phase}"]`));
+    setFocusPending(false);
+  }, [editing, focusPending, lifecycle]);
+
+  // Re-sync the draft from the card prop only while NOT editing, so saving
+  // another section (which replaces the whole card object in the parent) can't
+  // clobber this section's in-progress draft (issue #843).
   useEffect(() => {
-    setLifecycle(card.lifecycle || {});
-  }, [card.lifecycle]);
+    if (!editing) setLifecycle(card.lifecycle || {});
+  }, [card.lifecycle, editing]);
+
+  // Report unsaved-changes state up so the page can warn on navigation (#843).
+  const dirty =
+    editing &&
+    JSON.stringify(lifecycle) !== JSON.stringify(card.lifecycle || {});
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+    return () => onDirtyChange?.(false);
+  }, [dirty, onDirtyChange]);
+
+  // Advisory only: a phase dated after one that should follow it is flagged,
+  // never refused — real lifecycles do slip, and the save stays the user's call.
+  const orderIssues = lifecycleOrderIssues(lifecycle);
+  const orderWarning = (phase: (typeof PHASES)[number]) => {
+    const later = orderIssues[phase];
+    if (!later) return null;
+    return t("lifecycle.orderWarning", {
+      phase: phaseLabels[later],
+      date: formatDate(lifecycle[later]),
+    });
+  };
 
   const save = async () => {
     await onSave({ lifecycle });
@@ -54,8 +120,21 @@ function LifecycleSection({
   };
 
   return (
-    <Accordion defaultExpanded={initialExpanded} disableGutters>
-      <AccordionSummary expandIcon={<MaterialSymbol icon="expand_more" size={20} />}>
+    <Accordion
+      ref={rootRef}
+      id={sectionAnchor("lifecycle")}
+      expanded={expanded}
+      onChange={(_, v) => setExpanded(v)}
+      disableGutters
+      sx={{ scrollMarginTop: SECTION_SCROLL_MARGIN }}
+    >
+      <AccordionSummary
+        // A div, not the default <button>: the summary holds the edit icon
+        // button, and a button may not contain a button.
+        // ButtonBase keeps role="button", tabindex and Enter/Space.
+        component="div"
+        expandIcon={<MaterialSymbol icon="expand_more" size={20} />}
+      >
         <Box sx={{ display: "flex", alignItems: "center", gap: 1, flex: 1 }}>
           <MaterialSymbol icon="timeline" size={20} />
           <Typography fontWeight={600}>{t("lifecycle.title")}</Typography>
@@ -74,7 +153,23 @@ function LifecycleSection({
       </AccordionSummary>
       <AccordionDetails>
         {/* Timeline visualization */}
-        <Box sx={{ position: "relative", px: 1, pt: 3, pb: 1, mb: 2 }}>
+        <Box
+          sx={{
+            position: "relative",
+            px: 1,
+            pt: 3,
+            pb: 1,
+            mb: 2,
+            // The track / fill / dots below stack 0 - 1 - 2 against each other and
+            // nothing else. `position: relative` alone does not contain them, so
+            // without this they resolve against whatever ancestor stacking context
+            // happens to exist and out-paint it -- the card side panel's sticky
+            // header (zIndex 1) lost to the dots at 2 and to the fill at 1 on DOM
+            // order. `isolation` contains them without altering paint order the
+            // way a `zIndex` here would.
+            isolation: "isolate",
+          }}
+        >
           {/* Connecting track behind the dots */}
           <Box
             sx={{
@@ -89,7 +184,7 @@ function LifecycleSection({
             }}
           />
           {(() => {
-            const now = new Date().toISOString().slice(0, 10);
+            const now = todayIsoDate();
             // Determine current phase index (latest phase whose date has passed)
             let currentIdx = -1;
             for (let i = PHASES.length - 1; i >= 0; i--) {
@@ -109,12 +204,12 @@ function LifecycleSection({
             let gradient: string;
             if (currentIdx === 0) {
               // Single phase reached — fill is zero-width, just render the colour.
-              gradient = PHASE_PALETTE[PHASES[0]];
+              gradient = LIFECYCLE_PHASE_COLORS[PHASES[0]];
             } else {
               const stops = PHASES.slice(0, currentIdx + 1)
                 .map((phase, i) => {
                   const pct = (i / currentIdx) * 100;
-                  return `${PHASE_PALETTE[phase]} ${pct.toFixed(2)}%`;
+                  return `${LIFECYCLE_PHASE_COLORS[phase]} ${pct.toFixed(2)}%`;
                 })
                 .join(", ");
               gradient = `linear-gradient(90deg, ${stops})`;
@@ -145,7 +240,7 @@ function LifecycleSection({
           >
             {PHASES.map((phase, i) => {
               const date = lifecycle[phase];
-              const now = new Date().toISOString().slice(0, 10);
+              const now = todayIsoDate();
               const isPast =
                 i < PHASES.length - 1 &&
                 PHASES.slice(i + 1).some(
@@ -153,14 +248,16 @@ function LifecycleSection({
                 );
               const isCurrent = !!date && date <= now && !isPast;
               const isReached = isCurrent || isPast;
-              const phaseColor = PHASE_PALETTE[phase];
+              const phaseColor = LIFECYCLE_PHASE_COLORS[phase];
               const dotBg = isReached ? phaseColor : theme.palette.background.paper;
               const dotBorder = isReached
                 ? phaseColor
                 : theme.palette.action.disabled;
               const iconColor = isReached
-                ? "#fff"
+                ? theme.palette.common.white
                 : theme.palette.text.disabled;
+              const annotation = phaseAnnotation?.(phase);
+              const warning = orderWarning(phase);
               return (
                 <Box
                   key={phase}
@@ -207,11 +304,27 @@ function LifecycleSection({
                   </Typography>
                   <Typography
                     variant="caption"
-                    color="text.secondary"
-                    sx={{ fontSize: "0.7rem" }}
+                    color={annotation?.highlighted ? "primary.main" : "text.secondary"}
+                    sx={{
+                      fontSize: "0.7rem",
+                      fontWeight: annotation?.highlighted ? 700 : undefined,
+                    }}
                   >
                     {date ? formatDate(date) : "—"}
                   </Typography>
+                  {warning && (
+                    <Tooltip title={warning}>
+                      <Box
+                        component="span"
+                        role="img"
+                        aria-label={warning}
+                        sx={{ display: "inline-flex", ml: 0.5, verticalAlign: "middle" }}
+                      >
+                        <MaterialSymbol icon="warning" size={14} color={theme.palette.warning.main} />
+                      </Box>
+                    </Tooltip>
+                  )}
+                  {annotation?.note}
                 </Box>
               );
             })}
@@ -220,20 +333,40 @@ function LifecycleSection({
         {editing && (
           <Box>
             <Box sx={{ display: "flex", gap: 2, flexWrap: "wrap", mb: 2 }}>
-              {PHASES.map((phase) => (
-                <TextField
-                  key={phase}
-                  label={phaseLabels[phase]}
-                  type="date"
-                  size="small"
-                  value={lifecycle[phase] || ""}
-                  onChange={(e) =>
-                    setLifecycle({ ...lifecycle, [phase]: e.target.value })
-                  }
-                  InputLabelProps={{ shrink: true }}
-                  sx={{ width: 170 }}
-                />
-              ))}
+              {PHASES.map((phase) => {
+                const annotation = phaseAnnotation?.(phase);
+                const warning = orderWarning(phase);
+                return (
+                  <Box key={phase} data-phase={phase} sx={{ maxWidth: 170 }}>
+                    <DateField
+                      label={phaseLabels[phase]}
+                      size="small"
+                      value={lifecycle[phase] || ""}
+                      onChange={(v) =>
+                        setLifecycle({ ...lifecycle, [phase]: v })
+                      }
+                      helperText={warning ?? undefined}
+                      slotProps={
+                        warning
+                          ? { formHelperText: { sx: { color: "warning.main", mx: 0 } } }
+                          : undefined
+                      }
+                      sx={{
+                        width: 170,
+                        ...(annotation?.highlighted
+                          ? {
+                              "& .MuiOutlinedInput-notchedOutline": {
+                                borderColor: "primary.main",
+                              },
+                              "& .MuiInputLabel-root": { color: "primary.main" },
+                            }
+                          : null),
+                      }}
+                    />
+                    {annotation?.note}
+                  </Box>
+                );
+              })}
             </Box>
             <Box sx={{ display: "flex", gap: 1, justifyContent: "flex-end" }}>
               <Button

@@ -1,14 +1,16 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import Box from "@mui/material/Box";
 import Chip from "@mui/material/Chip";
 import LinearProgress from "@mui/material/LinearProgress";
 import Typography from "@mui/material/Typography";
 import { api } from "@/api/client";
+import { todayIsoDate } from "@/lib/dates";
 import { useDateFormat } from "@/hooks/useDateFormat";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import SectionPaper, { EmptyState, ViewAllLink } from "./SectionPaper";
+import { DASHBOARD_KPI_COLORS, STATUS_COLORS } from "@/theme/tokens";
 
 interface TodoRow {
   id: string;
@@ -22,11 +24,6 @@ interface TodoRow {
 
 const MAX_VISIBLE = 6;
 
-function todayIsoDate(): string {
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-}
-
 export default function MyTodosSection() {
   const { t } = useTranslation("common");
   const navigate = useNavigate();
@@ -38,6 +35,8 @@ export default function MyTodosSection() {
     api
       .get<TodoRow[]>("/todos?status=open&assigned_only=true")
       .then((rows) => setTodos(rows.slice(0, MAX_VISIBLE)))
+      // A failed load leaves the empty list the section starts with.
+      .catch(() => {})
       .finally(() => setLoading(false));
   }, []);
 
@@ -46,7 +45,7 @@ export default function MyTodosSection() {
   return (
     <SectionPaper
       icon="task_alt"
-      iconColor="#43a047"
+      iconColor={DASHBOARD_KPI_COLORS.todos}
       title={t("dashboard.workspace.myTodos")}
       action={<ViewAllLink to="/todos" label={t("dashboard.workspace.viewAll")} />}
     >
@@ -83,7 +82,7 @@ export default function MyTodosSection() {
                   <MaterialSymbol
                     icon="repeat"
                     size={16}
-                    color="#888"
+                    color={STATUS_COLORS.neutral}
                     style={{ flexShrink: 0 }}
                   />
                 )}

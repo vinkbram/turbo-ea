@@ -13,6 +13,15 @@ import type {
   TagGroup,
 } from "@/types";
 
+import {
+  isCurrentWorkbookFormat,
+  type ListCellMode,
+  listCellReadings,
+  splitListCell,
+  tagsAreSemicolonSeparated,
+  unescapeListItem,
+} from "./listCell";
+
 const t = (key: string, opts?: Record<string, unknown>) =>
   i18n.t(key, { ns: "inventory", ...opts });
 
@@ -29,6 +38,18 @@ export interface ImportWarning {
   column?: string;
   message: string;
 }
+
+/** Minimal user record used to resolve `stakeholder:<role>` cells. Shape of
+ * `GET /users` (the lite payload every authenticated caller receives). */
+export interface UserRef {
+  id: string;
+  display_name: string;
+  email: string;
+}
+
+/** Stakeholder roles per card type, keyed by type key. Shape of
+ * `GET /stakeholder-roles?type_key=…` per type. */
+export type StakeholderRolesByType = Record<string, { key: string; label: string }[]>;
 
 export interface ParsedRow {
   /** Per-sheet visible row number (`i + 2`) — used for user-facing display. */
@@ -64,6 +85,12 @@ export interface ParsedRow {
   changes?: Record<string, { old: unknown; new: unknown }>;
   /** Resolved tag ids to assign (undefined = `tags` column absent / not supplied) */
   tagIds?: string[];
+  /**
+   * Resolved stakeholder user ids per role key, from `stakeholder:<role>`
+   * columns. A role key present with an empty array means "clear this role";
+   * an absent role key (or `undefined` entirely) means "don't touch".
+   */
+  stakeholders?: Record<string, string[]>;
 }
 
 /**
@@ -147,6 +174,10 @@ export interface ImportResult {
   relationsUpserted: number;
   relationsDeleted: number;
   relationsFailed: number;
+  /** Stakeholder assignment sync — populated by `stakeholder:<role>` columns. */
+  stakeholdersAdded: number;
+  stakeholdersRemoved: number;
+  stakeholdersFailed: number;
   failedDetails: { row: number; message: string }[];
 }
 
@@ -203,28 +234,66 @@ function pathKey(type: string, segments: string[]): string {
   return `${type}|${segments.map((s) => s.toLowerCase()).join("/")}`;
 }
 
-/** Mirror of `encodePathSegment()` in `excelExport.ts` — escape `\` and `/`
- * so a card name containing either character round-trips cleanly. */
+/**
+ * The parent segments a `parent_path` cell names. The cell is read as a path
+ * first; when no card sits at that path but one sits at the whole cell read as
+ * ONE name (escapes dropped), that name is the parent — a hand-typed
+ * `CI / CD` names the root card "CI / CD" when there is no "CD" under "CI"
+ * (#1278). `known` answers whether a card exists at a `pathKey`.
+ */
+function resolveParentSegments(
+  type: string,
+  parentPathRaw: string,
+  known: (key: string) => boolean,
+): string[] {
+  const segs = decodePath(parentPathRaw);
+  if (known(pathKey(type, segs))) return segs;
+  const literal = unescapeListItem(parentPathRaw).trim();
+  return known(pathKey(type, [literal])) ? [literal] : segs;
+}
+
+/** Mirror of `encodePathSegment()` in `excelExport.ts` — escape `\`, `/`
+ * and `;` so a card name containing any of them round-trips cleanly. */
 function encodePathSegment(name: string): string {
-  return name.replace(/\\/g, "\\\\").replace(/\//g, "\\/");
+  return name.replace(/\\/g, "\\\\").replace(/\//g, "\\/").replace(/;/g, "\\;");
 }
 
 /**
- * Split a `rel:<key>` cell into individual target references. Semicolons
- * are the canonical separator (see `excelExport.ts`) because card names
- * commonly contain commas. As a transitional courtesy we fall back to
- * commas when the cell contains no semicolon — this keeps workbooks
- * exported before the convention switch importable. A cell containing
- * any `;` is treated as semicolon-separated, so a single new-format cell
- * with comma-bearing names parses correctly even when the cell happens
- * to also contain commas inside those names.
+ * Convert a legacy snake_case stakeholder role key to its camelCase form,
+ * e.g. `technical_application_owner` → `technicalApplicationOwner`.
+ *
+ * Stakeholder role keys were snake_case until the metamodel key grammar was
+ * unified on camelCase. Spreadsheets are long-lived and users keep saved import
+ * templates, so a sheet whose `stakeholder:` headers predate the rename still
+ * has to land. Returns `""` for anything without an underscore, so the caller
+ * can tell "nothing to try" from a real candidate.
  */
-function splitRelationCell(cell: string): string[] {
-  const sep = cell.includes(";") ? ";" : ",";
-  return cell
-    .split(sep)
-    .map((s) => s.trim())
-    .filter(Boolean);
+export function legacyRoleKeyToCamel(roleKey: string): string {
+  if (!roleKey.includes("_")) return "";
+  const [first, ...rest] = roleKey.split("_").filter(Boolean);
+  if (!first) return "";
+  return first + rest.map((w) => w[0].toUpperCase() + w.slice(1)).join("");
+}
+
+/**
+ * Parse one entry of a `stakeholder:<role>` cell. The canonical form is a
+ * plain email address (`ada@corp.com` — see `serializeStakeholderCell` in
+ * `excelExport.ts`, mirroring LeanIX's `subscriptions:` columns). A
+ * `Display Name <email>` entry is tolerated for hand-authored files — the
+ * bracketed email is extracted. Emails are the ONLY accepted user
+ * reference: display names collide, so an entry without an email never
+ * resolves (it surfaces as an "unknown user" warning instead of guessing).
+ */
+export function parseStakeholderEntry(entry: string): { email?: string } {
+  const bracket = entry.match(/<([^<>]+)>\s*$/);
+  if (bracket) {
+    const email = bracket[1].trim();
+    if (email) return { email };
+  }
+  const bare = entry.trim();
+  // A bare token containing `@` and no whitespace is an email address.
+  if (bare.includes("@") && !/\s/.test(bare)) return { email: bare };
+  return {};
 }
 
 /**
@@ -353,7 +422,14 @@ function buildPatch(
     changes.name = { old: ex.name, new: d.name };
   }
 
-  for (const key of ["description", "subtype", "parent_id", "external_id", "alias"] as const) {
+  for (const key of [
+    "description",
+    "subtype",
+    "parent_id",
+    "parent_label",
+    "external_id",
+    "alias",
+  ] as const) {
     const exVal = (ex as unknown as Record<string, unknown>)[key] ?? "";
     if (d[key] !== undefined && norm(d[key]) !== norm(exVal)) {
       patch[key] = d[key] || null;
@@ -406,20 +482,6 @@ function buildPatch(
 
 const META_SHEET_NAME = "_Meta";
 const RELATIONS_SHEET_NAME = "Relations";
-
-/**
- * Legacy single-sheet parser. Kept for backwards compatibility with callers
- * that only care about the first sheet. New code should use
- * `parseWorkbookSheets()` to get a structured view of every sheet.
- */
-export function parseWorkbook(file: ArrayBuffer): Record<string, unknown>[] {
-  // cellDates: true so that Excel-reformatted date cells come back as JS Date
-  // objects (handled by str()) instead of opaque serial numbers.
-  const wb = XLSX.read(file, { type: "array", cellDates: true });
-  const ws = wb.Sheets[wb.SheetNames[0]];
-  if (!ws) return [];
-  return XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: "" });
-}
 
 /**
  * Multi-sheet parser: returns one entry per non-meta, non-relations sheet,
@@ -491,6 +553,22 @@ export function parseWorkbookSheets(
 
 // ---- Core: validate ------------------------------------------------------
 
+/** What `validateImport()` knows about the workbook a sheet came from. */
+export interface ValidateImportOptions {
+  /** `_Meta` sheet info, absent for a hand-built sheet or a CSV. Decides how
+   * the `tags` column is separated (`tagsCellMode`). */
+  meta?: MetaInfo;
+}
+
+/**
+ * How to read a `tags` cell. Format 4 writes it `; `-separated; earlier
+ * formats wrote `, `; a sheet without `_Meta` could be either.
+ */
+function tagsCellMode(meta: MetaInfo | undefined): ListCellMode {
+  if (!meta) return "auto";
+  return tagsAreSemicolonSeparated(meta.formatVersion) ? "semicolon" : "comma";
+}
+
 export function validateImport(
   rows: Record<string, unknown>[],
   existingCards: Card[],
@@ -498,6 +576,9 @@ export function validateImport(
   preSelectedType?: string,
   tagGroups: TagGroup[] = [],
   calculatedFields: CalculatedFieldsMap = {},
+  users: UserRef[] = [],
+  stakeholderRolesByType: StakeholderRolesByType = {},
+  opts: ValidateImportOptions = {},
 ): ImportReport {
   const errors: ImportError[] = [];
   const warnings: ImportWarning[] = [];
@@ -550,7 +631,8 @@ export function validateImport(
   // Warn about unrecognised columns
   const knownCoreCols = new Set([
     "id", "type", "name", "description", "subtype", "parent_id", "parent_path",
-    "external_id", "alias", "approval_status", "tags",
+    "parent_label",
+    "external_id", "reference", "alias", "approval_status", "tags",
     ...LIFECYCLE_PHASES.map((p) => `lifecycle_${p}`),
   ]);
   // Build set of all known attribute columns across all types
@@ -566,8 +648,9 @@ export function validateImport(
     // `rel:<relation_type_key>` columns are the inline relation cells —
     // recognised and parsed by `validateMultiSheet()`'s second pass. The
     // legacy per-sheet validator must not warn about them just because
-    // it doesn't itself process them.
-    if (h.startsWith("rel:")) continue;
+    // it doesn't itself process them. `stakeholder:<role>` columns are
+    // parsed below in this same pass.
+    if (h.startsWith("rel:") || h.startsWith("stakeholder:")) continue;
     if (
       !knownCoreCols.has(h) &&
       !knownCoreCols.has(h.toLowerCase()) &&
@@ -579,9 +662,11 @@ export function validateImport(
   }
 
   // Index existing cards by id for fast lookup
+  // Keyed by `normalizeId` — a UUID is case-insensitive, and a sheet edited in a
+  // tool that upper-cases them must still find its cards.
   const existingById = new Map<string, Card>();
   for (const card of existingCards) {
-    existingById.set(card.id, card);
+    existingById.set(normalizeId(card.id), card);
   }
 
   // Index existing cards by (type, full ancestor path) for parent_path resolution.
@@ -608,7 +693,7 @@ export function validateImport(
   for (let i = 0; i < rows.length; i++) {
     const raw = rows[i];
     const id = str(raw["id"] ?? raw["Id"] ?? raw["ID"]);
-    if (id && UUID_RE.test(id)) fileIds.add(id);
+    if (id && UUID_RE.test(id)) fileIds.add(normalizeId(id));
     const ppRaw = str(raw["parent_path"]);
     const name = str(raw["name"] ?? raw["Name"]);
     const rowType = str(raw["type"] ?? raw["Type"]) || preSelectedType || "";
@@ -621,6 +706,16 @@ export function validateImport(
   }
 
   const typeKeys = new Set(allTypes.filter((t) => !t.is_hidden).map((t) => t.key));
+
+  // User lookup for `stakeholder:<role>` cells: email (lowercased) → user.
+  // Emails are the only accepted reference — display names collide.
+  const userByEmail = new Map<string, UserRef>();
+  for (const u of users) {
+    if (u.email) userByEmail.set(u.email.trim().toLowerCase(), u);
+  }
+  const stakeholderCols = headers.filter((h) => h.startsWith("stakeholder:"));
+  // Warn once per (type, role) about unknown roles, not once per row.
+  const warnedUnknownRoles = new Set<string>();
 
   // Tag lookup: "group_name|tag_name" (lowercased) → id. Also allow bare "tag_name"
   // when the tag name is unique across groups so exports that didn't carry the
@@ -636,6 +731,18 @@ export function validateImport(
       else tagByNameOnly.set(bare, tg.id);
     }
   }
+  /** Whether one `tags` entry names a tag — ambiguous bare names included,
+   * since they still name something (and get their own warning). */
+  const isKnownTagEntry = (entry: string): boolean => {
+    const colonIdx = entry.indexOf(":");
+    if (colonIdx > 0) {
+      const groupName = entry.slice(0, colonIdx).trim().toLowerCase();
+      const tagName = entry.slice(colonIdx + 1).trim().toLowerCase();
+      if (tagByGroupTag.has(`${groupName}|${tagName}`)) return true;
+    }
+    return tagByNameOnly.has(entry.trim().toLowerCase());
+  };
+  const tagsMode = tagsCellMode(opts.meta);
 
   for (let i = 0; i < rows.length; i++) {
     const rowNum = i + 2; // +2 because row 1 is the header, data starts at 2
@@ -655,6 +762,7 @@ export function validateImport(
     const subtype = str(raw["subtype"] ?? raw["Subtype"]);
     let parentId = str(raw["parent_id"]);
     const parentPathRaw = str(raw["parent_path"]);
+    const parentLabel = str(raw["parent_label"]);
     const externalId = str(raw["external_id"]);
     const alias = str(raw["alias"] ?? raw["Alias"]);
     const approvalStatus = str(raw["approval_status"]).toUpperCase();
@@ -688,7 +796,7 @@ export function validateImport(
       }
 
       // Rule 8: duplicate id in file
-      const prevRow = seenIds.get(id);
+      const prevRow = seenIds.get(normalizeId(id));
       if (prevRow !== undefined) {
         errors.push({
           row: rowNum,
@@ -697,12 +805,12 @@ export function validateImport(
         });
         continue;
       }
-      seenIds.set(id, rowNum);
+      seenIds.set(normalizeId(id), rowNum);
 
       // Rule 6: id must match existing — but for cross-instance imports the
       // source UUID won't exist locally, so demote to a "create" with a
       // warning instead of failing the row outright.
-      matchedExisting = existingById.get(id);
+      matchedExisting = existingById.get(normalizeId(id));
       if (!matchedExisting) {
         warnings.push({
           row: rowNum,
@@ -711,7 +819,7 @@ export function validateImport(
         });
         // Fall through: the row will be classified as a create below; we
         // intentionally drop the file id so the server generates a fresh one.
-        seenIds.delete(id);
+        seenIds.delete(normalizeId(id));
       } else if (matchedExisting.type !== type) {
         // Rule 7: type must match for an update
         errors.push({
@@ -730,16 +838,20 @@ export function validateImport(
     let parentPathKey: string | undefined;
     let pathRowError = false;
     if (parentPathRaw) {
-      parentSegments = decodePath(parentPathRaw);
+      parentSegments = resolveParentSegments(
+        type,
+        parentPathRaw,
+        (k) => existingByPath.has(k) || fileByOwnPathKey.has(k),
+      );
       if (parentSegments.length === 0) {
         // Treat malformed path (only escapes / whitespace) as missing.
         parentSegments = undefined;
       } else {
         parentPathKey = pathKey(type, parentSegments);
 
-        // Self-reference: a row whose parent_path is its own path.
-        const ownKey = pathKey(type, [...parentSegments, name]);
-        if (parentPathKey === ownKey) {
+        const existingMatch = existingByPath.get(parentPathKey);
+        // Self-reference: the parent path resolves to this row's own card.
+        if (existingMatch && id && normalizeId(existingMatch) === normalizeId(id)) {
           errors.push({
             row: rowNum,
             column: "parent_path",
@@ -747,8 +859,6 @@ export function validateImport(
           });
           continue;
         }
-
-        const existingMatch = existingByPath.get(parentPathKey);
         if (existingMatch) {
           // Use the existing card's id directly — overrides any stale parent_id.
           parentId = existingMatch;
@@ -788,7 +898,7 @@ export function validateImport(
         continue;
       }
       // parent must exist in DB or be another row in the file
-      if (!existingById.has(parentId) && !fileIds.has(parentId)) {
+      if (!existingById.has(normalizeId(parentId)) && !fileIds.has(normalizeId(parentId))) {
         errors.push({
           row: rowNum,
           column: "parent_id",
@@ -797,7 +907,7 @@ export function validateImport(
         continue;
       }
       // parent must not be self
-      if (parentId === id) {
+      if (id && normalizeId(parentId) === normalizeId(id)) {
         errors.push({
           row: rowNum,
           column: "parent_id",
@@ -819,6 +929,7 @@ export function validateImport(
 
     // Build lifecycle object
     const lifecycle: Record<string, string> = {};
+    let rowHasLifecycleError = false;
     for (const phase of LIFECYCLE_PHASES) {
       const val = str(raw[`lifecycle_${phase}`]);
       if (val) {
@@ -829,11 +940,15 @@ export function validateImport(
             column: `lifecycle_${phase}`,
             message: t("import.errors.invalidDate", { row: rowNum, field: `lifecycle_${phase}`, value: val }),
           });
+          rowHasLifecycleError = true;
         } else {
           lifecycle[phase] = val;
         }
       }
     }
+    // An errored row is not a card to create — the preview's counts say what
+    // the import would do, and it will not run while an error stands.
+    if (rowHasLifecycleError) continue;
 
     // Build attributes object, validating against field defs
     const fieldDefs = fieldDefsForType(type, allTypes);
@@ -894,6 +1009,20 @@ export function validateImport(
 
       // Validate by field type
       switch (field.type) {
+        case "percentage": {
+          const num = Number(val);
+          if (isNaN(num) || num < 0 || num > 100) {
+            errors.push({
+              row: rowNum,
+              column: colKey,
+              message: t("import.errors.expectsPercentage", { row: rowNum, field: fieldLabel(field, i18n.language), value: val }),
+            });
+            rowHasAttrError = true;
+          } else {
+            attributes[field.key] = num;
+          }
+          break;
+        }
         case "cost":
         case "number": {
           // Rule 11
@@ -990,15 +1119,16 @@ export function validateImport(
 
     if (rowHasAttrError) continue;
 
-    // Parse optional Tags column: "Group: Tag, Group: Tag" (or bare "Tag")
+    // Parse optional Tags column: "Group: Tag; Group: Tag" (or bare "Tag").
+    // Workbooks before format 4 separated entries with `, `; there a cell is
+    // one tag when the whole of it names one ("Vendor: Acme, Inc."), and
+    // comma-separated otherwise.
     let parsedTagIds: string[] | undefined;
     const tagsCell = str(raw["tags"] ?? raw["Tags"]);
     if (tagsCell !== "") {
       parsedTagIds = [];
-      const entries = tagsCell
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const split = splitListCell(tagsCell, tagsMode, isKnownTagEntry);
+      const entries = split.bySemicolon ? split.parts.map(unescapeListItem) : split.parts;
       for (const entry of entries) {
         const colonIdx = entry.indexOf(":");
         let resolved: string | null | undefined;
@@ -1021,6 +1151,54 @@ export function validateImport(
       }
     }
 
+    // Parse optional `stakeholder:<role>` columns: entries like
+    // "Ada Lovelace <ada@corp.com>; bob@corp.com" resolved to user ids.
+    let parsedStakeholders: Record<string, string[]> | undefined;
+    for (const col of stakeholderCols) {
+      let roleKey = col.slice("stakeholder:".length).trim();
+      if (!roleKey) continue;
+      const rolesForType = stakeholderRolesByType[type];
+      // Role keys moved from snake_case to camelCase, so a sheet exported
+      // before that rename carries `stakeholder:technical_application_owner`.
+      // Fall back to the camelCase form rather than dropping the column, but
+      // only when the literal header does not match a real role.
+      if (rolesForType && !rolesForType.some((r) => r.key === roleKey)) {
+        const camel = legacyRoleKeyToCamel(roleKey);
+        if (camel && rolesForType.some((r) => r.key === camel)) roleKey = camel;
+      }
+      if (rolesForType && !rolesForType.some((r) => r.key === roleKey)) {
+        const warnKey = `${type}|${roleKey}`;
+        if (!warnedUnknownRoles.has(warnKey)) {
+          warnedUnknownRoles.add(warnKey);
+          warnings.push({
+            column: col,
+            message: t("import.warnings.unknownStakeholderRole", { role: roleKey, type }),
+          });
+        }
+        continue;
+      }
+      const cell = str(raw[col]);
+      const ids: string[] = [];
+      if (cell !== "") {
+        // Emails hold neither `;` nor `,`, so either separator is safe here.
+        for (const entry of splitListCell(cell, "auto").parts) {
+          const ref = parseStakeholderEntry(entry);
+          const resolved = ref.email ? userByEmail.get(ref.email.toLowerCase()) : undefined;
+          if (!resolved) {
+            warnings.push({
+              row: rowNum,
+              column: col,
+              message: t("import.warnings.unknownStakeholderUser", { row: rowNum, value: entry }),
+            });
+          } else if (!ids.includes(resolved.id)) {
+            ids.push(resolved.id);
+          }
+        }
+      }
+      // Present column (even when empty) → sync this role. Empty = clear.
+      (parsedStakeholders ??= {})[roleKey] = ids;
+    }
+
     // Build the data payload
     const data: Record<string, unknown> = {
       type,
@@ -1029,6 +1207,13 @@ export function validateImport(
     if (description) data.description = description;
     if (subtype) data.subtype = subtype;
     if (parentId) data.parent_id = parentId;
+    // Only a non-empty cell is sent, exactly like `parent_id` above: an empty
+    // cell in a bulk sheet means "leave it alone", not "clear it" — clearing is
+    // the grid editor's and the card's job, where the intent is unambiguous.
+    // An unknown key is refused by the server with the valid list, which
+    // surfaces as this row's error — never pre-validated here, since the
+    // vocabulary is per type and the server owns it.
+    if (parentLabel) data.parent_label = parentLabel;
     if (externalId) data.external_id = externalId;
     if (alias) data.alias = alias;
     if (Object.keys(lifecycle).length > 0) data.lifecycle = lifecycle;
@@ -1043,12 +1228,14 @@ export function validateImport(
       parentPathKey,
       ownPathKey: pathKey(type, parentSegments ? [...parentSegments, name] : [name]),
       tagIds: parsedTagIds,
+      stakeholders: parsedStakeholders,
     };
 
     if (id && matchedExisting) {
-      parsed.id = id;
+      // The card's own id, not the sheet's spelling of it.
+      parsed.id = matchedExisting.id;
       parsed.existing = matchedExisting;
-      // Classify as update when either regular fields or tags actually changed
+      // Classify as update when regular fields, tags, or stakeholders changed
       const { patch, changes } = buildPatch(data, matchedExisting);
       const tagsChanged =
         parsedTagIds !== undefined &&
@@ -1056,7 +1243,30 @@ export function validateImport(
           parsedTagIds,
           (matchedExisting.tags || []).map((tg) => tg.id),
         );
-      if (Object.keys(patch).length > 0 || tagsChanged) {
+      // Per-role stakeholder diff. Only roles whose column is present are
+      // compared — an absent column never counts as a change.
+      const stakeholderChanges: Record<string, { old: unknown; new: unknown }> = {};
+      if (parsedStakeholders) {
+        for (const [roleKey, ids] of Object.entries(parsedStakeholders)) {
+          const existingRefs = (matchedExisting.stakeholders || []).filter(
+            (s) => s.role === roleKey,
+          );
+          if (sameTagSet(ids, existingRefs.map((s) => s.user_id))) continue;
+          stakeholderChanges[`stakeholder_${roleKey}`] = {
+            old: existingRefs
+              .map((s) => s.user_display_name || s.user_email || s.user_id)
+              .join(", "),
+            new: ids
+              .map((uid) => {
+                const u = users.find((x) => x.id === uid);
+                return u ? u.display_name || u.email : uid;
+              })
+              .join(", "),
+          };
+        }
+      }
+      const stakeholdersChanged = Object.keys(stakeholderChanges).length > 0;
+      if (Object.keys(patch).length > 0 || tagsChanged || stakeholdersChanged) {
         parsed.changes = changes;
         if (tagsChanged && parsedTagIds) {
           const newTagIds = parsedTagIds;
@@ -1075,6 +1285,9 @@ export function validateImport(
                 .join(", "),
             },
           };
+        }
+        if (stakeholdersChanged) {
+          parsed.changes = { ...(parsed.changes || {}), ...stakeholderChanges };
         }
         updates.push(parsed);
       } else {
@@ -1114,6 +1327,8 @@ export async function validateMultiSheet(
   preSelectedType?: string,
   tagGroups: TagGroup[] = [],
   calculatedFields: CalculatedFieldsMap = {},
+  users: UserRef[] = [],
+  stakeholderRolesByType: StakeholderRolesByType = {},
 ): Promise<ImportReport> {
   const errors: ImportError[] = [];
   const warnings: ImportWarning[] = [];
@@ -1129,7 +1344,7 @@ export async function validateMultiSheet(
 
   const meta = parsed.meta;
   // Banner-trigger: a format mismatch is non-fatal — surface as a warning.
-  if (meta?.formatVersion && meta.formatVersion !== "2") {
+  if (meta?.formatVersion && !isCurrentWorkbookFormat(meta.formatVersion)) {
     warnings.push({
       message: t("import.warnings.formatVersionMismatch", {
         version: meta.formatVersion,
@@ -1147,6 +1362,9 @@ export async function validateMultiSheet(
       sheet.typeHint ?? preSelectedType,
       tagGroups,
       calculatedFields,
+      users,
+      stakeholderRolesByType,
+      { meta },
     );
     errors.push(
       ...sheetReport.errors.map((e) => ({
@@ -1218,8 +1436,33 @@ export async function validateMultiSheet(
     if (segs.length === 1) {
       const byName = fileByTypeName.get(`${type}|${segs[0].trim().toLowerCase()}`);
       if (byName) return byName; // null (ambiguous) → undefined
+      return undefined;
     }
-    return undefined;
+    // No row at that path: a hand-typed `/` may be part of the name (#1278),
+    // so read the whole ref as one name, escapes dropped. `null` (two
+    // creates share it) falls through to the server like any bare name.
+    const literal = fileByTypeName.get(`${type}|${unescapeListItem(ref).trim().toLowerCase()}`);
+    return literal ?? undefined;
+  }
+
+  // Cards already in the instance, by path key — with the creates' own keys
+  // this answers "is there a card at this parent path?" the way the per-sheet
+  // pass did, so a row's own path here matches the `ownPathKey` it was given.
+  const existingCardById = new Map<string, Card>();
+  for (const card of existingCards) existingCardById.set(normalizeId(card.id), card);
+  const existingPathKeys = new Set<string>();
+  for (const card of existingCards) {
+    existingPathKeys.add(pathKey(card.type, fullPathFor(card, existingCardById)));
+  }
+  /** A sheet row's own path, root first, with its parent read as
+   * `validateImport()` read it. */
+  function rowOwnPath(type: string, parentPathRaw: string, name: string): string[] {
+    const parent = resolveParentSegments(
+      type,
+      parentPathRaw,
+      (k) => existingPathKeys.has(k) || fileByOwnPathKey.has(k),
+    );
+    return [...parent, name];
   }
 
   // ----- Two-pass ref resolution ----------------------------------------
@@ -1236,14 +1479,26 @@ export async function validateMultiSheet(
   // that *isn't* a same-batch row. Stage them by a canonical key so
   // identical refs in different cells share one server lookup.
 
-  /** Normalised lookup key matching what we'll send to the backend. */
+  /** Lookup key for one staged ref: the ref as written, trimmed and
+   * lower-cased. Not the decoded segments joined with `/` — that made the
+   * literal name `A\/B` and the path `A / B` one key, so only one of them
+   * reached the server and the other silently took its answer; they can
+   * name different cards. */
   function refLookupKey(type: string, ref: string): string {
-    const segs = decodePath(ref);
-    return `${type}|${segs.map((s) => s.trim().toLowerCase()).join("/")}`;
+    // Stryker disable next-line MethodExpression: any case fold is a dedup key and `splitListCell` / `str()` already trimmed every ref; the server receives `ref` as written
+    return `${type}|${ref.trim().toLowerCase()}`;
   }
 
   type StagedRef = { type: string; ref: string };
   const refsToResolve = new Map<string, StagedRef>();
+
+  // How a `rel:` cell is separated. Every workbook carrying `_Meta` has
+  // written `; ` since the multi-sheet format began, so a comma there is
+  // always part of a name — the lone target "This is X, it does Y" stays one
+  // target (#1171), and a deleted "A, B" is reported missing rather than
+  // quietly linked to unrelated cards "A" and "B". Only a sheet with no
+  // `_Meta` falls back to the comma reading for a cell with no `;`.
+  const relCellMode: ListCellMode = meta ? "semicolon" : "auto";
 
   function stageRef(type: string, ref: string): void {
     const segs = decodePath(ref);
@@ -1270,9 +1525,7 @@ export async function validateMultiSheet(
       // ref staged means `resolveRef()` has a fallback for workbooks whose
       // UUIDs point at a different tenant (cross-instance migration) or
       // were hand-edited away. Cheap — refs are deduped by canonical key.
-      const ownPath = parentPathRaw
-        ? [...decodePath(parentPathRaw), name]
-        : [name];
+      const ownPath = rowOwnPath(sheetType, parentPathRaw, name);
       const ownKey = pathKey(sheetType, ownPath);
       if (!fileByOwnPathKey.has(ownKey)) {
         stageRef(sheetType, ownPath.map(encodePathSegment).join(" / "));
@@ -1283,7 +1536,9 @@ export async function validateMultiSheet(
         if (!rt) continue;
         const cellRaw = str(raw[col]);
         if (!cellRaw) continue;
-        for (const part of splitRelationCell(cellRaw)) {
+        // Stage every reading of an ambiguous comma cell — the whole cell and
+        // each part — so one round-trip can tell which of them names a card.
+        for (const part of listCellReadings(cellRaw, relCellMode)) {
           stageRef(rt.target_type_key, part);
         }
       }
@@ -1411,6 +1666,15 @@ export async function validateMultiSheet(
     return undefined;
   }
 
+  /** Whether a ref names a card, in this workbook or the instance — the
+   * comma reading of a `rel:` cell keeps the whole cell as one target when
+   * it does. Ambiguous counts: the name exists, it just needs a path. */
+  function refNamesACard(targetTypeKey: string, ref: string): boolean {
+    if (sameBatchCreate(targetTypeKey, ref)) return true;
+    const r = refResults.get(refLookupKey(targetTypeKey, ref));
+    return r?.status === "resolved" || r?.status === "ambiguous";
+  }
+
   // ----- Inline `rel:<key>` columns on card sheets -------------------------
   // Build a lookup: source card identity → set of existing relations of each type.
   // We use this to compute deletes (cell empty → drop everything) and noops.
@@ -1448,10 +1712,12 @@ export async function validateMultiSheet(
     // sheet's type as source. Reject columns referring to relation types
     // that don't match or that carry attributes (those belong on the
     // Relations sheet).
+    // Every relation type starting at this sheet's card type is a valid column,
+    // whether or not it carries values — membership is this sheet's job for all
+    // of them. The values themselves live on the Relations sheet.
     const validRelTypes = new Map<string, RelationType>();
     for (const rt of relationTypes) {
       if (rt.source_type_key !== sheetType) continue;
-      if (rt.attributes_schema && rt.attributes_schema.length > 0) continue;
       validRelTypes.set(rt.key, rt);
     }
 
@@ -1474,9 +1740,7 @@ export async function validateMultiSheet(
       // update / same-instance re-import), where it also enables the
       // relation delete-diff below.
       let sourceRef: CardRefHandle | undefined;
-      const ownPath = parentPathRaw
-        ? [...decodePath(parentPathRaw), name]
-        : [name];
+      const ownPath = rowOwnPath(sheetType, parentPathRaw, name);
       const ownKey = pathKey(sheetType, ownPath);
       if (fileByOwnPathKey.has(ownKey)) {
         sourceRef = { kind: "pathKey", pathKey: ownKey, type: sheetType };
@@ -1508,7 +1772,9 @@ export async function validateMultiSheet(
           continue;
         }
         const cellRaw = str(raw[col]);
-        const targetRefs = cellRaw ? splitRelationCell(cellRaw) : [];
+        const targetRefs = splitListCell(cellRaw, relCellMode, (whole) =>
+          refNamesACard(rt.target_type_key, whole),
+        ).parts;
         const targetHandles: CardRefHandle[] = [];
         let resolvedAll = true;
         for (const tr of targetRefs) {
@@ -1588,7 +1854,16 @@ export async function validateMultiSheet(
     }
   }
 
-  // ----- Relations sheet --------------------------------------------------
+  // ----- Relations sheet (values only) -------------------------------------
+  // Triples the card sheets are creating in this same import, so a row setting
+  // values on a brand-new relation is accepted rather than reported missing.
+  const inlineUpsertTriples = new Set<string>();
+  for (const op of relationOps) {
+    if (op.action !== "upsert") continue;
+    if (op.sourceRef.kind !== "id" || op.targetRef.kind !== "id") continue;
+    inlineUpsertTriples.add(`${op.relationType}|${op.sourceRef.id}|${op.targetRef.id}`);
+  }
+
   if (parsed.relationRows.length > 0) {
     for (let i = 0; i < parsed.relationRows.length; i++) {
       const raw = parsed.relationRows[i];
@@ -1611,12 +1886,17 @@ export async function validateMultiSheet(
         });
         continue;
       }
-      const action = (str(raw["action"]) || "upsert").toLowerCase();
-      if (action !== "upsert" && action !== "delete") {
-        errors.push({
+      // The sheet is values-only: it sets what a relation holds and never
+      // creates or removes one. A workbook exported before that (format 2)
+      // carries an `action` column; `upsert` reads the same either way, but a
+      // `delete` row is no longer honoured and says so rather than looking
+      // like it worked.
+      const legacyAction = str(raw["action"]).toLowerCase();
+      if (legacyAction === "delete") {
+        warnings.push({
           row: rowNum,
           column: "action",
-          message: t("import.errors.invalidRelationAction", { action }),
+          message: t("import.warnings.relationActionIgnored"),
         });
         continue;
       }
@@ -1649,6 +1929,9 @@ export async function validateMultiSheet(
         if (f.type === "number" || f.type === "cost") {
           const n = Number(cell);
           if (!isNaN(n)) attributes[f.key] = n;
+        } else if (f.type === "percentage") {
+          const n = Number(cell);
+          if (!isNaN(n) && n >= 0 && n <= 100) attributes[f.key] = n;
         } else if (f.type === "boolean") {
           const lower = cell.toLowerCase();
           if (TRUTHY.has(lower)) attributes[f.key] = true;
@@ -1657,10 +1940,30 @@ export async function validateMultiSheet(
           attributes[f.key] = cell;
         }
       }
+      // Values-only: this row annotates a relation, it does not bring one into
+      // existence. When both ends resolve to real cards we can tell whether the
+      // relation is there — if it is not, and no card sheet is creating it in
+      // this import, say so and point at the card sheet. When an end is a card
+      // this workbook is still creating, existence is unknowable here and the
+      // row is trusted.
+      if (sourceHandle.kind === "id" && targetHandle.kind === "id") {
+        const triple = `${relType}|${sourceHandle.id}|${targetHandle.id}`;
+        if (!relationByTriple.has(triple) && !inlineUpsertTriples.has(triple)) {
+          warnings.push({
+            row: rowNum,
+            column: "relation_type",
+            message: t("import.warnings.relationRowNotLinked", {
+              source: sourceRefStr,
+              target: targetRefStr,
+            }),
+          });
+          continue;
+        }
+      }
       relationOps.push({
         rowIndex: rowNum,
         sheet: RELATIONS_SHEET_NAME,
-        action: action as "upsert" | "delete",
+        action: "upsert",
         relationType: relType,
         sourceRef: sourceHandle,
         targetRef: targetHandle,
@@ -1718,6 +2021,66 @@ export async function validateMultiSheet(
   }
   relationOps.length = 0;
   relationOps.push(...dedupedOps);
+
+  // ----- Reconcile ops naming the same relation ----------------------------
+  // A relation can be created by a card sheet's `rel:` cell and given its
+  // values by a `Relations` row in the same import — two ops for one relation,
+  // which must MERGE into a single upsert carrying the values rather than race.
+  //
+  // The other case is a contradictory hand edit: the card taken out of the
+  // inline cell while its `Relations` row is left in place. Removal wins — a
+  // delete can only come from a name somebody deliberately removed — and the
+  // reader is told the two disagreed.
+  const opTriple = (op: RelationOp): string | null => {
+    if (op.sourceRef.kind !== "id" || op.targetRef.kind !== "id") return null;
+    return `${op.relationType}|${op.sourceRef.id}|${op.targetRef.id}`;
+  };
+  const deletedTriples = new Set<string>();
+  for (const op of relationOps) {
+    if (op.action !== "delete") continue;
+    const key = opTriple(op);
+    if (key) deletedTriples.add(key);
+  }
+  const seenTriples = new Map<string, RelationOp>();
+  const reconciled: RelationOp[] = [];
+  for (const op of relationOps) {
+    const key = opTriple(op);
+    // Ops naming a card this workbook is still creating cannot collide — the
+    // relation cannot already exist — so they pass through untouched.
+    if (!key) {
+      reconciled.push(op);
+      continue;
+    }
+    if (op.action === "upsert" && deletedTriples.has(key)) {
+      warnings.push({
+        row: op.rowIndex,
+        column: op.sheet,
+        message: t("import.warnings.relationOpConflict"),
+      });
+      continue;
+    }
+    const prior = seenTriples.get(key);
+    if (prior) {
+      // The same relation listed twice with the same intent. Keep one, but let
+      // a `Relations`-sheet upsert win over a bare inline one so the values
+      // and description it carries survive the merge.
+      if (
+        op.action === "upsert" &&
+        prior.action === "upsert" &&
+        (op.attributes !== undefined || op.description !== undefined) &&
+        prior.attributes === undefined &&
+        prior.description === undefined
+      ) {
+        reconciled[reconciled.indexOf(prior)] = op;
+        seenTriples.set(key, op);
+      }
+      continue;
+    }
+    seenTriples.set(key, op);
+    reconciled.push(op);
+  }
+  relationOps.length = 0;
+  relationOps.push(...reconciled);
 
   // Hand every relation op a workbook-wide unique `wireRow` so a
   // `/relations/bulk` response can be tied back to the exact op for
@@ -1894,6 +2257,11 @@ export async function executeImport(
     relationsUpserted,
     relationsDeleted,
     relationsFailed,
+    // Legacy path: `stakeholder:<role>` columns are only applied by
+    // `executeMultiSheetImport` (the live import path).
+    stakeholdersAdded: 0,
+    stakeholdersRemoved: 0,
+    stakeholdersFailed: 0,
     failedDetails,
   };
 }
@@ -1941,6 +2309,9 @@ export async function executeMultiSheetImport(
   let relationsUpserted = 0;
   let relationsDeleted = 0;
   let relationsFailed = 0;
+  let stakeholdersAdded = 0;
+  let stakeholdersRemoved = 0;
+  let stakeholdersFailed = 0;
   const failedDetails: { row: number; message: string }[] = [];
 
   // Record a failure using the per-sheet visible row number for `row` and
@@ -2125,6 +2496,101 @@ export async function executeMultiSheetImport(
     onProgress?.(done, total);
   }
 
+  // ----- Stakeholder assignments ----------------------------------------
+  // Applied last, once every card id is known. Creates: every resolved
+  // (role, user) becomes an add. Updates: per-role diff against the existing
+  // card's assignments — a present-but-empty role clears it; roles whose
+  // column was absent are never touched.
+  type StakeholderWireOp = {
+    row_index: number;
+    action: "add" | "remove";
+    card_id: string;
+    user_id: string;
+    role: string;
+  };
+  const stakeholderOps: StakeholderWireOp[] = [];
+  const stakeholderOpSource = new Map<number, ParsedRow>();
+  for (const row of sortedCreates) {
+    if (!row.stakeholders) continue;
+    const serverId = row.ownPathKey ? pathToId.get(row.ownPathKey) : undefined;
+    if (!serverId) continue; // create failed — its failure is already counted
+    const wire = row.wireRow ?? row.rowIndex;
+    stakeholderOpSource.set(wire, row);
+    for (const [role, ids] of Object.entries(row.stakeholders)) {
+      for (const uid of ids) {
+        stakeholderOps.push({
+          row_index: wire,
+          action: "add",
+          card_id: serverId,
+          user_id: uid,
+          role,
+        });
+      }
+    }
+  }
+  for (const row of report.updates) {
+    if (!row.stakeholders || !row.id || !row.existing) continue;
+    const wire = row.wireRow ?? row.rowIndex;
+    stakeholderOpSource.set(wire, row);
+    for (const [role, ids] of Object.entries(row.stakeholders)) {
+      const existingIds = new Set(
+        (row.existing.stakeholders || []).filter((s) => s.role === role).map((s) => s.user_id),
+      );
+      const newIds = new Set(ids);
+      for (const uid of newIds) {
+        if (!existingIds.has(uid)) {
+          stakeholderOps.push({
+            row_index: wire,
+            action: "add",
+            card_id: row.id,
+            user_id: uid,
+            role,
+          });
+        }
+      }
+      for (const uid of existingIds) {
+        if (!newIds.has(uid)) {
+          stakeholderOps.push({
+            row_index: wire,
+            action: "remove",
+            card_id: row.id,
+            user_id: uid,
+            role,
+          });
+        }
+      }
+    }
+  }
+  for (let i = 0; i < stakeholderOps.length; i += CHUNK) {
+    const chunk = stakeholderOps.slice(i, i + CHUNK);
+    try {
+      const resp = await api.post<{
+        results: { row_index: number | null; status: string; error?: string }[];
+      }>("/stakeholders/bulk", { operations: chunk });
+      for (const r of resp.results) {
+        if (r.status === "added") stakeholdersAdded++;
+        else if (r.status === "removed") stakeholdersRemoved++;
+        else if (r.status === "error") {
+          stakeholdersFailed++;
+          const src = r.row_index != null ? stakeholderOpSource.get(r.row_index) : undefined;
+          pushFailure(
+            src ?? { rowIndex: r.row_index ?? 0 },
+            r.error ?? t("import.errors.unknown"),
+          );
+        }
+      }
+    } catch (e) {
+      for (const op of chunk) {
+        stakeholdersFailed++;
+        const src = stakeholderOpSource.get(op.row_index);
+        pushFailure(
+          src ?? { rowIndex: op.row_index },
+          e instanceof Error ? e.message : t("import.errors.unknown"),
+        );
+      }
+    }
+  }
+
   return {
     created,
     updated,
@@ -2132,6 +2598,9 @@ export async function executeMultiSheetImport(
     relationsUpserted,
     relationsDeleted,
     relationsFailed,
+    stakeholdersAdded,
+    stakeholdersRemoved,
+    stakeholdersFailed,
     failedDetails,
   };
 }

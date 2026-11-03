@@ -66,10 +66,25 @@ interface RollbackOp {
   op: string;
   card_id?: string;
   relation_id?: string;
+  risk_id?: string;
+  adr_id?: string;
+  todo_id?: string;
+  survey_id?: string;
+  tag_id?: string;
+  stakeholder_user_id?: string;
   fields?: Record<string, unknown>;
+  /** A short human hint the planner attaches — a risk reference, a role, a tag name. */
+  detail?: string;
   event_type?: string;
   reason?: string;
   status?: string;
+}
+
+/** The entity an inverse op acts on — the first id the planner set. */
+function rollbackTarget(op: RollbackOp): string | undefined {
+  return (
+    op.risk_id || op.adr_id || op.relation_id || op.todo_id || op.survey_id || op.card_id
+  );
 }
 
 interface RollbackPlan {
@@ -87,9 +102,11 @@ interface ConflictingBatch {
   touched_entities: string[];
 }
 
-export function originColor(origin: string): "default" | "primary" | "warning" {
+export function originColor(origin: string): "default" | "primary" | "warning" | "success" {
   if (origin === "mcp") return "warning";
   if (origin === "web") return "primary";
+  // Extension-driven writes (SDK todos bridge) — batches named ext:{key}.
+  if (origin === "ext") return "success";
   return "default";
 }
 
@@ -97,7 +114,10 @@ export function statusOf(batch: AuditBatch): {
   key: "committed" | "dry_run" | "open";
   labelKey: string;
 } {
-  if (batch.dry_run && !batch.committed_at) {
+  // A preview is a dry run whether or not it has been closed: the MCP
+  // wrapper closes every batch, previews included, so `committed_at` on a
+  // dry run only means "the preview finished" (#1302).
+  if (batch.dry_run) {
     return { key: "dry_run", labelKey: "auditLog.statuses.dryRun" };
   }
   if (batch.committed_at)
@@ -296,7 +316,7 @@ function RollbackDialog({
                           </TableCell>
                           <TableCell>
                             <code>
-                              {(op.card_id || op.relation_id || "—").slice(0, 8)}
+                              {(rollbackTarget(op) || "—").slice(0, 8)}
                               …
                             </code>
                           </TableCell>
@@ -305,6 +325,8 @@ function RollbackDialog({
                               <code style={{ fontSize: 11 }}>
                                 {Object.keys(op.fields).join(", ")}
                               </code>
+                            ) : op.detail ? (
+                              op.detail
                             ) : (
                               t("auditLog.batch.emptyValue")
                             )}

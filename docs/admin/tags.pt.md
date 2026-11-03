@@ -4,6 +4,8 @@ O recurso de **Tags** (**Admin > Metamodelo > aba Tags**) permite criar rótulos
 
 ## Grupos de tags
 
+![O separador de administração de etiquetas](../assets/img/pt/84_admin_etiquetas.png)
+
 Um grupo de tags é uma categoria de tags. Por exemplo, você pode criar grupos como «Domínio de Negócio», «Framework de Conformidade» ou «Propriedade da Equipe».
 
 ### Criar um grupo de tags
@@ -59,7 +61,7 @@ Grupos obrigatórios aplicáveis também alimentam o score de qualidade dos dado
 
 ### Indicadores visuais
 
-Grupos obrigatórios exibem um chip **Obrigatório** tanto na lista de administração quanto na seção Tags do detalhe do card. Tags obrigatórias faltantes aparecem no aviso de status de aprovação e na dica do anel de qualidade de dados, para que os usuários saibam exatamente o que adicionar.
+Grupos obrigatórios exibem um chip **Obrigatório** tanto na lista de administração quanto na seção Tags do detalhe do card. Tags obrigatórias faltantes aparecem no aviso de status de aprovação e no detalhamento do anel de qualidade de dados — passe o cursor para ver as principais sugestões e clique para ver a lista completa —, para que os usuários saibam exatamente o que adicionar.
 
 ## Permissões
 

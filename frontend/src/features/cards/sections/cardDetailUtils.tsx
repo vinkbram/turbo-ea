@@ -1,21 +1,229 @@
+import { useState } from "react";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
+import LinkifiedText from "@/components/LinkifiedText";
 import Chip from "@mui/material/Chip";
+import Collapse from "@mui/material/Collapse";
 import Select from "@mui/material/Select";
 import MenuItem from "@mui/material/MenuItem";
 import Checkbox from "@mui/material/Checkbox";
 import FormControl from "@mui/material/FormControl";
+import FormHelperText from "@mui/material/FormHelperText";
 import InputLabel from "@mui/material/InputLabel";
-import FormControlLabel from "@mui/material/FormControlLabel";
-import Switch from "@mui/material/Switch";
 import TextField from "@mui/material/TextField";
 import Tooltip from "@mui/material/Tooltip";
 import InputAdornment from "@mui/material/InputAdornment";
+import { alpha, useTheme } from "@mui/material/styles";
 import { useTranslation } from "react-i18next";
+import { DateField } from "@/components/DateField";
+import { PercentBar } from "@/components/PercentBar";
+import { PercentageInput } from "@/components/PercentageInput";
+import { BooleanField } from "@/components/BooleanField";
 import type { CurrencyFormatter } from "@/hooks/useCurrency";
+import { readableTextColor, readableTypeColor } from "@/lib/color";
+import { OptionChip, chipWidthForField } from "@/components/OptionChip";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { useFieldLabel, useOptionLabel } from "@/hooks/useResolveLabel";
-import type { FieldDef } from "@/types";
+import { ExtensionBoundary, useExtensionFieldTypes } from "@/lib/extensionHost";
+import type { FieldDef, Relation } from "@/types";
+import { otherEnd, sortRelationsByName } from "@/lib/relationSort";
+import { booleanOption, facetOptions } from "@/lib/fieldFacets";
+import { orderByOptions } from "@/lib/optionOrder";
+import { STATUS_COLORS } from "@/theme/tokens";
+
+// Re-exported so the Relations section keeps one import site for its helpers.
+export { otherEnd, sortRelationsByName };
+
+// ── Subtype grouping (Relations #792, Hierarchy #1269) ──────────
+export const SUBTYPE_GROUP_MIN = 8;
+export const NO_SUBTYPE_KEY = "__none__";
+
+export interface SubtypeBucketOf<T> {
+  /** Subtype key, or the NO_SUBTYPE_KEY sentinel for the trailing bucket. */
+  key: string;
+  isNoSubtype: boolean;
+  items: T[];
+}
+
+export interface SubtypeBucket {
+  /** Subtype key, or the NO_SUBTYPE_KEY sentinel for the trailing bucket. */
+  key: string;
+  isNoSubtype: boolean;
+  rels: Relation[];
+}
+
+/**
+ * Bucket items by a subtype key.
+ *
+ * `subtypeKeysInOrder` is the card type's metamodel subtype order; buckets
+ * are emitted in that order (empty ones skipped). A trailing no-subtype
+ * bucket collects items whose subtype is falsy OR references a key no longer
+ * in the metamodel, so stale-key cards never silently vanish. Items within a
+ * bucket are sorted alphabetically by `getName`. Label resolution is
+ * intentionally left to the caller so this stays React/i18n-free and easy to
+ * unit-test.
+ */
+export function bucketBySubtype<T>(
+  items: T[],
+  getSubtype: (item: T) => string | null | undefined,
+  getName: (item: T) => string,
+  subtypeKeysInOrder: string[],
+  locale?: string,
+): SubtypeBucketOf<T>[] {
+  const known = new Set(subtypeKeysInOrder);
+  const groups = new Map<string, T[]>();
+  const noSubtype: T[] = [];
+  for (const item of items) {
+    const st = getSubtype(item);
+    if (st && known.has(st)) {
+      const arr = groups.get(st) ?? [];
+      arr.push(item);
+      groups.set(st, arr);
+    } else {
+      noSubtype.push(item);
+    }
+  }
+  const byName = (arr: T[]) =>
+    [...arr].sort((a, b) =>
+      getName(a).localeCompare(getName(b), locale, { sensitivity: "base" }),
+    );
+  const buckets: SubtypeBucketOf<T>[] = [];
+  for (const key of subtypeKeysInOrder) {
+    const arr = groups.get(key);
+    if (arr && arr.length > 0) {
+      buckets.push({ key, isNoSubtype: false, items: byName(arr) });
+    }
+  }
+  if (noSubtype.length > 0) {
+    buckets.push({ key: NO_SUBTYPE_KEY, isNoSubtype: true, items: byName(noSubtype) });
+  }
+  return buckets;
+}
+
+/**
+ * Bucket a relation-type's related cards by the "other" card's subtype,
+ * each bucket sorted by the other card's name (as `sortRelationsByName`).
+ */
+export function bucketRelationsBySubtype(
+  rels: Relation[],
+  fsId: string,
+  subtypeKeysInOrder: string[],
+  locale?: string,
+): SubtypeBucket[] {
+  return bucketBySubtype(
+    rels,
+    (r) => otherEnd(r, fsId)?.subtype,
+    (r) => otherEnd(r, fsId)?.name ?? "",
+    subtypeKeysInOrder,
+    locale,
+  ).map((b) => ({ key: b.key, isNoSubtype: b.isNoSubtype, rels: b.items }));
+}
+
+/**
+ * Whether subtype grouping is worth showing by default: at least two
+ * real-subtype buckets AND a total large enough that a flat list is hard to
+ * scan.
+ */
+export function shouldGroupBySubtype(
+  buckets: { isNoSubtype: boolean }[],
+  totalCount: number,
+  min: number = SUBTYPE_GROUP_MIN,
+): boolean {
+  const realBuckets = buckets.filter((b) => !b.isNoSubtype).length;
+  return realBuckets >= 2 && totalCount >= min;
+}
+
+// ── Field help text (localized, collapsible) ────────────────────
+/** Resolve a field's localized help text (helpTranslations[locale] || help). */
+export function useFieldHelp(): (field: FieldDef) => string {
+  const { i18n } = useTranslation();
+  const locale = i18n.language;
+  return (field: FieldDef) =>
+    (field.helpTranslations?.[locale] as string) || field.help || "";
+}
+
+/** Collapsible guidance rendered under a field during data entry. */
+export function FieldHelp({ text }: { text: string }) {
+  const { t } = useTranslation(["cards", "common"]);
+  const [open, setOpen] = useState(false);
+  if (!text) return null;
+  return (
+    <Box sx={{ mt: 0.25 }}>
+      <Box
+        component="button"
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        sx={{
+          all: "unset",
+          cursor: "pointer",
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 0.25,
+          color: "primary.main",
+        }}
+      >
+        <MaterialSymbol icon="help" size={14} />
+        {/* The hover underline belongs to the caption alone: set on the button
+            it ran under the question mark and the chevron too. */}
+        <Typography
+          variant="caption"
+          component="span"
+          sx={{ "button:hover > &": { textDecoration: "underline" } }}
+        >
+          {t("cards:utils.fieldHelp")}
+        </Typography>
+        <MaterialSymbol icon={open ? "expand_less" : "expand_more"} size={14} />
+      </Box>
+      <Collapse in={open}>
+        <Typography
+          variant="caption"
+          color="text.secondary"
+          sx={{ display: "block", mt: 0.25, whiteSpace: "pre-wrap" }}
+        >
+          <LinkifiedText text={text} />
+        </Typography>
+      </Collapse>
+    </Box>
+  );
+}
+
+// ── Mandatory (required) fields ─────────────────────────────────
+// Shared semantics with the backend (_is_empty_attr / the data-quality gate):
+// empty means null / "" / []; boolean fields are exempt (unset is one of a
+// boolean's three states, #1266) and so are readonly (calculated) fields.
+export function isEmptyAttrValue(val: unknown): boolean {
+  return (
+    val === null ||
+    val === undefined ||
+    val === "" ||
+    (Array.isArray(val) && val.length === 0)
+  );
+}
+
+export function isEnforcedRequiredField(field: FieldDef): boolean {
+  return !!field.required && field.type !== "boolean" && !field.readonly;
+}
+
+/** All visible, enforced-required fields of `typeConfig` (respecting the
+ * subtype's hidden fields) whose value on `attributes` is empty. */
+export function missingRequiredFields(
+  typeConfig: { fields_schema: { fields: FieldDef[] }[]; subtypes?: { key: string; hidden_fields?: string[] }[] } | undefined,
+  subtype: string | null | undefined,
+  attributes: Record<string, unknown> | null | undefined,
+): FieldDef[] {
+  if (!typeConfig) return [];
+  const hidden = new Set(
+    (subtype && typeConfig.subtypes?.find((s) => s.key === subtype)?.hidden_fields) || [],
+  );
+  const missing: FieldDef[] = [];
+  for (const section of typeConfig.fields_schema || []) {
+    for (const field of section.fields || []) {
+      if (!isEnforcedRequiredField(field) || hidden.has(field.key)) continue;
+      if (isEmptyAttrValue((attributes || {})[field.key])) missing.push(field);
+    }
+  }
+  return missing;
+}
 
 // ── URL validation (matches backend _ALLOWED_URL_SCHEMES) ────────
 const ALLOWED_URL_SCHEMES = ["http://", "https://", "mailto:"];
@@ -23,57 +231,71 @@ export function isValidUrl(value: string): boolean {
   if (!value) return true; // empty is valid (field not required)
   return ALLOWED_URL_SCHEMES.some((s) => value.trim().startsWith(s));
 }
-export const URL_ERROR_MSG_KEY = "cards:utils.urlError";
-export const URL_ERROR_MSG = "Must use http://, https://, or mailto: scheme";
 export function getUrlErrorMsg(t: (key: string) => string): string {
   return t("utils.urlError");
 }
 
 // ── Data Quality Pill ───────────────────────────────────────────
-export function DataQualityPill({ value }: { value: number }) {
+// Lives in its own file since it explains its score (#1334); re-exported so
+// every existing import site keeps working.
+export { DataQualityPill } from "./DataQualityPill";
+
+// ── Card ID Pill (human-readable reference, #811) ────────────────
+/** Read-only, copy-to-clipboard pill. Colored in the card type's light tint —
+ * the same scheme the Layered Dependency View uses for its nodes (raw hex text in
+ * light mode / lightened in dark, over a low-alpha tint of the type color). */
+export function CardIdPill({
+  reference,
+  typeColor,
+}: {
+  reference: string | null | undefined;
+  typeColor?: string;
+}) {
   const { t } = useTranslation(["cards", "common"]);
-  const v = Math.max(0, Math.min(100, Math.round(value)));
-  const color = v >= 80 ? "#4caf50" : v >= 50 ? "#ff9800" : "#f44336";
+  const theme = useTheme();
+  const [copied, setCopied] = useState(false);
+
+  if (!reference) return null;
+
+  const isDark = theme.palette.mode === "dark";
+  // Guard non-hex metamodel colors (mirrors LayeredDependencyView's fallback).
+  const hex = /^#[0-9a-fA-F]{6}$/.test(typeColor || "") ? (typeColor as string) : STATUS_COLORS.neutral;
+  const accent = readableTypeColor(hex, isDark);
+  const bg = alpha(hex, isDark ? 0.18 : 0.12);
+
+  const copy = () => {
+    void navigator.clipboard?.writeText(reference).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1200);
+    });
+  };
+
   return (
-    <Tooltip title={t("utils.dataQuality", { value: v })}>
+    <Tooltip title={copied ? t("utils.cardId.copied") : t("utils.cardId.tooltip")}>
       <Box
+        onClick={copy}
         sx={{
-          position: "relative",
-          height: 24,
-          minWidth: 52,
-          borderRadius: "12px",
-          border: `1px solid ${color}`,
-          overflow: "hidden",
+          height: 22,
+          borderRadius: "11px",
+          border: `1px solid ${accent}`,
+          bgcolor: bg,
           display: "inline-flex",
           alignItems: "center",
-          justifyContent: "center",
-          bgcolor: "transparent",
-          px: 1,
+          gap: 0.375,
+          px: 0.75,
+          cursor: "pointer",
           boxSizing: "border-box",
+          maxWidth: "100%",
         }}
       >
-        <Box
-          sx={{
-            position: "absolute",
-            top: 0,
-            bottom: 0,
-            left: 0,
-            width: `${v}%`,
-            bgcolor: color,
-            opacity: 0.18,
-          }}
-        />
+        <MaterialSymbol icon="tag" size={12} color={accent} />
         <Typography
           variant="caption"
           fontWeight={700}
-          sx={{
-            position: "relative",
-            color,
-            lineHeight: 1,
-            fontSize: "0.7rem",
-          }}
+          noWrap
+          sx={{ color: accent, lineHeight: 1, fontSize: "0.7rem", fontFamily: "monospace" }}
         >
-          {v}%
+          {reference}
         </Typography>
       </Box>
     </Tooltip>
@@ -81,23 +303,10 @@ export function DataQualityPill({ value }: { value: number }) {
 }
 
 // ── Lifecycle Phase Labels ──────────────────────────────────────
-export const PHASES = ["plan", "phaseIn", "active", "phaseOut", "endOfLife"] as const;
-export const PHASE_LABELS: Record<string, string> = {
-  plan: "Plan",
-  phaseIn: "Phase In",
-  active: "Active",
-  phaseOut: "Phase Out",
-  endOfLife: "End of Life",
-};
-export function getPhaseLabels(t: (key: string) => string): Record<string, string> {
-  return {
-    plan: t("common:lifecycle.plan"),
-    phaseIn: t("common:lifecycle.phaseIn"),
-    active: t("common:lifecycle.active"),
-    phaseOut: t("common:lifecycle.phaseOut"),
-    endOfLife: t("common:lifecycle.endOfLife"),
-  };
-}
+// `PHASES` / `getPhaseLabels` moved to the leaf `@/lib/lifecyclePhases` so the
+// extension host can re-export them without importing this module, which
+// imports the host. `getPhaseLabels` is re-exported here for its existing call sites.
+export { getPhaseLabels } from "@/lib/lifecyclePhases";
 
 // ── Safe string coercion (never returns an object/array) ────────
 export function safeString(value: unknown): string {
@@ -108,21 +317,11 @@ export function safeString(value: unknown): string {
   try { return JSON.stringify(value); } catch { return "[invalid]"; }
 }
 
-// Consistent chip style for all select fields (same fixed width for visual alignment)
-// Base chip style -- width is computed per-field from the longest option label
-export const SELECT_CHIP_BASE = {
-  maxWidth: "100%",
-  justifyContent: "center",
-  "& .MuiChip-label": { overflow: "hidden", textOverflow: "ellipsis" },
-} as const;
-
-/** Compute a uniform chip width for a field based on its longest option label. */
-export function chipWidthForField(options: FieldDef["options"]): number {
-  if (!options || options.length === 0) return 180;
-  const maxLen = Math.max(...options.map((o) => o.label.length));
-  // ~7.5px per char + 28px chip padding, clamped between 180 and 300
-  return Math.max(180, Math.min(300, Math.round(maxLen * 7.5 + 28)));
-}
+// The select-option pill lives in `@/components/OptionChip` (a leaf module, so
+// the extension SDK can re-export it without a cycle back into this file).
+// Re-exported here because `chipWidthForField` is imported from `cardDetailUtils`
+// across the app.
+export { chipWidthForField };
 
 // ── Read-only field value renderer ──────────────────────────────
 export function FieldValue({
@@ -138,6 +337,7 @@ export function FieldValue({
 }) {
   const { t } = useTranslation(["cards", "common"]);
   const optLabel = useOptionLabel();
+  const extFieldTypes = useExtensionFieldTypes();
 
   // Cost fields the user is not allowed to see render as a redacted placeholder
   // regardless of whether the backend stripped the value (defence in depth + UX).
@@ -145,7 +345,7 @@ export function FieldValue({
     return (
       <Tooltip title={t("cards:utils.costRestricted")}>
         <Box sx={{ display: "inline-flex", alignItems: "center", gap: 0.5 }}>
-          <MaterialSymbol icon="lock" size={14} color="#9e9e9e" />
+          <MaterialSymbol icon="lock" size={14} color={STATUS_COLORS.neutral} />
           <Typography variant="body2" color="text.secondary">
             —
           </Typography>
@@ -158,6 +358,23 @@ export function FieldValue({
     return <Typography variant="body2" color="text.secondary">—</Typography>;
   }
 
+  // Extension-contributed custom field type: render its display component.
+  // When the extension is missing/disabled/unlicensed it is absent from the
+  // registry and we fall through to the plain read-only rendering below.
+  const customDisplay = extFieldTypes[field.type];
+  if (customDisplay?.contribution.display) {
+    const Display = customDisplay.contribution.display;
+    return (
+      <ExtensionBoundary extensionKey={customDisplay.extKey}>
+        <Display
+          field={{ key: field.key, label: field.label, type: field.type, config: field.config }}
+          value={value}
+          config={field.config ?? customDisplay.contribution.defaultConfig}
+        />
+      </ExtensionBoundary>
+    );
+  }
+
   // Guard: if value is an object/array and the field type doesn't expect it, coerce to string
   if (typeof value === "object" && !Array.isArray(value) && field.type !== "multiple_select") {
     return <Typography variant="body2">{safeString(value)}</Typography>;
@@ -167,27 +384,27 @@ export function FieldValue({
     const w = chipWidthForField(field.options);
     const strVal = typeof value === "string" ? value : safeString(value);
     const opt = field.options.find((o) => o.key === strVal);
-    return opt ? (
-      <Chip size="small" label={optLabel(opt)} sx={{ ...SELECT_CHIP_BASE, width: w, ...(opt.color ? { bgcolor: opt.color, color: "#fff" } : {}) }} />
-    ) : (
-      <Tooltip title={t("utils.unknownOption", { key: strVal })}>
-        <Chip size="small" label={strVal} variant="outlined" color="warning" sx={{ ...SELECT_CHIP_BASE, width: w }} />
-      </Tooltip>
-    );
+    return <OptionChip option={opt} value={strVal} label={opt && optLabel(opt)} width={w} />;
   }
 
   if (field.type === "multiple_select" && field.options) {
     const w = chipWidthForField(field.options);
-    const arr = Array.isArray(value) ? value : [value];
+    // Chips follow the field's option order, not the order they were ticked
+    // in, so reordering options in the metamodel shows on every card (#1292).
+    const arr = orderByOptions(Array.isArray(value) ? value : [value], field.options);
     return (
       <Box sx={{ display: "flex", gap: 0.5, flexWrap: "wrap" }}>
         {arr.map((v, i) => {
           const key = typeof v === "string" ? v : safeString(v);
           const opt = field.options!.find((o) => o.key === key);
-          return opt ? (
-            <Chip key={key + i} size="small" label={optLabel(opt)} sx={{ ...SELECT_CHIP_BASE, width: w, ...(opt.color ? { bgcolor: opt.color, color: "#fff" } : {}) }} />
-          ) : (
-            <Chip key={key + i} size="small" label={key} variant="outlined" color="warning" sx={{ ...SELECT_CHIP_BASE, width: w }} />
+          return (
+            <OptionChip
+              key={key + i}
+              option={opt}
+              value={key}
+              label={opt && optLabel(opt)}
+              width={w}
+            />
           );
         })}
       </Box>
@@ -195,12 +412,15 @@ export function FieldValue({
   }
 
   if (field.type === "boolean") {
+    // The same pill a single-select value gets: green Yes / blue No, from the
+    // one colour definition the reports use (#1266). A value that reads as
+    // neither is unset.
+    const labels = { yes: t("common:labels.yes"), no: t("common:labels.no") };
+    const options = facetOptions(field, labels);
+    const opt = booleanOption(value, labels);
+    if (!opt) return <Typography variant="body2" color="text.secondary">—</Typography>;
     return (
-      <MaterialSymbol
-        icon={value ? "check_circle" : "cancel"}
-        size={18}
-        color={value ? "#4caf50" : "#bdbdbd"}
-      />
+      <OptionChip option={opt} value={opt.key} label={opt.label} width={chipWidthForField(options)} />
     );
   }
   if (field.type === "url") {
@@ -229,12 +449,22 @@ export function FieldValue({
   if (field.type === "multiline_text") {
     return (
       <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>
-        {safeString(value) || "—"}
+        {safeString(value) ? <LinkifiedText text={safeString(value)} /> : "—"}
       </Typography>
     );
   }
+  if (field.type === "percentage") {
+    // A percentage is drawn, not just printed: the same bar the portal and
+    // the inventory use, in the neutral primary — a quantity, not a verdict.
+    if (value === null || value === undefined || value === "") {
+      return <Typography variant="body2">—</Typography>;
+    }
+    return <PercentBar value={Number(value)} width={120} height={6} />;
+  }
   return (
-    <Typography variant="body2">{safeString(value) || "—"}</Typography>
+    <Typography variant="body2">
+      {safeString(value) ? <LinkifiedText text={safeString(value)} /> : "—"}
+    </Typography>
   );
 }
 
@@ -257,15 +487,38 @@ export function FieldEditor({
   const { t } = useTranslation(["cards", "common"]);
   const fieldLabel = useFieldLabel();
   const optLabel = useOptionLabel();
+  const help = useFieldHelp()(field);
+  const extFieldTypes = useExtensionFieldTypes();
+  const isRequired = isEnforcedRequiredField(field);
 
   // Sanitize: ensure value passed to MUI is always the expected primitive type
   const strVal = typeof value === "string" ? value : (value != null ? safeString(value) : "");
   const numVal = typeof value === "number" ? value : (value != null && value !== "" ? Number(value) : "");
 
-  switch (field.type) {
+  const custom = extFieldTypes[field.type];
+
+  const control = (() => {
+    // Extension-contributed field type: render its editor. Missing/disabled/
+    // unlicensed → not in the registry → falls through to the built-in switch
+    // (default text input), so the stored value stays editable, never lost.
+    if (custom?.contribution.editor) {
+      const Editor = custom.contribution.editor;
+      return (
+        <ExtensionBoundary extensionKey={custom.extKey}>
+          <Editor
+            field={{ key: field.key, label: fieldLabel(field), type: field.type, config: field.config }}
+            value={value}
+            config={field.config ?? custom.contribution.defaultConfig}
+            onChange={onChange}
+            error={error}
+          />
+        </ExtensionBoundary>
+      );
+    }
+    switch (field.type) {
     case "single_select":
       return (
-        <FormControl size="small" sx={{ minWidth: 200 }}>
+        <FormControl size="small" required={isRequired} error={!!error} sx={{ minWidth: 200 }}>
           <InputLabel>{fieldLabel(field)}</InputLabel>
           <Select
             value={strVal}
@@ -293,13 +546,17 @@ export function FieldEditor({
               </MenuItem>
             ))}
           </Select>
+          {error && <FormHelperText>{error}</FormHelperText>}
         </FormControl>
       );
     case "multiple_select": {
       const arrVal: string[] = Array.isArray(value) ? value.map((v) => typeof v === "string" ? v : safeString(v)) : (strVal ? [strVal] : []);
       const labelText = fieldLabel(field);
       return (
-        <FormControl size="small" sx={{ minWidth: 200 }}>
+        <FormControl size="small" required={isRequired} error={!!error} sx={{ minWidth: 200 }}>
+          {/* The theme floats every label and notches every outline
+              (UI_GUIDELINES §3.5), so the displayEmpty placeholder below
+              renders under a label that is already on the border. */}
           <InputLabel>{labelText}</InputLabel>
           <Select
             multiple
@@ -321,7 +578,7 @@ export function FieldEditor({
               }
               return (
                 <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5 }}>
-                  {arr.map((key) => {
+                  {orderByOptions(arr, field.options).map((key) => {
                     const opt = field.options?.find((o) => o.key === key);
                     return (
                       <Chip
@@ -332,7 +589,13 @@ export function FieldEditor({
                         onDelete={() => onChange(arrVal.filter((v) => v !== key))}
                         sx={{
                           height: 22,
-                          ...(opt?.color ? { bgcolor: opt.color, color: "#fff", "& .MuiChip-deleteIcon": { color: "rgba(255,255,255,0.85)" } } : {}),
+                          ...(opt?.color
+                            ? {
+                                bgcolor: opt.color,
+                                color: readableTextColor(opt.color),
+                                "& .MuiChip-deleteIcon": { color: readableTextColor(opt.color), opacity: 0.85 },
+                              }
+                            : {}),
                         }}
                       />
                     );
@@ -356,6 +619,7 @@ export function FieldEditor({
               );
             })}
           </Select>
+          {error && <FormHelperText>{error}</FormHelperText>}
         </FormControl>
       );
     }
@@ -385,6 +649,9 @@ export function FieldEditor({
           size="small"
           label={fieldLabel(field)}
           type="number"
+          required={isRequired}
+          error={!!error}
+          helperText={error}
           value={numVal}
           onChange={(e) =>
             onChange(e.target.value ? Number(e.target.value) : undefined)
@@ -399,6 +666,9 @@ export function FieldEditor({
           size="small"
           label={fieldLabel(field)}
           type="number"
+          required={isRequired}
+          error={!!error}
+          helperText={error}
           value={numVal}
           onChange={(e) =>
             onChange(e.target.value ? Number(e.target.value) : undefined)
@@ -406,27 +676,38 @@ export function FieldEditor({
           sx={{ minWidth: 200 }}
         />
       );
-    case "boolean":
+    case "percentage":
       return (
-        <FormControlLabel
-          control={
-            <Switch
-              checked={!!value}
-              onChange={(e) => onChange(e.target.checked)}
-            />
-          }
+        <PercentageInput
           label={fieldLabel(field)}
+          required={isRequired}
+          error={error}
+          value={value}
+          onChange={onChange}
+        />
+      );
+    case "boolean":
+      // A Yes / No dropdown with None to clear, like a single-select: an
+      // unset boolean is not "off" (#1266).
+      return (
+        <BooleanField
+          label={fieldLabel(field)}
+          required={isRequired}
+          error={error}
+          value={value}
+          onChange={onChange}
         />
       );
     case "date":
       return (
-        <TextField
+        <DateField
           size="small"
           label={fieldLabel(field)}
-          type="date"
+          required={isRequired}
+          error={!!error}
+          helperText={error}
           value={strVal}
-          onChange={(e) => onChange(e.target.value || undefined)}
-          InputLabelProps={{ shrink: true }}
+          onChange={(v) => onChange(v || undefined)}
           sx={{ minWidth: 200 }}
         />
       );
@@ -437,6 +718,7 @@ export function FieldEditor({
           label={fieldLabel(field)}
           type="url"
           placeholder="https://"
+          required={isRequired}
           value={strVal}
           onChange={(e) => onChange(e.target.value || undefined)}
           error={!!error}
@@ -449,6 +731,9 @@ export function FieldEditor({
         <TextField
           size="small"
           label={fieldLabel(field)}
+          required={isRequired}
+          error={!!error}
+          helperText={error}
           value={strVal}
           onChange={(e) => onChange(e.target.value || undefined)}
           multiline
@@ -463,10 +748,21 @@ export function FieldEditor({
         <TextField
           size="small"
           label={fieldLabel(field)}
+          required={isRequired}
+          error={!!error}
+          helperText={error}
           value={strVal}
           onChange={(e) => onChange(e.target.value || undefined)}
           sx={{ minWidth: 300 }}
         />
       );
-  }
+    }
+  })();
+
+  return (
+    <Box sx={{ display: "flex", flexDirection: "column" }}>
+      {control}
+      <FieldHelp text={help} />
+    </Box>
+  );
 }

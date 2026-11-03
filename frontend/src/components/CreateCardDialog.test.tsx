@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "react-router";
 import CreateCardDialog from "./CreateCardDialog";
 
 // Side-channel for the VendorField mock to expose its onProviderSelected
@@ -19,8 +19,26 @@ const { vendorFieldRef } = vi.hoisted(() => ({
 // ---------------------------------------------------------------------------
 
 const mockNavigate = vi.fn();
-vi.mock("react-router-dom", async () => {
-  const actual = await vi.importActual("react-router-dom");
+// The dialog reads the signed-in user to apply per-card-type create
+// permissions (discussion #1068). It renders inside an AuthProvider in the
+// app; the tests mount it directly, so the context is stubbed. Default is an
+// admin (wildcard grants every type); the per-type tests swap in a member.
+const authRef = vi.hoisted(() => ({
+  user: {
+    id: "u1",
+    email: "a@test.com",
+    display_name: "Admin",
+    permissions: { "*": true } as Record<string, boolean>,
+    type_permissions: undefined as Record<string, Record<string, boolean>> | undefined,
+  },
+}));
+vi.mock("@/hooks/AuthContext", () => ({
+  useOptionalAuthUser: () => null,
+  useAuthContext: () => ({ user: authRef.user, refreshUser: vi.fn() }),
+}));
+
+vi.mock("react-router", async () => {
+  const actual = await vi.importActual("react-router");
   return { ...actual, useNavigate: () => mockNavigate };
 });
 
@@ -58,6 +76,7 @@ vi.mock("@/components/VendorField", () => ({
 
 import { api } from "@/api/client";
 import { useMetamodel } from "@/hooks/useMetamodel";
+import type { CardType, RelationType } from "@/types";
 
 // ---------------------------------------------------------------------------
 // Test data
@@ -83,6 +102,20 @@ const MOCK_TYPES = [
         section: "Details",
         fields: [
           { key: "costTotalAnnual", label: "Total Annual Cost", type: "cost", required: true, translations: { en: "Total Annual Cost" } },
+          // Required multi-select rendered a plain text box instead of a
+          // dropdown, so the field could never be filled (issue #931).
+          {
+            key: "hostingModel",
+            label: "Hosting Model",
+            type: "multiple_select",
+            required: true,
+            translations: { en: "Hosting Model" },
+            options: [
+              { key: "cloud", label: "Cloud", color: "#0f7eb5" },
+              { key: "onprem", label: "On-premise" },
+              { key: "hybrid", label: "Hybrid" },
+            ],
+          },
         ],
       },
     ],
@@ -125,7 +158,7 @@ const MOCK_TYPES = [
     fields_schema: [],
     is_hidden: false,
   },
-];
+] as unknown as CardType[];
 
 const MOCK_RELATION_TYPES = [
   {
@@ -136,11 +169,14 @@ const MOCK_RELATION_TYPES = [
     target_type_key: "ITComponent",
     cardinality: "n:m",
   },
-];
+] as unknown as RelationType[];
 
 beforeEach(() => {
   vi.clearAllMocks();
   vendorFieldRef.onProviderSelected = null;
+  // Reset to the admin default; the per-type tests override it.
+  authRef.user.permissions = { "*": true };
+  authRef.user.type_permissions = undefined;
   vi.mocked(useMetamodel).mockReturnValue({
     types: MOCK_TYPES,
     relationTypes: MOCK_RELATION_TYPES,
@@ -158,7 +194,14 @@ beforeEach(() => {
 const onCreate = vi.fn();
 const onClose = vi.fn();
 
-function renderDialog(props: { open?: boolean; initialType?: string } = {}) {
+function renderDialog(
+  props: {
+    open?: boolean;
+    initialType?: string;
+    initialSubtype?: string;
+    initialAttributes?: Record<string, unknown>;
+  } = {},
+) {
   return render(
     <MemoryRouter>
       <CreateCardDialog
@@ -166,6 +209,8 @@ function renderDialog(props: { open?: boolean; initialType?: string } = {}) {
         onClose={onClose}
         onCreate={onCreate}
         initialType={props.initialType}
+        initialSubtype={props.initialSubtype}
+        initialAttributes={props.initialAttributes}
       />
     </MemoryRouter>,
   );
@@ -198,6 +243,30 @@ describe("CreateCardDialog", () => {
 
     await user.click(screen.getByRole("button", { name: /cancel/i }));
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it("presets subtype and attributes for the initial type, and clears them on a type switch", async () => {
+    const user = userEvent.setup();
+    renderDialog({
+      initialType: "Application",
+      initialSubtype: "microservice",
+      initialAttributes: { hostingModel: ["cloud"] },
+    });
+
+    // The subtype combobox shows the preset's label.
+    const comboboxes = screen.getAllByRole("combobox");
+    expect(comboboxes[1]).toHaveTextContent("Microservice");
+
+    // Fill the name and submit — the preset attribute rides the payload.
+    await user.type(screen.getByRole("textbox", { name: /name/i }), "Presets App");
+    // A required cost field exists on Application; fill it so submit enables.
+    const cost = screen.getByRole("spinbutton");
+    await user.type(cost, "10");
+    await user.click(screen.getByRole("button", { name: /^create$/i }));
+    await waitFor(() => expect(onCreate).toHaveBeenCalled());
+    const payload = onCreate.mock.calls[0][0];
+    expect(payload.subtype).toBe("microservice");
+    expect(payload.attributes.hostingModel).toEqual(["cloud"]);
   });
 
   it("pre-selects type when initialType is provided", () => {
@@ -303,14 +372,78 @@ describe("CreateCardDialog", () => {
     });
   });
 
-  it("surfaces a 409 sibling-name collision on the Name field, not as a dialog toast", async () => {
-    // The backend's uniqueness check returns 409 with a human-readable
-    // detail. The dialog must route it to the Name TextField's helperText
-    // (so the user can correct in place) instead of the generic Alert.
+  it("surfaces a structured 409 collision as a localized message with a link to the existing card", async () => {
+    // The backend's uniqueness check returns 409 with a structured detail
+    // (#927). The dialog must route it to the Name TextField's helperText
+    // as a localized sentence (no raw UUID) plus a "View existing card"
+    // link pointing at the existing card.
+    const { ApiError } = await import("@/api/client");
+    const user = userEvent.setup();
+    const detail = {
+      code: "sibling_name_conflict",
+      message:
+        'A card of type Application named "ERP" already exists at this level (existing card: abc-123).',
+      existing_card_id: "abc-123",
+      existing_card_name: "ERP",
+      type_key: "Application",
+    };
+    onCreate.mockRejectedValueOnce(new ApiError(detail.message, 409, detail));
+
+    renderDialog({ initialType: "Objective" });
+
+    await user.type(screen.getByRole("textbox", { name: /name/i }), "ERP");
+    await user.click(screen.getByRole("button", { name: /^create$/i }));
+
+    // Localized sentence built from the structured fields — no raw UUID.
+    await waitFor(() => {
+      expect(
+        screen.getByText('A card of type Application named "ERP" already exists at this level.'),
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/abc-123/)).not.toBeInTheDocument();
+    const link = screen.getByRole("link", { name: "View existing card" });
+    expect(link).toHaveAttribute("href", "/cards/abc-123");
+
+    // And it must clear the moment the user edits the name.
+    await user.type(screen.getByRole("textbox", { name: /name/i }), "2");
+    expect(
+      screen.queryByText('A card of type Application named "ERP" already exists at this level.'),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "View existing card" })).not.toBeInTheDocument();
+  });
+
+  it("navigates to the existing card and closes the dialog when the conflict link is clicked", async () => {
+    const { ApiError } = await import("@/api/client");
+    const user = userEvent.setup();
+    const detail = {
+      code: "sibling_name_conflict",
+      message:
+        'A card of type Application named "ERP" already exists at this level (existing card: abc-123).',
+      existing_card_id: "abc-123",
+      existing_card_name: "ERP",
+      type_key: "Application",
+    };
+    onCreate.mockRejectedValueOnce(new ApiError(detail.message, 409, detail));
+
+    renderDialog({ initialType: "Objective" });
+
+    await user.type(screen.getByRole("textbox", { name: /name/i }), "ERP");
+    await user.click(screen.getByRole("button", { name: /^create$/i }));
+
+    const link = await screen.findByRole("link", { name: "View existing card" });
+    await user.click(link);
+
+    expect(onClose).toHaveBeenCalled();
+    expect(mockNavigate).toHaveBeenCalledWith("/cards/abc-123");
+  });
+
+  it("falls back to the raw detail string on an unstructured 409", async () => {
+    // Legacy shape (plain-string detail): the prose must still appear on
+    // the Name field, without any link.
     const { ApiError } = await import("@/api/client");
     const user = userEvent.setup();
     const detail =
-      'A Application named "ERP" already exists at this level (existing card: abc-123).';
+      'A card of type Application named "ERP" already exists at this level (existing card: abc-123).';
     onCreate.mockRejectedValueOnce(new ApiError(detail, 409, detail));
 
     renderDialog({ initialType: "Objective" });
@@ -318,20 +451,63 @@ describe("CreateCardDialog", () => {
     await user.type(screen.getByRole("textbox", { name: /name/i }), "ERP");
     await user.click(screen.getByRole("button", { name: /^create$/i }));
 
-    // The detail must appear in the form (as helperText), once.
     await waitFor(() => {
       expect(screen.getByText(detail)).toBeInTheDocument();
     });
-    // And it must clear the moment the user edits the name.
-    await user.type(screen.getByRole("textbox", { name: /name/i }), "2");
-    expect(screen.queryByText(detail)).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "View existing card" })).not.toBeInTheDocument();
   });
 
   it("renders required fields from schema", () => {
     renderDialog({ initialType: "Application" });
 
     // Application has a required costTotalAnnual field
-    expect(screen.getByLabelText("Total Annual Cost")).toBeInTheDocument();
+    expect(screen.getByLabelText("Total Annual Cost", { exact: false })).toBeInTheDocument();
+  });
+
+  it("renders a required multi-select as a dropdown and submits the selection as an array (issue #931)", async () => {
+    const user = userEvent.setup();
+    onCreate.mockResolvedValueOnce("new-card-id-931");
+
+    renderDialog({ initialType: "Application" });
+
+    // The field must NOT be a free-text input…
+    expect(
+      screen.queryByRole("textbox", { name: /hosting model/i }),
+    ).not.toBeInTheDocument();
+
+    // …but a select that opens a listbox with the configured options.
+    // MUI Select doesn't expose accessible names — find it via its label.
+    const label = screen.getByText("Hosting Model", {
+      selector: "label",
+      exact: false,
+    });
+    const combobox = label
+      .closest(".MuiFormControl-root")!
+      .querySelector('[role="combobox"]') as HTMLElement;
+    await user.click(combobox);
+
+    const listbox = await screen.findByRole("listbox");
+    await user.click(within(listbox).getByText("Cloud"));
+    await user.click(within(listbox).getByText("Hybrid"));
+    // Multi-select keeps the menu open; close it before submitting.
+    await user.keyboard("{Escape}");
+
+    await user.type(screen.getByRole("textbox", { name: /name/i }), "My App");
+    await user.click(screen.getByRole("button", { name: /^create$/i }));
+
+    // The value must reach onCreate as a string array of option keys —
+    // never a free-text string (the pre-fix fallback behavior).
+    await waitFor(() => {
+      expect(onCreate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "Application",
+          name: "My App",
+          attributes: expect.objectContaining({
+            hostingModel: ["cloud", "hybrid"],
+          }),
+        }),
+      );
+    });
   });
 
   it("does not render when closed", () => {
@@ -408,5 +584,72 @@ describe("CreateCardDialog", () => {
         expect.stringContaining("search=Par"),
       );
     });
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// Per-card-type create permissions (discussion #1068)
+// ---------------------------------------------------------------------------
+
+describe("CreateCardDialog — per-card-type create permissions", () => {
+  /** A member who may create everything except the named types. */
+  function memberDeniedOn(...typeKeys: string[]) {
+    authRef.user.permissions = { "inventory.create": true };
+    authRef.user.type_permissions = Object.fromEntries(
+      typeKeys.map((k) => [k, { "inventory.create": false }]),
+    );
+  }
+
+  it("omits a denied type from the type picker", async () => {
+    const user = userEvent.setup();
+    memberDeniedOn("Application");
+    renderDialog();
+
+    await user.click(screen.getAllByRole("combobox")[0]);
+
+    expect(screen.queryByRole("option", { name: /Application/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /Objective/ })).toBeInTheDocument();
+  });
+
+  it("offers a type granted by an override to a role that lacks the permission", async () => {
+    const user = userEvent.setup();
+    authRef.user.permissions = { "inventory.create": false };
+    authRef.user.type_permissions = { Objective: { "inventory.create": true } };
+    renderDialog();
+
+    await user.click(screen.getAllByRole("combobox")[0]);
+
+    expect(screen.getByRole("option", { name: /Objective/ })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /^Application/ })).not.toBeInTheDocument();
+  });
+
+  it("disables Create when the caller pre-selects a type the user may not create", () => {
+    // InventoryPage passes its faceted type as `initialType`, which can be one
+    // the role is denied — the picker alone would not stop the submit.
+    memberDeniedOn("Application");
+    renderDialog({ initialType: "Application" });
+
+    expect(screen.getByRole("button", { name: /create/i })).toBeDisabled();
+  });
+
+  it("keeps Create usable for a permitted pre-selected type", async () => {
+    const user = userEvent.setup();
+    memberDeniedOn("Application");
+    renderDialog({ initialType: "Objective" });
+
+    await user.type(screen.getByLabelText(/name/i), "My Objective");
+
+    expect(screen.getByRole("button", { name: /create/i })).toBeEnabled();
+  });
+
+  it("shows every visible type to an admin", async () => {
+    const user = userEvent.setup();
+    renderDialog();
+
+    await user.click(screen.getAllByRole("combobox")[0]);
+
+    expect(screen.getByRole("option", { name: /Application/ })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /Objective/ })).toBeInTheDocument();
   });
 });

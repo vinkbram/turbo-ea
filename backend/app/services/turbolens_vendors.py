@@ -147,20 +147,30 @@ async def _load_cards_with_vendors(
     rels_result = await db.execute(select(Relation).where(Relation.type.in_(all_provider_rel_keys)))
     relations = rels_result.scalars().all()
 
-    # Build card -> vendors mapping
+    # Build card -> vendors mapping.
+    # A card may reach the same Provider through several relation types (the
+    # metamodel allows any number per ordered card-type pair) and through both
+    # orientations, so name each vendor ONCE per card: downstream this drives
+    # `appCount` and sums `costTotalAnnual` into a persisted `total_cost`, and a
+    # repeated name would count the application twice and its cost twice over.
     card_vendors: dict[str, list[str]] = {}
+    seen_vendor_names: dict[str, set[str]] = {}
+
+    def _add_vendor(card_id: str, vendor_name: str) -> None:
+        seen = seen_vendor_names.setdefault(card_id, set())
+        if vendor_name in seen:
+            return
+        seen.add(vendor_name)
+        card_vendors.setdefault(card_id, []).append(vendor_name)
+
     for rel in relations:
         src_id = str(rel.source_id)
         tgt_id = str(rel.target_id)
         # Determine which side is the Provider
         if tgt_id in card_map and card_map[tgt_id].type == "Provider":
-            if src_id not in card_vendors:
-                card_vendors[src_id] = []
-            card_vendors[src_id].append(card_map[tgt_id].name)
+            _add_vendor(src_id, card_map[tgt_id].name)
         elif src_id in card_map and card_map[src_id].type == "Provider":
-            if tgt_id not in card_vendors:
-                card_vendors[tgt_id] = []
-            card_vendors[tgt_id].append(card_map[src_id].name)
+            _add_vendor(tgt_id, card_map[src_id].name)
 
     rows = []
     for card in app_cards:
@@ -280,6 +290,12 @@ async def analyse_vendors(db: AsyncSession) -> dict[str, Any]:
         for obj in existing_objs_result.scalars().all():
             existing_vendor_map[obj.vendor_name] = obj
 
+    # Close the transaction those reads opened, so the *first* batch's LLM call
+    # holds no connection either — the per-batch commit below only covers the
+    # ones after it. The pre-loaded objects survive because the session is
+    # configured with ``expire_on_commit=False``.
+    await db.commit()
+
     for i in range(0, len(vendor_list), batch_size):
         batch = vendor_list[i : i + batch_size]
         batch_end = min(i + batch_size, len(vendor_list))
@@ -320,10 +336,19 @@ IMPORTANT:
 
         parsed = None
         try:
-            result = await call_ai(db, prompt, output_tokens)
+            result = await call_ai(prompt, output_tokens)
             parsed = parse_json(result["text"])
         except Exception as e:
             logger.warning("Batch %d\u2013%d failed: %s", i + 1, batch_end, e)
+        # The model was asked for an array: a lone object is one entry and
+        # anything else is no answer, so the per-vendor fallback below covers
+        # whatever is missing instead of the batch failing the whole run.
+        if isinstance(parsed, dict):
+            parsed = [parsed]
+        elif isinstance(parsed, list):
+            parsed = [p for p in parsed if isinstance(p, dict)]
+        else:
+            parsed = None
 
         # Fallback: single-vendor mode for missing vendors
         parsed_names = {p.get("name") for p in (parsed or [])}
@@ -331,7 +356,7 @@ IMPORTANT:
 
         for vendor in missing:
             try:
-                single_result = await _categorise_single(db, vendor)
+                single_result = await _categorise_single(vendor)
                 if parsed is None:
                     parsed = []
                 parsed.append(single_result)
@@ -381,9 +406,15 @@ IMPORTANT:
                 existing_vendor_map[item["name"]] = new_obj
             total_analysed += 1
 
-        await db.flush()
+        # Commit per batch rather than flush. A flush leaves the transaction —
+        # and therefore the pooled connection — open for the whole analysis,
+        # which on a large landscape is many minutes of LLM round-trips holding
+        # back the vacuum horizon. Committing here releases the connection
+        # between batches, and means a crash mid-run keeps the batches already
+        # categorised instead of discarding them (the upsert is keyed on
+        # vendor_name, so re-running is idempotent).
+        await db.commit()
 
-    await db.commit()
     logger.info(
         "Vendor analysis complete: %d/%d vendors categorised",
         total_analysed,
@@ -392,7 +423,7 @@ IMPORTANT:
     return {"analysed": total_analysed, "total": len(vendor_list)}
 
 
-async def _categorise_single(db: AsyncSession, vendor: dict[str, Any]) -> dict[str, Any]:
+async def _categorise_single(vendor: dict[str, Any]) -> dict[str, Any]:
     """Fallback: categorise a single vendor."""
     app_context = (
         "\n".join(
@@ -412,7 +443,7 @@ Linked Applications/ITComponents:
 Return ONLY a JSON object (no markdown):
 {{"name":"{vendor["name"]}","category":"<one of: {" | ".join(CATEGORIES)}>","sub_category":"<specific type>","reasoning":"<one sentence>"}}"""  # noqa: E501
 
-    result = await call_ai(db, prompt, 256)
+    result = await call_ai(prompt, 256)
     text = result["text"].replace("```json", "").replace("```", "").strip()
     match = re.search(r"\{[\s\S]*\}", text)
     if not match:
@@ -452,6 +483,12 @@ async def resolve_vendors(db: AsyncSession) -> dict[str, Any]:
 
     logger.info("Resolving %d raw vendor name variants", len(names))
 
+    # Everything above was reads. Close the transaction before the LLM loop so
+    # the pooled connection is not held across the round-trips; the results
+    # accumulate in memory and the hierarchy rebuild below opens its own
+    # transaction, which must stay atomic (it deletes before it rewrites).
+    await db.commit()
+
     batch_sz = 60
     all_resolved: list[dict[str, Any]] = []
     now = datetime.now(timezone.utc)
@@ -478,14 +515,18 @@ Return ONLY a JSON array:
 
         try:
             result = await call_ai(
-                db,
                 prompt,
                 3000,
                 "You are an enterprise architect. Return only valid JSON arrays. No markdown.",
             )
             parsed = parse_json(result["text"])
-            if isinstance(parsed, list):
-                all_resolved.extend(parsed)
+            # A lone object is one entry; anything else is a failed batch,
+            # which keeps every name in it as its own canonical form below.
+            if isinstance(parsed, dict):
+                parsed = [parsed]
+            if not isinstance(parsed, list):
+                raise ValueError("expected a JSON array")
+            all_resolved.extend(p for p in parsed if isinstance(p, dict))
         except Exception as e:
             logger.warning("Resolution batch %d failed: %s", i, e)
             for n in batch:

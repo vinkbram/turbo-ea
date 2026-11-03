@@ -15,7 +15,10 @@ lives in :mod:`app.services.migration.staging`,
 Endpoints:
 
 - ``GET /migration/sources`` — list every registered source adapter so
-  the upload picker knows what's available.
+  the upload picker knows what's available (and which ones can export).
+- ``GET /migration/export`` — download the workspace in a source
+  platform's own export format (the reverse of the importer). Gated by
+  ``admin.export_workspace`` like the workspace bundle export.
 - ``POST /migration/upload`` — multipart upload with ``source_key``.
   Returns the migration id and fires a background task to parse +
   stage.
@@ -51,6 +54,7 @@ from fastapi import (
     Query,
     UploadFile,
 )
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import func, select
@@ -62,7 +66,9 @@ from app.database import async_session, get_db
 from app.models.card_type import CardType
 from app.models.migration import Migration, StagedRecord
 from app.models.user import User
+from app.services import audit_log
 from app.services.migration.apply import apply_migration
+from app.services.migration.export_snapshot import build_export_snapshot
 from app.services.migration.registry import SOURCES, get_source
 from app.services.migration.staging import (
     stage_cards,
@@ -95,6 +101,9 @@ class SourceOut(BaseModel):
     key: str
     label: str
     accepted_extensions: list[str]
+    # True when the adapter can also write its platform's export format
+    # (``GET /migration/export?source_key=``).
+    supports_export: bool = False
 
 
 class MigrationOut(BaseModel):
@@ -242,9 +251,96 @@ async def list_sources(
             key=src.key,
             label=src.label,
             accepted_extensions=list(src.accepted_extensions),
+            supports_export=_supports_export(src),
         )
         for src in SOURCES.values()
     ]
+
+
+def _supports_export(source: object) -> bool:
+    """An adapter exports when it duck-types the optional ``export`` hook.
+
+    Deliberately not part of the ``MigrationSource`` protocol: only the
+    LeanIX adapter writes its platform's format today, and the protocol
+    is not widened for one adapter.
+    """
+    return callable(getattr(source, "export", None))
+
+
+@router.get("/export")
+async def export_workspace(
+    source_key: str = Query(..., description="Registry key of the target platform"),
+    include_archived: bool = Query(False),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Download the workspace in ``source_key``'s own export format.
+
+    The reverse of the importer: the inventory, metamodel, tags,
+    stakeholders, documents and comments are collected into the same
+    snapshot shape the parsers produce, and the adapter writes its
+    platform's file — for LeanIX the Full Snapshot xlsx workbook the
+    importer accepts back unchanged. A full-landscape export, so it is
+    gated like the workspace bundle export rather than per card type.
+    """
+    await PermissionService.require_permission(db, user, "admin.export_workspace")
+    try:
+        source = get_source(source_key)
+    except KeyError:
+        raise HTTPException(404, f"Unknown migration source: {source_key}") from None
+    if not _supports_export(source):
+        raise HTTPException(400, f"Source {source_key!r} does not support export")
+
+    snapshot = await build_export_snapshot(db, include_archived=include_archived)
+    # Hand the pooled connection back before the CPU-bound serialisation:
+    # nothing below touches the database.
+    await db.commit()
+    data = await run_in_threadpool(source.export, snapshot)  # type: ignore[attr-defined]
+    # A short write after the serialisation, not a session held across it: the
+    # commit above released the connection, and this one checks it out again
+    # only for the insert.
+    await audit_log.record(
+        db,
+        action="access.export.migration",
+        category="access",
+        actor=user,
+        target=("migration_source", source.key, source.label),
+        context={
+            "source": source.label,
+            "include_archived": include_archived,
+            "size_bytes": len(data),
+        },
+    )
+    await db.commit()
+
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M")
+    extension = getattr(source, "export_extension", ".bin")
+    media_type = getattr(source, "export_media_type", "application/octet-stream")
+    filename = f"{source.key}_export_{ts}{extension}"
+    return StreamingResponse(
+        iter([data]),
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _source_label(source_key: str) -> str:
+    """A source platform's label ("SAP LeanIX", not "leanix"); the key when
+    no adapter is registered for it any more."""
+    try:
+        return get_source(source_key).label
+    except KeyError:
+        return source_key
+
+
+def _audit_target(m: Migration) -> tuple[str, str, str]:
+    """The ``(type, id, label)`` an audit row names a migration by: its source
+    platform's label, so the Security log reads "SAP LeanIX", not "leanix"."""
+    return ("migration", str(m.id), _source_label(m.source_type))
+
+
+def _mapped_field_count(mappings: dict | None) -> int:
+    return sum(len(v) for v in (mappings or {}).values() if isinstance(v, dict))
 
 
 @router.post("/upload", response_model=MigrationOut, status_code=201)
@@ -306,6 +402,19 @@ async def upload_snapshot(
         created_by=user.id,
     )
     db.add(migration)
+    await audit_log.record(
+        db,
+        action="admin.migration.uploaded",
+        category="admin",
+        actor=user,
+        target=_audit_target(migration),
+        context={
+            "name": name,
+            "source": source.label,
+            "file_size": len(raw),
+            "include_archived": bool(include_archived),
+        },
+    )
     await db.commit()
     await db.refresh(migration)
 
@@ -659,6 +768,7 @@ async def update_field_mappings(
         if kept:
             cleaned[native_type] = kept
 
+    old_mapped = _mapped_field_count(m.field_mappings)
     m.field_mappings = cleaned
     flag_jsonb_modified(m, "field_mappings")
     # The mapping affects what the user expects to see on /apply — bump
@@ -666,6 +776,15 @@ async def update_field_mappings(
     # affordance keeps working.
     if m.status == "parsed":
         m.status = "previewed"
+    await audit_log.record(
+        db,
+        action="admin.migration.field_mappings.updated",
+        category="admin",
+        actor=user,
+        target=_audit_target(m),
+        changes={"mapped_fields": {"old": old_mapped, "new": _mapped_field_count(cleaned)}},
+        context={"types": sorted(cleaned)},
+    )
     await db.commit()
     await db.refresh(m)
     return _migration_to_out(m)
@@ -686,6 +805,14 @@ async def apply_migration_endpoint(
             detail=f"Cannot apply migration in status {m.status!r}",
         )
     m.status = "applying"
+    await audit_log.record(
+        db,
+        action="admin.migration.applied",
+        category="admin",
+        actor=user,
+        target=_audit_target(m),
+        context={"name": m.name, "source": _source_label(m.source_type)},
+    )
     await db.commit()
     # Without an explicit refresh the commit expires every attribute on
     # ``m`` and the trailing ``_migration_to_out(m)`` triggers a sync
@@ -764,6 +891,14 @@ async def delete_migration(
             Path(m.storage_path).unlink(missing_ok=True)
         except OSError:
             logger.exception("Failed to remove snapshot file %s", m.storage_path)
+    await audit_log.record(
+        db,
+        action="admin.migration.deleted",
+        category="admin",
+        actor=user,
+        target=_audit_target(m),
+        context={"name": m.name, "status": m.status},
+    )
     await db.delete(m)
     await db.commit()
 
@@ -773,25 +908,71 @@ async def delete_migration(
 # ---------------------------------------------------------------------------
 
 
+async def _record_migration_failure(migration_id: uuid.UUID, exc: Exception) -> None:
+    """Mark a migration failed on its own session.
+
+    Used from the error paths below, where the job's own session is either
+    closed or in a bad state after a rollback.
+    """
+    try:
+        async with async_session() as db:
+            m = (
+                await db.execute(select(Migration).where(Migration.id == migration_id))
+            ).scalar_one_or_none()
+            if m is not None:
+                m.status = "failed"
+                m.error_message = str(exc)[:1000]
+                await db.commit()
+    except Exception:
+        logger.exception("Could not record migration failure")
+
+
 async def _parse_and_stage_job(migration_id_str: str) -> None:
     """Parse the snapshot on disk and stage every entity from it."""
-    async with async_session() as db:
-        try:
+    migration_id = uuid.UUID(migration_id_str)
+
+    # Phase 1 — read only what the parse needs, then let the session close so
+    # its pooled connection goes back. ``source.parse`` below is synchronous,
+    # potentially minutes-long work on a large export; holding the session
+    # across it pinned one connection, in an open transaction, for the whole
+    # parse.
+    try:
+        async with async_session() as db:
             m = (
-                await db.execute(
-                    select(Migration).where(Migration.id == uuid.UUID(migration_id_str))
-                )
+                await db.execute(select(Migration).where(Migration.id == migration_id))
             ).scalar_one_or_none()
             if m is None or m.storage_path is None:
                 logger.warning("migration parse job: migration %s missing", migration_id_str)
                 return
-
-            source = get_source(m.source_type)
-            snapshot = source.parse(m.storage_path)
-            m.snapshot_version = snapshot.version
+            source_type = m.source_type
+            storage_path = m.storage_path
             include_archived = bool(
                 ((m.stats or {}).get("options") or {}).get("include_archived", False)
             )
+    except Exception:
+        logger.exception("migration parse job: could not load migration %s", migration_id_str)
+        return
+
+    # Parse with no database connection held.
+    try:
+        source = get_source(source_type)
+        snapshot = source.parse(storage_path)
+    except Exception as exc:  # noqa: BLE001 — surface to UI, don't crash worker
+        logger.exception("migration parse failed")
+        await _record_migration_failure(migration_id, exc)
+        return
+
+    # Phase 2 — staging, one atomic transaction.
+    async with async_session() as db:
+        try:
+            m = (
+                await db.execute(select(Migration).where(Migration.id == migration_id))
+            ).scalar_one_or_none()
+            if m is None:
+                logger.warning("migration parse job: migration %s vanished", migration_id_str)
+                return
+
+            m.snapshot_version = snapshot.version
             metamodel_stats = await stage_metamodel(db, m, source, snapshot)
             card_stats = await stage_cards(
                 db, m, source, snapshot, include_archived=include_archived
@@ -828,21 +1009,9 @@ async def _parse_and_stage_job(migration_id_str: str) -> None:
             m.parsed_at = datetime.now(timezone.utc)
             await db.commit()
         except Exception as exc:  # noqa: BLE001 — surface to UI, don't crash worker
-            logger.exception("migration parse job failed")
+            logger.exception("migration staging failed")
             await db.rollback()
-            try:
-                async with async_session() as db2:
-                    m2 = (
-                        await db2.execute(
-                            select(Migration).where(Migration.id == uuid.UUID(migration_id_str))
-                        )
-                    ).scalar_one_or_none()
-                    if m2 is not None:
-                        m2.status = "failed"
-                        m2.error_message = str(exc)[:1000]
-                        await db2.commit()
-            except Exception:
-                logger.exception("Could not record parse failure")
+            await _record_migration_failure(migration_id, exc)
 
 
 async def _apply_job(migration_id_str: str, user_id_str: str) -> None:
@@ -886,19 +1055,7 @@ async def _apply_job(migration_id_str: str, user_id_str: str) -> None:
         except Exception as exc:  # noqa: BLE001
             logger.exception("migration apply job failed")
             await db.rollback()
-            try:
-                async with async_session() as db2:
-                    m2 = (
-                        await db2.execute(
-                            select(Migration).where(Migration.id == uuid.UUID(migration_id_str))
-                        )
-                    ).scalar_one_or_none()
-                    if m2 is not None:
-                        m2.status = "failed"
-                        m2.error_message = str(exc)[:1000]
-                        await db2.commit()
-            except Exception:
-                logger.exception("Could not record apply failure")
+            await _record_migration_failure(uuid.UUID(migration_id_str), exc)
 
 
 # ---------------------------------------------------------------------------

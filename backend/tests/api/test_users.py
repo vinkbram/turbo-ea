@@ -11,9 +11,11 @@ import pytest
 
 from app.core.permissions import MEMBER_PERMISSIONS, VIEWER_PERMISSIONS
 from tests.conftest import (
+    LONG_ROLE_KEY,
     auth_headers,
     create_role,
     create_user,
+    stored_role,
 )
 
 
@@ -101,6 +103,8 @@ class TestListUsers:
         "created_at",
         "locale",
         "ui_preferences",
+        "locked_until",
+        "failed_login_attempts",
     }
 
     async def test_admin_gets_full_payload(self, client, db, users_env):
@@ -344,6 +348,80 @@ class TestUpdateUser:
         )
         assert resp.status_code == 403
 
+    async def test_admin_cannot_demote_self(self, client, db, users_env):
+        """Self-demotion is refused even when other admins remain.
+
+        A second admin is essential here: with only one, the pre-existing
+        last-admin guard fires first and the test would pass without the
+        self-guard existing at all.
+        """
+        admin = users_env["admin"]
+        await create_user(db, email="admin2@test.com", role="admin")
+        resp = await client.patch(
+            f"/api/v1/users/{admin.id}",
+            json={"role": "viewer"},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 400
+        assert "your own role" in resp.json()["detail"].lower()
+
+    async def test_admin_cannot_deactivate_self(self, client, db, users_env):
+        admin = users_env["admin"]
+        await create_user(db, email="admin2@test.com", role="admin")
+        resp = await client.patch(
+            f"/api/v1/users/{admin.id}",
+            json={"is_active": False},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 400
+        assert "your own account" in resp.json()["detail"].lower()
+
+    async def test_another_admin_can_demote_an_admin(self, client, db, users_env):
+        """The guard is self-scoped, not a blanket lock on the admin role."""
+        admin = users_env["admin"]
+        other_admin = await create_user(db, email="admin2@test.com", role="admin")
+        resp = await client.patch(
+            f"/api/v1/users/{other_admin.id}",
+            json={"role": "viewer"},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        assert resp.json()["role"] == "viewer"
+
+    async def test_self_role_noop_allowed(self, client, db, users_env):
+        """Re-sending your own current role changes nothing and is not refused."""
+        admin = users_env["admin"]
+        resp = await client.patch(
+            f"/api/v1/users/{admin.id}",
+            json={"role": "admin"},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        assert resp.json()["role"] == "admin"
+
+    async def test_admin_can_still_update_own_profile(self, client, db, users_env):
+        """Regression: the guards must not fire on self-updates that carry
+        neither `role` nor `is_active`."""
+        admin = users_env["admin"]
+        resp = await client.patch(
+            f"/api/v1/users/{admin.id}",
+            json={"display_name": "Still Me", "is_active": True},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        assert resp.json()["display_name"] == "Still Me"
+
+    async def test_non_admin_cannot_deactivate_self(self, client, db, users_env):
+        """A member has no business setting `is_active` at all — the existing
+        field allow-list refuses it before the self-guard is reached."""
+        member = users_env["member"]
+        resp = await client.patch(
+            f"/api/v1/users/{member.id}",
+            json={"is_active": False},
+            headers=auth_headers(member),
+        )
+        assert resp.status_code == 403
+
     async def test_update_nonexistent_returns_404(self, client, db, users_env):
         admin = users_env["admin"]
         fake_id = str(uuid.uuid4())
@@ -571,6 +649,39 @@ class TestUpdateUser:
         resp = await client.get("/api/v1/users/invitations", headers=auth_headers(admin))
         assert resp.status_code == 200
         assert any(inv["email"] == "import-with-invite@test.com" for inv in resp.json())
+
+    async def test_invite_email_failure_does_not_leak_exception_details(
+        self, client, db, users_env, monkeypatch
+    ):
+        """When sending the invitation email raises, the response reports the
+        failure generically — exception text (which can carry SMTP hostnames
+        or connection details) must only reach the server logs, never the
+        API response (CodeQL py/stack-trace-exposure)."""
+        import app.services.email_service as email_service
+
+        async def _boom(**kwargs):
+            raise RuntimeError("smtp-secret-host boom")
+
+        monkeypatch.setattr(email_service, "send_notification_email", _boom)
+
+        admin = users_env["admin"]
+        resp = await client.post(
+            "/api/v1/users",
+            json={
+                "email": "invite-fail@test.com",
+                "display_name": "Invite Fail",
+                "password": "StrongPass1",
+                "role": "member",
+                "send_email": True,
+            },
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 201
+        body = resp.json()
+        assert body["email_sent"] is False
+        assert body["email_error"]
+        assert "boom" not in body["email_error"]
+        assert "smtp-secret-host" not in body["email_error"]
 
     async def test_create_user_sso_enabled_without_invite_skips_invitation(
         self, client, db, users_env
@@ -882,11 +993,23 @@ class TestUiPreferences:
         assert resp.status_code == 200
         assert "dashboard_default_tab" not in resp.json()
 
-    async def test_rejects_unknown_tab(self, client, db, users_env):
+    async def test_accepts_a_custom_dashboard_key(self, client, db, users_env):
+        # Since dashboards became editable the pin holds any dashboard key.
         admin = users_env["admin"]
         resp = await client.patch(
             "/api/v1/users/me/ui-preferences",
-            json={"dashboard_default_tab": "not-a-tab"},
+            json={"dashboard_default_tab": "sales-board-a1b2c3"},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        assert resp.json()["dashboard_default_tab"] == "sales-board-a1b2c3"
+
+    @pytest.mark.parametrize("tab", ["Not a key!", "x" * 61, ""])
+    async def test_rejects_a_value_that_is_not_a_dashboard_key(self, client, db, users_env, tab):
+        admin = users_env["admin"]
+        resp = await client.patch(
+            "/api/v1/users/me/ui-preferences",
+            json={"dashboard_default_tab": tab},
             headers=auth_headers(admin),
         )
         assert resp.status_code == 422
@@ -939,3 +1062,180 @@ class TestUiPreferences:
         )
         assert resp.status_code == 200
         assert "diagram_libraries" not in resp.json()
+
+
+# -------------------------------------------------------------------
+# Sign-in lockout: visible to admins, and liftable
+# -------------------------------------------------------------------
+
+
+async def _lock(db, user, *, attempts=5, minutes=15):
+    from datetime import datetime, timedelta, timezone
+
+    user.failed_login_attempts = attempts
+    user.locked_until = datetime.now(timezone.utc) + timedelta(minutes=minutes)
+    await db.flush()
+    return user.locked_until
+
+
+async def test_admin_payload_exposes_lockout_state(client, db, users_env):
+    locked_until = await _lock(db, users_env["member"])
+    resp = await client.get(
+        f"/api/v1/users/{users_env['member'].id}", headers=auth_headers(users_env["admin"])
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["failed_login_attempts"] == 5
+    assert body["locked_until"] == locked_until.isoformat()
+
+    # The lite payload other users see carries neither.
+    resp = await client.get(
+        f"/api/v1/users/{users_env['admin'].id}", headers=auth_headers(users_env["member"])
+    )
+    assert "locked_until" not in resp.json()
+    assert "failed_login_attempts" not in resp.json()
+
+
+async def test_unlock_clears_lockout_and_records(client, db, users_env):
+    from sqlalchemy import select
+
+    from app.models.audit_log import AuditLogEntry
+    from app.models.user import User
+
+    member = users_env["member"]
+    member_id, admin_id = member.id, users_env["admin"].id
+    locked_until = await _lock(db, member, attempts=7)
+    headers = auth_headers(users_env["admin"])
+
+    resp = await client.post(f"/api/v1/users/{member_id}/unlock", headers=headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["locked_until"] is None
+    assert body["failed_login_attempts"] == 0
+
+    # Read back what the route committed, not what it merely flushed.
+    await db.rollback()
+    stored = (await db.execute(select(User).where(User.id == member_id))).scalar_one()
+    assert stored.failed_login_attempts == 0
+    assert stored.locked_until is None
+    [row] = (
+        (
+            await db.execute(
+                select(AuditLogEntry).where(AuditLogEntry.action == "admin.user.unlocked")
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert (row.category, row.outcome) == ("admin", "success")
+    assert row.actor_user_id == admin_id
+    assert row.subject_email == "member@test.com"
+    assert (row.target_type, row.target_id, row.target_label) == (
+        "user",
+        str(member_id),
+        "member@test.com",
+    )
+    assert row.details == {
+        "changes": {
+            "failed_login_attempts": {"old": 7, "new": 0},
+            "locked_until": {"old": locked_until.isoformat(), "new": None},
+        }
+    }
+
+
+async def test_unlock_requires_admin_users(client, db, users_env):
+    await _lock(db, users_env["viewer"])
+    resp = await client.post(
+        f"/api/v1/users/{users_env['viewer'].id}/unlock",
+        headers=auth_headers(users_env["member"]),
+    )
+    assert resp.status_code == 403
+    assert users_env["viewer"].failed_login_attempts == 5
+
+
+@pytest.mark.parametrize("user_id", ["00000000-0000-4000-8000-000000000000", "not-a-uuid"])
+async def test_unlock_unknown_user_is_404(client, db, users_env, user_id):
+    resp = await client.post(
+        f"/api/v1/users/{user_id}/unlock", headers=auth_headers(users_env["admin"])
+    )
+    assert resp.status_code == 404
+
+
+# -------------------------------------------------------------------
+# A role key of the full 50 characters ``POST /roles`` accepts (#1330)
+# -------------------------------------------------------------------
+
+
+class TestLongRoleKey:
+    """``users.role`` and ``sso_invitations.role`` were ``VARCHAR(20)`` while a
+    role key may be 50 characters, so a longer role could be created and then
+    never assigned: every write 500'd with "value too long"."""
+
+    @pytest.fixture
+    async def long_role(self, db, users_env):
+        return await create_role(
+            db,
+            key=LONG_ROLE_KEY,
+            label="Regional Application Owner",
+            permissions=MEMBER_PERMISSIONS,
+            is_system=False,
+        )
+
+    async def test_create_user_with_a_50_character_role(self, client, db, users_env, long_role):
+        from app.models.user import User
+
+        resp = await client.post(
+            "/api/v1/users",
+            json={
+                "email": "regional@test.com",
+                "display_name": "Regional Owner",
+                "password": "StrongPass1",
+                "role": LONG_ROLE_KEY,
+            },
+            headers=auth_headers(users_env["admin"]),
+        )
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["role"] == LONG_ROLE_KEY
+        assert await stored_role(db, User, "regional@test.com") == LONG_ROLE_KEY
+
+    async def test_change_a_user_to_a_50_character_role(self, client, db, users_env, long_role):
+        from app.models.user import User
+
+        member = users_env["member"]
+        resp = await client.patch(
+            f"/api/v1/users/{member.id}",
+            json={"role": LONG_ROLE_KEY},
+            headers=auth_headers(users_env["admin"]),
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["role"] == LONG_ROLE_KEY
+        assert await stored_role(db, User, "member@test.com") == LONG_ROLE_KEY
+
+    async def test_sso_invitation_carries_a_50_character_role(
+        self, client, db, users_env, long_role
+    ):
+        from app.models.app_settings import AppSettings
+        from app.models.sso_invitation import SsoInvitation
+        from app.models.user import User
+
+        db.add(
+            AppSettings(
+                id="default",
+                general_settings={"sso": {"enabled": True, "provider": "generic_oidc"}},
+            )
+        )
+        await db.commit()
+
+        resp = await client.post(
+            "/api/v1/users",
+            json={
+                "email": "sso-regional@test.com",
+                "display_name": "SSO Regional",
+                "role": LONG_ROLE_KEY,
+                "send_email": True,
+            },
+            headers=auth_headers(users_env["admin"]),
+        )
+        assert resp.status_code == 201, resp.text
+        assert await stored_role(db, SsoInvitation, "sso-regional@test.com") == LONG_ROLE_KEY
+        assert await stored_role(db, User, "sso-regional@test.com") == LONG_ROLE_KEY

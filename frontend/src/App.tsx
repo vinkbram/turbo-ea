@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
-import { BrowserRouter, Routes, Route, Navigate, useParams } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Navigate, useParams } from "react-router";
 import CssBaseline from "@mui/material/CssBaseline";
 import { ThemeProvider } from "@mui/material/styles";
 import { CacheProvider } from "@emotion/react";
@@ -9,16 +9,16 @@ import i18n, { dirForLocale } from "@/i18n";
 import { useAuth } from "@/hooks/useAuth";
 import { AuthProvider } from "@/hooks/AuthContext";
 import { ThemeModeContext, useThemeModeState } from "@/hooks/useThemeMode";
-import { useAppTitle } from "@/hooks/useAppTitle";
+import DocumentTitle from "@/components/DocumentTitle";
 import { buildTheme } from "@/theme";
 import { ltrCache, rtlCache } from "@/theme/emotionCache";
 import AppLayout from "@/layouts/AppLayout";
 import LoginPage from "@/features/auth/LoginPage";
-import SsoCallback from "@/features/auth/SsoCallback";
-import SetPasswordPage from "@/features/auth/SetPasswordPage";
 import ModuleGate from "@/components/ModuleGate";
-import RequirePermission from "@/components/RequirePermission";
+import RouteGuard from "@/components/RouteGuard";
 
+const SsoCallback = lazy(() => import("@/features/auth/SsoCallback"));
+const SetPasswordPage = lazy(() => import("@/features/auth/SetPasswordPage"));
 const ForgotPasswordPage = lazy(() => import("@/features/auth/ForgotPasswordPage"));
 const ResetPasswordPage = lazy(() => import("@/features/auth/ResetPasswordPage"));
 
@@ -54,10 +54,13 @@ const MetamodelAdmin = lazy(() => import("@/features/admin/MetamodelAdmin"));
 const UsersAdmin = lazy(() => import("@/features/admin/UsersAdmin"));
 const SettingsAdmin = lazy(() => import("@/features/admin/SettingsAdmin"));
 const SurveysAdmin = lazy(() => import("@/features/admin/SurveysAdmin"));
+const ExtensionsAdmin = lazy(() => import("@/features/admin/ExtensionsAdmin"));
+const ExtensionRoutesOutlet = lazy(() => import("@/lib/ExtensionRoutesOutlet"));
 const SurveyBuilder = lazy(() => import("@/features/admin/SurveyBuilder"));
 const SurveyResults = lazy(() => import("@/features/admin/SurveyResults"));
 const SurveyRespond = lazy(() => import("@/features/surveys/SurveyRespond"));
 const PortalViewer = lazy(() => import("@/features/web-portals/PortalViewer"));
+const PublicDiagramPage = lazy(() => import("@/features/diagrams/PublicDiagramPage"));
 const BpmDashboard = lazy(() => import("@/features/bpm/BpmDashboard"));
 const ProcessFlowEditorPage = lazy(() => import("@/features/bpm/ProcessFlowEditorPage"));
 const PpmHome = lazy(() => import("@/features/ppm/PpmHome"));
@@ -94,17 +97,17 @@ function PageLoader() {
 
 /** Inner component that handles authenticated vs public routes. */
 function AppRoutes() {
-  const { user, loading, login, register, ssoCallback, setPassword, logout, refreshUser } =
-    useAuth();
-
-  // Sync `document.title` for every route — authenticated and public alike —
-  // so public pages (Web Portal, set-password, forgot/reset, SSO callback)
-  // inherit the admin-configured Application Title instead of the static
-  // «Turbo EA» default baked into index.html (#590).
-  const appTitle = useAppTitle();
-  useEffect(() => {
-    document.title = appTitle;
-  }, [appTitle]);
+  const {
+    user,
+    loading,
+    login,
+    register,
+    ssoCallback,
+    setPassword,
+    logout,
+    refreshUser,
+    proxySession,
+  } = useAuth();
 
   if (loading) {
     return (
@@ -119,10 +122,17 @@ function AppRoutes() {
       <Routes>
         {/* Public portal route — accessible without login */}
         <Route path="/portal/:slug" element={<Suspense fallback={<PageLoader />}><PortalViewer /></Suspense>} />
-        {/* SSO callback route */}
-        <Route path="/auth/callback" element={<SsoCallback onSsoCallback={ssoCallback} />} />
+        <Route path="/embed/diagram/:slug" element={<Suspense fallback={<PageLoader />}><PublicDiagramPage /></Suspense>} />
+        {/* SSO callback route — shared by user login and SSO-gated portals */}
+        <Route
+          path="/auth/callback"
+          element={<Suspense fallback={<PageLoader />}><SsoCallback onSsoCallback={ssoCallback} /></Suspense>}
+        />
         {/* Password setup route (for invited users) */}
-        <Route path="/auth/set-password" element={<SetPasswordPage onSetPassword={setPassword} />} />
+        <Route
+          path="/auth/set-password"
+          element={<Suspense fallback={<PageLoader />}><SetPasswordPage onSetPassword={setPassword} /></Suspense>}
+        />
         {/* Forgot / reset password routes */}
         <Route
           path="/auth/forgot-password"
@@ -133,7 +143,12 @@ function AppRoutes() {
           element={<Suspense fallback={<PageLoader />}><ResetPasswordPage /></Suspense>}
         />
         {/* Everything else redirects to login */}
-        <Route path="*" element={<LoginPage onLogin={login} onRegister={register} />} />
+        <Route
+          path="*"
+          element={
+            <LoginPage onLogin={login} onRegister={register} onProxySession={proxySession} />
+          }
+        />
       </Routes>
     );
   }
@@ -142,6 +157,13 @@ function AppRoutes() {
     <Routes>
       {/* Public portal route — also accessible when logged in */}
       <Route path="/portal/:slug" element={<Suspense fallback={<PageLoader />}><PortalViewer /></Suspense>} />
+        <Route path="/embed/diagram/:slug" element={<Suspense fallback={<PageLoader />}><PublicDiagramPage /></Suspense>} />
+      {/* SSO callback — reachable while logged in too, so an admin previewing an
+          SSO portal completes the portal sign-in on the same shared route. */}
+      <Route
+        path="/auth/callback"
+        element={<Suspense fallback={<PageLoader />}><SsoCallback onSsoCallback={ssoCallback} /></Suspense>}
+      />
       {/* Authenticated routes */}
       <Route
         path="*"
@@ -149,6 +171,10 @@ function AppRoutes() {
           <AuthProvider user={user} refreshUser={refreshUser}>
           <AppLayout user={user} onLogout={logout}>
             <Suspense fallback={<PageLoader />}>
+              {/* One guard for the whole table: every route is gated on the
+                  permission ROUTE_PERMISSIONS declares for it, so a typed URL
+                  is checked exactly like the nav item that leads to it. */}
+              <RouteGuard>
               <Routes>
                 <Route path="/" element={<Dashboard />} />
                 <Route path="/inventory" element={<InventoryPage />} />
@@ -189,25 +215,28 @@ function AppRoutes() {
                 <Route path="/todos" element={<TodosPage />} />
                 <Route path="/surveys" element={<Navigate to="/todos?tab=surveys" />} />
                 <Route path="/surveys/:surveyId/respond/:cardId" element={<SurveyRespond />} />
-                <Route path="/admin/metamodel" element={<RequirePermission permission="admin.metamodel"><MetamodelAdmin /></RequirePermission>} />
-                <Route path="/admin/users" element={<RequirePermission permission="admin.users"><UsersAdmin /></RequirePermission>} />
-                <Route path="/admin/settings" element={<RequirePermission permission="admin.settings"><SettingsAdmin /></RequirePermission>} />
-                <Route path="/admin/eol" element={<RequirePermission permission="eol.manage"><Navigate to="/admin/settings?tab=eol" /></RequirePermission>} />
-                <Route path="/admin/web-portals" element={<RequirePermission permission="web_portals.manage"><Navigate to="/admin/settings?tab=web-portals" /></RequirePermission>} />
-                <Route path="/admin/servicenow" element={<RequirePermission permission="servicenow.manage"><Navigate to="/admin/settings?tab=servicenow" /></RequirePermission>} />
-                <Route path="/admin/surveys" element={<RequirePermission permission="surveys.manage"><SurveysAdmin /></RequirePermission>} />
-                <Route path="/admin/surveys/new" element={<RequirePermission permission="surveys.manage"><SurveyBuilder /></RequirePermission>} />
-                <Route path="/admin/surveys/:id/results" element={<RequirePermission permission="surveys.manage"><SurveyResults /></RequirePermission>} />
-                <Route path="/admin/surveys/:id" element={<RequirePermission permission="surveys.manage"><SurveyBuilder /></RequirePermission>} />
+                <Route path="/admin/metamodel" element={<MetamodelAdmin />} />
+                <Route path="/admin/users" element={<UsersAdmin />} />
+                <Route path="/admin/settings" element={<SettingsAdmin />} />
+                <Route path="/admin/eol" element={<Navigate to="/admin/settings?tab=eol" />} />
+                <Route path="/admin/web-portals" element={<Navigate to="/admin/settings?tab=web-portals" />} />
+                <Route path="/admin/servicenow" element={<Navigate to="/admin/settings?tab=servicenow" />} />
+                <Route path="/admin/extensions" element={<ExtensionsAdmin />} />
+                <Route path="/ext/*" element={<ExtensionRoutesOutlet />} />
+                <Route path="/admin/surveys" element={<SurveysAdmin />} />
+                <Route path="/admin/surveys/new" element={<SurveyBuilder />} />
+                <Route path="/admin/surveys/:id/results" element={<SurveyResults />} />
+                <Route path="/admin/surveys/:id" element={<SurveyBuilder />} />
                 <Route path="/turbolens" element={<ModuleGate module="turbolens"><TurboLensPage /></ModuleGate>} />
                 <Route path="/turbolens/assessments/:id" element={<ModuleGate module="turbolens"><AssessmentViewer /></ModuleGate>} />
-                <Route path="/admin/turbolens" element={<RequirePermission permission="turbolens.manage"><Navigate to="/admin/settings?tab=turbolens" /></RequirePermission>} />
+                <Route path="/admin/turbolens" element={<Navigate to="/admin/settings?tab=turbolens" />} />
                 <Route path="/capability-catalogue" element={<CapabilityCataloguePage />} />
                 <Route path="/process-catalogue" element={<ProcessCataloguePage />} />
                 <Route path="/value-stream-catalogue" element={<ValueStreamCataloguePage />} />
                 <Route path="/principles-catalogue" element={<PrinciplesCataloguePage />} />
                 <Route path="*" element={<Navigate to="/" />} />
               </Routes>
+              </RouteGuard>
             </Suspense>
           </AppLayout>
           </AuthProvider>
@@ -249,6 +278,13 @@ export default function App() {
         <ThemeProvider theme={theme}>
           <CssBaseline />
           <BrowserRouter>
+            {/* Sole writer of `document.title`, for every route — authenticated
+                and public alike — so public pages (Web Portal, set-password,
+                forgot/reset, SSO callback) inherit the admin-configured
+                Application Title instead of the static «Turbo EA» default baked
+                into index.html (#590), and every other page names itself in
+                front of it (#1085). */}
+            <DocumentTitle />
             <AppRoutes />
           </BrowserRouter>
         </ThemeProvider>

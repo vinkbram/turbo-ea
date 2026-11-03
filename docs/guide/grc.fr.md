@@ -27,28 +27,38 @@ Le sous-onglet Décisions est le **registre principal des Architecture Decision 
 
 Les ADR documentent les décisions d'architecture importantes ainsi que leur contexte, conséquences et alternatives envisagées. Les décisions émises par l'assistant TurboLens Architect arrivent ici sous forme de brouillons à valider.
 
+La grille peut aussi être **regroupée par statut** via le bouton *Grouper par* à côté du champ de recherche : brouillons, décisions en revue et décisions signées se replient sous leurs propres en-têtes, et la case de l'en-tête sélectionne tout le groupe pour un export groupé.
+
 #### Colonnes du tableau
 
 La grille ADR reprend la disposition de la grille Inventaire :
 
 | Colonne | Description |
 |---------|-------------|
-| **N° de réf.** | Numéro de référence généré automatiquement (ADR-001, ADR-002, …) |
-| **Titre** | Titre de l'ADR |
+| **N° de réf.** | Numéro de référence généré automatiquement (ADR-001, ADR-002, …) avec un point de statut |
 | **Statut** | Puce colorée — Brouillon, En revue ou Signé |
-| **Cartes liées** | Pilules colorées correspondant à la couleur du type de chaque carte liée |
+| **Titre** | Titre de l'ADR |
+| **Décision** | Extrait en texte brut de la décision |
+| **Cartes liées** | Pilules colorées correspondant à la couleur du type de chaque fiche liée |
+| **Créé par** | Auteur de l'ADR |
 | **Créé** | Date de création |
 | **Modifié** | Date de dernière modification |
 | **Signé** | Date de signature |
-| **Révision** | Numéro de révision |
+| **Signé par** | Une pilule par signataire ayant signé |
+
+Chaque colonne dispose d'un **filtre d'en-tête** — filtres textuels sur les colonnes de texte, filtres de date sur les colonnes de date — chacun avec son propre bouton **Réinitialiser**. Dès qu'un filtre de colonne est actif, un bouton **Effacer les filtres de colonne** apparaît dans la barre d'outils de la grille pour tous les effacer d'un coup. La largeur, l'ordre et le tri des colonnes ainsi que les filtres actifs sont mémorisés par navigateur.
 
 #### Barre latérale de filtres
 
-Une barre latérale de filtres persistante à gauche propose :
+La barre latérale persistante à gauche comporte deux onglets :
 
-- **Types de carte** — cases à cocher avec des points colorés filtrant par types de cartes liées
-- **Statut** — Brouillon / En revue / Signé
-- **Date de création** / **Date de modification** / **Date de signature** — plages de dates de/à
+- **Filtres** — filtres à facettes sur la liste des ADR :
+    - **Types de fiche** — cases à cocher avec des points colorés filtrant par types de fiches liées
+    - **Cartes liées** — filtrer par fiches liées spécifiques
+    - **Statut** — Brouillon / En revue / Signé
+    - **Signé par** — filtrer par signataire
+    - **Date de création** / **Date de modification** / **Date de signature** — plages de dates de/à
+- **Colonnes** — choisir les colonnes visibles de la grille. **N° de réf.** et **Titre** sont toujours affichés ; **Réinitialiser** restaure la sélection par défaut. Votre choix est mémorisé par navigateur.
 
 Utilisez la barre de **filtre rapide** pour une recherche en texte intégral. Faites un clic droit sur n'importe quelle ligne pour un menu contextuel (**Modifier**, **Aperçu**, **Dupliquer**, **Supprimer**).
 
@@ -56,18 +66,18 @@ Utilisez la barre de **filtre rapide** pour une recherche en texte intégral. Fa
 
 Les ADR peuvent être créés depuis trois endroits — tous ouvrent le même éditeur et alimentent le même registre :
 
-1. **GRC → Gouvernance → Décisions** : cliquez sur **+ Nouvel ADR**, remplissez le titre et liez optionnellement des cartes (y compris des initiatives).
+1. **GRC → Gouvernance → Décisions** : cliquez sur **+ Nouvel ADR**, remplissez le titre et liez optionnellement des fiches (y compris des initiatives).
 2. **Espace de travail EA Delivery** : sélectionnez une initiative, puis cliquez sur **+ Nouvel artefact ▾** en haut de la page (ou **+ Ajouter** dans la section *Décisions d'architecture*) et choisissez **Nouvelle décision d'architecture** — l'initiative est pré-liée.
-3. **Carte → onglet Ressources** : cliquez sur **Créer ADR** — la carte courante est pré-liée.
+3. **Carte → onglet Ressources** : cliquez sur **Créer ADR** — la fiche courante est pré-liée.
 
-Dans tous les cas, vous pouvez rechercher et lier des cartes supplémentaires lors de la création. Les initiatives sont liées via le même mécanisme de liaison de cartes que toute autre carte, ce qui permet à un ADR de référencer plusieurs initiatives. L'éditeur s'ouvre avec des sections pour **Contexte**, **Décision**, **Conséquences** et **Alternatives envisagées**.
+Dans tous les cas, vous pouvez rechercher et lier des fiches supplémentaires lors de la création. Les initiatives sont liées via le même mécanisme de liaison de fiches que toute autre fiche, ce qui permet à un ADR de référencer plusieurs initiatives. L'éditeur s'ouvre avec des sections pour **Contexte**, **Décision**, **Conséquences** et **Alternatives envisagées**.
 
 #### L'éditeur ADR
 
 L'éditeur offre :
 
 - Édition de texte riche pour chaque section (Contexte, Décision, Conséquences, Alternatives envisagées)
-- Liaison de cartes — connectez l'ADR aux cartes pertinentes (applications, composants IT, initiatives, …). Les initiatives sont liées via la fonctionnalité standard de liaison de cartes, et non via un champ dédié, ce qui permet à un ADR de référencer plusieurs initiatives
+- Liaison de fiches — connectez l'ADR aux fiches pertinentes (applications, composants IT, initiatives, …). Les initiatives sont liées via la fonctionnalité standard de liaison de fiches, et non via un champ dédié, ce qui permet à un ADR de référencer plusieurs initiatives
 - Décisions associées — référencez d'autres ADR
 
 #### Workflow de signature
@@ -84,11 +94,13 @@ Les ADR signés sont verrouillés et ne peuvent pas être modifiés — pour app
 
 #### Révisions
 
-Ouvrez un ADR signé et cliquez sur **Réviser** pour créer un nouveau brouillon basé sur la version signée. La nouvelle révision hérite du contenu et des liaisons de cartes et reçoit un numéro de révision incrémentiel. Chaque révision conserve sa propre trace de signature.
+Ouvrez un ADR signé et cliquez sur **Réviser** pour créer un nouveau brouillon basé sur la version signée. La nouvelle révision hérite du contenu et des liaisons de fiches et reçoit un numéro de révision incrémentiel. Chaque révision conserve sa propre trace de signature.
 
 #### Aperçu
 
 Cliquez sur l'icône d'aperçu pour afficher une version en lecture seule et formatée de l'ADR — utile pour la revue avant signature.
+
+Depuis l'aperçu, cliquez sur **PDF** pour ouvrir une copie prête à imprimer dans un nouvel onglet — métadonnées, les quatre sections, fiches liées, sections d'extension et bloc de signatures, avec l'approbateur et la date d'impression en pied de page. L'éditeur propose le même bouton **PDF** ainsi que **Word**, qui télécharge la décision au format `.docx` tant qu'elle n'est pas signée ; les deux exportent l'état courant de l'éditeur, modifications non enregistrées comprises.
 
 ## Risque
 

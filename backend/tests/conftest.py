@@ -27,6 +27,24 @@ from sqlalchemy.pool import NullPool
 from app.core.permissions import MEMBER_PERMISSIONS, VIEWER_PERMISSIONS
 from app.core.security import create_access_token, hash_password
 from app.models.base import Base
+from tests import mutation_plugin
+
+# ``--shard K/N`` (CI runs the suite as shards on parallel runners). Importing the
+# hooks registers them on this conftest; the implementation lives in its own
+# module so tests/core/test_shard_option.py can load it under ``pytester``.
+from tests.shard_plugin import (  # noqa: F401
+    pytest_addoption,
+    pytest_collection_modifyitems,
+)
+from tests.shard_plugin import pytest_configure as _shard_configure
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    _shard_configure(config)
+    # Mutation runs leave out tests that scan source as text (see the module).
+    config.addinivalue_line("markers", mutation_plugin.DESCRIPTION)
+    config.pluginmanager.register(mutation_plugin, "turbo-ea-mutation")
+
 
 # Pre-computed bcrypt hash for the default test password "TestPassword1".
 # Avoids ~200ms of CPU per create_user() call — saves minutes across 800+ tests.
@@ -48,10 +66,19 @@ def _test_db_url() -> str:
 
 
 def _worker_schema() -> str | None:
-    """Return a per-worker schema name when running under pytest-xdist."""
+    """Return a per-worker schema name when tests run in parallel processes.
+
+    pytest-xdist names its workers. mutmut does not: it forks one pytest run
+    per mutant, several at once, each of which would otherwise create and drop
+    every table in the same schema under the others. ``MUTANT_UNDER_TEST`` is
+    set in every process mutmut runs tests in, and a forked child's pid is
+    unique among the ones alive at the same time.
+    """
     worker = os.getenv("PYTEST_XDIST_WORKER")
     if worker:
         return f"test_{worker}"
+    if os.getenv("MUTANT_UNDER_TEST"):
+        return f"test_mut_{os.getpid()}"
     return None
 
 
@@ -106,6 +133,11 @@ def test_engine():
         asyncio.run(_setup())
     except Exception as exc:
         asyncio.run(engine.dispose())
+        # A skip is right for a laptop without Docker. For a mutation run it is
+        # a silent lie: every database test skips, every mutant they would have
+        # killed reads "no tests" or "survived", and the run still exits 0.
+        if os.getenv("TEST_DB_REQUIRED"):
+            pytest.fail(f"Test database not available ({exc}) and TEST_DB_REQUIRED is set")
         pytest.skip(f"Test database not available ({exc})")
 
     yield engine
@@ -196,6 +228,44 @@ async def client(app):
 
 
 # ---------------------------------------------------------------------------
+# updated_at observation
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def card_update_sql(db):
+    """Record whether each ``UPDATE cards`` re-derived ``updated_at`` from now().
+
+    You cannot detect an ``updated_at`` bump by comparing timestamps in a test:
+    PostgreSQL's ``now()`` is ``transaction_timestamp()``, constant for the life
+    of a transaction, and the ``db`` fixture wraps the whole test in one. A
+    before/after comparison is therefore byte-identical however many UPDATEs
+    were emitted, and the assertion passes vacuously.
+
+    The real discriminator is the rendered SET clause: ``updated_at=now()``
+    when the ``onupdate`` default fired, a bound parameter when
+    ``derived_writes`` pinned it. See the updated_at invariant in CLAUDE.md.
+    """
+    from types import SimpleNamespace
+
+    statements: list[str] = []
+    bind = db.sync_session.get_bind()
+
+    @sa_event.listens_for(bind, "before_cursor_execute")
+    def _record(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("UPDATE CARDS"):
+            statements.append(statement)
+
+    yield SimpleNamespace(
+        statements=statements,
+        bumped=lambda: any("updated_at=now()" in s.lower() for s in statements),
+        clear=statements.clear,
+    )
+
+    sa_event.remove(bind, "before_cursor_execute", _record)
+
+
+# ---------------------------------------------------------------------------
 # Permission cache cleanup (autouse)
 # ---------------------------------------------------------------------------
 
@@ -207,9 +277,11 @@ def _clear_permission_cache():
 
     PermissionService._role_cache.clear()
     PermissionService._srd_cache.clear()
+    PermissionService.invalidate_type_permission_cache()
     yield
     PermissionService._role_cache.clear()
     PermissionService._srd_cache.clear()
+    PermissionService.invalidate_type_permission_cache()
 
 
 @pytest.fixture(autouse=True)
@@ -226,8 +298,16 @@ def _disable_rate_limiter():
 # Factory helpers
 # ---------------------------------------------------------------------------
 
+# The longest role key ``POST /roles`` accepts (50 characters, the width of
+# ``roles.key``). Every column that stores an assigned role key must hold it
+# (#1330: ``users.role`` and ``sso_invitations.role`` were ``VARCHAR(20)``).
+LONG_ROLE_KEY = "regional_application_owner_for_emea_and_apac_zone1"
+assert len(LONG_ROLE_KEY) == 50
 
-async def create_role(db, *, key="admin", label="Admin", permissions=None, is_system=True):
+
+async def create_role(
+    db, *, key="admin", label="Admin", permissions=None, is_system=True, is_default=False
+):
     """Insert a role into the test database."""
     from app.models.role import Role
 
@@ -236,11 +316,25 @@ async def create_role(db, *, key="admin", label="Admin", permissions=None, is_sy
         label=label,
         permissions=permissions if permissions is not None else {"*": True},
         is_system=is_system,
+        is_default=is_default,
         color="#757575",
     )
     db.add(role)
     await db.flush()
     return role
+
+
+async def stored_role(db, model, email: str) -> str:
+    """The ``role`` column as the database holds it for ``email``, not the
+    session's cached copy — what a request actually wrote."""
+    from sqlalchemy import select
+
+    row = (
+        await db.execute(
+            select(model).where(model.email == email).execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    return row.role
 
 
 async def create_user(
@@ -280,10 +374,21 @@ async def create_card_type(
         label=label,
         icon=kwargs.get("icon", "apps"),
         color=kwargs.get("color", "#0f7eb5"),
+        category=kwargs.get("category"),
         fields_schema=fields_schema if fields_schema is not None else [],
+        section_config=kwargs.get("section_config", {}),
+        subtypes=kwargs.get("subtypes", []),
+        # Legacy JSONB mirror of the stakeholder role definitions — only read
+        # when the definition table has no rows for the type.
+        stakeholder_roles=kwargs.get("stakeholder_roles", []),
         has_hierarchy=kwargs.get("has_hierarchy", False),
+        hierarchy_labels=kwargs.get("hierarchy_labels", []),
+        allow_card_logo=kwargs.get("allow_card_logo", False),
+        # Per-role overrides of the type-scoped inventory permissions.
+        role_permissions=kwargs.get("role_permissions", {}),
         built_in=kwargs.get("built_in", False),
         is_hidden=kwargs.get("is_hidden", False),
+        translations=kwargs.get("translations", {}),
     )
     db.add(ct)
     await db.flush()
@@ -304,13 +409,140 @@ async def create_card(db, *, card_type="Application", name="Test Card", user_id=
         attributes=kwargs.get("attributes", {}),
         lifecycle=kwargs.get("lifecycle", {}),
         description=kwargs.get("description"),
+        alias=kwargs.get("alias"),
         parent_id=kwargs.get("parent_id"),
+        parent_label=kwargs.get("parent_label"),
         created_by=user_id,
         updated_by=user_id,
     )
     db.add(card)
     await db.flush()
     return card
+
+
+async def create_budget_line(
+    db, *, initiative_id, fiscal_year=2025, category="capex", amount=0.0, description=None
+):
+    """Insert a PPM budget line (planned spend for one fiscal year)."""
+    from app.models.ppm_cost_line import PpmBudgetLine
+
+    line = PpmBudgetLine(
+        initiative_id=initiative_id,
+        fiscal_year=fiscal_year,
+        category=category,
+        description=description,
+        amount=amount,
+    )
+    db.add(line)
+    await db.flush()
+    return line
+
+
+async def create_cost_line(
+    db,
+    *,
+    initiative_id,
+    category="capex",
+    description="Cost line",
+    planned=0.0,
+    actual=0.0,
+    date=None,
+):
+    """Insert a PPM cost line. ``date`` may be None — such a row counts towards
+    the totals but belongs to no fiscal year."""
+    from app.models.ppm_cost_line import PpmCostLine
+
+    line = PpmCostLine(
+        initiative_id=initiative_id,
+        description=description,
+        category=category,
+        planned=planned,
+        actual=actual,
+        date=date,
+    )
+    db.add(line)
+    await db.flush()
+    return line
+
+
+async def create_wbs(
+    db, *, initiative_id, title="Work package", parent_id=None, completion=0.0, is_milestone=False
+):
+    """Insert a PPM work package (or milestone) row."""
+    from app.models.ppm_wbs import PpmWbs
+
+    wbs = PpmWbs(
+        initiative_id=initiative_id,
+        parent_id=parent_id,
+        title=title,
+        completion=completion,
+        is_milestone=is_milestone,
+    )
+    db.add(wbs)
+    await db.flush()
+    return wbs
+
+
+async def create_task(
+    db, *, initiative_id, title="Task", status="todo", wbs_id=None, start_date=None, due_date=None
+):
+    """Insert a PPM task row."""
+    from app.models.ppm_task import PpmTask
+
+    task = PpmTask(
+        initiative_id=initiative_id,
+        title=title,
+        status=status,
+        wbs_id=wbs_id,
+        start_date=start_date,
+        due_date=due_date,
+    )
+    db.add(task)
+    await db.flush()
+    return task
+
+
+async def create_ppm_risk(
+    db, *, initiative_id, title="Risk", probability=3, impact=3, status="open"
+):
+    """Insert a PPM (initiative-scoped) risk row."""
+    from app.models.ppm_risk import PpmRisk
+
+    risk = PpmRisk(
+        initiative_id=initiative_id,
+        title=title,
+        probability=probability,
+        impact=impact,
+        risk_score=probability * impact,
+        status=status,
+    )
+    db.add(risk)
+    await db.flush()
+    return risk
+
+
+async def create_status_report(
+    db,
+    *,
+    initiative_id,
+    report_date,
+    schedule_health="onTrack",
+    cost_health="onTrack",
+    scope_health="onTrack",
+):
+    """Insert a PPM status report row."""
+    from app.models.ppm_status_report import PpmStatusReport
+
+    report = PpmStatusReport(
+        initiative_id=initiative_id,
+        report_date=report_date,
+        schedule_health=schedule_health,
+        cost_health=cost_health,
+        scope_health=scope_health,
+    )
+    db.add(report)
+    await db.flush()
+    return report
 
 
 async def create_relation_type(
@@ -336,6 +568,7 @@ async def create_relation_type(
         built_in=kwargs.get("built_in", False),
         is_hidden=kwargs.get("is_hidden", False),
         sort_order=kwargs.get("sort_order", 0),
+        translations=kwargs.get("translations", {}),
     )
     db.add(rt)
     await db.flush()
@@ -377,10 +610,102 @@ async def create_stakeholder_role_def(
         color=kwargs.get("color", "#757575"),
         sort_order=kwargs.get("sort_order", 0),
         is_archived=kwargs.get("is_archived", False),
+        counts_for_quality=kwargs.get("counts_for_quality", True),
     )
     db.add(srd)
     await db.flush()
     return srd
+
+
+async def create_analysis_run(
+    db, *, analysis_type="compliance", status="completed", user_id=None, results=None
+):
+    """Insert a TurboLens analysis run (the parent row every compliance
+    finding and every background-analysis result hangs off)."""
+    from datetime import datetime, timezone
+
+    from app.models.turbolens import TurboLensAnalysisRun
+
+    run = TurboLensAnalysisRun(
+        id=uuid.uuid4(),
+        analysis_type=analysis_type,
+        status=status,
+        started_at=datetime.now(timezone.utc),
+        results=results,
+        created_by=user_id,
+    )
+    db.add(run)
+    await db.flush()
+    return run
+
+
+async def create_compliance_finding(db, run_id, **kwargs):
+    """Insert a compliance finding on ``run_id`` with sensible defaults
+    (a landscape-level GDPR DPIA finding, ``decision="verified"``)."""
+    from app.models.turbolens import TurboLensComplianceFinding
+
+    row = TurboLensComplianceFinding(
+        id=uuid.uuid4(),
+        run_id=run_id,
+        regulation=kwargs.get("regulation", "gdpr"),
+        regulation_article=kwargs.get("regulation_article", "Art. 35"),
+        card_id=kwargs.get("card_id"),
+        scope_type=kwargs.get("scope_type", "landscape" if not kwargs.get("card_id") else "card"),
+        category=kwargs.get("category", "privacy"),
+        requirement=kwargs.get("requirement", "A DPIA is required."),
+        status=kwargs.get("status", "non_compliant"),
+        severity=kwargs.get("severity", "high"),
+        gap_description=kwargs.get("gap_description", "No DPIA on file."),
+        evidence=kwargs.get("evidence"),
+        remediation=kwargs.get("remediation", "Run and document a DPIA."),
+        ai_detected=kwargs.get("ai_detected", False),
+        finding_key=kwargs.get("finding_key", f"k-{uuid.uuid4().hex}"),
+        decision=kwargs.get("decision", "verified"),
+        risk_id=kwargs.get("risk_id"),
+    )
+    db.add(row)
+    await db.flush()
+    return row
+
+
+async def create_risk(
+    db, *, title="Risk", reference=None, status="identified", owner_id=None, **kwargs
+):
+    """Insert an EA Risk Register row. ``reference`` defaults to the next
+    free ``R-NNNNNN`` so several risks can be created in one test."""
+    from app.models.risk import Risk
+    from app.services.risk_service import derive_level, next_reference
+
+    initial_probability = kwargs.get("initial_probability", "medium")
+    initial_impact = kwargs.get("initial_impact", "medium")
+    residual_probability = kwargs.get("residual_probability")
+    residual_impact = kwargs.get("residual_impact")
+    risk = Risk(
+        reference=reference or await next_reference(db),
+        title=title,
+        description=kwargs.get("description", ""),
+        category=kwargs.get("category", "operational"),
+        source_type=kwargs.get("source_type", "manual"),
+        source_ref=kwargs.get("source_ref"),
+        initial_probability=initial_probability,
+        initial_impact=initial_impact,
+        initial_level=derive_level(initial_probability, initial_impact),
+        residual_probability=residual_probability,
+        residual_impact=residual_impact,
+        residual_level=(
+            derive_level(residual_probability, residual_impact)
+            if residual_probability and residual_impact
+            else None
+        ),
+        owner_id=owner_id,
+        target_resolution_date=kwargs.get("target_resolution_date"),
+        status=status,
+        acceptance_rationale=kwargs.get("acceptance_rationale"),
+        created_by=kwargs.get("created_by"),
+    )
+    db.add(risk)
+    await db.flush()
+    return risk
 
 
 def auth_headers(user) -> dict[str, str]:
@@ -390,8 +715,67 @@ def auth_headers(user) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
+# Seams for code that reaches outside the request (see tests/seams.py)
+# ---------------------------------------------------------------------------
+
+# Every place the app opens a session of its own. The first is the lazy
+# ``from app.database import async_session`` inside background tasks and
+# loops; the rest bind the name at import time and must be patched where
+# they hold it.
+_ASYNC_SESSION_TARGETS = (
+    "app.database.async_session",
+    "app.api.v1.migration.async_session",
+    "app.api.v1.workspace.async_session",
+    "app.services.extensions.startup.async_session",
+)
+
+
+@pytest.fixture
+def patched_async_session(db, monkeypatch):
+    """Hand the test's savepoint session to every ``async_session()`` the
+    code under test opens, so background jobs see the test's rows and
+    cannot leak a connection to the real database. Returns the factory."""
+    from tests.seams import session_factory_for
+
+    factory = session_factory_for(db)
+    for target in _ASYNC_SESSION_TARGETS:
+        monkeypatch.setattr(target, factory)
+    return factory
+
+
+@pytest.fixture
+def fake_call_ai(monkeypatch):
+    """A scripted ``call_ai`` installed on every module that consumes it."""
+    from tests.seams import FakeCallAi
+
+    return FakeCallAi().install(monkeypatch)
+
+
+@pytest.fixture
+def sources_registry_snapshot():
+    """Restore the migration adapter registry after a test registers a
+    throwaway source (``register_source`` mutates module state)."""
+    from app.services.migration.registry import SOURCES
+
+    before = dict(SOURCES)
+    yield
+    SOURCES.clear()
+    SOURCES.update(before)
+
+
+# ---------------------------------------------------------------------------
 # Convenience fixtures
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+async def default_categories(db):
+    """The four built-in card type categories (EA layers). The schema is built
+    with ``create_all`` and the seed never runs, so a test that creates or edits
+    a card type with a ``category`` needs them present to pass validation."""
+    from app.services.card_type_categories import seed_default_categories
+
+    await seed_default_categories(db)
 
 
 @pytest.fixture

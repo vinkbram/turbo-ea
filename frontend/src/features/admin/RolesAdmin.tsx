@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
@@ -29,6 +29,8 @@ import AccordionDetails from "@mui/material/AccordionDetails";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { api } from "@/api/client";
 import type { AppRole } from "@/types";
+import { ROLE_COLOR_PRESETS } from "@/theme/tokens";
+import { useTheme } from "@mui/material/styles";
 
 /* ------------------------------------------------------------------ */
 /*  Types                                                              */
@@ -41,6 +43,33 @@ interface PermissionGroup {
 
 type PermissionsSchema = Record<string, PermissionGroup>;
 
+/**
+ * Drop stored permission keys the editor cannot display.
+ *
+ * The permission editor renders only what `/roles/permissions-schema` returns,
+ * but the whole stored map is sent back on save — so a key the schema does not
+ * know about (a pre-024 name left in an older database, say) is invisible here,
+ * impossible to untick, and rejected by the API, taking the label, colour and
+ * every other edit down with it.
+ *
+ * Two things are deliberately kept: `*`, the admin role's wildcard, which is
+ * real but never appears in the schema; and the whole map when the schema is
+ * empty, since a failed schema fetch is not evidence that a role has no
+ * permissions.
+ */
+export function retainKnownPermissions(
+  permissions: Record<string, boolean>,
+  schema: PermissionsSchema,
+): Record<string, boolean> {
+  const known = new Set(
+    Object.values(schema).flatMap((group) => Object.keys(group.permissions)),
+  );
+  if (known.size === 0) return { ...permissions };
+  return Object.fromEntries(
+    Object.entries(permissions).filter(([key]) => key === "*" || known.has(key)),
+  );
+}
+
 interface CreateFormState {
   key: string;
   label: string;
@@ -52,33 +81,39 @@ const EMPTY_CREATE_FORM: CreateFormState = {
   key: "",
   label: "",
   description: "",
-  color: "#1976d2",
+  color: ROLE_COLOR_PRESETS[0],
 };
-
-const PRESET_COLORS = [
-  "#1976d2",
-  "#388e3c",
-  "#d32f2f",
-  "#f57c00",
-  "#7b1fa2",
-  "#0097a7",
-  "#c2185b",
-  "#5d4037",
-  "#455a64",
-  "#303f9f",
-  "#00796b",
-  "#afb42b",
-];
 
 /* ------------------------------------------------------------------ */
 /*  Component                                                          */
 /* ------------------------------------------------------------------ */
 
-export default function RolesAdmin() {
+interface RolesAdminProps {
+  /**
+   * Fired after a role is created, saved, archived or restored.
+   *
+   * The parent (`UsersAdmin`) keeps its own copy of the role list for the Users
+   * tab — the grid's role chips, the inline role dropdown, the bulk-role dialog
+   * and the filter sidebar all read it — and fetches it once on mount. Without
+   * this callback a role added or renamed here stays invisible over there until
+   * the page is reloaded (#1020).
+   *
+   * Deliberately not fired from `fetchRoles`: that also runs on mount and on the
+   * "Show archived" toggle, neither of which changes anything for the parent.
+   */
+  onRolesChanged?: () => void;
+}
+
+export default function RolesAdmin({ onRolesChanged }: RolesAdminProps) {
+  const theme = useTheme();
   const { t } = useTranslation(["admin", "common"]);
   /* ---- Data state ---- */
   const [roles, setRoles] = useState<AppRole[]>([]);
   const [schema, setSchema] = useState<PermissionsSchema>({});
+  // `fetchRoleDetail` is a `useCallback` with no deps, so it cannot read
+  // `schema` without capturing the empty initial value. Mirror it in a ref.
+  const schemaRef = useRef<PermissionsSchema>(schema);
+  schemaRef.current = schema;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -89,7 +124,7 @@ export default function RolesAdmin() {
   /* ---- Detail editing state ---- */
   const [editLabel, setEditLabel] = useState("");
   const [editDescription, setEditDescription] = useState("");
-  const [editColor, setEditColor] = useState("#1976d2");
+  const [editColor, setEditColor] = useState<string>(ROLE_COLOR_PRESETS[0]);
   const [editIsDefault, setEditIsDefault] = useState(false);
   const [editPermissions, setEditPermissions] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState(false);
@@ -144,7 +179,7 @@ export default function RolesAdmin() {
       setEditDescription(role.description || "");
       setEditColor(role.color);
       setEditIsDefault(role.is_default);
-      setEditPermissions({ ...role.permissions });
+      setEditPermissions(retainKnownPermissions(role.permissions, schemaRef.current));
       setDetailError(null);
     } catch (err) {
       setDetailError(
@@ -200,6 +235,7 @@ export default function RolesAdmin() {
       // Refresh list and detail
       await fetchRoles();
       await fetchRoleDetail(selectedKey);
+      onRolesChanged?.();
     } catch (err) {
       setDetailError(
         err instanceof Error ? err.message : t("roles.saveError")
@@ -230,6 +266,7 @@ export default function RolesAdmin() {
       await fetchRoles();
       setSelectedKey(created.key);
       setSnack(t("roles.createdSuccess"));
+      onRolesChanged?.();
     } catch (err) {
       setCreateError(
         err instanceof Error ? err.message : t("roles.createError")
@@ -255,6 +292,7 @@ export default function RolesAdmin() {
       }
       await fetchRoles();
       setSnack(t("roles.archivedSuccess"));
+      onRolesChanged?.();
     } catch (err) {
       setError(
         err instanceof Error ? err.message : t("roles.archiveError")
@@ -272,6 +310,7 @@ export default function RolesAdmin() {
         await fetchRoleDetail(key);
       }
       setSnack(t("roles.restoredSuccess"));
+      onRolesChanged?.();
     } catch (err) {
       setError(
         err instanceof Error ? err.message : t("roles.restoreError")
@@ -473,7 +512,7 @@ export default function RolesAdmin() {
                 <MaterialSymbol
                   icon="shield_person"
                   size={48}
-                  color="#bdbdbd"
+                  color={theme.palette.action.disabled}
                 />
                 <Typography
                   color="text.secondary"
@@ -615,7 +654,7 @@ export default function RolesAdmin() {
                         flexWrap: "wrap",
                       }}
                     >
-                      {PRESET_COLORS.map((c) => (
+                      {ROLE_COLOR_PRESETS.map((c) => (
                         <Box
                           key={c}
                           onClick={() => {
@@ -686,7 +725,7 @@ export default function RolesAdmin() {
                         borderRadius: 1,
                       }}
                     >
-                      <MaterialSymbol icon="group" size={20} color="#757575" />
+                      <MaterialSymbol icon="group" size={20} color={theme.palette.text.secondary} />
                       <Typography variant="body2" color="text.secondary">
                         {t("roles.usersAssigned", { count: selectedRole.user_count })}
                       </Typography>
@@ -729,6 +768,10 @@ export default function RolesAdmin() {
                       }}
                     >
                       <AccordionSummary
+                        // A div, not the default <button>: the summary holds
+                        // the select-all button, and a button may not contain
+                        // a button. ButtonBase keeps role="button" and keys.
+                        component="div"
                         expandIcon={
                           <MaterialSymbol icon="expand_more" size={20} />
                         }
@@ -889,6 +932,8 @@ export default function RolesAdmin() {
               size="small"
               helperText={t("roles.createKeyHelperText")}
               autoFocus
+              // The width of roles.key and the API's cap (#1330).
+              slotProps={{ htmlInput: { maxLength: 50 } }}
             />
             <TextField
               label={t("common:labels.name")}
@@ -928,7 +973,7 @@ export default function RolesAdmin() {
                   flexWrap: "wrap",
                 }}
               >
-                {PRESET_COLORS.map((c) => (
+                {ROLE_COLOR_PRESETS.map((c) => (
                   <Box
                     key={c}
                     onClick={() => setCreateForm((p) => ({ ...p, color: c }))}
@@ -1002,12 +1047,12 @@ export default function RolesAdmin() {
           {archiveTarget && (
             <Stack spacing={2} sx={{ mt: 1 }}>
               <Typography>
-                <span dangerouslySetInnerHTML={{ __html: t("roles.archiveConfirm", { label: archiveTarget.label }) }} />
+                <span dangerouslySetInnerHTML={{ __html: t("roles.archiveConfirm", { label: archiveTarget.label, interpolation: { escapeValue: true } }) }} />
               </Typography>
               {archiveTarget.user_count !== undefined &&
                 archiveTarget.user_count > 0 && (
                   <Alert severity="warning" variant="outlined">
-                    <span dangerouslySetInnerHTML={{ __html: t("roles.archiveUserWarning", { count: archiveTarget.user_count }) }} />
+                    <span dangerouslySetInnerHTML={{ __html: t("roles.archiveUserWarning", { count: archiveTarget.user_count, interpolation: { escapeValue: true } }) }} />
                   </Alert>
                 )}
               <Typography variant="body2" color="text.secondary">

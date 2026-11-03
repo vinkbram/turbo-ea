@@ -10,7 +10,7 @@ import {
 import type { GroupEntry, GroupMember, GroupNode } from "./portfolioGrouping";
 import type { AppData, ColorResolution, RelSubtype } from "./portfolioHelpers";
 
-const LABELS = { notSet: "Not set", multiple: "Multiple" };
+const LABELS = { notSet: "Not set", multiple: "Multiple", yes: "Yes", no: "No" };
 const TYPE = "BusinessCapability";
 
 function member(id: string, name: string, parentId?: string, ancestorOnly?: boolean): GroupMember {
@@ -235,5 +235,32 @@ describe("buildColorSegmentsFor", () => {
   it("returns [] for the no-colour resolution", () => {
     const entries: GroupEntry[] = [{ app: app("a", ["l1"]), memberId: "l1" }];
     expect(buildColorSegmentsFor(entries, { kind: "none" }, LABELS, false)).toEqual([]);
+  });
+});
+
+describe("buildGroupTree on one side of a self-referencing type", () => {
+  it("groups by the given side only", () => {
+    // hq "has site" site: the row is outgoing on hq and incoming on site.
+    const row = (
+      direction: "outgoing" | "incoming",
+      relatedId: string,
+    ): AppData["relations"][number] => ({
+      relation_type: "org_to_org",
+      direction,
+      related_id: relatedId,
+      related_name: relatedId,
+      related_type: TYPE,
+      attributes: {},
+    });
+    const hq: AppData = { ...app("hq", []), relations: [row("outgoing", "l1")] };
+    const site: AppData = { ...app("site", []), relations: [row("incoming", "l1")] };
+    const members = HIER.filter((m) => m.id === "l1");
+
+    const outgoing = buildGroupTree([hq, site], TYPE, members, undefined, "org_to_org__out");
+    expect(outgoing.map((n) => n.directApps.map((a) => a.id))).toEqual([["hq"]]);
+    const incoming = buildGroupTree([hq, site], TYPE, members, undefined, "org_to_org__in");
+    expect(incoming.map((n) => n.directApps.map((a) => a.id))).toEqual([["site"]]);
+    const either = buildGroupTree([hq, site], TYPE, members, undefined, "org_to_org");
+    expect(either.map((n) => n.directApps.map((a) => a.id).sort())).toEqual([["hq", "site"]]);
   });
 });

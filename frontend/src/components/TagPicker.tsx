@@ -6,6 +6,7 @@ import Box from "@mui/material/Box";
 import { useTranslation } from "react-i18next";
 import type { SxProps, Theme } from "@mui/material/styles";
 import type { TagGroup } from "@/types";
+import { readableTextColor } from "@/lib/color";
 
 interface TagOption {
   id: string;
@@ -27,8 +28,6 @@ interface Props {
   disabled?: boolean;
   size?: "small" | "medium";
   sx?: SxProps<Theme>;
-  /** Force the label to stay shrunk (top-left) regardless of focus / value. */
-  inputLabelShrink?: boolean;
   /** Render the dropdown inline (no portal) — needed when mounted inside
    *  another popup (e.g. AG Grid cell editor) so that clicks on options
    *  don't escape the host popup and dismiss it prematurely. */
@@ -45,7 +44,6 @@ export default function TagPicker({
   disabled = false,
   size,
   sx,
-  inputLabelShrink,
   disablePortal = false,
 }: Props) {
   const { t } = useTranslation("cards");
@@ -163,7 +161,7 @@ export default function TagPicker({
                 ...(size === "small"
                   ? { height: 20, fontSize: "0.7rem", fontWeight: 500, maxWidth: 180 }
                   : {}),
-                ...(option.color ? { bgcolor: option.color, color: "#fff" } : {}),
+                ...(option.color ? { bgcolor: option.color, color: readableTextColor(option.color) } : {}),
               }}
               {...chipProps}
             />
@@ -175,7 +173,6 @@ export default function TagPicker({
           {...params}
           label={label ?? t("tags.pickerLabel")}
           placeholder={placeholder ?? t("tags.pickerPlaceholder")}
-          {...(inputLabelShrink ? { InputLabelProps: { shrink: true } } : {})}
         />
       )}
     />

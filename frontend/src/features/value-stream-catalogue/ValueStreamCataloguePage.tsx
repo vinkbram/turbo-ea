@@ -3,7 +3,9 @@ import Box from "@mui/material/Box";
 import Stack from "@mui/material/Stack";
 import Chip from "@mui/material/Chip";
 import Typography from "@mui/material/Typography";
+import LinkifiedText from "@/components/LinkifiedText";
 import CataloguePage from "@/features/reference-catalogue/CataloguePage";
+import { CARD_TYPE_COLORS, brand } from "@/theme/tokens";
 import type {
   CatalogueKindConfig,
   CatalogueNode,
@@ -51,7 +53,9 @@ function ValueStreamDetailExtras({ node }: { node: CatalogueNode }) {
           <Typography variant="overline" color="text.secondary">
             {t("cards:valueStreamCatalogue.notesLabel")}
           </Typography>
-          <Typography variant="body2">{node.notes}</Typography>
+          <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>
+            <LinkifiedText text={node.notes} />
+          </Typography>
         </Box>
       )}
 
@@ -92,8 +96,8 @@ const config: CatalogueKindConfig = {
   i18nNamespace: "valueStreamCatalogue",
   inventoryCardType: "BusinessContext",
   // Matches the BusinessContext card-type colour in the metamodel seed.
-  accentColor: "#fe6690",
-  selectionColor: "#D63384",
+  accentColor: CARD_TYPE_COLORS.BusinessContext,
+  selectionColor: brand.primary,
   levelLabel: (level) => (level === 1 ? "Stream" : "Stage"),
   heroIcon: "alt_route",
   renderDetailExtras: (node) => <ValueStreamDetailExtras node={node} />,

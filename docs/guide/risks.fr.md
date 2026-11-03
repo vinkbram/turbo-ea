@@ -2,6 +2,8 @@
 
 Le **Registre des risques** capture les risques d'architecture tout au long de leur cycle de vie — de l'identification à la mitigation, à l'évaluation résiduelle, à la surveillance et à la clôture (ou à l'acceptation formelle). Il vit comme l'onglet **Risque** du [module GRC](grc.md) à `/grc?tab=risk`.
 
+La grille du registre peut être **regroupée** : le bouton *Grouper par* de la barre d'outils du tableau classe les risques sous des en-têtes repliables par statut, catégorie, niveau initial ou résiduel, ou responsable, avec un groupe « Non défini » en tête — pratique pour passer le registre en revue groupe par groupe en réunion. Lorsque vous faites défiler un groupe long, son en-tête reste épinglé sous les en-têtes de colonnes : vous ne perdez jamais de vue celui dans lequel vous êtes.
+
 ## Alignement TOGAF
 
 Le registre met en œuvre le processus de gestion des risques d'architecture de **TOGAF ADM Phase G — Implementation Governance** (TOGAF 10 §27) :
@@ -38,12 +40,16 @@ La même mécanique se déclenche indépendamment pour **chaque tâche de mitiga
 
 Les risques sont **plusieurs-à-plusieurs** avec les fiches. Un risque peut affecter plusieurs Applications ou Composants informatiques, et une fiche peut avoir plusieurs risques associés :
 
-- Depuis la page de détail du risque : panneau **Fiches affectées** → rechercher et ajouter. Cliquez sur un `×` pour délier.
+- Depuis la page de détail du risque : panneau **Fiches concernées** → choisissez une fiche et ajoutez-la. Cliquez sur un `×` pour délier. Le sélecteur affiche d'emblée une liste parcourable (inutile de taper), charge d'autres fiches au défilement et masque celles qui sont déjà liées.
 - Depuis n'importe quelle page de détail de fiche : un nouvel onglet **Risques** liste chaque risque associé à cette fiche, avec un retour en un clic vers le registre.
+
+Les fiches liées sont **regroupées par type de fiche**, triées alphabétiquement dans chaque groupe et colorées avec la couleur propre au type. Un risque touchant une douzaine de fiches de plusieurs types reste ainsi lisible d'un coup d'œil. Le même ordre et les mêmes couleurs s'appliquent à la colonne **Fiches** de la grille du registre, où chaque fiche apparaît comme une puce dans la couleur de son type — l'infobulle de la cellule liste l'ensemble sous des en-têtes de type.
 
 ## Tâches de mitigation {: #mitigation-tasks }
 
 La mitigation est capturée sous forme d'**éléments de travail attribués**, et non en texte libre. Sur la page de détail du risque, le panneau **Tâches de mitigation** remplace l'ancien champ unique « plan de mitigation » — chaque ligne est une vraie tâche avec son propre propriétaire, sa date d'échéance, son historique et (en option) sa règle de récurrence.
+
+![Actions de mitigation sur la page de détail du risque](../assets/img/fr/97_risque_taches_attenuation.png)
 
 ### À un coup vs. récurrente
 
@@ -92,6 +98,8 @@ Quand vous cliquez sur **Créer un risque** sur un constat non conforme (voir [T
 
 Le bouton **Exporter** du Registre des risques écrit un `.xlsx` à deux feuilles : la feuille 1 est la grille de risques filtrée, la feuille 2 est une ligne par cycle pour chaque tâche de chaque risque dans le même filtre, incluant le délai de préavis et l'horodatage d'activation. Utilisez-le pour les dossiers d'audit ou pour les parties prenantes sans compte Turbo EA. Chaque ligne de tâche dans le panneau de détail dispose aussi de son propre bouton **Exporter l'historique** pour un classeur par tâche.
 
+Un risque isolé peut aussi être imprimé depuis sa page de détail : **PDF** (à côté de **Supprimer**) ouvre un dossier prêt à imprimer — identification, évaluation initiale et résiduelle, tâches de mitigation avec leurs derniers cycles, fiches affectées, workflow et justification de l'acceptation — dans un nouvel onglet, prêt pour *Enregistrer au format PDF* du navigateur.
+
 ### Importation {: #import }
 
 Le bouton **Importer** à côté d'« Exporter » charge des risques en masse depuis un fichier `.xlsx`. Cliquez sur **Télécharger le modèle** pour obtenir un classeur de départ avec les bons en-têtes, renseignez un risque par ligne, puis téléchargez-le. Une ligne dont la `reference` correspond à un risque existant est **ignorée** (l'importateur ne met jamais à jour de risques existants), de sorte que la réimportation d'un registre précédemment exporté est idempotente ; chaque autre ligne crée un risque **entièrement nouveau** avec une référence `R-NNNNNN` générée automatiquement. L'aperçu indique combien de lignes seront ignorées avant que vous ne confirmiez.
@@ -100,11 +108,24 @@ Colonnes reconnues : `title` (obligatoire), `description`, `category`, `initial_
 
 ## Matrice des risques
 
+![La matrice de risques 4×4 du registre des risques](../assets/img/fr/78_matrice_risques.png)
+
 La Vue d'ensemble Sécurité de TurboLens comme la page du Registre des risques affichent une carte thermique probabilité × impact 4×4. Les cellules sont **cliquables** — cliquez sur une cellule pour filtrer la liste en dessous sur ce compartiment, cliquez à nouveau (ou sur le × du chip) pour effacer. Dans le Registre des risques, vous pouvez basculer la matrice entre les vues **Initiale** et **Résiduelle** pour visualiser les progrès de la mitigation.
 
 ## Grille du registre
 
-Le registre est une grille AG Grid qui reprend les standards de la page [Inventaire](inventory.md) : colonnes triables, filtrables et redimensionnables avec préférences utilisateur persistées (colonnes visibles, ordre de tri, état de la barre latérale). Un bouton **+ Nouveau risque** dans la barre d'outils ouvre le dialogue de création manuelle. Le bouton **Exporter** de la barre d'outils écrit un `.xlsx` à deux feuilles avec la grille de risques filtrée sur la feuille 1 et une ligne par cycle de tâche de mitigation sur la feuille 2 — voir [Tâches de mitigation → Export](#export) pour le format des colonnes.
+Le registre est une grille AG Grid qui reprend les standards de la page [Inventaire](inventory.md) : colonnes triables, filtrables et redimensionnables avec préférences utilisateur persistées (colonnes visibles, ordre de tri, état de la barre latérale). Un bouton **+ Nouveau risque** dans la barre d'outils ouvre le dialogue de création manuelle. Le bouton **Exporter** de la barre d'outils écrit un `.xlsx` à deux feuilles avec la grille de risques filtrée sur la feuille 1 et une ligne par cycle de tâche de mitigation sur la feuille 2 — voir [Tâches de mitigation → Export](#export) pour le format des colonnes. Une colonne **Source** indique si un risque a été saisi à la main, promu depuis un constat de conformité ou créé par une extension, et suit le filtre Source de la barre latérale.
+
+### Filtrer par fiches concernées
+
+La barre latérale de filtres à gauche comporte une section **Fiches concernées** qui répond aux questions de paysage que le filtre de colonne ne peut pas traiter :
+
+- **Fiches** — choisissez une ou plusieurs fiches précises pour voir tous les risques affectant *l'une quelconque* d'entre elles («afficher tous les risques affectant les applications A, B et C»). La liste propose chaque fiche liée à au moins un risque, filtrable par nom.
+- **Type de fiche** — cochez un ou plusieurs types pour voir tous les risques touchant *une quelconque* fiche de ces types («afficher tous les risques affectant une application»), sans nommer de fiche individuelle.
+
+Chaque liste retient **l'une quelconque** de ses propres sélections ; les deux listes se combinent avec **et**. Cocher `Application` et choisir la fiche *Payments Gateway* renvoie donc les risques qui affectent Payments Gateway **et** touchent au moins une application.
+
+Comme tous les autres filtres de la barre latérale, ils restreignent la page entière — les tuiles d'indicateurs, la matrice 4×4, la grille et les deux feuilles de l'export `.xlsx` suivent la sélection active.
 
 ## Propagation Risque ↔ Constat
 

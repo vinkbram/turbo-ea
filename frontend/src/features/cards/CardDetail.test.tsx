@@ -1,8 +1,10 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Routes, Route } from "react-router-dom";
+import { MemoryRouter, Routes, Route } from "react-router";
 import CardDetail from "./CardDetail";
+import { installIntersectionObserver } from "@/test/dom";
+import { alpha, createTheme } from "@mui/material/styles";
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -14,7 +16,9 @@ vi.mock("@/api/client", () => ({
     patch: vi.fn(),
     post: vi.fn(),
     delete: vi.fn(),
+    upload: vi.fn(),
   },
+  ApiError: class ApiError extends Error {},
 }));
 
 vi.mock("@/hooks/useMetamodel", () => ({
@@ -31,8 +35,10 @@ vi.mock("@/hooks/useCurrency", () => ({
 
 // Stub all card section components to keep tests focused on CardDetail logic
 vi.mock("@/features/cards/sections", () => ({
-  DataQualityPill: ({ value }: { value: number }) => (
-    <div data-testid="data-quality">{value}%</div>
+  DataQualityPill: ({ value, animate }: { value: number; animate?: boolean }) => (
+    <div data-testid="data-quality" data-animate={String(!!animate)}>
+      {value}%
+    </div>
   ),
   DescriptionSection: () => <div data-testid="description-section" />,
   LifecycleSection: () => <div data-testid="lifecycle-section" />,
@@ -46,6 +52,7 @@ vi.mock("@/features/cards/sections", () => ({
   TodosTab: () => <div data-testid="todos-tab" />,
   StakeholdersTab: () => <div data-testid="stakeholders-tab" />,
   ResourcesTab: () => <div data-testid="resources-tab" />,
+  AdrsTab: () => <div data-testid="adrs-tab" />,
   HistoryTab: () => <div data-testid="history-tab" />,
   RisksTab: () => <div data-testid="risks-tab" />,
   ComplianceTab: () => <div data-testid="compliance-tab" />,
@@ -68,6 +75,7 @@ vi.mock("@/features/bpm/ProcessAssessmentPanel", () => ({
 }));
 
 vi.mock("@/hooks/AuthContext", () => ({
+  useOptionalAuthUser: () => null,
   useAuthContext: () => ({
     user: {
       id: "user-1",
@@ -87,6 +95,11 @@ vi.mock("@/hooks/usePermissions", () => ({
 
 vi.mock("@/hooks/usePpmEnabled", () => ({
   usePpmEnabled: () => ({ ppmEnabled: false }),
+}));
+
+const gamification = vi.hoisted(() => ({ enabled: false }));
+vi.mock("@/hooks/useGamificationEnabled", () => ({
+  useGamificationEnabled: () => gamification.enabled,
 }));
 
 import { api } from "@/api/client";
@@ -164,6 +177,7 @@ const mockPerms = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  gamification.enabled = false;
 
   vi.mocked(useMetamodel).mockReturnValue({
     types: [APPLICATION_TYPE, BUSINESS_PROCESS_TYPE],
@@ -173,7 +187,7 @@ beforeEach(() => {
       [APPLICATION_TYPE, BUSINESS_PROCESS_TYPE].find((t) => t.key === key),
     getRelationsForType: () => [],
     invalidateCache: vi.fn(),
-  });
+  } as unknown as ReturnType<typeof useMetamodel>);
 
   vi.mocked(useCalculatedFields).mockReturnValue({
     calculatedFields: {},
@@ -182,10 +196,12 @@ beforeEach(() => {
   });
 
   vi.mocked(useCurrency).mockReturnValue({
-    fmt: (v: number) => `$${v}`,
+    currency: "USD",
+    fmt: { format: (v: number) => `$${v}` },
     fmtShort: (v: number) => `$${v}`,
     symbol: "$",
     loading: false,
+    invalidate: vi.fn(),
   });
 });
 
@@ -193,9 +209,9 @@ beforeEach(() => {
 // Helpers
 // ---------------------------------------------------------------------------
 
-function renderCardDetail(cardId = "card-1") {
+function renderCardDetail(cardId = "card-1", search = "") {
   return render(
-    <MemoryRouter initialEntries={[`/cards/${cardId}`]}>
+    <MemoryRouter initialEntries={[`/cards/${cardId}${search}`]}>
       <Routes>
         <Route path="/cards/:id" element={<CardDetail />} />
         <Route path="/inventory" element={<div data-testid="inventory-page" />} />
@@ -270,6 +286,39 @@ describe("CardDetail", () => {
     });
   });
 
+  it("marks a card an agent created with the MCP chip naming the person", async () => {
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.includes("/my-permissions")) return Promise.resolve(mockPerms);
+      return Promise.resolve({
+        ...mockCard,
+        created_via: "mcp",
+        created_by_name: "Ada Admin",
+        created_at: "2026-10-28T10:00:00Z",
+      });
+    });
+
+    renderCardDetail();
+
+    const chip = await screen.findByText("MCP");
+    expect(chip.closest("[data-origin]")).toHaveAttribute("data-origin", "mcp");
+    await userEvent.hover(chip);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      /^Created via MCP by Ada Admin on /,
+    );
+  });
+
+  it("shows no origin chip on a card made in the web UI", async () => {
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.includes("/my-permissions")) return Promise.resolve(mockPerms);
+      return Promise.resolve({ ...mockCard, created_via: "web", created_by_name: "Ada Admin" });
+    });
+
+    renderCardDetail();
+
+    await screen.findByText("My Application");
+    expect(document.querySelector("[data-origin]")).toBeNull();
+  });
+
   it("renders standard tabs (Card, Comments, Todos, Stakeholders, History)", async () => {
     vi.mocked(api.get).mockImplementation((path: string) => {
       if (path.includes("/my-permissions")) return Promise.resolve(mockPerms);
@@ -285,6 +334,22 @@ describe("CardDetail", () => {
     expect(screen.getByRole("tab", { name: /todos/i })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /stakeholders/i })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /history/i })).toBeInTheDocument();
+  });
+
+  it("opens the tab a link names by key (Admin → Resources links ?tab=resources)", async () => {
+    // The link used to open the Card tab: the page read ?tab as a number.
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.includes("/my-permissions")) return Promise.resolve(mockPerms);
+      return Promise.resolve(mockCard);
+    });
+
+    renderCardDetail("card-1", "?tab=resources");
+
+    expect(await screen.findByTestId("resources-tab")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /resources/i })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
   });
 
   it("renders extra tabs for BusinessProcess type", async () => {
@@ -622,7 +687,10 @@ describe("CardDetail", () => {
     await user.click(screen.getByRole("button", { name: /^save$/i }));
 
     await waitFor(() => {
-      expect(api.patch).toHaveBeenCalledWith("/cards/card-1", { name: "Renamed App" });
+      expect(api.patch).toHaveBeenCalledWith("/cards/card-1", {
+        name: "Renamed App",
+        alias: null,
+      });
     });
     await waitFor(() => {
       expect(screen.getByText("Renamed App")).toBeInTheDocument();
@@ -681,6 +749,104 @@ describe("CardDetail", () => {
     expect(editBtn).toBeNull();
   });
 
+  it("shows the alias under the name, and nothing when there is none", async () => {
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.includes("/my-permissions")) return Promise.resolve(mockPerms);
+      return Promise.resolve({ ...mockCard, alias: "CRM-v2" });
+    });
+
+    const { unmount } = renderCardDetail();
+    await waitFor(() => {
+      expect(screen.getByTestId("card-alias")).toHaveTextContent("CRM-v2");
+    });
+    unmount();
+
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.includes("/my-permissions")) return Promise.resolve(mockPerms);
+      return Promise.resolve(mockCard);
+    });
+    renderCardDetail();
+    await waitFor(() => {
+      expect(screen.getByText("My Application")).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("card-alias")).not.toBeInTheDocument();
+  });
+
+  it("saves the name and the alias in one patch", async () => {
+    // One PATCH means one history entry and one approval break — an editor
+    // renaming a card and correcting its alias did not do two things (#1108).
+    const user = userEvent.setup();
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.includes("/my-permissions")) return Promise.resolve(mockPerms);
+      return Promise.resolve({ ...mockCard, alias: "CRM-v1" });
+    });
+    vi.mocked(api.patch).mockResolvedValueOnce({
+      ...mockCard,
+      name: "Renamed App",
+      alias: "CRM-v2",
+    });
+
+    renderCardDetail();
+    await waitFor(() => {
+      expect(screen.getByText("My Application")).toBeInTheDocument();
+    });
+
+    const heading = screen.getByText("My Application");
+    await user.click(
+      heading.parentElement!.querySelector("button[aria-label='Edit']") as HTMLElement,
+    );
+
+    const nameInput = screen.getByDisplayValue("My Application");
+    await user.clear(nameInput);
+    await user.type(nameInput, "Renamed App");
+    const aliasInput = screen.getByDisplayValue("CRM-v1");
+    await user.clear(aliasInput);
+    await user.type(aliasInput, "CRM-v2");
+
+    await user.click(screen.getByRole("button", { name: /^save$/i }));
+
+    await waitFor(() => {
+      expect(api.patch).toHaveBeenCalledTimes(1);
+    });
+    expect(api.patch).toHaveBeenCalledWith("/cards/card-1", {
+      name: "Renamed App",
+      alias: "CRM-v2",
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("card-alias")).toHaveTextContent("CRM-v2");
+    });
+  });
+
+  it("clears the alias when the box is emptied", async () => {
+    // The card is where clearing is unambiguous, which is why the Excel
+    // importer treats an empty cell as "leave it alone" instead.
+    const user = userEvent.setup();
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.includes("/my-permissions")) return Promise.resolve(mockPerms);
+      return Promise.resolve({ ...mockCard, alias: "CRM-v1" });
+    });
+    vi.mocked(api.patch).mockResolvedValueOnce({ ...mockCard, alias: null });
+
+    renderCardDetail();
+    await waitFor(() => {
+      expect(screen.getByText("My Application")).toBeInTheDocument();
+    });
+
+    const heading = screen.getByText("My Application");
+    await user.click(
+      heading.parentElement!.querySelector("button[aria-label='Edit']") as HTMLElement,
+    );
+    await user.clear(screen.getByDisplayValue("CRM-v1"));
+    await user.click(screen.getByRole("button", { name: /^save$/i }));
+
+    await waitFor(() => {
+      expect(api.patch).toHaveBeenCalledWith("/cards/card-1", {
+        name: "My Application",
+        alias: null,
+      });
+    });
+  });
+
   it("switches to Comments tab", async () => {
     const user = userEvent.setup();
     vi.mocked(api.get).mockImplementation((path: string) => {
@@ -699,5 +865,156 @@ describe("CardDetail", () => {
     await waitFor(() => {
       expect(screen.getByTestId("comments-tab")).toBeInTheDocument();
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Custom logo (discussion #1024)
+// ---------------------------------------------------------------------------
+
+describe("CardDetail custom logo", () => {
+  const LOGO_TYPE = { ...APPLICATION_TYPE, allow_card_logo: true };
+  const NO_LOGO_TYPE = { ...APPLICATION_TYPE, allow_card_logo: false };
+
+  function mockTypes(type: typeof APPLICATION_TYPE) {
+    vi.mocked(useMetamodel).mockReturnValue({
+      types: [type],
+      relationTypes: [],
+      loading: false,
+      getType: (key: string) => (key === type.key ? type : undefined),
+      getRelationsForType: () => [],
+      invalidateCache: vi.fn(),
+    } as unknown as ReturnType<typeof useMetamodel>);
+  }
+
+  function mockCardWith(card: Record<string, unknown>) {
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.includes("/my-permissions")) return Promise.resolve(mockPerms);
+      return Promise.resolve(card);
+    });
+  }
+
+  it("renders the logo when the card has one", async () => {
+    mockTypes(LOGO_TYPE);
+    mockCardWith({ ...mockCard, logo_updated_at: "2026-08-28T10:00:00Z" });
+
+    renderCardDetail();
+
+    await waitFor(() => {
+      const img = document.querySelector("img");
+      expect(img?.getAttribute("src")).toContain("/api/v1/cards/card-1/logo");
+    });
+  });
+
+  it("shades the logo's edit overlay with white on translucent black", async () => {
+    mockTypes(LOGO_TYPE);
+    mockCardWith(mockCard);
+    renderCardDetail();
+    await waitFor(() => expect(screen.getByText("My Application")).toBeInTheDocument());
+
+    const { common } = createTheme().palette;
+    expect(document.querySelector(".card-logo-edit")).toHaveStyle({
+      color: common.white,
+      backgroundColor: alpha(common.black, 0.45),
+    });
+  });
+
+  it("offers no logo menu when the type has logos switched off", async () => {
+    mockTypes(NO_LOGO_TYPE);
+    mockCardWith(mockCard);
+
+    renderCardDetail();
+    await waitFor(() => expect(screen.getByText("My Application")).toBeInTheDocument());
+
+    expect(screen.queryByRole("menuitem", { name: /logo/i })).toBeNull();
+  });
+
+  it("uploads a picked image and shows it without a refetch", async () => {
+    const user = userEvent.setup();
+    mockTypes(LOGO_TYPE);
+    mockCardWith(mockCard);
+    vi.mocked(api.upload).mockResolvedValue({
+      ok: true,
+      logo_updated_at: "2026-08-28T12:00:00Z",
+    });
+
+    const { container } = renderCardDetail();
+    await waitFor(() => expect(screen.getByText("My Application")).toBeInTheDocument());
+
+    const file = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "kafka.png", {
+      type: "image/png",
+    });
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    await user.upload(input, file);
+
+    await waitFor(() => {
+      expect(vi.mocked(api.upload)).toHaveBeenCalledWith("/cards/card-1/logo", file);
+    });
+    // The response timestamp lands in state, so the header updates in place.
+    await waitFor(() => {
+      const img = document.querySelector("img");
+      expect(img?.getAttribute("src")).toContain("2026-08-28T12");
+    });
+  });
+
+  it("only accepts the image formats the backend allows", async () => {
+    mockTypes(LOGO_TYPE);
+    mockCardWith(mockCard);
+
+    const { container } = renderCardDetail();
+    await waitFor(() => expect(screen.getByText("My Application")).toBeInTheDocument());
+
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(input.getAttribute("accept")).toBe("image/png,image/jpeg,image/webp,image/gif");
+    // SVG is refused server-side; offering it in the picker would invite a 400.
+    expect(input.getAttribute("accept")).not.toContain("svg");
+  });
+});
+
+describe("CardDetail — gamified data quality sticky bar", () => {
+  let restoreIO: (() => void) | null = null;
+
+  afterEach(() => {
+    restoreIO?.();
+    restoreIO = null;
+  });
+
+  function loadCard() {
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.includes("/my-permissions")) return Promise.resolve(mockPerms);
+      return Promise.resolve(mockCard);
+    });
+  }
+
+  it("shows the sticky score bar once the header has scrolled away", async () => {
+    gamification.enabled = true;
+    restoreIO = installIntersectionObserver(false);
+    loadCard();
+    renderCardDetail();
+
+    const bar = await screen.findByRole("region", { name: "Data quality" });
+    expect(bar).toHaveTextContent("My Application");
+    expect(bar).toHaveTextContent("75%");
+    expect(screen.getByTestId("data-quality")).toHaveAttribute("data-animate", "true");
+  });
+
+  it("keeps the bar away while the header is in view", async () => {
+    gamification.enabled = true;
+    restoreIO = installIntersectionObserver(true);
+    loadCard();
+    renderCardDetail();
+
+    await screen.findByTestId("data-quality");
+    expect(screen.queryByTestId("sticky-score-bar")).not.toBeInTheDocument();
+  });
+
+  it("never shows the bar with gamification off, even with the header gone", async () => {
+    restoreIO = installIntersectionObserver(false);
+    loadCard();
+    renderCardDetail();
+
+    const pill = await screen.findByTestId("data-quality");
+    expect(pill).toHaveAttribute("data-animate", "false");
+    expect(screen.queryByTestId("sticky-score-bar")).not.toBeInTheDocument();
   });
 });

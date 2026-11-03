@@ -1,129 +1,50 @@
 import { useState, useEffect, useMemo, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import Box from "@mui/material/Box";
-import Typography from "@mui/material/Typography";
 import Button from "@mui/material/Button";
 import Dialog from "@mui/material/Dialog";
 import DialogTitle from "@mui/material/DialogTitle";
 import DialogContent from "@mui/material/DialogContent";
 import DialogActions from "@mui/material/DialogActions";
-import TextField from "@mui/material/TextField";
 import Tabs from "@mui/material/Tabs";
 import Tab from "@mui/material/Tab";
 import Chip from "@mui/material/Chip";
 import Divider from "@mui/material/Divider";
 import IconButton from "@mui/material/IconButton";
 import CircularProgress from "@mui/material/CircularProgress";
+import Alert from "@mui/material/Alert";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { api } from "@/api/client";
 import { SUPPORTED_LOCALES, LOCALE_LABELS } from "@/i18n";
 import { useEnabledLocales } from "@/hooks/useEnabledLocales";
+import { TranslationGroup, TranslationRow } from "./translationParts";
+import { cleanTranslationMap, cleanTranslations } from "./helpers";
 import type {
   CardType,
+  FieldDef,
+  FieldOption,
   MetamodelTranslations,
-  TranslationMap,
   SectionDef,
   SubtypeDef,
   StakeholderRoleDefinitionFull,
 } from "@/types";
+import { useTheme } from "@mui/material/styles";
 
-/** Remove empty-string entries from a TranslationMap. Returns undefined if all empty. */
-function cleanTranslationMap(map: TranslationMap | undefined): TranslationMap | undefined {
-  if (!map) return undefined;
-  const cleaned: TranslationMap = {};
-  for (const [k, v] of Object.entries(map)) {
-    if (v && v.trim()) cleaned[k] = v.trim();
-  }
-  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
-}
-
-/** Clean a MetamodelTranslations object, removing empty maps. */
-function cleanTranslations(
-  trans: MetamodelTranslations | undefined,
-): MetamodelTranslations | undefined {
-  if (!trans) return undefined;
-  const cleaned: MetamodelTranslations = {};
-  for (const [key, map] of Object.entries(trans)) {
-    const c = cleanTranslationMap(map);
-    if (c) cleaned[key] = c;
-  }
-  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
-}
-
-/* ------------------------------------------------------------------ */
-/*  TranslationRow                                                      */
-/* ------------------------------------------------------------------ */
-
-function TranslationRow({
-  reference,
-  value,
-  onChange,
-}: {
-  reference: string;
-  value: string;
-  onChange: (v: string) => void;
-}) {
+/** A field's help text is translatable once it has one in any language. */
+function hasFieldHelp(f: FieldDef): boolean {
   return (
-    <Box
-      sx={{
-        display: "grid",
-        gridTemplateColumns: "1fr 1fr",
-        gap: 2,
-        alignItems: "center",
-        py: 0.5,
-      }}
-    >
-      <Typography
-        variant="body2"
-        color="text.secondary"
-        sx={{
-          overflow: "hidden",
-          textOverflow: "ellipsis",
-          whiteSpace: "nowrap",
-          fontFamily: "monospace",
-          fontSize: 12,
-        }}
-        title={reference}
-      >
-        {reference}
-      </Typography>
-      <TextField
-        size="small"
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={reference}
-        fullWidth
-      />
-    </Box>
+    !!f.help?.trim() || Object.values(f.helpTranslations || {}).some((v) => !!v?.trim())
   );
 }
 
-/* ------------------------------------------------------------------ */
-/*  TranslationGroup                                                    */
-/* ------------------------------------------------------------------ */
+/** Identifies a field across the dialog's working copy of `fields_schema`. */
+function fieldId(section: string, key: string): string {
+  return `${section}\u0000${key}`;
+}
 
-function TranslationGroup({
-  title,
-  count,
-  children,
-}: {
-  title: string;
-  count?: number;
-  children: React.ReactNode;
-}) {
-  return (
-    <Box sx={{ mb: 2.5 }}>
-      <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: 1 }}>
-        <Typography variant="subtitle2" fontWeight={700}>
-          {title}
-        </Typography>
-        {count !== undefined && (
-          <Chip size="small" label={count} variant="outlined" sx={{ height: 20, fontSize: 11 }} />
-        )}
-      </Box>
-      <Box sx={{ pl: 0.5 }}>{children}</Box>
-    </Box>
-  );
+/** The help text an untranslated locale falls back to: English, else the base. */
+function helpReference(f: FieldDef): string {
+  return f.helpTranslations?.en || f.help || "";
 }
 
 /* ------------------------------------------------------------------ */
@@ -143,25 +64,38 @@ export default function TranslationDialog({
   onClose,
   onSave,
 }: TranslationDialogProps) {
+  const theme = useTheme();
   const { t } = useTranslation(["admin", "common"]);
   const { enabledLocales } = useEnabledLocales();
-  const visibleLocales = SUPPORTED_LOCALES.filter((l) => enabledLocales.includes(l));
-  const [activeLocale, setActiveLocale] = useState<string>(
-    visibleLocales[0] || "en",
+  // Memoised: the completion counts below key on it.
+  const visibleLocales = useMemo(
+    () => SUPPORTED_LOCALES.filter((l) => enabledLocales.includes(l)),
+    [enabledLocales],
   );
+  // The tab the user picked, honoured only while its locale is enabled. Every
+  // row reads and writes `activeLocale`, which is therefore always the tab the
+  // strip shows selected — even when the enabled list arrives (or changes)
+  // after the dialog mounted and leaves the picked locale out.
+  const [pickedLocale, setPickedLocale] = useState<string>(visibleLocales[0] || "en");
+  const activeLocale = visibleLocales.includes(pickedLocale as (typeof visibleLocales)[number])
+    ? pickedLocale
+    : visibleLocales[0] || "en";
   const [translations, setTranslations] = useState<MetamodelTranslations>({});
   const [subtypes, setSubtypes] = useState<SubtypeDef[]>([]);
+  const [hierarchyLabels, setHierarchyLabels] = useState<FieldOption[]>([]);
   const [fieldsSchema, setFieldsSchema] = useState<SectionDef[]>([]);
   const [stakeholderRoles, setStakeholderRoles] = useState<
     { key: string; label: string; translations: MetamodelTranslations }[]
   >([]);
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   // Deep-clone state from cardType when dialog opens
   useEffect(() => {
     if (open && cardType) {
       setTranslations(JSON.parse(JSON.stringify(cardType.translations || {})));
       setSubtypes(JSON.parse(JSON.stringify(cardType.subtypes || [])));
+      setHierarchyLabels(JSON.parse(JSON.stringify(cardType.hierarchy_labels || [])));
       setFieldsSchema(JSON.parse(JSON.stringify(cardType.fields_schema || [])));
       // Fetch stakeholder roles for this type
       api
@@ -183,6 +117,17 @@ export default function TranslationDialog({
     }
   }, [open, cardType]);
 
+  // Fields that get a help-text row: decided from the type as opened, not the
+  // working copy, so clearing the last translation while typing does not make
+  // the row vanish under the cursor.
+  const helpFieldIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const sec of cardType?.fields_schema || []) {
+      for (const f of sec.fields) if (hasFieldHelp(f)) ids.add(fieldId(sec.section, f.key));
+    }
+    return ids;
+  }, [cardType]);
+
   // --- Update helpers ---
 
   const updateTypeTranslation = useCallback(
@@ -200,6 +145,17 @@ export default function TranslationDialog({
       setSubtypes((prev) =>
         prev.map((s, i) =>
           i === idx ? { ...s, translations: { ...s.translations, [locale]: value } } : s,
+        ),
+      );
+    },
+    [],
+  );
+
+  const updateHierarchyLabelTranslation = useCallback(
+    (idx: number, locale: string, value: string) => {
+      setHierarchyLabels((prev) =>
+        prev.map((o, i) =>
+          i === idx ? { ...o, translations: { ...o.translations, [locale]: value } } : o,
         ),
       );
     },
@@ -229,6 +185,26 @@ export default function TranslationDialog({
                 fields: sec.fields.map((f, fi) =>
                   fi === fieldIdx
                     ? { ...f, translations: { ...f.translations, [locale]: value } }
+                    : f,
+                ),
+              }
+            : sec,
+        ),
+      );
+    },
+    [],
+  );
+
+  const updateFieldHelpTranslation = useCallback(
+    (secIdx: number, fieldIdx: number, locale: string, value: string) => {
+      setFieldsSchema((prev) =>
+        prev.map((sec, si) =>
+          si === secIdx
+            ? {
+                ...sec,
+                fields: sec.fields.map((f, fi) =>
+                  fi === fieldIdx
+                    ? { ...f, helpTranslations: { ...f.helpTranslations, [locale]: value } }
                     : f,
                 ),
               }
@@ -309,6 +285,12 @@ export default function TranslationDialog({
         if (s.translations?.[locale]?.trim()) filled++;
       });
 
+      // Hierarchy link labels
+      hierarchyLabels.forEach((o) => {
+        total++;
+        if (o.translations?.[locale]?.trim()) filled++;
+      });
+
       // Sections & fields & options
       fieldsSchema.forEach((sec) => {
         if (sec.section !== "__description") {
@@ -318,6 +300,10 @@ export default function TranslationDialog({
         sec.fields.forEach((f) => {
           total++;
           if (f.translations?.[locale]?.trim()) filled++;
+          if (helpFieldIds.has(fieldId(sec.section, f.key))) {
+            total++;
+            if (f.helpTranslations?.[locale]?.trim()) filled++;
+          }
           (f.options || []).forEach((o) => {
             total++;
             if (o.translations?.[locale]?.trim()) filled++;
@@ -334,46 +320,87 @@ export default function TranslationDialog({
       counts[locale] = { filled, total };
     });
     return counts;
-  }, [translations, subtypes, fieldsSchema, stakeholderRoles, cardType, visibleLocales]);
+  }, [
+    translations,
+    subtypes,
+    hierarchyLabels,
+    fieldsSchema,
+    stakeholderRoles,
+    cardType,
+    visibleLocales,
+    helpFieldIds,
+  ]);
 
   // --- Save ---
 
   const handleSave = async () => {
     if (!cardType) return;
     setSaving(true);
+    setError(null);
     try {
+      const cleaned = cleanTranslations(translations);
+      // English is BOTH `translations.label.en` and the `label` column, and the
+      // translation shadows the column everywhere labels are resolved. Editing
+      // the English tab without carrying the column along would leave the two
+      // disagreeing — the card-type twin of issue #912.
+      const englishLabel = cleaned?.label?.en;
+      const englishDescription = cleaned?.description?.en;
       await api.patch(`/metamodel/types/${cardType.key}`, {
-        translations: cleanTranslations(translations) || null,
+        // `translations` is NOT NULL in the DB — send an empty map, never null.
+        translations: cleaned || {},
+        ...(englishLabel && englishLabel !== cardType.label ? { label: englishLabel } : {}),
+        ...(englishDescription && englishDescription !== cardType.description
+          ? { description: englishDescription }
+          : {}),
         subtypes: subtypes.map((s) => ({
           ...s,
           translations: cleanTranslationMap(s.translations),
         })),
+        hierarchy_labels: hierarchyLabels.map((o) => ({
+          ...o,
+          translations: cleanTranslationMap(o.translations),
+        })),
         fields_schema: fieldsSchema.map((sec) => ({
           ...sec,
           translations: cleanTranslationMap(sec.translations),
-          fields: sec.fields.map((f) => ({
-            ...f,
-            translations: cleanTranslationMap(f.translations),
-            options: f.options?.map((o) => ({
-              ...o,
-              translations: cleanTranslationMap(o.translations),
-            })),
-          })),
+          fields: sec.fields.map((f) => {
+            const helpTranslations = cleanTranslationMap(f.helpTranslations);
+            // Help text has the same English twin as a label: the base `help`
+            // is what an untranslated locale falls back to, so an English edit
+            // here carries into it. Unlike a label, a field may have no help
+            // at all — `cleanTranslationMap` then yields `undefined`, which the
+            // JSON body drops, so `helpTranslations: null` is never sent.
+            const englishHelp = helpTranslations?.en;
+            return {
+              ...f,
+              translations: cleanTranslationMap(f.translations),
+              helpTranslations,
+              ...(englishHelp && englishHelp !== f.help ? { help: englishHelp } : {}),
+              options: f.options?.map((o) => ({
+                ...o,
+                translations: cleanTranslationMap(o.translations),
+              })),
+            };
+          }),
         })),
       });
       // Save stakeholder role translations
       await Promise.all(
-        stakeholderRoles.map((r) =>
-          api.patch(
-            `/metamodel/types/${cardType.key}/stakeholder-roles/${r.key}`,
-            { translations: cleanTranslations(r.translations) || null },
-          ),
-        ),
+        stakeholderRoles.map((r) => {
+          const roleCleaned = cleanTranslations(r.translations);
+          const roleEnglish = roleCleaned?.label?.en;
+          return api.patch(`/metamodel/types/${cardType.key}/stakeholder-roles/${r.key}`, {
+            translations: roleCleaned || {},
+            ...(roleEnglish && roleEnglish !== r.label ? { label: roleEnglish } : {}),
+          });
+        }),
       );
       onSave();
       onClose();
-    } catch {
-      // Error handled silently — user sees no change
+    } catch (e) {
+      // Never swallow: a failed save used to leave the dialog open with no
+      // explanation, which reads as "nothing happened".
+      setError(e instanceof Error ? e.message : t("metamodel.translationDialog.saveFailed"));
     } finally {
       setSaving(false);
     }
@@ -385,6 +412,22 @@ export default function TranslationDialog({
   const visibleSections = fieldsSchema.filter((s) => s.section !== "__description");
   // Description section fields (if any)
   const descSection = fieldsSchema.find((s) => s.section === "__description");
+
+  // A field's help text, indented under its label row like its options, and
+  // only once the field has help in some language — there is nothing to
+  // translate before that, and the field editor is where it is first written.
+  const renderHelpRow = (f: FieldDef, secIdx: number, fi: number) =>
+    helpFieldIds.has(fieldId(fieldsSchema[secIdx].section, f.key)) ? (
+      <Box sx={{ pl: 3, borderLeft: 2, borderColor: "divider", ml: 1, mb: 0.5 }}>
+        <TranslationRow
+          multiline
+          caption={t("metamodel.translationDialog.fieldHelp")}
+          reference={helpReference(f)}
+          value={f.helpTranslations?.[activeLocale] || ""}
+          onChange={(v) => updateFieldHelpTranslation(secIdx, fi, activeLocale, v)}
+        />
+      </Box>
+    ) : null;
 
   return (
     <Dialog
@@ -405,7 +448,7 @@ export default function TranslationDialog({
         }}
       >
         <Box sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
-          <MaterialSymbol icon="translate" size={22} color="#666" />
+          <MaterialSymbol icon="translate" size={22} color={theme.palette.text.secondary} />
           <span>
             {t("metamodel.translationDialog.title", { label: cardType.key })}
           </span>
@@ -420,8 +463,8 @@ export default function TranslationDialog({
       {/* Locale tabs — enabled locales only */}
       <Box sx={{ px: 3, borderBottom: 1, borderColor: "divider" }}>
         <Tabs
-          value={visibleLocales.includes(activeLocale as typeof visibleLocales[number]) ? activeLocale : visibleLocales[0] || "en"}
-          onChange={(_, v) => setActiveLocale(v)}
+          value={activeLocale}
+          onChange={(_, v) => setPickedLocale(v)}
           variant="scrollable"
           scrollButtons="auto"
         >
@@ -453,6 +496,11 @@ export default function TranslationDialog({
 
       {/* Content */}
       <DialogContent sx={{ px: 3, py: 2, overflow: "auto" }}>
+        {error && (
+          <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError(null)}>
+            {error}
+          </Alert>
+        )}
         {/* Type Info */}
         <TranslationGroup title={t("metamodel.translationDialog.typeInfo")}>
           <TranslationRow
@@ -483,6 +531,30 @@ export default function TranslationDialog({
                   reference={s.key}
                   value={s.translations?.[activeLocale] || ""}
                   onChange={(v) => updateSubtypeTranslation(idx, activeLocale, v)}
+                />
+              ))}
+            </TranslationGroup>
+          </>
+        )}
+
+        {/* Hierarchy link labels (#1100) */}
+        {hierarchyLabels.length > 0 && (
+          <>
+            <Divider sx={{ mb: 2 }} />
+            <TranslationGroup
+              title={t("metamodel.translationDialog.hierarchyLabels")}
+              count={hierarchyLabels.length}
+            >
+              {hierarchyLabels.map((o, idx) => (
+                <TranslationRow
+                  key={o.key}
+                  // The English NAME, not the slug: `reference` doubles as the
+                  // input's placeholder, so it has to preview what an
+                  // untranslated row falls back to. Matches the same rows in
+                  // `RelationTranslationDialog`.
+                  reference={o.translations?.en || o.label || o.key}
+                  value={o.translations?.[activeLocale] || ""}
+                  onChange={(v) => updateHierarchyLabelTranslation(idx, activeLocale, v)}
                 />
               ))}
             </TranslationGroup>
@@ -553,6 +625,7 @@ export default function TranslationDialog({
                       value={f.translations?.[activeLocale] || ""}
                       onChange={(v) => updateFieldTranslation(secIdx, fi, activeLocale, v)}
                     />
+                    {renderHelpRow(f, secIdx, fi)}
                     {/* Options for this field */}
                     {(f.options || []).length > 0 && (
                       <Box sx={{ pl: 3, borderLeft: 2, borderColor: "divider", ml: 1, mb: 0.5 }}>
@@ -595,6 +668,7 @@ export default function TranslationDialog({
                       value={f.translations?.[activeLocale] || ""}
                       onChange={(v) => updateFieldTranslation(secIdx, fi, activeLocale, v)}
                     />
+                    {renderHelpRow(f, secIdx, fi)}
                     {/* Options indented under the field */}
                     {(f.options || []).length > 0 && (
                       <Box

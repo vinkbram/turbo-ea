@@ -1,6 +1,6 @@
 # Brugere og roller
 
-![Bruger- og rolleadministration](../assets/img/en/21_admin_users.png)
+![Bruger- og rolleadministration](../assets/img/da/21_admin_users.png)
 
 Siden **Brugere og roller** har to faneblade: **Brugere** (administrer konti) og **Roller** (administrer tilladelser).
 
@@ -56,6 +56,9 @@ Klik på **redigeringsikonet** på enhver brugerrække for at åbne dialogen Red
 - **Adgangskode** (kun for lokale brugere): Indstil en ny adgangskode. Lad være tom for at beholde den nuværende adgangskode
 - **Rolle**: Skift brugerens applikationsrolle
 
+!!! note "Du kan ikke nedgradere eller deaktivere dig selv"
+    På din egen række er rullelisten **Rolle** og knappen **Deaktivér** slået fra, og API'et afviser også begge ændringer. En administrator, der opgiver sin egen rolle, mister administrationsskærmene med samme klik, og kun en anden administrator kan give dem tilbage. Vil du træde tilbage, så bed en anden administrator om at ændre din rolle. Kan ingen længere logge ind som administrator, så følg [Gendan administratoradgang](operations.md#recovering-administrator-access).
+
 #### Tilknytning af en eksisterende lokal konto til SSO
 
 Hvis en bruger allerede har en lokal konto, og din organisation aktiverer SSO, vil brugeren se fejlen "A local account with this email already exists", når de forsøger at logge ind via SSO. For at løse dette:
@@ -74,7 +77,7 @@ Brug række-checkboksene i brugergittret til at vælge flere brugere på én gan
 - **Aktivér** / **Deaktivér** — vend `is_active` for udvælgelsen
 - **Slet** — slet permanent de valgte brugere (kun deaktiverede brugere fjernes; aktive brugere i udvælgelsen springes over med en forklaring)
 
-Vagten "sidste admin" gælder: bulk-rolleændringer, der ville efterlade nul aktive admins, afvises, og det samme gælder for deaktivering eller sletning af den sidste admin.
+Vagten "sidste admin" gælder: bulk-rolleændringer, der ville efterlade nul aktive admins, afvises, og det samme gælder for deaktivering eller sletning af den sidste admin. Af samme grund springes din egen konto over ved bulk-rolleændringer og bulk-deaktivering.
 
 #### Import af brugere fra et regneark
 
@@ -106,7 +109,7 @@ Under brugertabellen viser et afsnit **Afventende invitationer** alle invitation
 
 #### Roller
 
-![Rolle- og tilladelsesadministration](../assets/img/en/39_admin_roles.png)
+![Rolle- og tilladelsesadministration](../assets/img/da/39_admin_roles.png)
 
 Fanebladet **Roller** giver mulighed for at administrere applikationsroller. Hver rolle definerer et sæt tilladelser, der styrer, hvad brugere med den rolle kan gøre. Standardroller:
 
@@ -119,6 +122,11 @@ Fanebladet **Roller** giver mulighed for at administrere applikationsroller. Hve
 
 Brugerdefinerede roller kan oprettes med granulær tilladelseskontrol over lager, relationer, interessenter, kommentarer, dokumenter, diagrammer, BPM, rapporter og mere.
 
+Tilladelsen **Administrer dashboards på startsiden** (`admin.dashboards`, som standard givet til Admin-rollen) lader en rolle tilpasse startsiden: redigere widgets og layout for alle dashboards, oprette, duplikere, skjule, omarrangere, nulstille og slette dashboards og vælge, hvilke roller der ser hvert enkelt. At se et dashboard kræver ingen særlig tilladelse — hver widget på det kræver stadig sin egen (for eksempel `reports.ea_dashboard` for diagrammerne i Oversigt). Se [Tilpasning af dashboards](../guide/dashboard.md#customizing-dashboards).
+
+Tilladelser gælder for adresselinjen såvel som for menuen. En side, som en rolle ikke må åbne, viser meddelelsen **Adgang nægtet** med et link tilbage til dashboardet — uanset om den nås fra navigationen, et bogmærke eller et delt link. At skjule et menupunkt og at blokere siden er dermed altid den samme beslutning.
+En rolles tilladelser gælder som standard for alle korttyper. En administrator kan indsnævre dem pr. korttype — tillade eller nægte **Vis**, **Opret**, **Rediger**, **Arkivér** og **Slet** — på fanen **Tilladelser** for korttypen i [Metamodellen](metamodel.md#permissions). At nægte **Vis** går videre: kort af den type forsvinder overalt for rollen, undtagen de kort, hvor dens brugere har en interessentrolle (se [Skjul en korttype for en rolle](metamodel.md#hiding-a-card-type-from-a-role)).
+
 #### Deaktivering af en bruger
 
 Klik på **omskifterikonet** i kolonnen Handlinger for at aktivere eller deaktivere en bruger. Deaktiverede brugere:
@@ -126,3 +134,9 @@ Klik på **omskifterikonet** i kolonnen Handlinger for at aktivere eller deaktiv
 - Kan ikke logge ind
 - Bevarer deres data (kort, kommentarer, historik) til revisionsformål
 - Kan genaktiveres til enhver tid
+
+#### Kontolåsning
+
+Fem mislykkede logins med adgangskode i træk låser en lokal konto i **15 minutter**; indtil da afvises selv den rigtige adgangskode. Låsningen ophæves af sig selv, når de 15 minutter er gået, og et vellykket login nulstiller tælleren.
+
+Mens en konto er låst, viser dens række i brugertabellen en **Låst**-chip — hold musen over den for at se, hvornår låsningen ophører — og kolonnen Handlinger tilbyder **Lås op**. Lås op fjerner låsningen og nulstiller fejltælleren med det samme, så brugeren kan logge ind med det samme. Hver låsning registreres i [revisionsloggen](audit-log.md) som `auth.login.locked`, og hver oplåsning som `admin.user.unlocked`.

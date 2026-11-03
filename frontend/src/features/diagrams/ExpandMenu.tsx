@@ -10,7 +10,10 @@ import Checkbox from "@mui/material/Checkbox";
 import Chip from "@mui/material/Chip";
 import Divider from "@mui/material/Divider";
 import CircularProgress from "@mui/material/CircularProgress";
+import { useTheme } from "@mui/material/styles";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import { brand } from "@/theme/tokens";
+import MenuSectionHeader from "@/components/MenuSectionHeader";
 import { api } from "@/api/client";
 
 export interface RelationSummaryEntry {
@@ -100,6 +103,7 @@ interface Props {
  * details from `GET /cards/{id}/hierarchy` + `GET /cards?parent_id=…`.
  */
 export default function ExpandMenu({ target, onClose, onPick }: Props) {
+  const theme = useTheme();
   const { t } = useTranslation(["diagrams", "common"]);
   const [loading, setLoading] = useState(false);
   const [entries, setEntries] = useState<RelationSummaryEntry[] | null>(null);
@@ -114,20 +118,22 @@ export default function ExpandMenu({ target, onClose, onPick }: Props) {
   const [selectedSiblings, setSelectedSiblings] = useState<Set<string>>(new Set());
 
   useEffect(() => {
-    if (!target) {
-      setEntries(null);
-      setHierarchy(null);
-      setChildren([]);
-      setSiblings([]);
-      setSelectedDeps(new Set());
-      setSelectedChildren(new Set());
-      setSelectedSiblings(new Set());
-      setError(null);
-      return;
-    }
+    // Every new target starts clean — closing the menu, switching straight to
+    // another card, or reopening on the same one: ticks, lists and counts
+    // from the previous target never apply to this one.
+    setEntries(null);
+    // Stryker disable all: the hierarchy and its lists are cleared behind the spinner the load shows, and the load replaces them
+    setHierarchy(null);
+    setChildren([]);
+    setSiblings([]);
+    // Stryker restore all
+    setSelectedDeps(new Set());
+    setSelectedChildren(new Set());
+    setSelectedSiblings(new Set());
+    setError(null);
+    if (!target) return;
     let cancelled = false;
     setLoading(true);
-    setError(null);
     api
       .get<RelationSummaryResponse>(`/cards/${target.cardId}/relation-summary`)
       .then(async (r) => {
@@ -186,6 +192,10 @@ export default function ExpandMenu({ target, onClose, onPick }: Props) {
   );
 
   if (!target) return null;
+
+  // The new container is labelled with the parent's name, so a parent the
+  // summary could not name is shown but not offered for a roll-up.
+  const canRollUp = !!hierarchy?.parent_id && !!hierarchy.parent_name;
 
   const toggleDep = (entry: RelationSummaryEntry) => {
     if (entry.count === 0) return;
@@ -297,7 +307,7 @@ export default function ExpandMenu({ target, onClose, onPick }: Props) {
       {!loading && !error && (
         <>
           {/* ── Show Dependency (multi-select) ────────────────────── */}
-          <SectionHeader icon="hub" label={t("editor.expandMenu.showDependency")} />
+          <MenuSectionHeader icon="hub" label={t("editor.expandMenu.showDependency")} />
           {entries && entries.length === 0 && (
             <Box sx={{ px: 2, py: 1, color: "text.disabled", fontSize: "0.8rem" }}>
               {t("editor.expandMenu.empty")}
@@ -330,7 +340,7 @@ export default function ExpandMenu({ target, onClose, onPick }: Props) {
                         : "arrow_downward"
                     }
                     size={14}
-                    color={disabled ? "#bbb" : "#1976d2"}
+                    color={disabled ? theme.palette.action.disabled : brand.primary}
                   />
                 </ListItemIcon>
                 <ListItemText
@@ -368,19 +378,17 @@ export default function ExpandMenu({ target, onClose, onPick }: Props) {
 
           {/* ── Drill-Down (children) ─────────────────────────────── */}
           <Divider sx={{ my: 0.5 }} />
-          <SectionHeader
+          {/* The children are loaded before the sections render, so the list
+              here is final — even when the summary counted others (a child
+              archived or moved between the two requests). Count what is listed. */}
+          <MenuSectionHeader
             icon="south"
             label={t("editor.expandMenu.drillDown")}
-            badge={hierarchy?.children_count}
+            count={children.length}
           />
-          {hierarchy && hierarchy.children_count === 0 && (
+          {hierarchy && children.length === 0 && (
             <Box sx={{ px: 2, py: 1, color: "text.disabled", fontSize: "0.8rem" }}>
               {t("editor.expandMenu.noChildren")}
-            </Box>
-          )}
-          {hierarchy && hierarchy.children_count > 0 && children.length === 0 && (
-            <Box sx={{ display: "flex", justifyContent: "center", py: 1 }}>
-              <CircularProgress size={14} />
             </Box>
           )}
           {children.map((c) => {
@@ -449,7 +457,7 @@ export default function ExpandMenu({ target, onClose, onPick }: Props) {
 
           {/* ── Roll-Up (parent + siblings) ───────────────────────── */}
           <Divider sx={{ my: 0.5 }} />
-          <SectionHeader icon="north" label={t("editor.expandMenu.rollUp")} />
+          <MenuSectionHeader icon="north" label={t("editor.expandMenu.rollUp")} />
           {!hierarchy?.parent_id && (
             <Box sx={{ px: 2, py: 1, color: "text.disabled", fontSize: "0.8rem" }}>
               {t("editor.expandMenu.noParent")}
@@ -462,7 +470,7 @@ export default function ExpandMenu({ target, onClose, onPick }: Props) {
               })}
             </Box>
           )}
-          {siblings.map((s) => {
+          {canRollUp && siblings.map((s) => {
             const selected = selectedSiblings.has(s.id);
             return (
               <MenuItem
@@ -486,7 +494,7 @@ export default function ExpandMenu({ target, onClose, onPick }: Props) {
               </MenuItem>
             );
           })}
-          {hierarchy?.parent_id && (
+          {canRollUp && (
             <Box sx={{ display: "flex", justifyContent: "flex-end", px: 2, py: 0.75 }}>
               <Button
                 size="small"
@@ -504,41 +512,5 @@ export default function ExpandMenu({ target, onClose, onPick }: Props) {
         </>
       )}
     </Menu>
-  );
-}
-
-function SectionHeader({
-  icon,
-  label,
-  badge,
-}: {
-  icon: string;
-  label: string;
-  badge?: number;
-}) {
-  return (
-    <Box
-      sx={{
-        display: "flex",
-        alignItems: "center",
-        gap: 0.75,
-        px: 2,
-        py: 0.5,
-        fontSize: "0.7rem",
-        textTransform: "uppercase",
-        letterSpacing: 0.5,
-        color: "text.secondary",
-      }}
-    >
-      <MaterialSymbol icon={icon} size={14} color="#666" />
-      {label}
-      {badge != null && badge > 0 && (
-        <Chip
-          size="small"
-          label={badge}
-          sx={{ ml: "auto", height: 18, fontSize: "0.65rem" }}
-        />
-      )}
-    </Box>
   );
 }

@@ -3,22 +3,18 @@ from __future__ import annotations
 import logging
 import secrets
 from datetime import datetime, timedelta, timezone
+from typing import Any, NoReturn
 
-import httpx
-import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from jwt import PyJWKClient
 from pydantic import BaseModel
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_optional_user
 from app.config import settings
-from app.core.encryption import decrypt_value
 from app.core.rate_limit import limiter
 from app.core.security import create_access_token, hash_password, verify_password
 from app.database import get_db
-from app.models.app_settings import AppSettings
 from app.models.sso_invitation import SsoInvitation
 from app.models.user import User
 from app.schemas.auth import (
@@ -28,12 +24,26 @@ from app.schemas.auth import (
     TokenResponse,
     UserResponse,
 )
-from app.services import email_service
+from app.services import audit_labels, audit_log, email_service, proxy_auth_service, sso_service
+
+# SSO / OIDC machinery lives in ``app.services.sso_service`` so more than one
+# route module can reuse it (user login here, SSO-gated portals in
+# ``web_portals``). The underscore-aliased re-exports keep this module's route
+# bodies — and ``app.api.v1.users`` which imports ``_get_sso_config`` — working
+# unchanged.
+from app.services.sso_service import PROVIDER_LABELS
+from app.services.sso_service import discover_oidc as _discover_oidc
+from app.services.sso_service import get_general_settings as _get_general_settings
+from app.services.sso_service import get_provider_config as _get_provider_config
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 logger = logging.getLogger(__name__)
 
 AUTH_COOKIE = "access_token"
+# Shared by setting and deleting the cookie: a delete that names another path
+# or SameSite leaves the original in place. SameSite=Lax is the CSRF control.
+_AUTH_COOKIE_FLAGS = {"httponly": True, "samesite": "lax", "path": "/api"}
+_FORWARDED_PROTO = "x-forwarded-proto"
 
 
 def _is_secure_request(request: Request) -> bool:
@@ -44,7 +54,7 @@ def _is_secure_request(request: Request) -> bool:
     Secure=True for 'production' environments that run behind plain HTTP
     (e.g. local-network deployments without TLS).
     """
-    forwarded_proto = request.headers.get("x-forwarded-proto", "")
+    forwarded_proto = request.headers.get(_FORWARDED_PROTO)
     return forwarded_proto == "https" or request.url.scheme == "https"
 
 
@@ -59,176 +69,299 @@ def _set_auth_cookie(response: Response, token: str, *, secure: bool) -> None:
     response.set_cookie(
         key=AUTH_COOKIE,
         value=token,
-        httponly=True,
-        samesite="lax",
         secure=secure,
-        path="/api",
         max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        **_AUTH_COOKIE_FLAGS,
     )
 
 
 def _clear_auth_cookie(response: Response, *, secure: bool) -> None:
     """Delete the auth cookie."""
-    response.delete_cookie(
-        key=AUTH_COOKIE,
-        httponly=True,
-        samesite="lax",
-        secure=secure,
-        path="/api",
-    )
+    response.delete_cookie(key=AUTH_COOKIE, secure=secure, **_AUTH_COOKIE_FLAGS)
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Security audit log (``services/audit_log.py``)
 # ---------------------------------------------------------------------------
 
+_LOGIN_FAILED = "auth.login.failed"
+_SSO_FAILED = "auth.sso.failed"
+_PROXY_FAILED = "auth.proxy_session.failed"
 
-async def _get_general_settings(db: AsyncSession) -> dict:
-    """Read general_settings from app_settings."""
-    result = await db.execute(select(AppSettings).where(AppSettings.id == "default"))
-    row = result.scalar_one_or_none()
-    return (row.general_settings if row else None) or {}
-
-
-async def _get_sso_config(db: AsyncSession) -> dict:
-    """Read SSO configuration from app_settings."""
-    general = await _get_general_settings(db)
-    return general.get("sso", {})
+# What a refusal from ``_provision_federated_user`` means, by its status code.
+_PROVISION_REASONS = {409: "local_account", 403: "no_account"}
 
 
-# ── C5: Verify id_token signature via JWKS (supports multiple providers) ──
-
-_jwks_clients: dict[str, PyJWKClient] = {}
-
-# OpenID Connect discovery document cache (for Generic OIDC)
-_oidc_discovery_cache: dict[str, dict] = {}
+async def _role_label(db: AsyncSession, key: str) -> str:
+    """The label a role is shown under, for an audit row; the key itself when no
+    role (or no label) answers to it."""
+    return (await audit_labels.role_labels(db, [key])).get(key, key)
 
 
-def _get_jwks_client(jwks_url: str) -> PyJWKClient:
-    if jwks_url not in _jwks_clients:
-        # PyJWKClient defaults to stdlib urllib, whose `Python-urllib/x.y`
-        # User-Agent is blocked with 403 by many WAFs (Cloudflare bot
-        # protection in particular) sitting in front of OIDC providers.
-        _jwks_clients[jwks_url] = PyJWKClient(
-            jwks_url,
-            cache_keys=True,
-            headers={"User-Agent": "turbo-ea/jwks-client"},
-        )
-    return _jwks_clients[jwks_url]
+async def _fail(
+    db: AsyncSession,
+    status_code: int,
+    detail: Any,
+    *,
+    action: str,
+    subject_email: str | None = None,
+    actor: User | None = None,
+    details: dict[str, Any] | None = None,
+) -> NoReturn:
+    """Record a refused authentication attempt, commit it, then raise.
 
+    ``get_db`` never commits, so an audit row flushed on a path that then raises
+    is rolled back with the request — and a failed sign-in that leaves no trace
+    is exactly what the audit log exists to prevent. Every recorded failure of
+    the auth routes goes through here, so the commit cannot be forgotten on one
+    branch, and the response is the very ``HTTPException(status_code, detail)``
+    the route raised before the log existed. The commit also persists what the
+    route had pending, which is intended: on a wrong password that is the
+    failed-attempt counter and the lockout.
 
-async def _discover_oidc(issuer_url: str) -> dict:
-    """Fetch and cache the OpenID Connect discovery document."""
-    if issuer_url in _oidc_discovery_cache:
-        return _oidc_discovery_cache[issuer_url]
-    discovery_url = f"{issuer_url.rstrip('/')}/.well-known/openid-configuration"
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        resp = await client.get(discovery_url)
-        resp.raise_for_status()
-        doc = resp.json()
-        _oidc_discovery_cache[issuer_url] = doc
-        return doc
-
-
-def _get_provider_config(sso: dict) -> dict:
-    """Build provider-specific URLs and settings from the SSO configuration.
-
-    Returns a dict with: authorization_endpoint, token_endpoint, jwks_uri,
-    issuer, scopes, extra_auth_params, subject_claim.
+    This is the one deliberate exception to "a helper never commits a session it
+    was handed": it is not a reusable helper but the tail of a request that is
+    about to end in an error. ``tests/services/test_auth_audit_guard.py`` pins
+    both its shape and that no recording route raises around it.
     """
-    provider = sso.get("provider", "microsoft")
-    tenant = sso.get("tenant_id", "organizations")
-    domain = sso.get("domain", "")
-    issuer_url = sso.get("issuer_url", "")
-
-    if provider == "microsoft":
-        base = f"https://login.microsoftonline.com/{tenant}"
-        return {
-            "authorization_endpoint": f"{base}/oauth2/v2.0/authorize",
-            "token_endpoint": f"{base}/oauth2/v2.0/token",
-            "jwks_uri": f"{base}/discovery/v2.0/keys",
-            "issuer": f"{base}/v2.0",
-            "scopes": "openid email profile",
-            "extra_auth_params": {},
-            "subject_claim": "oid",  # fallback to "sub"
-        }
-    elif provider == "google":
-        cfg = {
-            "authorization_endpoint": "https://accounts.google.com/o/oauth2/v2/auth",
-            "token_endpoint": "https://oauth2.googleapis.com/token",
-            "jwks_uri": "https://www.googleapis.com/oauth2/v3/certs",
-            "issuer": "https://accounts.google.com",
-            "scopes": "openid email profile",
-            "extra_auth_params": {},
-            "subject_claim": "sub",
-        }
-        if domain:
-            cfg["extra_auth_params"]["hd"] = domain
-        return cfg
-    elif provider == "okta":
-        if not domain:
-            raise ValueError("Okta domain is required")
-        base = f"https://{domain}/oauth2/default"
-        return {
-            "authorization_endpoint": f"{base}/v1/authorize",
-            "token_endpoint": f"{base}/v1/token",
-            "jwks_uri": f"{base}/v1/keys",
-            "issuer": base,
-            "scopes": "openid email profile",
-            "extra_auth_params": {},
-            "subject_claim": "sub",
-        }
-    elif provider == "oidc":
-        if not issuer_url:
-            raise ValueError("Issuer URL is required for Generic OIDC")
-        # Use manually-configured endpoints if provided; otherwise
-        # flag that auto-discovery is required.
-        manual_auth = sso.get("authorization_endpoint", "")
-        manual_token = sso.get("token_endpoint", "")
-        manual_jwks = sso.get("jwks_uri", "")
-        has_manual_endpoints = bool(manual_auth and manual_token and manual_jwks)
-        return {
-            "authorization_endpoint": manual_auth,
-            "token_endpoint": manual_token,
-            "jwks_uri": manual_jwks,
-            "issuer": issuer_url.rstrip("/"),
-            "scopes": "openid email profile",
-            "extra_auth_params": {},
-            "subject_claim": "sub",
-            "discovery_required": not has_manual_endpoints,
-        }
-    else:
-        raise ValueError(f"Unknown SSO provider: {provider}")
+    await audit_log.record(
+        db,
+        action=action,
+        category="auth",
+        outcome="failure",
+        actor=actor,
+        subject_email=subject_email,
+        details=details,
+    )
+    await db.commit()
+    raise HTTPException(status_code, detail)
 
 
-def _verify_id_token(token: str, client_id: str, jwks_uri: str, issuer: str) -> dict:
-    jwks_client = _get_jwks_client(jwks_uri)
-    signing_key = jwks_client.get_signing_key_from_jwt(token)
-    algorithms = ["RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256"]
-    try:
-        return jwt.decode(
-            token,
-            signing_key.key,
-            algorithms=algorithms,
-            audience=client_id,
-            issuer=issuer,
-        )
-    except jwt.InvalidIssuerError:
-        # Retry with opposite trailing-slash variant — providers like
-        # Authentik may include/omit a trailing slash in the iss claim.
-        alt_issuer = issuer + "/" if not issuer.endswith("/") else issuer.rstrip("/")
-        return jwt.decode(
-            token,
-            signing_key.key,
-            algorithms=algorithms,
-            audience=client_id,
-            issuer=alt_issuer,
-        )
+def _session_block(user: User) -> tuple[str, str] | None:
+    """Why ``user`` may not be handed a session: ``(reason, detail)``, or None.
+
+    The reason is the audit log's code; the detail is the 403 body. Shared by
+    ``_issue_session`` and the routes that record the refusal before calling it.
+    """
+    if not user.is_active:
+        return "inactive", "Account disabled"
+    expires = user.access_expires_at
+    now = datetime.now(timezone.utc)
+    if expires is not None and expires < now:  # pragma: no mutate, <= differs only at that µs
+        return "expired", "Account access has expired"
+    return None
+
+
+async def _federated_user_exists(db: AsyncSession, *, subject_id: str, email: str) -> bool:
+    """Whether ``_provision_federated_user`` would find an account rather than
+    create one — what the audit row's ``created`` flag reports. Same lookup order
+    as the provisioner: the subject first, the email second."""
+    found = await db.scalar(
+        select(User.id).where(or_(User.sso_subject_id == subject_id, User.email == email))
+    )
+    return found is not None
 
 
 # ---------------------------------------------------------------------------
 # Standard auth endpoints
 # ---------------------------------------------------------------------------
+
+
+async def _default_role_key(db: AsyncSession) -> str:
+    """Return the admin-configured default role key, falling back to "member".
+
+    Prefers a non-archived role flagged ``is_default``. Mirrors the lookup the
+    roles admin UI writes via ``PATCH /roles/{key}`` (see ``api/v1/roles.py``),
+    which enforces at most one default role, so ``.first()`` is safe.
+    """
+    from app.models.role import Role
+
+    result = await db.execute(
+        select(Role).where(
+            Role.is_default == True,  # noqa: E712
+            Role.is_archived == False,  # noqa: E712
+        )
+    )
+    role = result.scalars().first()
+    return role.key if role else "member"
+
+
+def _issue_session(request: Request, response: Response, user: User) -> TokenResponse:
+    """Mint the JWT + httpOnly cookie for an already-resolved user.
+
+    Centralises the three checks that must happen between "we know who this is"
+    and "they have a session". ``access_expires_at`` matters more than it looks:
+    ``get_current_user`` rejects on it (``api/deps.py``), so a path that mints a
+    token without checking it produces a token that 401s on the very next call —
+    and with an auto-signin frontend that becomes a tight mint/401/retry loop.
+    """
+    blocked = _session_block(user)
+    if blocked is not None:
+        raise HTTPException(403, blocked[1])
+    token = create_access_token(user.id, user.role)
+    _set_auth_cookie(response, token, secure=_is_secure_request(request))
+    return TokenResponse(access_token=token)
+
+
+async def _provision_federated_user(
+    db: AsyncSession,
+    *,
+    email: str,
+    subject_id: str,
+    display_name: str,
+    allow_create: bool,
+    honour_invitation: bool,
+) -> User:
+    """Find, link, or create the user behind a federated identity.
+
+    Shared by the SSO callback and trusted-proxy sign-in so the two provisioning
+    paths cannot drift apart — a divergence between them is exactly where the next
+    authentication bug would land.
+
+    The two flags are what the proxy path tightens:
+
+    - ``allow_create=False`` lets an identity sign in an account that already
+      exists but never mint one. The proxy path passes False unless the identity
+      was signature-verified, so a forged header cannot conjure a user. The seeded
+      default role is ``member``, which can create, edit and archive across the
+      whole inventory, so "it would only be a member" is not a mitigation.
+    - ``honour_invitation=False`` ignores a pending ``SsoInvitation`` role. On the
+      SSO path the invitee proved control of the mailbox by completing an OIDC
+      flow. On the proxy path nothing binds the asserted email to the invitation,
+      so guessing one pending invited address would otherwise hand over that
+      invitation's role, which is commonly admin.
+    """
+    result = await db.execute(select(User).where(User.sso_subject_id == subject_id))
+    user = result.scalar_one_or_none()
+    if user:
+        return user
+
+    result = await db.execute(select(User).where(User.email == email))
+    user = result.scalar_one_or_none()
+
+    if user:
+        # ── M11: Don't auto-merge local accounts with SSO ──
+        if user.auth_provider == "local":
+            raise HTTPException(
+                409,
+                "A local account with this email already exists. "
+                "Contact an administrator to link your SSO account.",
+            )
+        # Already a federated user with a different subject id — link it.
+        user.sso_subject_id = subject_id
+        if display_name and not user.display_name:
+            user.display_name = display_name
+        user.password_setup_token = None
+        user.last_login = datetime.now(timezone.utc)
+        # The user has now accepted the invite; clear any pending SsoInvitation
+        # row for this email (#539).
+        await db.execute(delete(SsoInvitation).where(SsoInvitation.email == email))
+        await db.commit()
+        return user
+
+    if not allow_create:
+        raise HTTPException(
+            403,
+            "No Turbo EA account exists for this identity, and one cannot be created "
+            "automatically from an unverified proxy header. Ask an administrator to "
+            "invite you, or enable identity-token verification on this instance.",
+        )
+
+    role = await _default_role_key(db)
+    if honour_invitation:
+        inv_result = await db.execute(select(SsoInvitation).where(SsoInvitation.email == email))
+        invitation = inv_result.scalar_one_or_none()
+        if invitation:
+            role = invitation.role
+            await db.delete(invitation)
+
+    signed_in_at = datetime.now(timezone.utc)  # pragma: no mutate, asyncpg reads naive as local
+    # No password_hash: a federated account never signs in with a password.
+    user = User(
+        email=email,
+        display_name=display_name or email.split("@")[0],
+        role=role,
+        auth_provider="sso",
+        sso_subject_id=subject_id,
+        last_login=signed_in_at,
+    )
+    db.add(user)
+    await db.commit()
+    await db.refresh(user)
+    return user
+
+
+def _is_bootstrap_admin(email: str) -> bool:
+    """Whether this email is the configured first admin for a proxy-auth install.
+
+    Deliberately *only* the explicitly configured address. Mirroring ``register``'s
+    "first user on an empty instance becomes admin" rule here looked tempting, but
+    on the proxy path the identity can come from an unverified header, so an empty
+    instance would hand admin to whoever arrived first. ``register`` keeps that
+    rule and is safe because it always bypasses its own blocks for the first user
+    (see ``is_first_user`` below), so a fresh proxy-auth install can still be
+    bootstrapped that way. This env var is the alternative for operators who would
+    rather never open registration at all.
+    """
+    configured = settings.PROXY_AUTH_BOOTSTRAP_ADMIN_EMAIL.strip().lower()
+    return bool(configured) and configured == email
+
+
+async def _resolve_proxy_role(
+    db: AsyncSession, identity: proxy_auth_service.ProxyIdentity
+) -> str | None:
+    """The role key to enforce for this proxy identity, or None to leave it alone.
+
+    Turns the directory's own answer into a Turbo EA role
+    (``TURBO_EA_PROXY_AUTH_ROLE_MAP``), so operators whose app registration already
+    declares app roles stop promoting every new user by hand.
+
+    Four rules, in this order:
+
+    1. **The bootstrap admin always wins.** Otherwise one mapping typo locks an
+       operator out of their own instance, with no route back in — ``/auth/register``
+       is closed while proxy auth is on.
+    2. **An absent claim changes nothing.** Deliberately different from "present but
+       unrecognised": a mistyped ``ROLE_CLAIM``, or a token store that stopped
+       forwarding, would otherwise demote every user on the instance in one pass.
+       An unrecognised *value* does fall back to the default role, so removing
+       someone's directory role takes effect.
+    3. **Only a trusted identity may be granted a role** (``role_mapping_trusted``),
+       mirroring the ``allow_create`` tiering above.
+    4. **An unknown or archived target falls back to the default role**, the way
+       ``_default_role_key`` already falls back to ``member``. Validated with the
+       existence + ``is_archived`` pair used by ``impersonate`` below — the roles
+       table is the authority, not the env var.
+    """
+    if _is_bootstrap_admin(identity.email):
+        return "admin"
+    if not settings.PROXY_AUTH_ROLE_MAP or not identity.roles:
+        return None
+    if not proxy_auth_service.role_mapping_trusted(identity):
+        logger.warning(
+            "Ignoring TURBO_EA_PROXY_AUTH_ROLE_MAP for %s: the identity was neither "
+            "signature-verified nor accompanied by a shared secret.",
+            identity.email,
+        )
+        return None
+
+    mapped = proxy_auth_service.map_role(identity.roles)
+    if mapped is None:
+        return await _default_role_key(db)
+
+    from app.models.role import Role
+
+    result = await db.execute(select(Role).where(Role.key == mapped))
+    role = result.scalar_one_or_none()
+    if role is None or role.is_archived:
+        logger.warning(
+            "TURBO_EA_PROXY_AUTH_ROLE_MAP points at role %r, which is %s. "
+            "Falling back to the default role.",
+            mapped,
+            "archived" if role is not None else "not defined",
+        )
+        return await _default_role_key(db)
+    return mapped
 
 
 @router.post("/register", response_model=TokenResponse)
@@ -246,7 +379,7 @@ async def register(
     count_result = await db.execute(select(func.count(User.id)))
     user_count = count_result.scalar()
     is_first_user = user_count == 0
-    role = "admin" if is_first_user else "member"
+    role = "admin" if is_first_user else await _default_role_key(db)
 
     # Always allow first-user bootstrap registration
     if not is_first_user:
@@ -255,6 +388,16 @@ async def register(
         if sso_config.get("enabled"):
             raise HTTPException(
                 403, "Registration is disabled when SSO is enabled. Sign in via SSO."
+            )
+
+        # Same for trusted-proxy auth. Without this, a proxy-auth install — where
+        # sso.enabled is false by design — would leave self-registration open to
+        # anyone who can reach the login page.
+        if proxy_auth_service.is_enabled():
+            raise HTTPException(
+                403,
+                "Registration is disabled when proxy authentication is enabled. "
+                "Sign in through your identity provider.",
             )
 
         # Block registration when admin has disabled self-registration
@@ -273,6 +416,15 @@ async def register(
         auth_provider="local",
     )
     db.add(user)
+    # Flushed first so the audit row can snapshot the new user's id.
+    await db.flush()
+    await audit_log.record(
+        db,
+        action="auth.register",
+        category="auth",
+        actor=user,
+        context={"role": await _role_label(db, role), "first_user": is_first_user},
+    )
     await db.commit()
     await db.refresh(user)
     token = create_access_token(user.id, user.role)
@@ -290,31 +442,108 @@ async def login(
 ):
     result = await db.execute(select(User).where(User.email == body.email))
     user = result.scalar_one_or_none()
+    # Every refusal below is recorded as ``auth.login.failed`` with a reason code
+    # (docs/admin/audit-log.md lists them). The response bodies are unchanged, so
+    # the reason is visible to an administrator and never to the caller.
     if not user:
-        raise HTTPException(401, "Invalid credentials")
+        await _fail(
+            db,
+            401,
+            "Invalid credentials",
+            action=_LOGIN_FAILED,
+            subject_email=body.email,
+            details={"reason": "unknown_user"},
+        )
     # Block password login for SSO-only users
     if user.auth_provider == "sso":
-        raise HTTPException(403, "This account uses SSO authentication. Please sign in via SSO.")
+        await _fail(
+            db,
+            403,
+            "This account uses SSO authentication. Please sign in via SSO.",
+            action=_LOGIN_FAILED,
+            subject_email=body.email,
+            actor=user,
+            details={"reason": "sso_account"},
+        )
     if not user.password_hash:
         # Local account with no password — shouldn't happen for new accounts (password
         # is mandatory at creation when SSO is disabled) but legacy data can have it.
         # Don't leak any detail beyond the standard 401 response.
-        raise HTTPException(401, "Invalid credentials")
+        await _fail(
+            db,
+            401,
+            "Invalid credentials",
+            action=_LOGIN_FAILED,
+            subject_email=body.email,
+            actor=user,
+            details={"reason": "no_password"},
+        )
 
     # ── M5: Account lockout check ──
     if user.locked_until and user.locked_until > datetime.now(timezone.utc):
-        raise HTTPException(423, "Account temporarily locked. Try again later.")
+        await _fail(
+            db,
+            423,
+            "Account temporarily locked. Try again later.",
+            action=_LOGIN_FAILED,
+            subject_email=body.email,
+            actor=user,
+            details={
+                "reason": "locked",
+                "context": {"locked_until": user.locked_until.isoformat()},
+            },
+        )
 
     if not verify_password(body.password, user.password_hash):
-        user.failed_login_attempts = (user.failed_login_attempts or 0) + 1
-        if user.failed_login_attempts >= 5:
+        attempts = (user.failed_login_attempts or 0) + 1
+        user.failed_login_attempts = attempts
+        failure = {"reason": "bad_password", "context": {"attempts": attempts}}
+        if attempts >= 5:
             user.locked_until = datetime.now(timezone.utc) + timedelta(minutes=15)
             logger.warning("Account locked due to repeated failed logins: %s", user.email)
-        await db.commit()
-        raise HTTPException(401, "Invalid credentials")
+            # The attempt that trips the lock is still a failed attempt: record it,
+            # then let the lockout row be the one ``_fail`` commits, so the log
+            # reads failure first, lockout second.
+            await audit_log.record(
+                db,
+                action=_LOGIN_FAILED,
+                category="auth",
+                outcome="failure",
+                actor=user,
+                subject_email=body.email,
+                details=failure,
+            )
+            await _fail(
+                db,
+                401,
+                "Invalid credentials",
+                action="auth.login.locked",
+                subject_email=body.email,
+                actor=user,
+                details={
+                    "context": {"locked_until": user.locked_until.isoformat(), "attempts": attempts}
+                },
+            )
+        await _fail(
+            db,
+            401,
+            "Invalid credentials",
+            action=_LOGIN_FAILED,
+            subject_email=body.email,
+            actor=user,
+            details=failure,
+        )
 
     if not user.is_active:
-        raise HTTPException(403, "Account disabled")
+        await _fail(
+            db,
+            403,
+            "Account disabled",
+            action=_LOGIN_FAILED,
+            subject_email=body.email,
+            actor=user,
+            details={"reason": "inactive"},
+        )
 
     # Reset failed attempts on successful login
     user.failed_login_attempts = 0
@@ -326,6 +555,13 @@ async def login(
     # Idempotent for subsequent logins — deletes nothing.
     if first_login:
         await db.execute(delete(SsoInvitation).where(SsoInvitation.email == user.email))
+    await audit_log.record(
+        db,
+        action="auth.login.succeeded",
+        category="auth",
+        actor=user,
+        context={"first_login": first_login},
+    )
     await db.commit()
 
     token = create_access_token(user.id, user.role)
@@ -376,6 +612,7 @@ async def me(
         is_active=user.is_active,
         locale=user.locale or "en",
         permissions=role_data["permissions"] if role_data else {},
+        type_permissions=await PermissionService.type_permissions_for_role(db, effective_role_key),
         ui_preferences=user.ui_preferences or DEFAULT_UI_PREFERENCES,
         impersonated_role=impersonated_role_key,
         impersonated_role_label=impersonated_role_label,
@@ -420,6 +657,15 @@ async def impersonate_role(
     if role.is_archived:
         raise HTTPException(400, "Role is archived")
 
+    await audit_log.record(
+        db,
+        action="auth.impersonation.started",
+        category="auth",
+        actor=user,
+        target=("role", role.key, role.label),
+    )
+    await db.commit()
+
     token = create_access_token(user.id, user.role, impersonated_role=target)
     _set_auth_cookie(response, token, secure=_is_secure_request(request))
     return TokenResponse(access_token=token)
@@ -429,6 +675,7 @@ async def impersonate_role(
 async def stop_impersonating(
     request: Request,
     response: Response,
+    db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
     """End a role-impersonation session.
@@ -447,6 +694,22 @@ async def stop_impersonating(
     payload = decode_access_token(raw_token) if raw_token else None
     if not payload or not payload.get("impersonated_role"):
         raise HTTPException(400, "No active impersonation session")
+
+    from app.models.role import Role
+
+    role_key = payload["impersonated_role"]
+    role = (await db.execute(select(Role).where(Role.key == role_key))).scalar_one_or_none()
+    # The middleware has already stamped this request as impersonated, so the
+    # row also carries the impersonator and the role being left.
+    await audit_log.record(
+        db,
+        action="auth.impersonation.stopped",
+        category="auth",
+        actor=user,
+        target=("role", role_key, role.label if role is not None else role_key),
+    )
+    await db.commit()
+
     token = create_access_token(user.id, user.role)
     _set_auth_cookie(response, token, secure=_is_secure_request(request))
     return TokenResponse(access_token=token)
@@ -473,12 +736,22 @@ async def refresh_token(
 # ---------------------------------------------------------------------------
 
 
-PROVIDER_LABELS = {
-    "microsoft": "Microsoft",
-    "google": "Google",
-    "okta": "Okta",
-    "oidc": "SSO",
-}
+async def _local_login_available(db: AsyncSession) -> bool:
+    """Whether any *active* local (non-SSO) account exists.
+
+    When every usable account is federated the login page hides the
+    email/password form entirely — nobody could use it (password login is
+    rejected for SSO users, and disabled accounts can't log in at all). A single
+    active local or invited account keeps the form so they can sign in or set
+    their password.
+    """
+    local_count = await db.execute(
+        select(func.count()).where(
+            User.auth_provider != "sso",
+            User.is_active.is_(True),
+        )
+    )
+    return (local_count.scalar() or 0) > 0
 
 
 @router.get("/sso/config")
@@ -490,9 +763,26 @@ async def sso_config_endpoint(db: AsyncSession = Depends(get_db)):
     general = await _get_general_settings(db)
     registration_enabled = general.get("registrationEnabled", True)
 
+    # Trusted-proxy auth is independent of SSO and must be advertised even when
+    # SSO is off, which is the whole point of it — so this is resolved before the
+    # early return below. ``local_login_available`` likewise: a proxy-auth-only
+    # install needs to hide the password form too.
+    proxy_auth = proxy_auth_service.is_enabled()
+
     sso = general.get("sso", {})
     if not sso.get("enabled"):
-        return {"enabled": False, "registration_enabled": registration_enabled}
+        payload = {
+            "enabled": False,
+            "registration_enabled": registration_enabled,
+            "proxy_auth": proxy_auth,
+        }
+        if proxy_auth:
+            payload["local_login_available"] = await _local_login_available(db)
+            # Where to send the browser after logout so the proxy session ends
+            # too — without it the proxy re-asserts the identity immediately.
+            if settings.PROXY_AUTH_LOGOUT_URL:
+                payload["proxy_logout_url"] = settings.PROXY_AUTH_LOGOUT_URL
+        return payload
 
     provider = sso.get("provider", "microsoft")
     client_id = sso.get("client_id", "")
@@ -501,7 +791,11 @@ async def sso_config_endpoint(db: AsyncSession = Depends(get_db)):
         provider_cfg = _get_provider_config(sso)
     except ValueError as exc:
         logger.error("SSO provider config error: %s", exc)
-        return {"enabled": False, "registration_enabled": registration_enabled}
+        return {
+            "enabled": False,
+            "registration_enabled": registration_enabled,
+            "proxy_auth": proxy_auth,
+        }
 
     auth_endpoint = provider_cfg["authorization_endpoint"]
 
@@ -520,20 +814,13 @@ async def sso_config_endpoint(db: AsyncSession = Depends(get_db)):
                 "in SSO settings.",
                 discovery_url,
             )
-            return {"enabled": False, "registration_enabled": registration_enabled}
+            return {
+                "enabled": False,
+                "registration_enabled": registration_enabled,
+                "proxy_auth": proxy_auth,
+            }
 
-    # Detect whether any *active* local (non-SSO) account exists. When every
-    # usable account is SSO-based the login page hides the email/password form
-    # entirely — no one could use it (password login is rejected for SSO users,
-    # and disabled accounts can't log in at all). A single active local/invited
-    # account keeps the form so they can sign in or set their password.
-    local_count = await db.execute(
-        select(func.count(User.id)).where(
-            User.auth_provider != "sso",
-            User.is_active.is_(True),
-        )
-    )
-    local_login_available = (local_count.scalar() or 0) > 0
+    local_login_available = await _local_login_available(db)
 
     result = {
         "enabled": True,
@@ -544,7 +831,10 @@ async def sso_config_endpoint(db: AsyncSession = Depends(get_db)):
         "scopes": provider_cfg["scopes"],
         "registration_enabled": registration_enabled,
         "local_login_available": local_login_available,
+        "proxy_auth": proxy_auth,
     }
+    if proxy_auth and settings.PROXY_AUTH_LOGOUT_URL:
+        result["proxy_logout_url"] = settings.PROXY_AUTH_LOGOUT_URL
 
     # Include extra auth params (e.g. Google hd parameter)
     if provider_cfg.get("extra_auth_params"):
@@ -566,222 +856,269 @@ async def sso_callback(
     body: SsoCallbackRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    """Exchange an authorization code from an SSO provider for a Turbo EA JWT."""
-    sso = await _get_sso_config(db)
-    if not sso.get("enabled"):
-        raise HTTPException(400, "SSO is not enabled")
+    """Exchange an authorization code from an SSO provider for a Turbo EA JWT.
 
-    provider = sso.get("provider", "microsoft")
-    client_id = sso.get("client_id", "")
-    client_secret = decrypt_value(sso.get("client_secret", ""))
-
-    if not client_id or not client_secret:
-        raise HTTPException(500, "SSO is not properly configured")
-
+    Every refusal is recorded as ``auth.sso.failed`` with the provider and a
+    reason code; a sign-in as ``auth.sso.succeeded``.
+    """
     try:
-        provider_cfg = _get_provider_config(sso)
-    except ValueError as exc:
-        raise HTTPException(500, f"SSO provider misconfigured: {exc}")
-
-    token_url = provider_cfg["token_endpoint"]
-    jwks_uri = provider_cfg["jwks_uri"]
-    issuer = provider_cfg["issuer"]
-    subject_claim = provider_cfg.get("subject_claim", "sub")
-
-    # For Generic OIDC, resolve endpoints from discovery document
-    if provider_cfg.get("discovery_required"):
-        try:
-            discovery = await _discover_oidc(sso.get("issuer_url", ""))
-            token_url = discovery["token_endpoint"]
-            jwks_uri = discovery["jwks_uri"]
-            issuer = discovery.get("issuer", issuer)
-        except Exception:
-            logger.exception("Failed to fetch OIDC discovery document")
-            raise HTTPException(
-                502, "SSO authentication failed. Could not reach identity provider."
-            )
-
-    # Exchange the authorization code for tokens
-    logger.info("SSO token exchange: POST %s (provider=%s)", token_url, provider)
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            token_response = await client.post(
-                token_url,
-                data={
-                    "grant_type": "authorization_code",
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "code": body.code,
-                    "redirect_uri": body.redirect_uri,
-                    "scope": provider_cfg["scopes"],
-                },
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            )
-    except httpx.ConnectError:
-        logger.exception(
-            "SSO token exchange: cannot connect to %s — check Docker networking", token_url
+        claims, sso, provider = await sso_service.exchange_code_for_claims(
+            db, body.code, body.redirect_uri
         )
-        raise HTTPException(
-            502,
-            "Cannot reach identity provider for token exchange. "
-            "Check that the backend container can reach the token endpoint.",
-        )
-    except httpx.HTTPError:
-        logger.exception("SSO token exchange request failed to %s", token_url)
-        raise HTTPException(502, "SSO authentication failed. Identity provider is unavailable.")
-
-    if token_response.status_code != 200:
-        error_data = (
-            token_response.json()
-            if token_response.headers.get("content-type", "").startswith("application/json")
-            else {}
-        )
-        error_desc = error_data.get("error_description", "Token exchange failed")
-        error_code = error_data.get("error", "unknown")
-        logger.error(
-            "SSO token exchange failed (%s): status=%s error=%s desc=%s",
-            provider,
-            token_response.status_code,
-            error_code,
-            error_desc,
-        )
-        raise HTTPException(
-            401,
-            f"SSO authentication failed: {error_desc}",
+    except HTTPException as exc:
+        await _fail(
+            db,
+            exc.status_code,
+            exc.detail,
+            action=_SSO_FAILED,
+            details={"reason": "exchange_failed"},
         )
 
-    tokens = token_response.json()
-    id_token = tokens.get("id_token")
-    if not id_token:
-        logger.error(
-            "SSO token response missing id_token (%s). Keys received: %s",
-            provider,
-            list(tokens.keys()),
-        )
-        raise HTTPException(401, "No id_token received from identity provider")
-
-    # ── C5: Verify the id_token signature ──
-    try:
-        claims = _verify_id_token(id_token, client_id, jwks_uri, issuer)
-    except jwt.InvalidIssuerError:
-        # Decode without verification to log the actual issuer
-        unverified = jwt.decode(id_token, options={"verify_signature": False})
-        actual_issuer = unverified.get("iss", "unknown")
-        logger.error(
-            "SSO id_token issuer mismatch (%s): expected=%s actual=%s",
-            provider,
-            issuer,
-            actual_issuer,
-        )
-        raise HTTPException(
-            401,
-            f"SSO token issuer mismatch: expected {issuer!r}, "
-            f"got {actual_issuer!r}. Check issuer URL in SSO settings.",
-        )
-    except jwt.InvalidAudienceError:
-        unverified = jwt.decode(id_token, options={"verify_signature": False})
-        actual_aud = unverified.get("aud", "unknown")
-        logger.error(
-            "SSO id_token audience mismatch (%s): expected=%s actual=%s",
-            provider,
-            client_id,
-            actual_aud,
-        )
-        raise HTTPException(401, "SSO token audience mismatch. Check Client ID in SSO settings.")
-    except Exception:
-        logger.exception("Failed to verify SSO id_token (%s, jwks=%s)", provider, jwks_uri)
-        raise HTTPException(
-            401,
-            "Failed to verify SSO token signature. "
-            "Check JWKS URI and that the backend can reach it.",
-        )
+    # Microsoft carries the stable object id in "oid"; every other provider
+    # uses "sub" (mirrors provider_cfg["subject_claim"]).
+    subject_claim = "oid" if provider == "microsoft" else "sub"
 
     # Extract user info from claims (provider-aware)
     sso_subject_id = claims.get(subject_claim) or claims.get("sub")
     email = claims.get("email") or claims.get("preferred_username", "")
     display_name = claims.get("name", "")
+    # The address the identity provider asserted, as the audit log records it
+    # (normalised the way provisioning normalises it below).
+    claimed_email = email.lower().strip() if email else None
 
     # Google: validate hosted domain if configured
     if provider == "google" and sso.get("domain"):
         token_hd = claims.get("hd", "")
         if token_hd != sso["domain"]:
-            raise HTTPException(
+            await _fail(
+                db,
                 403,
                 f"Sign-in restricted to {sso['domain']} accounts.",
+                action=_SSO_FAILED,
+                subject_email=claimed_email,
+                details={"reason": "hd_mismatch", "context": {"provider": provider}},
             )
 
     if not email:
-        raise HTTPException(401, "No email claim in SSO token. Ensure email scope is granted.")
+        await _fail(
+            db,
+            401,
+            "No email claim in SSO token. Ensure email scope is granted.",
+            action=_SSO_FAILED,
+            details={"reason": "no_email", "context": {"provider": provider}},
+        )
     if not sso_subject_id:
-        raise HTTPException(401, "No subject identifier found in SSO token.")
+        await _fail(
+            db,
+            401,
+            "No subject identifier found in SSO token.",
+            action=_SSO_FAILED,
+            subject_email=claimed_email,
+            details={"reason": "no_subject", "context": {"provider": provider}},
+        )
 
     email = email.lower().strip()
 
-    # Check if a user with this SSO subject ID already exists
-    result = await db.execute(select(User).where(User.sso_subject_id == sso_subject_id))
-    user = result.scalar_one_or_none()
+    existed = await _federated_user_exists(db, subject_id=sso_subject_id, email=email)
+    try:
+        user = await _provision_federated_user(
+            db,
+            email=email,
+            subject_id=sso_subject_id,
+            display_name=display_name,
+            allow_create=True,
+            honour_invitation=True,
+        )
+    except HTTPException as exc:
+        await _fail(
+            db,
+            exc.status_code,
+            exc.detail,
+            action=_SSO_FAILED,
+            subject_email=email,
+            details={
+                "reason": _PROVISION_REASONS.get(exc.status_code, "no_account"),
+                "context": {"provider": provider},
+            },
+        )
 
-    if user:
-        # Existing SSO user — just return a token
-        if not user.is_active:
-            raise HTTPException(403, "Account disabled")
-        tk = create_access_token(user.id, user.role)
-        _set_auth_cookie(response, tk, secure=_is_secure_request(request))
-        return TokenResponse(access_token=tk)
+    blocked = _session_block(user)
+    if blocked is not None:
+        await _fail(
+            db,
+            403,
+            blocked[1],
+            action=_SSO_FAILED,
+            subject_email=email,
+            actor=user,
+            details={"reason": blocked[0], "context": {"provider": provider}},
+        )
 
-    # ── M11: Don't auto-merge local accounts with SSO ──
-    result = await db.execute(select(User).where(User.email == email))
-    user = result.scalar_one_or_none()
-
-    if user:
-        if user.auth_provider == "local":
-            raise HTTPException(
-                409,
-                "A local account with this email already exists. "
-                "Contact an administrator to link your SSO account.",
-            )
-        # Already an SSO user with a different subject ID — link
-        user.sso_subject_id = sso_subject_id
-        if display_name and not user.display_name:
-            user.display_name = display_name
-        user.password_setup_token = None
-        user.last_login = datetime.now(timezone.utc)
-        # The user has now accepted the invite via SSO; clear any pending
-        # SsoInvitation row for this email (#539).
-        await db.execute(delete(SsoInvitation).where(SsoInvitation.email == email))
-        await db.commit()
-        if not user.is_active:
-            raise HTTPException(403, "Account disabled")
-        tk = create_access_token(user.id, user.role)
-        _set_auth_cookie(response, tk, secure=_is_secure_request(request))
-        return TokenResponse(access_token=tk)
-
-    # New user — check for an invitation to determine the role
-    role = "viewer"  # Default role for SSO users
-    inv_result = await db.execute(select(SsoInvitation).where(SsoInvitation.email == email))
-    invitation = inv_result.scalar_one_or_none()
-    if invitation:
-        role = invitation.role
-        # Remove the invitation after use
-        await db.delete(invitation)
-
-    # Create new user
-    user = User(
-        email=email,
-        display_name=display_name or email.split("@")[0],
-        password_hash=None,
-        role=role,
-        auth_provider="sso",
-        sso_subject_id=sso_subject_id,
-        last_login=datetime.now(timezone.utc),
+    await audit_log.record(
+        db,
+        action="auth.sso.succeeded",
+        category="auth",
+        actor=user,
+        context={"provider": provider, "subject": sso_subject_id, "created": not existed},
     )
-    db.add(user)
     await db.commit()
-    await db.refresh(user)
+    return _issue_session(request, response, user)
 
-    tk = create_access_token(user.id, user.role)
-    _set_auth_cookie(response, tk, secure=_is_secure_request(request))
-    return TokenResponse(access_token=tk)
+
+# ---------------------------------------------------------------------------
+# Trusted reverse-proxy sign-in (#1006)
+# ---------------------------------------------------------------------------
+
+
+@router.post("/proxy/session", response_model=TokenResponse)
+async def proxy_session(
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Exchange a proxy-asserted identity for a Turbo EA session.
+
+    For instances behind a proxy that has already authenticated the user (Azure
+    App Service EasyAuth, oauth2-proxy, Authelia, Cloudflare Access). No OIDC
+    client and no app registration are needed. See
+    ``app/services/proxy_auth_service.py`` for the trust model.
+
+    **404 when the feature is off**, mirroring the ops API with ``OPS_PUBLIC_KEY``
+    unset: an instance that has not opted in should look like one where this
+    route does not exist.
+
+    Deliberately an endpoint rather than a branch inside ``get_current_user``.
+    The ``samesite=lax`` cookie is currently the app's CSRF control; making
+    authentication ambient proxy headers would hand that control to the proxy's
+    own cookie policy, and oauth2-proxy and Cloudflare Access can both be
+    configured ``SameSite=None``. Minting a lax cookie at one POST-only route
+    keeps the existing posture, and leaves ``get_optional_user`` alone so
+    anonymous portal and embedded-diagram visitors stay anonymous.
+
+    Deliberately *not* rate limited: ``get_remote_address`` always resolves to the
+    nginx container (uvicorn runs without ``--proxy-headers``), so a limit here
+    would be one shared bucket. It would not slow an attacker, who needs a single
+    request, and would lock out a whole office once the SPA calls this on load.
+    """
+    if not proxy_auth_service.is_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    # Refusals are recorded as ``auth.proxy_session.failed``. A 5xx from either
+    # check is an operator misconfiguration, not a sign-in attempt, and is not.
+    #
+    # Before any claim parsing, so a forged principal header never reaches the
+    # decoder.
+    try:
+        proxy_auth_service.check_shared_secret(request)
+    except HTTPException as exc:
+        if exc.status_code >= 500:
+            raise
+        await _fail(
+            db,
+            exc.status_code,
+            exc.detail,
+            action=_PROXY_FAILED,
+            details={"reason": "unauthenticated"},
+        )
+
+    try:
+        identity = proxy_auth_service.resolve_identity(request)
+    except HTTPException as exc:
+        if exc.status_code >= 500:
+            raise
+        await _fail(
+            db,
+            exc.status_code,
+            exc.detail,
+            action=_PROXY_FAILED,
+            details={
+                "reason": "unauthenticated" if exc.status_code == 401 else "identity_rejected"
+            },
+        )
+
+    # An unverified header may sign in an existing user but must never create one.
+    # A verified identity came from a signature-checked id token, so it may.
+    existed = await _federated_user_exists(db, subject_id=identity.subject_id, email=identity.email)
+    try:
+        user = await _provision_federated_user(
+            db,
+            email=identity.email,
+            subject_id=identity.subject_id,
+            display_name=identity.display_name,
+            allow_create=identity.verified or _is_bootstrap_admin(identity.email),
+            honour_invitation=False,
+        )
+    except HTTPException as exc:
+        await _fail(
+            db,
+            exc.status_code,
+            exc.detail,
+            action=_PROXY_FAILED,
+            subject_email=identity.email,
+            details={"reason": _PROVISION_REASONS.get(exc.status_code, "no_account")},
+        )
+
+    # What the ``auth.proxy_session.succeeded`` row reports (plus a ``role`` change,
+    # by label, when the sign-in below changes it).
+    success: dict[str, Any] = {
+        "subject": identity.subject_id,
+        "verified": identity.verified,
+        "created": not existed,
+    }
+    role_change: dict[str, Any] | None = None
+
+    # Role assignment, re-asserted on every sign-in. Two things live here: the
+    # first-admin bootstrap (a proxy-auth-only install has no other route to an
+    # admin, because /auth/register is closed while proxy auth is on) and the
+    # optional directory role map. See _resolve_proxy_role for the precedence.
+    #
+    # Deliberately *after* provisioning rather than inside it: that covers all
+    # three of _provision_federated_user's branches — including the subject-id
+    # match, which returns early without a commit — through one code path, and
+    # _issue_session then mints the JWT from the corrected role.
+    desired_role = await _resolve_proxy_role(db, identity)
+    if desired_role and user.role != desired_role:
+        role_change = {
+            "role": {
+                "old": await _role_label(db, user.role),
+                "new": await _role_label(db, desired_role),
+            }
+        }
+        # Logged because a demotion is otherwise invisible: the map is authoritative,
+        # so a role granted by hand in the Users admin is reverted here, and this
+        # line is what answers "why did I lose admin?".
+        logger.info(
+            "Proxy sign-in: role for %s changed from %r to %r.",
+            user.email,
+            user.role,
+            desired_role,
+        )
+        user.role = desired_role
+        await db.commit()
+        await db.refresh(user)
+
+    blocked = _session_block(user)
+    if blocked is not None:
+        await _fail(
+            db,
+            403,
+            blocked[1],
+            action=_PROXY_FAILED,
+            subject_email=identity.email,
+            actor=user,
+            details={"reason": blocked[0]},
+        )
+
+    await audit_log.record(
+        db,
+        action="auth.proxy_session.succeeded",
+        category="auth",
+        actor=user,
+        changes=role_change,
+        context=success,
+    )
+    await db.commit()
+    return _issue_session(request, response, user)
 
 
 # ---------------------------------------------------------------------------
@@ -827,7 +1164,13 @@ async def set_password(
     result = await db.execute(select(User).where(User.password_setup_token == body.token))
     user = result.scalar_one_or_none()
     if not user:
-        raise HTTPException(404, "Invalid or expired setup token")
+        await _fail(
+            db,
+            404,
+            "Invalid or expired setup token",
+            action="auth.password.set",
+            details={"reason": "invalid_token"},
+        )
 
     user.password_hash = hash_password(body.password)
     user.password_setup_token = None
@@ -839,6 +1182,7 @@ async def set_password(
     # row for tidiness (#539).
     user.last_login = datetime.now(timezone.utc)
     await db.execute(delete(SsoInvitation).where(SsoInvitation.email == user.email))
+    await audit_log.record(db, action="auth.password.set", category="auth", actor=user)
     await db.commit()
 
     token = create_access_token(user.id, user.role)
@@ -847,8 +1191,20 @@ async def set_password(
 
 
 @router.post("/logout")
-async def logout(request: Request, response: Response):
-    """Clear the auth cookie."""
+async def logout(
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+    user: User | None = Depends(get_optional_user),
+):
+    """Clear the auth cookie, recording ``auth.logout`` when a session resolved.
+
+    A sign-out without a valid session (no cookie, an expired token) records
+    nothing: there is nobody to attribute it to. The cookie is cleared either way.
+    """
+    if user is not None:
+        await audit_log.record(db, action="auth.logout", category="auth", actor=user)
+        await db.commit()
     _clear_auth_cookie(response, secure=_is_secure_request(request))
     return {"ok": True}
 
@@ -889,6 +1245,8 @@ def _build_reset_email_body(display_name: str, app_title: str, reset_url: str) -
     safe_link = _html.escape(reset_url)
 
     intro = f"Hi {safe_name}," if safe_name else "Hi,"
+    # Plain text is not HTML: the name goes in as written.
+    plain_intro = f"Hi {display_name}," if display_name else "Hi,"
     wrapper = "font-family: sans-serif; max-width: 600px; margin: 0 auto"
     header_s = "background: #1a1a2e; padding: 16px 24px"
     body_s = "padding: 24px; border: 1px solid #e0e0e0"
@@ -913,7 +1271,7 @@ def _build_reset_email_body(display_name: str, app_title: str, reset_url: str) -
         "</div></div>"
     )
     body_text = (
-        f"{intro}\n\n"
+        f"{plain_intro}\n\n"
         f"We received a request to reset the password for your {app_title} account.\n"
         f"Open the link below to choose a new password (valid for one hour):\n\n"
         f"{reset_url}\n\n"
@@ -937,6 +1295,8 @@ def _build_setup_email_body(display_name: str, app_title: str, setup_url: str) -
     safe_link = _html.escape(setup_url)
 
     intro = f"Hi {safe_name}," if safe_name else "Hi,"
+    # Plain text is not HTML: the name goes in as written.
+    plain_intro = f"Hi {display_name}," if display_name else "Hi,"
     wrapper = "font-family: sans-serif; max-width: 600px; margin: 0 auto"
     header_s = "background: #1a1a2e; padding: 16px 24px"
     body_s = "padding: 24px; border: 1px solid #e0e0e0"
@@ -959,7 +1319,7 @@ def _build_setup_email_body(display_name: str, app_title: str, setup_url: str) -
         "</div></div>"
     )
     body_text = (
-        f"{intro}\n\n"
+        f"{plain_intro}\n\n"
         f"Your {app_title} account is ready.\n"
         f"Open the link below to set your password and sign in:\n\n"
         f"{setup_url}\n\n"
@@ -976,7 +1336,7 @@ def _resolve_app_base_url(request: Request) -> str:
        `app_config._app_base_url`).
     2. The current request's base URL (works for direct deployments).
     """
-    explicit = getattr(settings, "_app_base_url", "") or ""
+    explicit = settings._app_base_url
     if explicit:
         return explicit.rstrip("/")
     return str(request.base_url).rstrip("/")
@@ -1004,50 +1364,62 @@ async def forgot_password(
     SSO-only accounts (no password, marked `auth_provider="sso"`) get nothing.
     """
     raw_email = (body.email or "").strip().lower()
-    if not raw_email:
-        # Treat missing email same as unknown — anti-enumeration.
-        return {"ok": True}
+    user: User | None = None
+    if raw_email:
+        # A missing email is treated like an unknown one — anti-enumeration.
+        result = await db.execute(select(User).where(User.email == raw_email))
+        user = result.scalar_one_or_none()
 
-    result = await db.execute(select(User).where(User.email == raw_email))
-    user = result.scalar_one_or_none()
+    email_sent = False
+    if user is not None and user.is_active and email_service._is_configured():
+        message: tuple[str, str, str] | None = None
+        base_url = _resolve_app_base_url(request)
+        app_title = email_service._get_app_title()
 
-    if user is None or not user.is_active or not email_service._is_configured():
-        return {"ok": True}
-
-    base_url = _resolve_app_base_url(request)
-    app_title = email_service._get_app_title()
-
-    if user.password_hash is not None:
-        # Existing local password → reset flow.
-        token = secrets.token_urlsafe(32)
-        user.password_reset_token = token
-        user.password_reset_expires_at = datetime.now(timezone.utc) + PASSWORD_RESET_TTL
-        await db.commit()
-
-        reset_url = f"{base_url}/auth/reset-password?token={token}"
-        body_html, body_text = _build_reset_email_body(user.display_name, app_title, reset_url)
-        subject = f"[{app_title}] Reset your password"
-    elif user.auth_provider != "sso":
-        # Password-less local account → deliver a set-password link. Mint a
-        # setup token if the row somehow lacks one so the user is never stuck.
-        if not user.password_setup_token:
-            user.password_setup_token = generate_setup_token()
+        if user.password_hash is not None:
+            # Existing local password → reset flow.
+            token = secrets.token_urlsafe(32)
+            user.password_reset_token = token
+            user.password_reset_expires_at = datetime.now(timezone.utc) + PASSWORD_RESET_TTL
             await db.commit()
 
-        setup_url = f"{base_url}/auth/set-password?token={user.password_setup_token}"
-        body_html, body_text = _build_setup_email_body(user.display_name, app_title, setup_url)
-        subject = f"[{app_title}] Set your password"
-    else:
-        # SSO-only account — nothing to reset. Stay silent (anti-enumeration).
-        return {"ok": True}
+            reset_url = f"{base_url}/auth/reset-password?token={token}"
+            body_html, body_text = _build_reset_email_body(user.display_name, app_title, reset_url)
+            message = (f"[{app_title}] Reset your password", body_html, body_text)
+        elif user.auth_provider != "sso":
+            # Password-less local account → deliver a set-password link. Mint a
+            # setup token if the row somehow lacks one so the user is never stuck.
+            if not user.password_setup_token:
+                user.password_setup_token = generate_setup_token()
+                await db.commit()
 
-    try:
-        await email_service.send_email(user.email, subject, body_html, body_text)
-    except Exception:
-        # Email delivery failure must not leak via response status —
-        # the user still receives the generic success screen.
-        logger.exception("Failed to send password email to %s", user.email)
+            setup_url = f"{base_url}/auth/set-password?token={user.password_setup_token}"
+            body_html, body_text = _build_setup_email_body(user.display_name, app_title, setup_url)
+            message = (f"[{app_title}] Set your password", body_html, body_text)
+        # else: SSO-only account — nothing to reset. Stay silent (anti-enumeration).
 
+        if message is not None:
+            subject, body_html, body_text = message
+            try:
+                await email_service.send_email(user.email, subject, body_html, body_text)
+                email_sent = True
+            except Exception:
+                # Email delivery failure must not leak via response status —
+                # the user still receives the generic success screen.
+                logger.exception("Failed to send password email to %s", user.email)
+
+    # Recorded once the outcome is known, always as a success, on every path.
+    # Anti-enumeration is a property of the *response*, which stays identical;
+    # the row is admin-only (``admin.audit_log``), so it may say truthfully
+    # whether an account answered to the typed address and whether mail left.
+    await audit_log.record(
+        db,
+        action="auth.password.reset_requested",
+        category="auth",
+        subject_email=raw_email or None,
+        context={"account_matched": user is not None, "email_sent": email_sent},
+    )
+    await db.commit()
     return {"ok": True}
 
 
@@ -1086,14 +1458,34 @@ async def reset_password(
         )
 
     if not body.token:
-        raise HTTPException(404, "Invalid or expired reset token")
+        await _fail(
+            db,
+            404,
+            "Invalid or expired reset token",
+            action="auth.password.reset",
+            details={"reason": "invalid_token"},
+        )
 
     result = await db.execute(select(User).where(User.password_reset_token == body.token))
     user = result.scalar_one_or_none()
     if not user or not user.password_reset_expires_at:
-        raise HTTPException(404, "Invalid or expired reset token")
+        await _fail(
+            db,
+            404,
+            "Invalid or expired reset token",
+            action="auth.password.reset",
+            details={"reason": "invalid_token"},
+        )
     if user.password_reset_expires_at < datetime.now(timezone.utc):
-        raise HTTPException(404, "Invalid or expired reset token")
+        # An expired link still names its account, so the row can say whose.
+        await _fail(
+            db,
+            404,
+            "Invalid or expired reset token",
+            action="auth.password.reset",
+            subject_email=user.email,
+            details={"reason": "invalid_token"},
+        )
 
     user.password_hash = hash_password(body.password)
     user.password_reset_token = None
@@ -1102,6 +1494,7 @@ async def reset_password(
     # control of their inbox.
     user.failed_login_attempts = 0
     user.locked_until = None
+    await audit_log.record(db, action="auth.password.reset", category="auth", actor=user)
     await db.commit()
 
     return {"ok": True}

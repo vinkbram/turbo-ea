@@ -15,17 +15,26 @@ from __future__ import annotations
 import logging
 import re
 import uuid
-from datetime import datetime, timezone
-from typing import Any
+from datetime import date, datetime, timezone
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.card import Card
 from app.models.risk import Risk, RiskCard
+from app.models.todo import Todo
 from app.models.turbolens import TurboLensComplianceFinding
+from app.services import notification_service
+from app.services.event_bus import event_bus
 
 logger = logging.getLogger("turboea.risk_service")
+
+#: ``risks.source_type`` values. ``manual`` is a person in the register,
+#: ``compliance`` a promoted scanner finding, ``extension`` a row filed by an
+#: installed extension through the SDK risks bridge (whose ``source_ref`` is
+#: prefixed with the extension key so two extensions can never collide).
+SOURCE_VALUES = ("manual", "compliance", "extension")
 
 PROBABILITY_VALUES = ("very_high", "high", "medium", "low")
 IMPACT_VALUES = ("critical", "high", "medium", "low")
@@ -61,6 +70,9 @@ _LEVEL_MATRIX: dict[str, dict[str, str]] = {
     "medium": {"critical": "high", "high": "high", "medium": "medium", "low": "low"},
     "low": {"critical": "medium", "high": "medium", "medium": "low", "low": "low"},
 }
+
+if TYPE_CHECKING:
+    from app.services.card_read_scope import CardReadScope
 
 
 def derive_level(probability: str | None, impact: str | None) -> str | None:
@@ -127,6 +139,242 @@ def validate_status_transition(current: str, new: str) -> None:
 # ---------------------------------------------------------------------------
 # Card linking
 # ---------------------------------------------------------------------------
+
+
+def risk_link(risk: Risk) -> str:
+    """The in-app deep link of a risk — also the identity of its owner Todo."""
+    return f"/ea-delivery/risks/{risk.id}"
+
+
+def risk_summary(risk: Risk) -> str:
+    level = (risk.residual_level or risk.initial_level or "").lower()
+    parts = [risk.reference]
+    if level:
+        parts.append(level.capitalize())
+    parts.append(risk.title or "")
+    return " · ".join(p for p in parts if p)
+
+
+async def linked_card_ids(db: AsyncSession, risk_id: uuid.UUID) -> list[uuid.UUID]:
+    res = await db.execute(select(RiskCard.card_id).where(RiskCard.risk_id == risk_id))
+    return [cid for (cid,) in res.all()]
+
+
+async def publish_risk_event(
+    db: AsyncSession,
+    risk: Risk,
+    event_type: str,
+    card_ids: list[uuid.UUID],
+    *,
+    actor_id: uuid.UUID | None,
+    extra: dict | None = None,
+) -> None:
+    """Fan-out a risk-related event to every affected card so the
+    register changes show up in the per-card history timeline. ``actor_id``
+    is ``None`` for a write nobody performed in person (an extension)."""
+    if not card_ids:
+        return
+    payload: dict = {
+        "risk_id": str(risk.id),
+        "reference": risk.reference,
+        "title": risk.title,
+        "level": risk.residual_level or risk.initial_level,
+        "status": risk.status,
+        "category": risk.category,
+        "link": risk_link(risk),
+        "summary": risk_summary(risk),
+    }
+    if extra:
+        payload.update(extra)
+    for cid in card_ids:
+        await event_bus.publish(
+            event_type,
+            payload,
+            db=db,
+            card_id=cid,
+            user_id=actor_id,
+        )
+
+
+async def sync_owner_todo(
+    db: AsyncSession,
+    risk: Risk,
+    *,
+    actor_id: uuid.UUID | None,
+    previous_owner: uuid.UUID | None,
+) -> None:
+    """Mirror the PPM task pattern: keep a single ``is_system`` Todo on
+    the current owner and fire a notification when the owner changes.
+
+    * Owner assigned (new or changed) → create/update a Todo + notify.
+    * Owner cleared → delete the existing system Todo. No notification.
+    * Idempotent: the Todo's ``link`` doubles as its identity.
+
+    ``actor_id`` may be ``None`` (an extension assigned the owner): the Todo
+    then has no creator and the notification no actor, which is exactly the
+    truth — nobody did it in person.
+    """
+    link = risk_link(risk)
+    existing_res = await db.execute(select(Todo).where(Todo.link == link, Todo.is_system.is_(True)))
+    existing = existing_res.scalar_one_or_none()
+
+    if risk.owner_id is None:
+        if existing is not None:
+            await db.delete(existing)
+        return
+
+    description = f"[Risk {risk.reference}] {risk.title}"
+    if existing is not None:
+        existing.assigned_to = risk.owner_id
+        existing.description = description
+        existing.due_date = risk.target_resolution_date
+        # Keep status linked to risk lifecycle so closed risks don't
+        # leave zombie todos on the owner's list.
+        existing.status = (
+            "done" if risk.status in ("mitigated", "monitoring", "accepted", "closed") else "open"
+        )
+    else:
+        db.add(
+            Todo(
+                id=uuid.uuid4(),
+                card_id=None,
+                description=description,
+                status="open",
+                link=link,
+                is_system=True,
+                assigned_to=risk.owner_id,
+                created_by=actor_id,
+                due_date=risk.target_resolution_date,
+            )
+        )
+
+    # Notification — fires whenever the owner actually changes, including
+    # self-assignment, so the bell mirrors the expectation set by other
+    # assignment flows. notification_service whitelists "risk_assigned"
+    # for the self-notify case.
+    if risk.owner_id != previous_owner:
+        try:
+            await notification_service.create_notification(
+                db,
+                user_id=risk.owner_id,
+                notif_type="risk_assigned",
+                title=f"Risk {risk.reference} assigned to you",
+                message=risk.title[:200],
+                link=link,
+                data={
+                    "risk_id": str(risk.id),
+                    "reference": risk.reference,
+                    "level": risk.residual_level or risk.initial_level,
+                },
+                actor_id=actor_id,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Risk-assignment notification failed")
+
+
+async def create_risk(
+    db: AsyncSession,
+    *,
+    title: str,
+    description: str = "",
+    category: str = "operational",
+    initial_probability: str = "medium",
+    initial_impact: str = "medium",
+    owner_id: uuid.UUID | None = None,
+    target_resolution_date: date | None = None,
+    card_ids: list[uuid.UUID] | None = None,
+    source_type: str = "manual",
+    source_ref: str | None = None,
+    actor_id: uuid.UUID | None,
+    event_extra: dict | None = None,
+) -> Risk:
+    """The one writer behind ``POST /risks`` and the SDK risks bridge.
+
+    Allocates the reference, derives the initial level, links the cards,
+    keeps the owner's system Todo + ``risk_assigned`` notification in step,
+    and fans the ``risk.added`` event out to every linked card. Flushes,
+    never commits — the caller owns the transaction. ``actor_id`` is the
+    person performing the write, or ``None`` for an extension (then
+    ``created_by`` stays NULL and the events carry no user).
+    """
+    risk = Risk(
+        id=uuid.uuid4(),
+        reference=await next_reference(db),
+        title=title,
+        description=description or "",
+        category=category,
+        source_type=source_type,
+        source_ref=source_ref,
+        initial_probability=initial_probability,
+        initial_impact=initial_impact,
+        initial_level=derive_level(initial_probability, initial_impact) or "medium",
+        owner_id=owner_id,
+        target_resolution_date=target_resolution_date,
+        status="identified",
+        created_by=actor_id,
+    )
+    db.add(risk)
+    await db.flush()
+
+    if card_ids:
+        await link_cards(db, risk.id, list(card_ids))
+
+    await sync_owner_todo(db, risk, actor_id=actor_id, previous_owner=None)
+
+    linked = await linked_card_ids(db, risk.id)
+    # ``created`` tells the rollback engine this batch raised the risk (its
+    # inverse is deleting it), as opposed to a later ``risk.added`` that only
+    # linked an existing risk to one more card (its inverse is the unlink).
+    await publish_risk_event(
+        db,
+        risk,
+        "risk.added",
+        linked,
+        actor_id=actor_id,
+        extra={**(event_extra or {}), "created": True},
+    )
+    return risk
+
+
+# Scalar columns whose edits are recorded as old/new pairs on ``risk.updated``
+# so a batch that changed them can be rolled back field by field.
+RISK_TRACKED_FIELDS: tuple[str, ...] = (
+    "title",
+    "description",
+    "category",
+    "initial_probability",
+    "initial_impact",
+    "residual_probability",
+    "residual_impact",
+    "owner_id",
+    "target_resolution_date",
+    "status",
+    "acceptance_rationale",
+    "accepted_by",
+    "accepted_at",
+)
+
+
+def _json_value(value: Any) -> Any:
+    if isinstance(value, (uuid.UUID, datetime, date)):
+        return value.isoformat() if not isinstance(value, uuid.UUID) else str(value)
+    return value
+
+
+def risk_snapshot(risk: Risk) -> dict[str, Any]:
+    """The tracked fields of a risk as JSON-ready values — take it before
+    an edit, hand it to :func:`risk_changes` after."""
+    return {k: _json_value(getattr(risk, k)) for k in RISK_TRACKED_FIELDS}
+
+
+def risk_changes(before: dict[str, Any], risk: Risk) -> dict[str, dict[str, Any]]:
+    """``{field: {"old", "new"}}`` for every tracked field that moved —
+    the same shape ``card.updated`` carries, which is what the rollback
+    engine and the History tab both read."""
+    after = risk_snapshot(risk)
+    return {
+        k: {"old": before[k], "new": after[k]} for k in RISK_TRACKED_FIELDS if before[k] != after[k]
+    }
 
 
 async def link_cards(
@@ -289,13 +537,20 @@ async def promote_compliance_finding(
 # ---------------------------------------------------------------------------
 
 
-async def risk_to_dict(db: AsyncSession, risk: Risk) -> dict[str, Any]:
-    """Flatten a Risk + joined card summaries + owner display name."""
+async def risk_to_dict(
+    db: AsyncSession, risk: Risk, *, read_scope: CardReadScope | None = None
+) -> dict[str, Any]:
+    """Flatten a Risk + joined card summaries + owner display name.
+
+    ``read_scope`` (route callers) leaves out linked cards hidden from the
+    reader; the extension bridge passes none and keeps its system-level view.
+    """
     # Load linked cards (id + name + type + role).
     card_rows = await db.execute(
         select(RiskCard.card_id, RiskCard.role, Card.name, Card.type)
         .join(Card, Card.id == RiskCard.card_id)
         .where(RiskCard.risk_id == risk.id)
+        .where(*(read_scope.where(Card, mode="module") if read_scope is not None else ()))
     )
     cards = [
         {
@@ -321,7 +576,15 @@ async def risk_to_dict(db: AsyncSession, risk: Risk) -> dict[str, Any]:
         "title": risk.title,
         "description": risk.description,
         "category": risk.category,
-        "source_type": risk.source_type,
+        # Coerce values outside the current vocabulary (e.g. the retired
+        # pre-release 'ppm' source) to 'manual' instead of letting one
+        # legacy row fail response validation and 500 the entire list.
+        # Migration 127 rewrites such rows; this guards anything it missed.
+        # 'extension' is in the vocabulary (SDK 1.9 risks bridge) — it used
+        # to be coerced too, so a risk an extension filed read as manual.
+        "source_type": risk.source_type
+        if risk.source_type in ("manual", "compliance", "extension")
+        else "manual",
         "source_ref": risk.source_ref,
         "initial_probability": risk.initial_probability,
         "initial_impact": risk.initial_impact,
@@ -339,6 +602,8 @@ async def risk_to_dict(db: AsyncSession, risk: Risk) -> dict[str, Any]:
         "accepted_by": str(risk.accepted_by) if risk.accepted_by else None,
         "accepted_at": risk.accepted_at.isoformat() if risk.accepted_at else None,
         "created_by": str(risk.created_by) if risk.created_by else None,
+        "created_via": risk.created_via,
+        "updated_via": risk.updated_via,
         "created_at": risk.created_at.isoformat() if risk.created_at else None,
         "updated_at": risk.updated_at.isoformat() if risk.updated_at else None,
         "cards": cards,

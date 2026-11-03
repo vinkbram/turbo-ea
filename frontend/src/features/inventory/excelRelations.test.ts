@@ -31,8 +31,15 @@ vi.mock("@/api/client", () => ({
   },
 }));
 
+// The real fetcher, wrapped so a test can see the exporter goes through it.
+vi.mock("@/api/cardsByIds", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/api/cardsByIds")>();
+  return { ...actual, fetchCardsByIdsLenient: vi.fn(actual.fetchCardsByIdsLenient) };
+});
+
 // Late import so the mocks above are in place.
 import { api } from "@/api/client";
+import { fetchCardsByIdsLenient } from "@/api/cardsByIds";
 import {
   parseWorkbookSheets,
   validateMultiSheet,
@@ -92,16 +99,31 @@ function makeCard(partial: Partial<Card> & { id: string; type: string; name: str
   };
 }
 
-function buildWorkbook(rows: Record<string, unknown>[], sheetName: string): ArrayBuffer {
+/** A one-sheet workbook. `formatVersion` adds the `_Meta` sheet an export
+ * writes; without it the workbook reads like a hand-built sheet. */
+function buildWorkbook(
+  rows: Record<string, unknown>[],
+  sheetName: string,
+  formatVersion?: string,
+): ArrayBuffer {
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), sheetName);
+  if (formatVersion) {
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([{ key: "format_version", value: formatVersion }]),
+      "_Meta",
+    );
+  }
   return XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
 }
 
 describe("encodePathSegment", () => {
-  it("escapes backslash and slash so card names round-trip", () => {
+  it("escapes backslash, slash and semicolon so card names round-trip", () => {
     expect(exportEncode("A/B")).toBe("A\\/B");
     expect(exportEncode("A\\B")).toBe("A\\\\B");
+    expect(exportEncode("A;B")).toBe("A\\;B");
+    expect(exportEncode("A\\;B")).toBe("A\\\\\\;B");
     expect(exportEncode("Plain")).toBe("Plain");
   });
 });
@@ -143,17 +165,17 @@ describe("parseWorkbookSheets", () => {
 
 /**
  * Build a `/cards/resolve-refs` mock implementation that resolves any ref
- * against the provided `Card` list. Mirrors what the backend
- * `CardResolver` would do: bare names match when unique within a type,
- * names that appear in multiple cards come back ambiguous. We use this so
- * the existing tests don't have to spell out the full server-shape result
- * for every payload.
+ * against the provided `Card` list the way the backend `CardResolver` does
+ * for that endpoint: the ref is split on unescaped `/` (`decode_ref`); one
+ * segment matches by name and is ambiguous when two cards share it; several
+ * segments must match the card's exact ancestor chain; and a multi-segment
+ * miss is read again as ONE name with its escapes dropped
+ * (`literal_fallback`, #1278). The previous double never split on `/` at
+ * all — it read every ref as a single name — which is why the importer's
+ * unescaped-slash failure never showed up in this suite.
  */
 function buildResolveRefsMock(cards: Card[]) {
-  // Decode `\\` / `\/` escapes the same way the backend's `decode_ref`
-  // does, so refs that contain literal slashes (e.g. "SAP S\\/4HANA")
-  // match against the card's raw name.
-  function decodeName(ref: string): string {
+  function unescapeWhole(ref: string): string {
     let out = "";
     for (let i = 0; i < ref.length; i++) {
       if (ref[i] === "\\" && i + 1 < ref.length) {
@@ -163,7 +185,56 @@ function buildResolveRefsMock(cards: Card[]) {
         out += ref[i];
       }
     }
+    return out.trim();
+  }
+  function decodeRef(ref: string): string[] {
+    const segments: string[] = [];
+    let cur = "";
+    for (let i = 0; i < ref.length; i++) {
+      if (ref[i] === "\\" && i + 1 < ref.length) {
+        cur += ref[i + 1];
+        i++;
+      } else if (ref[i] === "/") {
+        segments.push(cur.trim());
+        cur = "";
+      } else {
+        cur += ref[i];
+      }
+    }
+    segments.push(cur.trim());
+    return segments.filter(Boolean);
+  }
+  const byId = new Map(cards.map((c) => [c.id, c]));
+  function chain(card: Card): string[] {
+    const out: string[] = [];
+    let parent = card.parent_id ? byId.get(card.parent_id) : undefined;
+    while (parent) {
+      out.unshift(parent.name.trim().toLowerCase());
+      parent = parent.parent_id ? byId.get(parent.parent_id) : undefined;
+    }
     return out;
+  }
+  type Outcome =
+    | { status: "resolved"; id: string }
+    | { status: "ambiguous"; candidates: { id: string; path: string }[] }
+    | { status: "missing" };
+  function resolveSegments(type: string, segs: string[]): Outcome {
+    const name = segs[segs.length - 1].toLowerCase();
+    const parents = segs.slice(0, -1).map((s) => s.toLowerCase());
+    let matches = cards.filter(
+      (c) => c.type === type && c.name.trim().toLowerCase() === name,
+    );
+    if (parents.length > 0) {
+      matches = matches.filter((c) => chain(c).join("/") === parents.join("/"));
+    }
+    if (matches.length === 1) return { status: "resolved", id: matches[0].id };
+    if (matches.length > 1) {
+      return {
+        status: "ambiguous",
+        candidates: matches.map((c) => ({ id: c.id, path: [...chain(c), c.name].join(" / ") })),
+      };
+    }
+    return { status: "missing" };
   }
   return async (
     url: string,
@@ -175,22 +246,14 @@ function buildResolveRefsMock(cards: Card[]) {
     }).refs;
     return {
       results: refs.map(({ row, column, type, ref }) => {
-        const decoded = decodeName(ref).trim().toLowerCase();
-        const candidates = cards.filter(
-          (c) => c.type === type && c.name.trim().toLowerCase() === decoded,
-        );
-        if (candidates.length === 1) {
-          return { row, column, status: "resolved", id: candidates[0].id };
+        const segs = decodeRef(ref);
+        if (segs.length === 0) return { row, column, status: "missing" };
+        let outcome = resolveSegments(type, segs);
+        if (outcome.status === "missing" && segs.length > 1) {
+          const literal = resolveSegments(type, [unescapeWhole(ref)]);
+          if (literal.status !== "missing") outcome = literal;
         }
-        if (candidates.length > 1) {
-          return {
-            row,
-            column,
-            status: "ambiguous",
-            candidates: candidates.map((c) => ({ id: c.id, path: c.name })),
-          };
-        }
-        return { row, column, status: "missing" };
+        return { row, column, ...outcome };
       }),
     };
   };
@@ -405,6 +468,265 @@ describe("validateMultiSheet", () => {
       type: "Application",
     });
   });
+
+  describe("a slash typed inside a target's name (#1278)", () => {
+    const APP_DEP: RelationType = {
+      ...DEPENDS_ON_TYPE,
+      key: "app_dep",
+      source_type_key: "Application",
+      target_type_key: "Application",
+    };
+    const ERP_ID = "11111111-1111-1111-1111-111111111111";
+    const CRM_ID = "44444444-4444-4444-4444-444444444444";
+
+    /** The refs the importer sent to `/cards/resolve-refs`, in order. */
+    function stagedRefs(): { type: string; ref: string }[] {
+      return postMock.mock.calls
+        .filter(([url]) => url === "/cards/resolve-refs")
+        .flatMap(([, body]) =>
+          (body as { refs: { type: string; ref: string }[] }).refs.map(({ type, ref }) => ({
+            type,
+            ref,
+          })),
+        );
+    }
+
+    async function validate(
+      rows: Record<string, unknown>[],
+      existing: Card[],
+      relationTypes: RelationType[],
+    ) {
+      postMock.mockImplementation(buildResolveRefsMock(existing));
+      const parsed = parseWorkbookSheets(buildWorkbook(rows, "Application"), [APP_TYPE, ITC_TYPE]);
+      return validateMultiSheet(parsed, existing, [APP_TYPE, ITC_TYPE], relationTypes, []);
+    }
+
+    it("links a hand-typed `SAP S/4HANA` to the existing card of that name", async () => {
+      const existing = [
+        makeCard({ id: ERP_ID, type: "Application", name: "ERP" }),
+        makeCard({ id: "22222222-2222-2222-2222-222222222222", type: "ITComponent", name: "SAP S/4HANA" }),
+      ];
+      const report = await validate(
+        [{ id: ERP_ID, type: "Application", name: "ERP", "rel:depends_on": "SAP S/4HANA" }],
+        existing,
+        [DEPENDS_ON_TYPE],
+      );
+      expect(report.errors).toEqual([]);
+      expect(report.relationOps).toHaveLength(1);
+      expect(report.relationOps[0]).toMatchObject({
+        action: "upsert",
+        sourceRef: { kind: "id", id: ERP_ID },
+        targetRef: { kind: "id", id: "22222222-2222-2222-2222-222222222222" },
+      });
+      // Sent as typed: the server reads the path first, then the name.
+      expect(stagedRefs()).toContainEqual({ type: "ITComponent", ref: "SAP S/4HANA" });
+    });
+
+    it("links an unescaped same-batch child by its name, without asking the server", async () => {
+      const report = await validate(
+        [
+          { type: "Application", name: "Platform" },
+          { type: "Application", name: "SAP S/4HANA", parent_path: "Platform" },
+          { type: "Application", name: "Portal", "rel:app_dep": "SAP S/4HANA" },
+        ],
+        [],
+        [APP_DEP],
+      );
+      expect(report.errors).toEqual([]);
+      expect(report.creates).toHaveLength(3);
+      const op = report.relationOps.find((o) => o.relationType === "app_dep");
+      expect(op?.targetRef).toEqual({
+        kind: "pathKey",
+        pathKey: "Application|platform/sap s/4hana",
+        type: "Application",
+      });
+      expect(stagedRefs().map((r) => r.ref)).not.toContain("SAP S/4HANA");
+    });
+
+    it("drops an escaped leading space from a same-batch literal target", async () => {
+      const report = await validate(
+        [
+          { type: "Application", name: "Platform" },
+          { type: "Application", name: "SAP S/4HANA", parent_path: "Platform" },
+          { type: "Application", name: "Portal", "rel:app_dep": "\\ SAP S/4HANA" },
+        ],
+        [],
+        [APP_DEP],
+      );
+      expect(report.errors).toEqual([]);
+      const op = report.relationOps.find((o) => o.relationType === "app_dep");
+      expect(op?.targetRef).toEqual({
+        kind: "pathKey",
+        pathKey: "Application|platform/sap s/4hana",
+        type: "Application",
+      });
+    });
+
+    it("links an unescaped same-batch flat target from another sheet (control)", async () => {
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.json_to_sheet([{ type: "ITComponent", name: "Acme/EMEA" }]),
+        "ITComponent",
+      );
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.json_to_sheet([
+          { type: "Application", name: "Portal", "rel:depends_on": "Acme/EMEA" },
+        ]),
+        "Application",
+      );
+      postMock.mockImplementation(buildResolveRefsMock([]));
+      const buf = XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
+      const parsed = parseWorkbookSheets(buf, [APP_TYPE, ITC_TYPE]);
+      const report = await validateMultiSheet(
+        parsed,
+        [],
+        [APP_TYPE, ITC_TYPE],
+        [DEPENDS_ON_TYPE],
+        [],
+      );
+      expect(report.errors).toEqual([]);
+      expect(report.relationOps[0].targetRef).toEqual({
+        kind: "pathKey",
+        pathKey: "ITComponent|acme/emea",
+        type: "ITComponent",
+      });
+    });
+
+    it("looks up `A\\/B` and `A / B` separately: they name different cards", async () => {
+      const literal = "55555555-5555-5555-5555-555555555555";
+      const a = "66666666-6666-6666-6666-666666666666";
+      const child = "77777777-7777-7777-7777-777777777777";
+      const existing = [
+        makeCard({ id: ERP_ID, type: "Application", name: "ERP" }),
+        makeCard({ id: CRM_ID, type: "Application", name: "CRM" }),
+        makeCard({ id: literal, type: "Application", name: "A/B" }),
+        makeCard({ id: a, type: "Application", name: "A" }),
+        makeCard({ id: child, type: "Application", name: "B", parent_id: a }),
+      ];
+      const report = await validate(
+        [
+          { id: ERP_ID, type: "Application", name: "ERP", "rel:app_dep": "A\\/B" },
+          { id: CRM_ID, type: "Application", name: "CRM", "rel:app_dep": "A / B" },
+        ],
+        existing,
+        [APP_DEP],
+      );
+      expect(report.errors).toEqual([]);
+      const targets = report.relationOps.map((o) => [o.sourceRef, o.targetRef]);
+      expect(targets).toEqual([
+        [
+          { kind: "id", id: ERP_ID },
+          { kind: "id", id: literal },
+        ],
+        [
+          { kind: "id", id: CRM_ID },
+          { kind: "id", id: child },
+        ],
+      ]);
+      const refs = stagedRefs().map((r) => r.ref);
+      expect(refs).toContain("A\\/B");
+      expect(refs).toContain("A / B");
+    });
+
+    it("sources relations from a new child whose unescaped parent is a whole name", async () => {
+      const report = await validate(
+        [
+          { type: "Application", name: "CI / CD" },
+          { type: "Application", name: "Runner", parent_path: "CI / CD", "rel:depends_on": "DB" },
+        ],
+        [makeCard({ id: "22222222-2222-2222-2222-222222222222", type: "ITComponent", name: "DB" })],
+        [DEPENDS_ON_TYPE],
+      );
+      expect(report.errors).toEqual([]);
+      expect(report.creates.map((r) => r.ownPathKey)).toEqual([
+        "Application|ci / cd",
+        "Application|ci / cd/runner",
+      ]);
+      expect(report.relationOps).toHaveLength(1);
+      expect(report.relationOps[0].sourceRef).toEqual({
+        kind: "pathKey",
+        pathKey: "Application|ci / cd/runner",
+        type: "Application",
+      });
+    });
+
+    it("sources relations from a new child of an existing card named with a slash", async () => {
+      const cicd = "88888888-8888-8888-8888-888888888888";
+      const report = await validate(
+        [{ type: "Application", name: "Runner", parent_path: "CI / CD", "rel:depends_on": "DB" }],
+        [
+          makeCard({ id: cicd, type: "Application", name: "CI / CD" }),
+          makeCard({ id: "22222222-2222-2222-2222-222222222222", type: "ITComponent", name: "DB" }),
+        ],
+        [DEPENDS_ON_TYPE],
+      );
+      expect(report.errors).toEqual([]);
+      expect(report.creates[0].data.parent_id).toBe(cicd);
+      expect(report.relationOps[0].sourceRef).toEqual({
+        kind: "pathKey",
+        pathKey: "Application|ci / cd/runner",
+        type: "Application",
+      });
+    });
+
+    it("reads a new child's parent through the existing hierarchy, not a literal homonym", async () => {
+      const root = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+      const child = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+      const report = await validate(
+        [{ type: "Application", name: "Runner", parent_path: "Root / Child", "rel:depends_on": "DB" }],
+        [
+          makeCard({ id: root, type: "Application", name: "Root" }),
+          makeCard({ id: child, type: "Application", name: "Child", parent_id: root }),
+          makeCard({ id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", type: "Application", name: "Root / Child" }),
+          makeCard({ id: "22222222-2222-2222-2222-222222222222", type: "ITComponent", name: "DB" }),
+        ],
+        [DEPENDS_ON_TYPE],
+      );
+      expect(report.errors).toEqual([]);
+      expect(report.creates[0].data.parent_id).toBe(child);
+      // The relation pass walks the same chain the card pass did, so the
+      // source key is the row's own key and the apply step can resolve it.
+      expect(report.relationOps[0].sourceRef).toEqual({
+        kind: "pathKey",
+        pathKey: "Application|root/child/runner",
+        type: "Application",
+      });
+    });
+
+    it("sources relations from two same-named new children by their own paths", async () => {
+      const report = await validate(
+        [
+          { type: "Application", name: "Blue" },
+          { type: "Application", name: "Green" },
+          { type: "Application", name: "Runner", parent_path: "Blue", "rel:depends_on": "DB" },
+          { type: "Application", name: "Runner", parent_path: "Green", "rel:depends_on": "DB" },
+        ],
+        [makeCard({ id: "22222222-2222-2222-2222-222222222222", type: "ITComponent", name: "DB" })],
+        [DEPENDS_ON_TYPE],
+      );
+      expect(report.errors).toEqual([]);
+      expect(report.relationOps.map((o) => o.sourceRef)).toEqual([
+        { kind: "pathKey", pathKey: "Application|blue/runner", type: "Application" },
+        { kind: "pathKey", pathKey: "Application|green/runner", type: "Application" },
+      ]);
+    });
+
+    it("links a name holding angle brackets (the `<` control)", async () => {
+      const gw = "99999999-9999-9999-9999-999999999999";
+      const report = await validate(
+        [{ id: ERP_ID, type: "Application", name: "ERP", "rel:depends_on": "Gateway <EU>" }],
+        [
+          makeCard({ id: ERP_ID, type: "Application", name: "ERP" }),
+          makeCard({ id: gw, type: "ITComponent", name: "Gateway <EU>" }),
+        ],
+        [DEPENDS_ON_TYPE],
+      );
+      expect(report.errors).toEqual([]);
+      expect(report.relationOps[0].targetRef).toEqual({ kind: "id", id: gw });
+    });
+  });
 });
 
 describe("executeMultiSheetImport", () => {
@@ -594,7 +916,7 @@ describe("buildExportWorkbook", () => {
       name: "DB",
     });
     getMock.mockImplementation(async (url: string): Promise<unknown> => {
-      if (url === "/relations") {
+      if (url.startsWith("/relations?")) {
         return [
           {
             id: "rel1",
@@ -633,7 +955,7 @@ describe("buildExportWorkbook", () => {
       name: "ERP",
     });
     getMock.mockImplementation(async (url: string): Promise<unknown> => {
-      if (url === "/relations") {
+      if (url.startsWith("/relations?")) {
         return [
           {
             id: "rel1",
@@ -665,6 +987,317 @@ describe("buildExportWorkbook", () => {
     expect(rows[0]["rel:depends_on"]).toBe("DB");
   });
 
+  it("falls back to the embedded ref name when the card lookup fails outright", async () => {
+    // A rejected lookup chunk is skipped, not fatal: the export still ships,
+    // with the bare name from the relation payload.
+    vi.mocked(fetchCardsByIdsLenient).mockClear();
+    const app: Card = makeCard({
+      id: "11111111-1111-1111-1111-111111111111",
+      type: "Application",
+      name: "ERP",
+    });
+    const targetId = "22222222-2222-2222-2222-222222222222";
+    getMock.mockImplementation(async (url: string): Promise<unknown> => {
+      if (url.startsWith("/relations?")) {
+        return [
+          {
+            id: "rel1",
+            type: "depends_on",
+            source_id: app.id,
+            target_id: targetId,
+            source: { id: app.id, type: app.type, name: app.name },
+            target: { id: targetId, type: "ITComponent", name: "DB" },
+          },
+        ];
+      }
+      if (url.startsWith("/cards?")) throw new Error("HTTP 403");
+      return [];
+    });
+
+    const wb = await buildExportWorkbook(
+      [app],
+      APP_TYPE,
+      [APP_TYPE, ITC_TYPE],
+      [DEPENDS_ON_TYPE],
+    );
+    expect(rowsOf(wb, APP_TYPE.label)[0]["rel:depends_on"]).toBe("DB");
+    // Off-sheet cards are looked up through the shared, chunking fetcher.
+    expect(vi.mocked(fetchCardsByIdsLenient)).toHaveBeenCalledWith([targetId]);
+  });
+
+  /**
+   * Mock an export of `app` whose `depends_on` relations point at `targets`,
+   * with `GET /cards?ids=` answering from `pool` — only the cards it asks for,
+   * in pool order — so the ancestor walk sees one level per request.
+   */
+  function mockOffSheetGraph(app: Card, targets: Card[], pool: Card[]): void {
+    getMock.mockImplementation(async (url: string): Promise<unknown> => {
+      if (url.startsWith("/relations?")) {
+        return targets.map((tgt, i) => ({
+          id: `r${i}`,
+          type: "depends_on",
+          source_id: app.id,
+          target_id: tgt.id,
+          source: { id: app.id, type: app.type, name: app.name },
+          target: { id: tgt.id, type: tgt.type, name: tgt.name },
+        }));
+      }
+      if (url.startsWith("/cards?ids=")) {
+        const ids = decodeURIComponent(url.slice("/cards?ids=".length)).split(",");
+        return { items: pool.filter((c) => ids.includes(c.id)) };
+      }
+      return [];
+    });
+  }
+
+  describe("walking an off-sheet target's ancestors", () => {
+    const app: Card = makeCard({
+      id: "11111111-1111-1111-1111-111111111111",
+      type: "Application",
+      name: "ERP",
+    });
+
+    it("fetches a missing parent in a second round so the ref carries its path", async () => {
+      // Two IT Components named "DB" make the name ambiguous, so the one with
+      // a parent must be written as `Cluster / DB` — which needs the parent,
+      // itself off-sheet, fetched by a second lookup.
+      const lenient = vi.mocked(fetchCardsByIdsLenient);
+      lenient.mockClear();
+      const parent: Card = makeCard({
+        id: "99999999-9999-9999-9999-999999999999",
+        type: "ITComponent",
+        name: "Cluster",
+      });
+      const child: Card = makeCard({
+        id: "22222222-2222-2222-2222-222222222222",
+        type: "ITComponent",
+        name: "DB",
+        parent_id: parent.id,
+      });
+      const orphan: Card = makeCard({
+        id: "33333333-3333-3333-3333-333333333333",
+        type: "ITComponent",
+        name: "DB",
+      });
+      mockOffSheetGraph(app, [child, orphan], [child, orphan, parent]);
+
+      const wb = await buildExportWorkbook([app], APP_TYPE, [APP_TYPE, ITC_TYPE], [
+        DEPENDS_ON_TYPE,
+      ]);
+
+      expect(lenient).toHaveBeenCalledTimes(2);
+      expect(lenient.mock.calls[0][0]).toEqual([child.id, orphan.id]);
+      // Only the parent, once — never the parentless card's missing parent.
+      expect(lenient.mock.calls[1][0]).toEqual([parent.id]);
+      expect(rowsOf(wb, APP_TYPE.label)[0]["rel:depends_on"]).toBe("Cluster / DB; DB");
+    });
+
+    it("stops after MAX_PATH_DEPTH lookups however deep the chain goes", async () => {
+      // A ten-ancestor chain: target -> A1 -> ... -> A10. The walk is bounded
+      // so a corrupt cycle can't spin forever.
+      const lenient = vi.mocked(fetchCardsByIdsLenient);
+      lenient.mockClear();
+      const ancestors: Card[] = Array.from({ length: 10 }, (_, i) =>
+        makeCard({
+          id: `a${i + 1}`,
+          type: "ITComponent",
+          name: `A${i + 1}`,
+          parent_id: i < 9 ? `a${i + 2}` : undefined,
+        }),
+      );
+      const target: Card = makeCard({
+        id: "22222222-2222-2222-2222-222222222222",
+        type: "ITComponent",
+        name: "DB",
+        parent_id: ancestors[0].id,
+      });
+      mockOffSheetGraph(app, [target], [target, ...ancestors]);
+
+      await buildExportWorkbook([app], APP_TYPE, [APP_TYPE, ITC_TYPE], [DEPENDS_ON_TYPE]);
+
+      // 8 === MAX_PATH_DEPTH in excelExport.ts: one lookup per level.
+      expect(lenient).toHaveBeenCalledTimes(8);
+      expect(lenient.mock.calls[7][0]).toEqual(["a7"]);
+    });
+
+    it("asks for a parent shared by two targets only once", async () => {
+      const lenient = vi.mocked(fetchCardsByIdsLenient);
+      lenient.mockClear();
+      const parent: Card = makeCard({
+        id: "99999999-9999-9999-9999-999999999999",
+        type: "ITComponent",
+        name: "Cluster",
+      });
+      const t1: Card = makeCard({
+        id: "22222222-2222-2222-2222-222222222222",
+        type: "ITComponent",
+        name: "DB",
+        parent_id: parent.id,
+      });
+      const t2: Card = makeCard({
+        id: "33333333-3333-3333-3333-333333333333",
+        type: "ITComponent",
+        name: "Cache",
+        parent_id: parent.id,
+      });
+      mockOffSheetGraph(app, [t1, t2], [t1, t2, parent]);
+
+      await buildExportWorkbook([app], APP_TYPE, [APP_TYPE, ITC_TYPE], [DEPENDS_ON_TYPE]);
+
+      expect(lenient).toHaveBeenCalledTimes(2);
+      expect(lenient.mock.calls[1][0]).toEqual([parent.id]);
+    });
+
+    it("does not look up a parent that is already in the export", async () => {
+      const lenient = vi.mocked(fetchCardsByIdsLenient);
+      lenient.mockClear();
+      const target: Card = makeCard({
+        id: "22222222-2222-2222-2222-222222222222",
+        type: "ITComponent",
+        name: "DB",
+        parent_id: app.id,
+      });
+      mockOffSheetGraph(app, [target], [target, app]);
+
+      await buildExportWorkbook([app], APP_TYPE, [APP_TYPE, ITC_TYPE], [DEPENDS_ON_TYPE]);
+
+      expect(lenient).toHaveBeenCalledTimes(1);
+      expect(lenient.mock.calls[0][0]).toEqual([target.id]);
+    });
+
+    it("keeps the exported card when a lookup returns a card with the same id", async () => {
+      // The slice is authoritative: a fetched copy of a card already in the
+      // export (stale, or another view of it) must not replace it.
+      const lenient = vi.mocked(fetchCardsByIdsLenient);
+      lenient.mockClear();
+      const APP_TO_APP: RelationType = { ...DEPENDS_ON_TYPE, target_type_key: "Application" };
+      const other: Card = makeCard({
+        id: "44444444-4444-4444-4444-444444444444",
+        type: "Application",
+        name: "CRM",
+      });
+      const offSheet: Card = makeCard({
+        id: "55555555-5555-5555-5555-555555555555",
+        type: "Application",
+        name: "Portal",
+      });
+      const impostor: Card = { ...other, name: "IMPOSTOR" };
+      getMock.mockImplementation(async (url: string): Promise<unknown> => {
+        if (url.startsWith("/relations?")) {
+          return [other, offSheet].map((tgt, i) => ({
+            id: `r${i}`,
+            type: "depends_on",
+            source_id: app.id,
+            target_id: tgt.id,
+            source: { id: app.id, type: app.type, name: app.name },
+            target: { id: tgt.id, type: tgt.type, name: tgt.name },
+          }));
+        }
+        // Asked only for the off-sheet card, but answers with a copy of an
+        // exported one too.
+        if (url.startsWith("/cards?ids=")) return { items: [offSheet, impostor] };
+        return [];
+      });
+
+      const wb = await buildExportWorkbook([app, other], APP_TYPE, [APP_TYPE, ITC_TYPE], [
+        APP_TO_APP,
+      ]);
+
+      expect(lenient).toHaveBeenCalledTimes(1);
+      const rows = rowsOf(wb, APP_TYPE.label);
+      expect(rows.map((r) => r.name)).toEqual(["ERP", "CRM"]);
+      expect(rows[0]["rel:depends_on"]).toBe("CRM; Portal");
+    });
+  });
+
+  it("scopes the relations request to the exported cards instead of fetching every relation", async () => {
+    // Regression guard: this used to be a bare `GET /relations`, pulling the
+    // whole instance and filtering client-side.
+    const app: Card = makeCard({
+      id: "11111111-1111-1111-1111-111111111111",
+      type: "Application",
+      name: "ERP",
+    });
+    const relationUrls: string[] = [];
+    getMock.mockImplementation(async (url: string): Promise<unknown> => {
+      if (url.startsWith("/relations")) {
+        relationUrls.push(url);
+        return [];
+      }
+      if (url.startsWith("/cards?ids=")) return { items: [] };
+      return [];
+    });
+
+    await buildExportWorkbook([app], APP_TYPE, [APP_TYPE, ITC_TYPE], [DEPENDS_ON_TYPE]);
+
+    expect(relationUrls).toHaveLength(1);
+    expect(relationUrls[0]).toContain("card_ids=");
+    expect(relationUrls[0]).toContain(app.id);
+    // Never the unfiltered form.
+    expect(relationUrls).not.toContain("/relations");
+  });
+
+  it("aborts the export when a relations chunk fails, rather than shipping a partial one", async () => {
+    // Half the relations is worse than none: the workbook would look complete
+    // while quietly missing edges. Same all-or-nothing contract the previous
+    // single-request implementation had.
+    const app: Card = makeCard({
+      id: "11111111-1111-1111-1111-111111111111",
+      type: "Application",
+      name: "ERP",
+    });
+    getMock.mockImplementation(async (url: string): Promise<unknown> => {
+      if (url.startsWith("/relations")) throw new Error("network blip");
+      return [];
+    });
+
+    await expect(
+      buildExportWorkbook([app], APP_TYPE, [APP_TYPE, ITC_TYPE], [DEPENDS_ON_TYPE]),
+    ).rejects.toThrow("network blip");
+  });
+
+  it("dedups a relation returned by two card_ids chunks", async () => {
+    // `card_ids` matches source OR target, so an edge whose endpoints land in
+    // different chunks comes back twice. Without id-dedup the exported cell
+    // would repeat the target name.
+    const app: Card = makeCard({
+      id: "11111111-1111-1111-1111-111111111111",
+      type: "Application",
+      name: "ERP",
+    });
+    const other: Card = makeCard({
+      id: "33333333-3333-3333-3333-333333333333",
+      type: "Application",
+      name: "CRM",
+    });
+    const APP_TO_APP: RelationType = { ...DEPENDS_ON_TYPE, target_type_key: "Application" };
+    const duplicated = {
+      id: "shared-rel",
+      type: "depends_on",
+      source_id: app.id,
+      target_id: other.id,
+      source: { id: app.id, type: app.type, name: app.name },
+      target: { id: other.id, type: other.type, name: other.name },
+    };
+    getMock.mockImplementation(async (url: string): Promise<unknown> => {
+      // Both cards fit in one chunk here; returning the row twice simulates
+      // the cross-chunk overlap in a single response the same way.
+      if (url.startsWith("/relations")) return [duplicated, { ...duplicated }];
+      if (url.startsWith("/cards?ids=")) return { items: [other] };
+      return [];
+    });
+
+    const wb = await buildExportWorkbook(
+      [app, other],
+      APP_TYPE,
+      [APP_TYPE, ITC_TYPE],
+      [APP_TO_APP],
+    );
+    const rows = rowsOf(wb, APP_TYPE.label);
+    const erp = rows.find((r) => r.name === "ERP")!;
+    expect(erp["rel:depends_on"]).toBe("CRM");
+  });
+
   it("separates multiple targets with semicolons, so comma-bearing names survive", async () => {
     // The whole reason for `;` over `,`: card names commonly contain commas
     // ("Acme, Inc."). Emitting them comma-separated would silently re-parse
@@ -685,7 +1318,7 @@ describe("buildExportWorkbook", () => {
       name: "DB",
     });
     getMock.mockImplementation(async (url: string): Promise<unknown> => {
-      if (url === "/relations") {
+      if (url.startsWith("/relations?")) {
         return [
           {
             id: "r1",
@@ -742,11 +1375,10 @@ describe("buildExportWorkbook", () => {
   });
 
   it("still parses legacy comma-separated cells from older workbooks", async () => {
-    // Backwards compat: an imported cell that contains commas but no
-    // semicolons is treated as comma-separated. We can't tell whether
-    // the user meant one target named "A, B" or two targets "A" and
-    // "B", so we go with the historical interpretation. Card names with
-    // commas in legacy workbooks remain ambiguous — they always were.
+    // Backwards compat: a sheet without `_Meta` (hand-built, or from before
+    // the multi-sheet format) whose cell has commas but no semicolon is
+    // comma-separated — unless the whole cell names a card, which "DB, Cache"
+    // does not.
     const app: Card = makeCard({
       id: "11111111-1111-1111-1111-111111111111",
       type: "Application",
@@ -787,6 +1419,186 @@ describe("buildExportWorkbook", () => {
     expect(upserts).toHaveLength(2);
   });
 
+  /** Mock the two reads `buildExportWorkbook` makes for ERP → `targets`. */
+  function mockExportBackend(app: Card, targets: Card[]): void {
+    getMock.mockImplementation(async (url: string): Promise<unknown> => {
+      if (url.startsWith("/relations?")) {
+        return targets.map((tgt, i) => ({
+          id: `r${i}`,
+          type: "depends_on",
+          source_id: app.id,
+          target_id: tgt.id,
+          source: { id: app.id, type: app.type, name: app.name },
+          target: { id: tgt.id, type: tgt.type, name: tgt.name },
+        }));
+      }
+      if (url.startsWith("/cards?ids=")) return { items: targets };
+      return [];
+    });
+  }
+
+  describe("a comma or semicolon inside a target's name (#1171)", () => {
+    const app: Card = makeCard({
+      id: "11111111-1111-1111-1111-111111111111",
+      type: "Application",
+      name: "ERP",
+    });
+    const commaCard: Card = makeCard({
+      id: "22222222-2222-2222-2222-222222222222",
+      type: "ITComponent",
+      name: "This is X, it does Y",
+    });
+
+    it("re-creates a deleted lone comma-bearing target and its relation", async () => {
+      // The reported steps: export, delete the card, import the file again.
+      mockExportBackend(app, [commaCard]);
+      const wb = await buildExportWorkbook(
+        [app, commaCard],
+        undefined,
+        [APP_TYPE, ITC_TYPE],
+        [DEPENDS_ON_TYPE],
+      );
+      // One target, so the cell holds no `;` — which is what used to send it
+      // down the comma fallback and split it in two.
+      expect(rowsOf(wb, APP_TYPE.label)[0]["rel:depends_on"]).toBe("This is X, it does Y");
+
+      const buf = XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
+      const parsed = parseWorkbookSheets(buf, [APP_TYPE, ITC_TYPE]);
+      // The IT Component is gone (and its relation with it); ERP remains.
+      postMock.mockImplementation(buildResolveRefsMock([app]));
+      const report = await validateMultiSheet(
+        parsed,
+        [app],
+        [APP_TYPE, ITC_TYPE],
+        [DEPENDS_ON_TYPE],
+        [],
+      );
+      expect(report.errors).toEqual([]);
+      expect(report.creates.map((r) => r.data.name)).toEqual(["This is X, it does Y"]);
+      expect(report.relationOps).toHaveLength(1);
+      expect(report.relationOps[0]).toMatchObject({
+        action: "upsert",
+        sourceRef: { kind: "id", id: app.id },
+        targetRef: { kind: "pathKey", type: "ITComponent" },
+      });
+    });
+
+    it("round-trips a lone comma-bearing target that still exists to zero ops", async () => {
+      mockExportBackend(app, [commaCard]);
+      const wb = await buildExportWorkbook([app], APP_TYPE, [APP_TYPE, ITC_TYPE], [DEPENDS_ON_TYPE]);
+      const buf = XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
+      postMock.mockImplementation(buildResolveRefsMock([app, commaCard]));
+      const report = await validateMultiSheet(
+        parseWorkbookSheets(buf, [APP_TYPE, ITC_TYPE]),
+        [app, commaCard],
+        [APP_TYPE, ITC_TYPE],
+        [DEPENDS_ON_TYPE],
+        [{ id: "r0", type: "depends_on", source_id: app.id, target_id: commaCard.id }],
+      );
+      expect(report.errors).toEqual([]);
+      expect(report.relationOps).toHaveLength(0);
+    });
+
+    it("escapes a `;` inside a name so it is not read as a separator", async () => {
+      const semi: Card = makeCard({
+        id: "33333333-3333-3333-3333-333333333333",
+        type: "ITComponent",
+        name: "Billing; Invoicing",
+      });
+      const db: Card = makeCard({
+        id: "44444444-4444-4444-4444-444444444444",
+        type: "ITComponent",
+        name: "DB",
+      });
+      mockExportBackend(app, [semi, db]);
+      const wb = await buildExportWorkbook([app], APP_TYPE, [APP_TYPE, ITC_TYPE], [DEPENDS_ON_TYPE]);
+      expect(rowsOf(wb, APP_TYPE.label)[0]["rel:depends_on"]).toBe("Billing\\; Invoicing; DB");
+
+      const buf = XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
+      postMock.mockImplementation(buildResolveRefsMock([app, semi, db]));
+      const report = await validateMultiSheet(
+        parseWorkbookSheets(buf, [APP_TYPE, ITC_TYPE]),
+        [app, semi, db],
+        [APP_TYPE, ITC_TYPE],
+        [DEPENDS_ON_TYPE],
+        [
+          { id: "r0", type: "depends_on", source_id: app.id, target_id: semi.id },
+          { id: "r1", type: "depends_on", source_id: app.id, target_id: db.id },
+        ],
+      );
+      expect(report.errors).toEqual([]);
+      expect(report.relationOps).toHaveLength(0);
+    });
+
+    it("never splits on a comma in a workbook carrying _Meta", async () => {
+      // An exported workbook has always used `;`, so "DB, Cache" names one
+      // card — reported missing, rather than quietly linked to two others.
+      const db = makeCard({ id: "44444444-4444-4444-4444-444444444444", type: "ITComponent", name: "DB" });
+      const cache = makeCard({ id: "55555555-5555-5555-5555-555555555555", type: "ITComponent", name: "Cache" });
+      const wb = buildWorkbook(
+        [{ id: app.id, type: "Application", name: "ERP", "rel:depends_on": "DB, Cache" }],
+        "Application",
+        "4",
+      );
+      postMock.mockImplementation(buildResolveRefsMock([app, db, cache]));
+      const report = await validateMultiSheet(
+        parseWorkbookSheets(wb, [APP_TYPE, ITC_TYPE]),
+        [app, db, cache],
+        [APP_TYPE, ITC_TYPE],
+        [DEPENDS_ON_TYPE],
+        [],
+      );
+      expect(report.relationOps).toHaveLength(0);
+      expect(report.errors).toHaveLength(1);
+      expect(report.errors[0].message).toContain("DB, Cache");
+    });
+
+    it("keeps a comma-bearing cell whole in a sheet without _Meta when it names a card", async () => {
+      const acme = makeCard({ id: "66666666-6666-6666-6666-666666666666", type: "ITComponent", name: "Acme, Inc." });
+      const acmeOnly = makeCard({ id: "77777777-7777-7777-7777-777777777777", type: "ITComponent", name: "Acme" });
+      const wb = buildWorkbook(
+        [{ id: app.id, type: "Application", name: "ERP", "rel:depends_on": "Acme, Inc." }],
+        "Application",
+      );
+      postMock.mockImplementation(buildResolveRefsMock([app, acme, acmeOnly]));
+      const report = await validateMultiSheet(
+        parseWorkbookSheets(wb, [APP_TYPE, ITC_TYPE]),
+        [app, acme, acmeOnly],
+        [APP_TYPE, ITC_TYPE],
+        [DEPENDS_ON_TYPE],
+        [],
+      );
+      expect(report.errors).toEqual([]);
+      expect(report.relationOps).toHaveLength(1);
+      expect(report.relationOps[0].targetRef).toEqual({ kind: "id", id: acme.id });
+    });
+
+    it("shows no format banner for a format-3 workbook, and one for format 2", async () => {
+      const db = makeCard({ id: "44444444-4444-4444-4444-444444444444", type: "ITComponent", name: "DB" });
+      postMock.mockImplementation(buildResolveRefsMock([app, db]));
+      const warningsFor = async (version: string) =>
+        (
+          await validateMultiSheet(
+            parseWorkbookSheets(
+              buildWorkbook(
+                [{ id: app.id, type: "Application", name: "ERP", "rel:depends_on": "DB" }],
+                "Application",
+                version,
+              ),
+              [APP_TYPE, ITC_TYPE],
+            ),
+            [app, db],
+            [APP_TYPE, ITC_TYPE],
+            [DEPENDS_ON_TYPE],
+            [],
+          )
+        ).warnings.map((w) => w.message);
+      expect(await warningsFor("3")).toEqual([]);
+      expect(await warningsFor("4")).toEqual([]);
+      expect(await warningsFor("2")).toHaveLength(1);
+    });
+  });
+
   it("escapes `/` in card names so SAP S/4HANA round-trips", async () => {
     // Regression: the exporter used to return raw `card.name` for
     // unambiguous bare-name refs, so a name like "SAP S/4HANA" was
@@ -804,7 +1616,7 @@ describe("buildExportWorkbook", () => {
       name: "SAP S/4HANA",
     });
     getMock.mockImplementation(async (url: string): Promise<unknown> => {
-      if (url === "/relations") {
+      if (url.startsWith("/relations?")) {
         return [
           {
             id: "rdep",
@@ -946,7 +1758,7 @@ describe("buildExportWorkbook", () => {
       ],
     };
     getMock.mockImplementation(async (url: string): Promise<unknown> => {
-      if (url === "/relations") {
+      if (url.startsWith("/relations?")) {
         return [
           {
             id: "r1",
@@ -1148,5 +1960,423 @@ describe("buildExportWorkbook", () => {
     const upserts = report.relationOps.filter((o) => o.action === "upsert");
     expect(upserts).toHaveLength(1);
     expect(upserts[0].attributes).toMatchObject({ annual: 30000 });
+  });
+});
+
+/**
+ * Issue #1089 and the consistency rule that came out of it.
+ *
+ * One rule, no exceptions: **a card sheet says which cards are linked; the
+ * `Relations` sheet says what those links hold.** Before this, the split ran on
+ * whether a relation type happened to carry values — so an Organization sheet
+ * showed four of its five outgoing relation types and silently omitted
+ * `relOrgToApp`, whose values then had nowhere to live either.
+ */
+describe("relations: one rule for every relation type (#1089)", () => {
+  const getMock = api.get as unknown as ReturnType<typeof vi.fn>;
+  const postMock = api.post as unknown as ReturnType<typeof vi.fn>;
+
+  const ORG_TYPE: CardType = {
+    key: "Organization",
+    label: "Organization",
+    icon: "corporate_fare",
+    color: "#000",
+    has_hierarchy: true,
+    has_successors: false,
+    fields_schema: [],
+    built_in: true,
+    is_hidden: false,
+    sort_order: 0,
+  };
+
+  const base = {
+    reverse_label: "reverse",
+    cardinality: "n:m" as const,
+    built_in: true,
+    is_hidden: false,
+    source_visible: true,
+    source_mandatory: false,
+    target_visible: true,
+    target_mandatory: false,
+  };
+  /** Value-free, Organization → Objective. */
+  const ORG_TO_OBJ: RelationType = {
+    ...base,
+    key: "relOrgToObjective",
+    label: "pursues",
+    source_type_key: "Organization",
+    target_type_key: "Objective",
+    attributes_schema: [],
+    sort_order: 1,
+  };
+  /** Value-bearing, Organization → Application — the type that used to vanish. */
+  const ORG_TO_APP: RelationType = {
+    ...base,
+    key: "relOrgToApp",
+    label: "uses",
+    source_type_key: "Organization",
+    target_type_key: "Application",
+    attributes_schema: [
+      { key: "usageType", label: "Usage Type", type: "single_select" } as FieldDef,
+    ],
+    sort_order: 2,
+  };
+  /** Self-referencing, value-free. */
+  const ORG_TO_ORG: RelationType = {
+    ...base,
+    key: "OrganizationToOrganization",
+    label: "has site",
+    source_type_key: "Organization",
+    target_type_key: "Organization",
+    attributes_schema: [],
+    built_in: false,
+    sort_order: 3,
+  };
+
+  const OBJ_TYPE: CardType = { ...ORG_TYPE, key: "Objective", label: "Objective" };
+  const ALL_TYPES = [ORG_TYPE, OBJ_TYPE, APP_TYPE];
+  const ALL_RELS = [ORG_TO_OBJ, ORG_TO_APP, ORG_TO_ORG];
+
+  const acme = makeCard({
+    id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    type: "Organization",
+    name: "Acme Group",
+  });
+  const site = makeCard({
+    id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+    type: "Organization",
+    name: "Site ABC",
+  });
+  const objective = makeCard({
+    id: "cccccccc-cccc-cccc-cccc-cccccccccccc",
+    type: "Objective",
+    name: "Grow margin",
+  });
+  const app = makeCard({
+    id: "dddddddd-dddd-dddd-dddd-dddddddddddd",
+    type: "Application",
+    name: "Salesforce",
+  });
+
+  const usesApp = {
+    id: "rel-app",
+    type: "relOrgToApp",
+    source_id: acme.id,
+    target_id: app.id,
+    source: { id: acme.id, type: "Organization", name: acme.name },
+    target: { id: app.id, type: "Application", name: app.name },
+    attributes: { usageType: "owner" },
+  };
+  const hasSite = {
+    id: "rel-site",
+    type: "OrganizationToOrganization",
+    source_id: acme.id,
+    target_id: site.id,
+    source: { id: acme.id, type: "Organization", name: acme.name },
+    target: { id: site.id, type: "Organization", name: site.name },
+  };
+  const pursues = {
+    id: "rel-obj",
+    type: "relOrgToObjective",
+    source_id: acme.id,
+    target_id: objective.id,
+    source: { id: acme.id, type: "Organization", name: acme.name },
+    target: { id: objective.id, type: "Objective", name: objective.name },
+  };
+
+  function mockBackend(relations: unknown[], offSheetCards: Card[]) {
+    getMock.mockImplementation(async (url: string): Promise<unknown> => {
+      if (url.startsWith("/relations?")) return relations;
+      if (url.startsWith("/cards?ids=")) return { items: offSheetCards };
+      return [];
+    });
+  }
+
+  function sheetRows(wb: XLSX.WorkBook, sheet: string): Record<string, unknown>[] {
+    const ws = wb.Sheets[sheet];
+    if (!ws) return [];
+    return XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: "" });
+  }
+
+  function headersOf(wb: XLSX.WorkBook, sheet: string): string[] {
+    const ws = wb.Sheets[sheet];
+    if (!ws) return [];
+    const rows = XLSX.utils.sheet_to_json<string[]>(ws, { header: 1 });
+    return (rows[0] as string[] | undefined) ?? [];
+  }
+
+  beforeEach(() => {
+    getMock.mockReset();
+    postMock.mockReset();
+  });
+
+  it("gives every relation type a card-sheet column, valued or not", async () => {
+    // The rule, and the regression: `relOrgToApp` used to be the one omitted.
+    mockBackend([pursues, usesApp, hasSite], [objective, app]);
+    const wb = await buildExportWorkbook([acme, site], ORG_TYPE, ALL_TYPES, ALL_RELS);
+
+    const relCols = headersOf(wb, ORG_TYPE.label).filter((h) => h.startsWith("rel:"));
+    expect(relCols.sort()).toEqual(
+      ["rel:OrganizationToOrganization", "rel:relOrgToApp", "rel:relOrgToObjective"].sort(),
+    );
+  });
+
+  it("does not list a relation as both a column and a Relations row", async () => {
+    // The duplication the previous attempt introduced: value-free types were
+    // showing up in a column AND a row.
+    mockBackend([pursues, usesApp, hasSite], [objective, app]);
+    const wb = await buildExportWorkbook([acme, site], ORG_TYPE, ALL_TYPES, ALL_RELS);
+
+    const types = sheetRows(wb, "Relations").map((r) => r.relation_type);
+    expect(types).toEqual(["relOrgToApp"]);
+    expect(new Set(types).has("relOrgToObjective")).toBe(false);
+    expect(new Set(types).has("OrganizationToOrganization")).toBe(false);
+  });
+
+  it("has no action column, and its attr_ columns are workbook-scoped", async () => {
+    const FOREIGN: RelationType = {
+      ...ORG_TO_APP,
+      key: "relAppToITC",
+      source_type_key: "Application",
+      target_type_key: "ITComponent",
+      attributes_schema: [
+        { key: "costTotalAnnual", label: "Annual cost", type: "number" } as FieldDef,
+      ],
+    };
+    mockBackend([usesApp], [app]);
+    const wb = await buildExportWorkbook([acme], ORG_TYPE, ALL_TYPES, [...ALL_RELS, FOREIGN]);
+
+    const headers = headersOf(wb, "Relations");
+    expect(headers).not.toContain("action");
+    expect(headers).toContain("attr_usageType");
+    expect(headers).not.toContain("attr_costTotalAnnual");
+  });
+
+  it("creates a value-bearing relation from its card-sheet cell", async () => {
+    // The column has to be live, not decorative.
+    postMock.mockImplementation(buildResolveRefsMock([acme, app]));
+    const buf = buildWorkbook(
+      [{ id: acme.id, type: "Organization", name: "Acme Group", "rel:relOrgToApp": "Salesforce" }],
+      "Organization",
+    );
+    const parsed = parseWorkbookSheets(buf, ALL_TYPES);
+    const report = await validateMultiSheet(parsed, [acme], ALL_TYPES, ALL_RELS, []);
+
+    expect(report.errors).toEqual([]);
+    expect(report.relationOps).toHaveLength(1);
+    expect(report.relationOps[0]).toMatchObject({
+      action: "upsert",
+      relationType: "relOrgToApp",
+      sourceRef: { kind: "id", id: acme.id },
+      targetRef: { kind: "id", id: app.id },
+    });
+  });
+
+  it("sets a value on an existing relation from a Relations row", async () => {
+    postMock.mockImplementation(buildResolveRefsMock([acme, app]));
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([
+        { id: acme.id, type: "Organization", name: "Acme Group", "rel:relOrgToApp": "Salesforce" },
+      ]),
+      "Organization",
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([
+        {
+          relation_type: "relOrgToApp",
+          source_type: "Organization",
+          source_ref: "Acme Group",
+          target_type: "Application",
+          target_ref: "Salesforce",
+          attr_usageType: "user",
+          description: "",
+        },
+      ]),
+      "Relations",
+    );
+    const buf = XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
+    const parsed = parseWorkbookSheets(buf, ALL_TYPES);
+    const report = await validateMultiSheet(parsed, [acme], ALL_TYPES, ALL_RELS, [
+      usesApp,
+    ] as never);
+
+    expect(report.errors).toEqual([]);
+    const upserts = report.relationOps.filter((o) => o.action === "upsert");
+    expect(upserts).toHaveLength(1);
+    expect(upserts[0].attributes).toMatchObject({ usageType: "user" });
+  });
+
+  it("deleting a Relations row deletes nothing", async () => {
+    // The safety property: trimming the file down must never destroy data.
+    postMock.mockImplementation(buildResolveRefsMock([acme, app]));
+    const buf = buildWorkbook(
+      [{ id: acme.id, type: "Organization", name: "Acme Group", "rel:relOrgToApp": "Salesforce" }],
+      "Organization",
+    );
+    const parsed = parseWorkbookSheets(buf, ALL_TYPES);
+    const report = await validateMultiSheet(parsed, [acme], ALL_TYPES, ALL_RELS, [
+      usesApp,
+    ] as never);
+
+    expect(report.relationOps).toHaveLength(0);
+  });
+
+  it("ignores a legacy action = delete row and says so", async () => {
+    postMock.mockImplementation(buildResolveRefsMock([acme, app]));
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([{ id: acme.id, type: "Organization", name: "Acme Group" }]),
+      "Organization",
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([
+        {
+          action: "delete",
+          relation_type: "relOrgToApp",
+          source_type: "Organization",
+          source_ref: "Acme Group",
+          target_type: "Application",
+          target_ref: "Salesforce",
+        },
+      ]),
+      "Relations",
+    );
+    const buf = XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
+    const parsed = parseWorkbookSheets(buf, ALL_TYPES);
+    const report = await validateMultiSheet(parsed, [acme], ALL_TYPES, ALL_RELS, [
+      usesApp,
+    ] as never);
+
+    expect(report.relationOps).toHaveLength(0);
+    expect(report.warnings.some((w) => /no longer removes/i.test(w.message))).toBe(true);
+  });
+
+  it("warns instead of inventing a relation a Relations row names", async () => {
+    // Membership has one authority. A row for cards that aren't linked points
+    // the reader at the card sheet rather than silently creating the link.
+    postMock.mockImplementation(buildResolveRefsMock([acme, app]));
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([{ id: acme.id, type: "Organization", name: "Acme Group" }]),
+      "Organization",
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([
+        {
+          relation_type: "relOrgToApp",
+          source_type: "Organization",
+          source_ref: "Acme Group",
+          target_type: "Application",
+          target_ref: "Salesforce",
+          attr_usageType: "owner",
+        },
+      ]),
+      "Relations",
+    );
+    const buf = XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
+    const parsed = parseWorkbookSheets(buf, ALL_TYPES);
+    const report = await validateMultiSheet(parsed, [acme], ALL_TYPES, ALL_RELS, []);
+
+    expect(report.relationOps).toHaveLength(0);
+    expect(report.warnings.some((w) => /are not linked/i.test(w.message))).toBe(true);
+  });
+
+  it("creates the relation and sets its value in one import", async () => {
+    // Card sheet supplies membership, Relations row supplies the value; the two
+    // ops merge into a single upsert rather than racing.
+    postMock.mockImplementation(buildResolveRefsMock([acme, app]));
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([
+        { id: acme.id, type: "Organization", name: "Acme Group", "rel:relOrgToApp": "Salesforce" },
+      ]),
+      "Organization",
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([
+        {
+          relation_type: "relOrgToApp",
+          source_type: "Organization",
+          source_ref: "Acme Group",
+          target_type: "Application",
+          target_ref: "Salesforce",
+          attr_usageType: "owner",
+        },
+      ]),
+      "Relations",
+    );
+    const buf = XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
+    const parsed = parseWorkbookSheets(buf, ALL_TYPES);
+    const report = await validateMultiSheet(parsed, [acme], ALL_TYPES, ALL_RELS, []);
+
+    expect(report.errors).toEqual([]);
+    expect(report.relationOps).toHaveLength(1);
+    expect(report.relationOps[0]).toMatchObject({
+      action: "upsert",
+      relationType: "relOrgToApp",
+      attributes: { usageType: "owner" },
+    });
+  });
+
+  it("sorts Relations rows and cell contents so a re-export diffs cleanly", async () => {
+    const zulu = makeCard({
+      id: "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+      type: "Application",
+      name: "Zulu App",
+    });
+    const alpha = makeCard({
+      id: "ffffffff-ffff-ffff-ffff-ffffffffffff",
+      type: "Application",
+      name: "Alpha App",
+    });
+    const relZulu = { ...usesApp, id: "r-z", target_id: zulu.id, target: { id: zulu.id, type: "Application", name: zulu.name } };
+    const relAlpha = { ...usesApp, id: "r-a", target_id: alpha.id, target: { id: alpha.id, type: "Application", name: alpha.name } };
+    const objZulu = {
+      ...pursues,
+      id: "r-oz",
+      source_id: site.id,
+      source: { id: site.id, type: "Organization", name: site.name },
+    };
+    // Deliberately out of order on the way in.
+    mockBackend([relZulu, objZulu, relAlpha], [zulu, alpha, objective]);
+    const wb = await buildExportWorkbook([acme, site], ORG_TYPE, ALL_TYPES, ALL_RELS);
+
+    // Relations rows: source card, then relation type, then target.
+    const rows = sheetRows(wb, "Relations");
+    expect(rows.map((r) => [r.source_ref, r.relation_type, r.target_ref])).toEqual([
+      ["Acme Group", "relOrgToApp", "Alpha App"],
+      ["Acme Group", "relOrgToApp", "Zulu App"],
+    ]);
+
+    // Cell contents: alphabetical, not the backend's UUID order.
+    const acmeRow = sheetRows(wb, ORG_TYPE.label).find((r) => r.name === "Acme Group")!;
+    expect(acmeRow["rel:relOrgToApp"]).toBe("Alpha App; Zulu App");
+  });
+
+  it("round-trips an untouched workbook to zero ops", async () => {
+    mockBackend([pursues, usesApp, hasSite], [objective, app]);
+    const wb = await buildExportWorkbook([acme, site], ORG_TYPE, ALL_TYPES, ALL_RELS);
+
+    const buf = XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
+    const parsed = parseWorkbookSheets(buf, ALL_TYPES);
+    postMock.mockImplementation(buildResolveRefsMock([acme, site, objective, app]));
+    const report = await validateMultiSheet(parsed, [acme, site], ALL_TYPES, ALL_RELS, [
+      pursues,
+      usesApp,
+      hasSite,
+    ] as never);
+
+    expect(report.errors).toEqual([]);
+    expect(report.relationOps).toHaveLength(0);
+    expect(report.warnings.filter((w) => /relation/i.test(w.message))).toHaveLength(0);
   });
 });

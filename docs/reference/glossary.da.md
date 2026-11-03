@@ -8,19 +8,38 @@
 | **BPM** | Business Process Management — disciplinen at modellere, analysere og forbedre forretningsprocesser |
 | **BPM rækkefølge** | Visningsrækkefølgen af procestyperækker (Core, Support, Management) i BPM-procesnavigatoren, kan konfigureres ved at trække rækker |
 | **BPMN** | Business Process Model and Notation — standardnotationen for modellering af forretningsprocesser (version 2.0) |
+| **Hændelsesdefinition** | Arten af en BPMN-hændelse: besked, timer, signal, fejl, eskalering, betinget, link, kompensation, annullering eller afslutning. Vises ved siden af elementtypen i trintabellen sammen med navnet på den besked, det signal eller den fejl, hændelsen henviser til |
+| **Bane** | Et vandret bånd inde i en pool, der samler de trin, som udføres af én rolle, ét team eller én afdeling |
+| **Kaldeaktivitet** | En BPMN-opgave med tyk kant, der kalder en selvstændigt defineret proces — BPMN's egen måde at sige »dette trin er en anden proces«, og den eneste trintype, Turbo EA spørger om forretningsprocessen for, når du placerer den. Ethvert andet trin tilknytter en proces på samme måde, fra egenskabspanelet, kontekstmenuen eller trintabellen; udgivelse af flowet opretter en *kalder*-relation mellem de to processer |
+| **Beskedflow** | En besked, der udveksles mellem to pools i et BPMN-samarbejde. Vises under elementtabellen for et udgivet procesflow, hvor den kan knyttes til det Interface-kort, der bærer den |
+| **Pool** | En deltager i et BPMN-samarbejde — en kunde, en afdeling, et partnersystem — tegnet som en beholder med den parts egen proces |
 | **Forretningskompetence** | Hvad en organisation kan, uanset hvordan den gør det |
 | **Beregning** | En administratordefineret formel, der automatisk beregner en feltværdi, når et kort gemmes |
 | **Kort** | Den grundlæggende informationsenhed i Turbo EA, der repræsenterer enhver arkitekturkomponent |
 | **Korttype** | Den kategori, et kort tilhører (f.eks. Applikation, Forretningsproces, Organisation) |
+| **Kategori (arkitekturlag)** | Det EA-lag, en korttype grupperes under — Strategi og transformation, Forretningsarkitektur, Applikationer og data, Teknisk arkitektur eller et lag oprettet af en administrator. Kategorierne bestemmer lagenes rækkefølge i inventarets typefilter, metamodelgrafen og afhængighedsvisningens baner; de fire indbyggede er låst |
 | **Konfidensscore** | En 0–100 % vurdering, der angiver, hvor pålidelig en AI-genereret beskrivelse er |
 | **Datakvalitet** | En 0–100 % fuldstændighedsscore baseret på udfyldte felter og deres konfigurerede vægte |
 | **Diagram** | Et visuelt arkitekturdiagram oprettet med den indlejrede DrawIO-editor |
-| **Filvedhæftning** | En binær fil (PDF, DOCX, XLSX, billeder, op til 10 MB) uploadet direkte til et kort via fanen Ressourcer |
+| **Filvedhæftning** | En binær fil (dokumenter, regneark, præsentationer, OpenDocument- og ældre Office-filer, billeder, arkiver, Outlook- og e-mailbeskeder, CSV, Markdown, JSON og XML — op til 20 MB) uploadet direkte til et kort via fanen Ressourcer |
 | **Regnskabsår** | 12-månedersperioden, der bruges til budgettering og økonomisk rapportering. Kan konfigureres via Admin > Indstillinger — startmåneden (januar til december) bestemmer, hvordan PPM-budgetlinjer grupperes |
 | **DrawIO** | Det indlejrede open source-diagramværktøj, der bruges til visuelle arkitekturdiagrammer |
 | **Omkostningslinje** | En budget- eller faktisk omkostningspost (CapEx/OpEx) i et PPM-initiativ, brugt til at spore økonomiske udgifter |
 | **Enterprise Architecture (EA)** | Disciplinen, der organiserer og dokumenterer en organisations forretnings- og teknologistruktur |
 | **EOL (End of Life)** | Datoen, hvor et teknologiprodukt mister leverandørsupport. Spores via integration med endoflife.date |
+| **Extension (udvidelse)** | Et leverandørsigneret tilføjelsesprogram, installeret via Admin → Udvidelser, der tilføjer kundespecifikke funktioner (indhold, integrationer, sider) uden at ændre Turbo EA's kerne. Kræver en licensrettighed |
+| **Extension Bundle (.teax)** | Den signerede zip-fil, en udvidelse leveres som. Ed25519-signaturen verificeres ved upload og ved hver backend-start; usignerede eller manipulerede pakker afvises |
+| **Entitlement (rettighed)** | Én linje i en signeret udvidelseslicens: retten til at køre en bestemt udvidelse indtil en udløbsdato, efterfulgt af en henstandsperiode før blød deaktivering |
+| **Content Pack (indholdspakke)** | Den rene datadel af en udvidelse: korttyper, tags, kort og relationer anvendt gennem samme idempotente motor som workspace-overførsel, med forhåndsvisning |
+| **DAAF** | Digital Autonomy Assessment Framework — Utrecht Universitets metode til at score, hvor afhængig en applikation er af en leverandør, og hvor godt det kan afbødes. Gengivet af en gratis udvidelse |
+| **Automatiseringsregel** | En regel, som udvidelsen Automations kører for dig: *når* et kort, en relation eller en opgave ændres, eller en tidsplan indtræffer, *hvis* betingelser bygget af dropdowns er opfyldt, *så* udføres en liste af handlinger. Hver kørsel registreres som en mutationsbatch |
+| **Kørsel (automatisering)** | Én udførelse af en automatiseringsregel for ét kort — dens udløser, dens udfald og hver handlingslinje, vist på fanen Kørsler og knyttet til sin mutationsbatch |
+| **Udløsningsnøgle** | Det, en automatiseringsregel husker, efter at den er udløst for et kort: kortet og de værdier, dens betingelser læste. Så længe de er uændrede, udløses reglen ikke igen for det kort, så en natlig regel ikke kan rejse den samme risiko hver nat |
+| **Mutationsbatch** | Én auditeret ændringsenhed i Admin → Auditlog — hvem der skrev hvad, hvorfra (web, API, AI-værktøj eller udvidelse), med en diff pr. hændelse og en tilbagerulning (**Rul tilbage**), der omgør skrivninger på kort, relationer, risici, interessentroller, tags og beslutningsudkast. Se også **Sikkerhedslog** |
+| **Sikkerhedslog** | Underfanen **Sikkerhed og administration** under Admin → Indstillinger → Revisionslog: én uforanderlig post pr. login, logout, mislykket forsøg (med årsagskode), spærring, adgangskodehændelse eller rolleovertagelse, med aktør, klientens IP-adresse og oprindelse. Gemmes som standard i 365 dage og skrives desuden som JSON-linjer på loggeren `turbo_ea.audit` til et SIEM. I modsætning til et **Mutationsbatch** kan den ikke rulles tilbage |
+| **Informationsregister** | Det register, enhver finansiel enhed i EU skal føre over sine aftaler med IKT-tredjeparter og indberette årligt efter DORA art. 28 — 15 sammenhængende skemaer |
+| **LEI** | Legal Entity Identifier — en ISO 17442-kode på 20 tegn, der identificerer en juridisk enhed, med to kontrolcifre. Påkrævet overalt i DORA-informationsregistret |
+| **xBRL-CSV** | Det maskinlæsbare rapportpakkeformat, som tilsynsmyndigheder accepterer til regulatoriske indberetninger såsom DORA-informationsregistret |
 | **Gantt-diagram** | En visuel tidslinje med vandrette bjælker, der viser projektplan, varighed og fremskridt for hver arbejdspakke og opgave |
 | **Initiativ** | Et projekt eller program, der involverer ændringer af arkitekturen |
 | **Livscyklus** | De fem faser, en komponent gennemgår: Planlægning, Indfasning, Aktiv, Udfasning, End of Life |
@@ -39,7 +58,7 @@
 | **Fanen Ressourcer** | En kortdetaljefane, der konsoliderer Architecture Decision Records, filvedhæftninger og dokumentlinks ét sted |
 | **RAG-status** | Rød-Gul-Grøn sundhedsindikator brugt i PPM-statusrapporter for tidsplan, omkostninger og omfang (mappet til Off Track, At Risk, On Track) |
 | **Risikoscore** | En automatisk beregnet værdi (sandsynlighed x indvirkning), der kvantificerer alvoren af en projektrisiko i PPM-risikoregistret |
-| **Gemt rapport** | En persisteret rapportkonfiguration med filtre, akser og visualiseringsindstillinger, der kan genindlæses |
+| **Gemt rapport** | En persisteret rapportkonfiguration med filtre, gruppering, farvelægning og visualiseringsindstillinger, der kan genindlæses |
 | **Revision (ADR)** | En ny version af en signeret ADR, der arver indholdet og kortkæderne fra den forrige version med et inkrementeret revisionsnummer |
 | **Sektion** | Et grupperbart område af kortdetaljesiden, der indeholder relaterede felter, kan konfigureres pr. korttype |
 | **Underskriver** | En bruger udpeget til at gennemgå og underskrive et ADR- eller SoAW-dokument. Underskrivelsesarbejdsprocessen sporer ventende og fuldførte underskrifter |
@@ -71,6 +90,6 @@
 | **Compliance-fund** | En række i compliance-registret mod en regulering × artikel. Forfattet manuelt af en anmelder eller produceret af en TurboLens AI-scanning; begge typer deler samme livscyklus og kan forfremmes til en risiko |
 | **Macro Capability** | Niveau-0-gruppering over L1 i Capability Catalogue. Lander som et `BusinessCapability`-kort med `attributes.capabilityLevel = "Macro"` og et `catalogueId` med præfikset `MC-`. Lemper hierarki-dybdegrænsen til 6 |
 | **Layered Dependency View (LDV)** | Turbo EA's husnotation for afhængighedsdiagrammer: kort grupperet i de fire EA-lag som svømmebaner, farvet efter korttype, med foreslåede kort renderet som noder med stiplet ramme og et grønt "NEW"-badge. Bruges af Afhængighedsrapporten, kortdetaljens afhængighedssektion og TurboLens Architects målarkitektur |
-| **TIME (Tolerate / Invest / Migrate / Eliminate)** | Et firevejs porteføljeklassifikationsframework for applikationer, populariseret af Gartner. Hver applikation tagges med én disposition — Tolerate (behold som-er), Invest (finansiér forbedringer), Migrate (erstat eller rehost) eller Eliminate (decommissionér). I Turbo EA tilføjes det almindeligvis som et `single_select`-felt på Applikation-korttypen og bruges som farveakse for porteføljerapporten |
+| **TIME (Tolerate / Invest / Migrate / Eliminate)** | Et firevejs porteføljeklassifikationsframework for applikationer, populariseret af Gartner. Hver applikation tagges med én disposition — Tolerate (behold som-er), Invest (finansiér forbedringer), Migrate (erstat eller rehost) eller Eliminate (decommissionér). I Turbo EA er det et indbygget `single_select`-felt på Applikation (**TIME-model**, `timeModel`), der sættes manuelt eller udledes med en beregning af Funktionel egnethed og Teknisk egnethed, og som typisk er valget under **Farvelæg apps efter** i rapporten Applikationsportefølje |
 | **Applikationsporteføljerationalisering** | Det mest almindelige første EA-initiativ på Turbo EA: opgør de applikationer, der er i scope, klassificér hver efter forretningsværdi og teknisk egnethed, og tildel en TIME-disposition, der driver konsolidér / erstat / udfas-beslutninger |
 | **Crawl-Walk-Run** | Det fasede udrulningsmønster anbefalet i EA Beginner's Guide. Crawl = snævert omfang, kun applikationer, fem felter pr. kort. Walk = tilføj kompetencekortlægning og en første porteføljeanalyse. Run = udvid til processer, grænseflader, data og de avancerede moduler |

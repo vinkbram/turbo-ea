@@ -3,9 +3,9 @@ from __future__ import annotations
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, select
+from sqlalchemy import case, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import aliased, selectinload
 
 from app.api.deps import get_current_user
 from app.database import get_db
@@ -24,111 +24,59 @@ from app.schemas.relation import (
     RelationResponse,
     RelationUpdate,
 )
+from app.services import card_write_service
 from app.services.calculation_engine import run_calculations_for_card
+from app.services.card_read_scope import CardReadScope, require_card_readable
 from app.services.card_resolver import CardResolver
 from app.services.cost_field_filter import cost_field_keys_from_relation_schema
-from app.services.event_bus import event_bus
+from app.services.data_quality import calc_data_quality
 from app.services.permission_service import PermissionService
+from app.services.relation_orientation import orient_endpoints
 
 router = APIRouter(prefix="/relations", tags=["relations"])
 
-
-async def _resolve_relation_labels(
-    db: AsyncSession, type_key: str
-) -> tuple[str | None, str | None]:
-    """Look up the human-readable label + reverse_label for a relation type.
-    Returns (None, None) if the type is unknown — we fall back to the raw key."""
-    result = await db.execute(
-        select(RelationType.label, RelationType.reverse_label).where(RelationType.key == type_key)
-    )
-    row = result.first()
-    if row is None:
-        return None, None
-    return row[0], row[1]
+# Upper bound on `GET /relations?card_ids=`. Callers that need more (the Excel
+# exporter walks the whole filtered inventory) chunk client-side; rejecting is
+# deliberate so an over-long list can never be silently truncated into a
+# partial answer that reads as complete.
+MAX_CARD_IDS_PER_QUERY = 500
 
 
-async def _emit_relation_events(
-    db: AsyncSession,
-    *,
-    event_type: str,
-    rel: Relation,
-    source_card: Card | None,
-    target_card: Card | None,
-    actor_id: uuid.UUID,
-    extra: dict | None = None,
-) -> None:
-    """Fan out a relation mutation event to both endpoints.
-
-    Each side's payload carries the directional label so the history
-    timeline reads naturally — the source sees the forward label
-    (e.g. "supports → ITComponent X"), the target sees the reverse
-    label (e.g. "supported by ← Application Y").
-    """
-    label, reverse_label = await _resolve_relation_labels(db, rel.type)
-    forward = label or rel.type
-    backward = reverse_label or label or rel.type
-
-    source_name = source_card.name if source_card else None
-    target_name = target_card.name if target_card else None
-    source_type = source_card.type if source_card else None
-    target_type = target_card.type if target_card else None
-
-    base = {
-        "id": str(rel.id),
-        "type": rel.type,
-        "relation_label": label,
-        "relation_reverse_label": reverse_label,
-        "source_id": str(rel.source_id),
-        "target_id": str(rel.target_id),
-        "source_name": source_name,
-        "target_name": target_name,
-        "source_type": source_type,
-        "target_type": target_type,
-    }
-    if extra:
-        base.update(extra)
-
-    await event_bus.publish(
-        event_type,
-        {
-            **base,
-            "direction": "outgoing",
-            "peer_id": str(rel.target_id),
-            "peer_name": target_name,
-            "peer_type": target_type,
-            "directional_label": forward,
-            "summary": f"{forward} → {target_name or str(rel.target_id)}",
-        },
-        db=db,
-        card_id=rel.source_id,
-        user_id=actor_id,
-    )
-    await event_bus.publish(
-        event_type,
-        {
-            **base,
-            "direction": "incoming",
-            "peer_id": str(rel.source_id),
-            "peer_name": source_name,
-            "peer_type": source_type,
-            "directional_label": backward,
-            "summary": f"{backward} ← {source_name or str(rel.source_id)}",
-        },
-        db=db,
-        card_id=rel.target_id,
-        user_id=actor_id,
-    )
+# Relation event emission lives in the shared card write service (B0
+# extraction); re-exported here for legacy lazy importers (surveys.py).
+from app.services.card_write_service import _emit_relation_events  # noqa: E402, F401
 
 
 def _rel_to_response(
-    r: Relation, *, strip_cost_keys: frozenset[str] = frozenset()
+    r: Relation,
+    *,
+    strip_cost_keys: frozenset[str] = frozenset(),
+    source_ref: CardRef | None = None,
+    target_ref: CardRef | None = None,
 ) -> RelationResponse:
-    source_ref = (
-        CardRef(id=str(r.source.id), type=r.source.type, name=r.source.name) if r.source else None
-    )
-    target_ref = (
-        CardRef(id=str(r.target.id), type=r.target.type, name=r.target.name) if r.target else None
-    )
+    """Serialise a relation.
+
+    ``source_ref`` / ``target_ref`` let a caller supply the card refs it already
+    selected (see ``list_relations``, which joins the two cards and pulls only
+    the four ``CardRef`` columns). When omitted we fall back to the eagerly
+    loaded ``r.source`` / ``r.target`` relationships — note both are
+    ``lazy="noload"``, so an un-eager-loaded relation yields ``None`` rather
+    than emitting a query.
+    """
+    if source_ref is None and r.source:
+        source_ref = CardRef(
+            id=str(r.source.id),
+            type=r.source.type,
+            name=r.source.name,
+            subtype=r.source.subtype,
+        )
+    if target_ref is None and r.target:
+        target_ref = CardRef(
+            id=str(r.target.id),
+            type=r.target.type,
+            name=r.target.name,
+            subtype=r.target.subtype,
+        )
     attrs = r.attributes
     if strip_cost_keys and attrs:
         attrs = {k: v for k, v in attrs.items() if k not in strip_cost_keys}
@@ -181,37 +129,152 @@ async def _relation_cost_redaction(
     return redact
 
 
+async def _relation_readable(db: AsyncSession, user: User, rel: Relation) -> bool:
+    """Both ends of ``rel`` are readable by ``user`` (module mode)."""
+    read_scope = await CardReadScope.load(db, user)
+    readable = await read_scope.readable_card_ids(db, {rel.source_id, rel.target_id}, mode="module")
+    return rel.source_id in readable and rel.target_id in readable
+
+
 @router.get("", response_model=list[RelationResponse])
 async def list_relations(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
     card_id: str | None = Query(None),
     type: str | None = Query(None),
+    card_type: str | None = Query(
+        None,
+        description=(
+            "Card-type key. Keeps relations whose source **or** target card is "
+            "of this type — what the inventory grid needs to populate the "
+            "relation columns of the selected type in one round trip."
+        ),
+    ),
+    types: str | None = Query(
+        None,
+        description=(
+            "Comma-separated relation-type keys. Superset of `type`, which "
+            "stays for backwards compatibility."
+        ),
+    ),
+    card_ids: str | None = Query(
+        None,
+        description=(
+            "Comma-separated card UUIDs. Keeps relations whose source **or** "
+            f"target is one of them. At most {MAX_CARD_IDS_PER_QUERY} ids per "
+            "request — chunk larger sets client-side."
+        ),
+    ),
 ):
-    q = select(Relation)
-
-    # Exclude relations involving cards of hidden types
+    # Join both endpoint cards up front. Every visibility guard below then
+    # becomes a predicate on an already-joined row (reached by primary key)
+    # instead of a `NOT IN (SELECT ...)` subplan — Postgres cannot turn those
+    # into anti-joins, and `cards.status` is unindexed, so the previous form
+    # scanned the whole card table twice per request.
+    #
+    # The joins also let us select just the four `CardRef` columns instead of
+    # `selectinload`-ing two complete `Card` rows (whose `attributes` /
+    # `lifecycle` JSONB and `description` were fetched, hydrated and then
+    # discarded), and they carry the `card_type` filter for free.
+    #
+    # INNER JOIN is safe: `source_id` / `target_id` are NOT NULL FKs with
+    # ON DELETE CASCADE, so a relation without both cards cannot exist.
+    src = aliased(Card)
+    tgt = aliased(Card)
     hidden_types_sq = select(CardType.key).where(CardType.is_hidden == True)  # noqa: E712
-    src_fs = select(Card.id).where(Card.type.in_(hidden_types_sq))
-    q = q.where(Relation.source_id.not_in(src_fs), Relation.target_id.not_in(src_fs))
+    # Module mode: this route is ungated, so only an explicit card-type View
+    # deny subtracts. Both ends are filtered — a relation to a card the caller
+    # may not read does not exist for them.
+    read_scope = await CardReadScope.load(db, user)
 
-    # Hide relations whose source or target is archived. Rows are kept on
-    # archive so they reappear on restore; hard-delete and the 30-day
-    # auto-purge clean them up.
-    archived_sq = select(Card.id).where(Card.status == "ARCHIVED")
-    q = q.where(Relation.source_id.not_in(archived_sq), Relation.target_id.not_in(archived_sq))
+    q = (
+        select(
+            Relation,
+            src.id,
+            src.type,
+            src.name,
+            src.subtype,
+            tgt.id,
+            tgt.type,
+            tgt.name,
+            tgt.subtype,
+        )
+        .join(src, Relation.source_id == src.id)
+        .join(tgt, Relation.target_id == tgt.id)
+        # Exclude relations involving cards of hidden types.
+        .where(src.type.not_in(hidden_types_sq), tgt.type.not_in(hidden_types_sq))
+        # Hide relations whose source or target is archived. Rows are kept on
+        # archive so they reappear on restore; hard-delete and the 30-day
+        # auto-purge clean them up.
+        .where(src.status != "ARCHIVED", tgt.status != "ARCHIVED")
+        .where(*read_scope.where(src, mode="module"), *read_scope.where(tgt, mode="module"))
+    )
 
     if card_id:
         uid = uuid.UUID(card_id)
         q = q.where((Relation.source_id == uid) | (Relation.target_id == uid))
     if type:
         q = q.where(Relation.type == type)
+    if card_type:
+        q = q.where(or_(src.type == card_type, tgt.type == card_type))
+    if types is not None:
+        type_list = [t.strip() for t in types.split(",") if t.strip()]
+        if not type_list:
+            return []
+        if len(type_list) == 1:
+            q = q.where(Relation.type == type_list[0])
+        else:
+            q = q.where(Relation.type.in_(type_list))
+    if card_ids is not None:
+        raw_ids = [c.strip() for c in card_ids.split(",") if c.strip()]
+        if len(raw_ids) > MAX_CARD_IDS_PER_QUERY:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"card_ids accepts at most {MAX_CARD_IDS_PER_QUERY} ids per request "
+                    f"(got {len(raw_ids)}). Split the set into smaller batches."
+                ),
+            )
+        # Skip silently-malformed UUIDs so a single bad id doesn't 500 a batch,
+        # matching `GET /cards?ids=`.
+        id_list: list[uuid.UUID] = []
+        for raw in raw_ids:
+            try:
+                id_list.append(uuid.UUID(raw))
+            except ValueError:
+                continue
+        if not id_list:
+            return []
+        q = q.where(or_(Relation.source_id.in_(id_list), Relation.target_id.in_(id_list)))
 
-    q = q.options(selectinload(Relation.source), selectinload(Relation.target))
+    # Deterministic order (#918). The card-detail case (`card_id=`) is ordered
+    # by the *other* end's name so the payload already arrives in display order
+    # and the section doesn't reorder on first paint. Every other caller — the
+    # inventory's `card_type=` / `card_ids=` batches, which are unpaginated and
+    # can run to thousands of rows — gets the cheap stable key only; those
+    # callers join and sort names client-side anyway.
+    #
+    # The client sort in `RelationsSection` stays authoritative: PostgreSQL's
+    # collation and JS `Intl.Collator` disagree on accents, case and CJK.
+    if card_id:
+        other_name = case((Relation.source_id == uuid.UUID(card_id), tgt.name), else_=src.name)
+        q = q.order_by(Relation.type.asc(), other_name.asc(), Relation.id.asc())
+    else:
+        q = q.order_by(Relation.id.asc())
+
     result = await db.execute(q)
-    rels = list(result.scalars().all())
+    rows = result.all()
+    rels = [row[0] for row in rows]
     redact = await _relation_cost_redaction(db, user, rels)
-    return [_rel_to_response(r, strip_cost_keys=redact.get(r.id, frozenset())) for r in rels]
+    return [
+        _rel_to_response(
+            row[0],
+            strip_cost_keys=redact.get(row[0].id, frozenset()),
+            source_ref=CardRef(id=str(row[1]), type=row[2], name=row[3], subtype=row[4]),
+            target_ref=CardRef(id=str(row[5]), type=row[6], name=row[7], subtype=row[8]),
+        )
+        for row in rows
+    ]
 
 
 @router.post("", response_model=RelationResponse, status_code=201)
@@ -221,31 +284,20 @@ async def create_relation(
     user: User = Depends(get_current_user),
 ):
     await PermissionService.require_permission(db, user, "relations.manage")
-    rel = Relation(
-        type=body.type,
+    # An end hidden from the caller does not exist for them.
+    await require_card_readable(db, user, uuid.UUID(body.source_id), mode="module")
+    await require_card_readable(db, user, uuid.UUID(body.target_id), mode="module")
+    # Idempotent upsert on (type, source, target) — discussion #905 — via the
+    # shared card write service, so every write path merges instead of
+    # duplicating.
+    rel, _, _ = await card_write_service.upsert_relation(
+        db,
+        card_write_service.WriteActor.from_user(user),
+        type_key=body.type,
         source_id=uuid.UUID(body.source_id),
         target_id=uuid.UUID(body.target_id),
-        attributes=body.attributes or {},
+        attributes=body.attributes,
         description=body.description,
-    )
-    db.add(rel)
-    await db.flush()
-
-    # Run calculated fields for both source and target cards
-    source_card = await db.get(Card, uuid.UUID(body.source_id))
-    target_card = await db.get(Card, uuid.UUID(body.target_id))
-    if source_card:
-        await run_calculations_for_card(db, source_card)
-    if target_card:
-        await run_calculations_for_card(db, target_card)
-
-    await _emit_relation_events(
-        db,
-        event_type="relation.created",
-        rel=rel,
-        source_card=source_card,
-        target_card=target_card,
-        actor_id=user.id,
     )
 
     await db.commit()
@@ -269,7 +321,7 @@ async def update_relation(
     await PermissionService.require_permission(db, user, "relations.manage")
     result = await db.execute(select(Relation).where(Relation.id == uuid.UUID(rel_id)))
     rel = result.scalar_one_or_none()
-    if not rel:
+    if not rel or not await _relation_readable(db, user, rel):
         raise HTTPException(404, "Relation not found")
     update_data = body.model_dump(exclude_unset=True)
     # If the user lacks cost access on the source card, preserve any existing
@@ -293,13 +345,15 @@ async def update_relation(
     for field, value in update_data.items():
         setattr(rel, field, value)
 
-    # Run calculated fields for both source and target cards
+    # Run calculated fields for both source and target cards, then rescore.
     source_card = await db.get(Card, rel.source_id)
     target_card = await db.get(Card, rel.target_id)
     if source_card:
         await run_calculations_for_card(db, source_card)
+        source_card.data_quality = await calc_data_quality(db, source_card)
     if target_card:
         await run_calculations_for_card(db, target_card)
+        target_card.data_quality = await calc_data_quality(db, target_card)
 
     if changed_fields:
         await _emit_relation_events(
@@ -332,7 +386,7 @@ async def delete_relation(
     await PermissionService.require_permission(db, user, "relations.manage")
     result = await db.execute(select(Relation).where(Relation.id == uuid.UUID(rel_id)))
     rel = result.scalar_one_or_none()
-    if not rel:
+    if not rel or not await _relation_readable(db, user, rel):
         raise HTTPException(404, "Relation not found")
     source_card = await db.get(Card, rel.source_id)
     target_card = await db.get(Card, rel.target_id)
@@ -345,12 +399,17 @@ async def delete_relation(
         actor_id=user.id,
     )
     await db.delete(rel)
+    # Flush before rescoring so the mandatory-relation check does not still
+    # see the row that was just removed.
+    await db.flush()
 
-    # Run calculated fields for both source and target cards
+    # Run calculated fields for both source and target cards, then rescore.
     if source_card:
         await run_calculations_for_card(db, source_card)
+        source_card.data_quality = await calc_data_quality(db, source_card)
     if target_card:
         await run_calculations_for_card(db, target_card)
+        target_card.data_quality = await calc_data_quality(db, target_card)
 
     await db.commit()
 
@@ -429,7 +488,11 @@ async def bulk_relations(
     dry_run_savepoint = await db.begin_nested() if body.dry_run else None
 
     results, upserted, deleted, failed = await apply_relation_operations(
-        db, list(body.operations), actor_id=user.id, dry_run=body.dry_run
+        db,
+        list(body.operations),
+        actor_id=user.id,
+        dry_run=body.dry_run,
+        read_scope=await CardReadScope.load(db, user),
     )
 
     if body.dry_run:
@@ -449,21 +512,69 @@ async def bulk_relations(
     )
 
 
+_PendingEvent = tuple[str, Relation, Card | None, Card | None, dict | None]
+
+
+async def _pending_event(
+    db: AsyncSession, event_type: str, rel: Relation, extra: dict | None = None
+) -> _PendingEvent:
+    """A relation event to emit once the batch has settled, with both ends loaded."""
+    return (
+        event_type,
+        rel,
+        await db.get(Card, rel.source_id),
+        await db.get(Card, rel.target_id),
+        extra,
+    )
+
+
+async def _require_cardinality_room(
+    db: AsyncSession, rt: RelationType, source_id: uuid.UUID, target_id: uuid.UUID
+) -> None:
+    """Refuse a new relation its type's cardinality has no room for.
+
+    ``1:1`` and ``1:n`` allow one relation of the type per source; ``1:1``
+    also allows one per target. ``n:m`` is unconstrained. Only the bulk path
+    applies this: ``POST /relations`` carries no cardinality guard, and the
+    card detail dialog enforces the same rule client-side.
+    """
+    if rt.cardinality in ("1:1", "1:n") and await db.scalar(
+        select(exists().where(Relation.type == rt.key, Relation.source_id == source_id))
+    ):
+        raise HTTPException(
+            422,
+            f"Cardinality {rt.cardinality} forbids a second '{rt.key}' relation from this source",
+        )
+    if rt.cardinality == "1:1" and await db.scalar(
+        select(exists().where(Relation.type == rt.key, Relation.target_id == target_id))
+    ):
+        raise HTTPException(
+            422, f"Cardinality 1:1 forbids a second '{rt.key}' relation to this target"
+        )
+
+
 async def apply_relation_operations(
     db: AsyncSession,
     operations: list[RelationBulkOperation],
     *,
     actor_id: uuid.UUID,
     dry_run: bool,
+    read_scope: CardReadScope | None = None,
 ) -> tuple[list[RelationBulkResult], int, int, int]:
     """Apply relation upsert/delete ops within the CURRENT transaction and
     return ``(results, upserted, deleted, failed)``.
 
     The caller owns the transaction lifecycle (savepoint / commit / rollback)
     — this helper never commits. A fresh ``CardResolver`` is loaded here, so
-    when the caller created cards earlier in the same session (the combined
-    ``/cards/bulk-create`` path), name/path refs resolve against those
-    just-created cards too. Events are emitted only when ``dry_run`` is False.
+    name/path refs resolve against cards created earlier in the same session.
+    The row lookup, the insert and the field merge are
+    ``card_write_service``'s, shared with ``POST /relations``; what stays here
+    is what a batch needs: cardinality guards, one recalculation per touched
+    card rather than per operation, and events only once every write has
+    settled. Events are emitted only when ``dry_run`` is False.
+
+    ``read_scope`` (module mode) makes a card hidden from the caller resolve as
+    missing, whether it was referenced by name or by id.
     """
     operations = list(operations)
 
@@ -480,14 +591,15 @@ async def apply_relation_operations(
     for rt in rt_by_key.values():
         type_keys.add(rt.source_type_key)
         type_keys.add(rt.target_type_key)
-    resolver = await CardResolver.load(db, type_keys)
+    resolver = await CardResolver.load(db, type_keys, read_scope=read_scope, mode="module")
+    check_ids = read_scope is not None and not read_scope.is_unrestricted(mode="module")
 
     results: list[RelationBulkResult] = []
     upserted = 0
     deleted = 0
     failed = 0
     impacted_cards: set[uuid.UUID] = set()
-    events_to_emit: list[tuple[str, Relation, Card | None, Card | None, dict | None]] = []
+    events_to_emit: list[_PendingEvent] = []
 
     for op in operations:
         # Per-op savepoint so a single failing op (e.g. a relation whose
@@ -499,7 +611,7 @@ async def apply_relation_operations(
         op_sp = await db.begin_nested()
         # Bookkeeping collected inside the savepoint and only committed to the
         # batch-level accumulators on success (in the `else` branch).
-        op_events: list = []
+        op_events: list[_PendingEvent] = []
         op_impacted: list[uuid.UUID] = []
         op_result: RelationBulkResult
         try:
@@ -510,96 +622,48 @@ async def apply_relation_operations(
                 raise HTTPException(422, f"Unknown relation type: {op.type}")
             source_id = _resolve_ref_input(op.source, rt_def, endpoint="source", resolver=resolver)
             target_id = _resolve_ref_input(op.target, rt_def, endpoint="target", resolver=resolver)
-
-            # Look up an existing relation of this (type, source, target).
-            existing = await db.execute(
-                select(Relation)
-                .where(
-                    Relation.type == op.type,
-                    Relation.source_id == source_id,
-                    Relation.target_id == target_id,
+            if check_ids:
+                assert read_scope is not None
+                readable = await read_scope.readable_card_ids(
+                    db, {source_id, target_id}, mode="module"
                 )
-                .options(selectinload(Relation.source), selectinload(Relation.target))
-            )
-            rel = existing.scalar_one_or_none()
+                if source_id not in readable or target_id not in readable:
+                    raise HTTPException(404, "Card not found")
+            # Name refs are type-checked above; id refs are not, so turn a pair
+            # sent the other way round before the lookup, the delete and the
+            # cardinality guards all key on it (#1140).
+            source_id, target_id = await orient_endpoints(db, rt_def, source_id, target_id)
+
+            rel = await card_write_service.find_relation(db, op.type, source_id, target_id)
 
             if op.action == "delete":
                 if rel is None:
                     op_result = RelationBulkResult(row_index=op.row_index, status="noop")
                 else:
-                    source_card = await db.get(Card, rel.source_id)
-                    target_card = await db.get(Card, rel.target_id)
-                    op_events.append(("relation.deleted", rel, source_card, target_card, None))
+                    op_events.append(await _pending_event(db, "relation.deleted", rel))
                     await db.delete(rel)
                     await db.flush()
                     op_impacted += [source_id, target_id]
                     op_result = RelationBulkResult(row_index=op.row_index, status="deleted")
             else:
-                # Upsert path.
                 if rel is None:
-                    # Cardinality guards: 1:1 forbids a second relation of the
-                    # same type from this source or to this target; 1:n forbids
-                    # a second relation from the same source.
-                    if rt_def.cardinality in ("1:1", "1:n"):
-                        existing_src = await db.scalar(
-                            select(func.count(Relation.id)).where(
-                                Relation.type == op.type, Relation.source_id == source_id
-                            )
-                        )
-                        if existing_src and existing_src > 0:
-                            raise HTTPException(
-                                422,
-                                f"Cardinality {rt_def.cardinality} forbids a second '{op.type}' "
-                                "relation from this source",
-                            )
-                    if rt_def.cardinality == "1:1":
-                        existing_tgt = await db.scalar(
-                            select(func.count(Relation.id)).where(
-                                Relation.type == op.type, Relation.target_id == target_id
-                            )
-                        )
-                        if existing_tgt and existing_tgt > 0:
-                            raise HTTPException(
-                                422,
-                                f"Cardinality 1:1 forbids a second '{op.type}' relation "
-                                "to this target",
-                            )
-
-                    rel = Relation(
-                        type=op.type,
+                    await _require_cardinality_room(db, rt_def, source_id, target_id)
+                    rel = card_write_service.add_relation(
+                        db,
+                        type_key=op.type,
                         source_id=source_id,
                         target_id=target_id,
-                        attributes=op.attributes or {},
+                        attributes=op.attributes,
                         description=op.description,
                     )
-                    db.add(rel)
                     await db.flush()
-                    # Reload with source/target for the event payload.
-                    refetched = await db.execute(
-                        select(Relation)
-                        .where(Relation.id == rel.id)
-                        .options(selectinload(Relation.source), selectinload(Relation.target))
+                    op_events.append(await _pending_event(db, "relation.created", rel))
+                elif changed := card_write_service.merge_relation_fields(
+                    rel, attributes=op.attributes, description=op.description
+                ):
+                    op_events.append(
+                        await _pending_event(db, "relation.updated", rel, {"fields": changed})
                     )
-                    rel = refetched.scalar_one()
-                    op_events.append(("relation.created", rel, rel.source, rel.target, None))
-                else:
-                    changed: list[str] = []
-                    if op.attributes is not None and op.attributes != (rel.attributes or {}):
-                        rel.attributes = op.attributes
-                        changed.append("attributes")
-                    if op.description is not None and op.description != rel.description:
-                        rel.description = op.description
-                        changed.append("description")
-                    if changed:
-                        op_events.append(
-                            (
-                                "relation.updated",
-                                rel,
-                                rel.source,
-                                rel.target,
-                                {"fields": changed},
-                            )
-                        )
 
                 op_impacted += [source_id, target_id]
                 op_result = RelationBulkResult(
@@ -630,11 +694,23 @@ async def apply_relation_operations(
                 upserted += 1
             results.append(op_result)
 
-    # Recalculate calculated fields on every card touched by the batch.
+    # Recalculate calculated fields on every card touched by the batch, then
+    # rescore it. The set is already deduplicated, so a 5000-op batch over a
+    # dense subgraph costs one pass per *card*, not per operation.
+    #
+    # The rescore is skipped on dry-run rather than left to the caller's
+    # savepoint: `card.data_quality = …` is an in-memory ORM assignment, and a
+    # savepoint rollback does not clear it — the next autoflush in the same
+    # session writes it into the outer transaction, so the preview would
+    # persist a score. (`run_calculations_for_card` has the same shape and
+    # predates this; left alone deliberately.) The preview loses nothing — it
+    # reports upserted/deleted counts, never scores.
     for cid in impacted_cards:
         card = await db.get(Card, cid)
         if card is not None:
             await run_calculations_for_card(db, card)
+            if not dry_run:
+                card.data_quality = await calc_data_quality(db, card)
 
     # Emit all events after the writes settle so listeners see consistent
     # state if they query back. Skipped in dry-run mode — nothing was

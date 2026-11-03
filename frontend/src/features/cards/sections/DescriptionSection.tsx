@@ -1,6 +1,7 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
+import LinkifiedText from "@/components/LinkifiedText";
 import Accordion from "@mui/material/Accordion";
 import AccordionSummary from "@mui/material/AccordionSummary";
 import AccordionDetails from "@mui/material/AccordionDetails";
@@ -12,10 +13,26 @@ import Alert from "@mui/material/Alert";
 import { useTranslation } from "react-i18next";
 import type { CurrencyFormatter } from "@/hooks/useCurrency";
 import MaterialSymbol from "@/components/MaterialSymbol";
-import { FieldValue, FieldEditor, isValidUrl, getUrlErrorMsg } from "@/features/cards/sections/cardDetailUtils";
+import {
+  FieldValue,
+  FieldEditor,
+  isValidUrl,
+  getUrlErrorMsg,
+  isEmptyAttrValue,
+  isEnforcedRequiredField,
+} from "@/features/cards/sections/cardDetailUtils";
+import Chip from "@mui/material/Chip";
 import { useFieldLabel } from "@/hooks/useResolveLabel";
+import { useSyncedExpanded } from "@/hooks/useSyncedExpanded";
+import { focusFieldControl, useEditRequest } from "@/hooks/useEditRequest";
+import {
+  SECTION_SCROLL_MARGIN,
+  sectionAnchor,
+  type SectionEditRequest,
+} from "@/features/cards/dataQualityJump";
 import { ApiError } from "@/api/client";
 import type { Card, FieldDef } from "@/types";
+import { brand } from "@/theme/tokens";
 
 // ── Section: Description ────────────────────────────────────────
 function DescriptionSection({
@@ -27,6 +44,10 @@ function DescriptionSection({
   currencyFmt,
   onAiSuggest,
   aiBusy = false,
+  onDirtyChange,
+  calculatedFieldKeys = [],
+  expandOn,
+  editOn,
 }: {
   card: Card;
   onSave: (u: Record<string, unknown>) => Promise<void>;
@@ -36,32 +57,97 @@ function DescriptionSection({
   currencyFmt?: CurrencyFormatter;
   onAiSuggest?: () => void;
   aiBusy?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
+  /**
+   * Keys a calculation writes. Locked exactly as `AttributeSection` locks
+   * them: value + "calculated" chip, never an editor, and never counted as a
+   * missing mandatory field — the `__description` section is the second
+   * editor path for a card's attributes and must not diverge from the first.
+   */
+  calculatedFieldKeys?: string[];
+  /** A new value expands the section (a data-quality jump). */
+  expandOn?: number;
+  /** A data-quality jump: open in edit mode, focused on the description or
+   *  on the `__description` field it names. */
+  editOn?: SectionEditRequest;
 }) {
-  const { t } = useTranslation(["cards", "common"]);
+  const { t } = useTranslation(["cards", "common", "validation"]);
   const fieldLabel = useFieldLabel();
+  const [expanded, setExpanded] = useSyncedExpanded(initialExpanded, expandOn);
   const [editing, setEditing] = useState(false);
   const [description, setDescription] = useState(card.description || "");
   const [attrs, setAttrs] = useState<Record<string, unknown>>(card.attributes || {});
   const [saveError, setSaveError] = useState<string | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const descriptionRef = useRef<HTMLTextAreaElement>(null);
 
+  // A data-quality jump opens the edit view, then focuses what it asked for
+  // once that view has rendered: a `__description` field by key, otherwise the
+  // description itself. `undefined` = nothing pending.
+  const [focusKey, setFocusKey] = useState<string | null | undefined>(undefined);
+  useEditRequest(editOn, canEdit, (request) => {
+    setEditing(true);
+    setFocusKey(request.fieldKey ?? null);
+  });
+  useLayoutEffect(() => {
+    if (!editing || focusKey === undefined) return;
+    if (focusKey === null) descriptionRef.current?.focus();
+    else focusFieldControl(rootRef.current, focusKey);
+    setFocusKey(undefined);
+  }, [editing, focusKey]);
+
+  // Re-sync the draft from the card prop only while NOT editing, so saving
+  // another section (which replaces the whole card object in the parent) can't
+  // clobber this section's in-progress draft (issue #843).
   useEffect(() => {
-    setDescription(card.description || "");
-    setAttrs(card.attributes || {});
-  }, [card.description, card.attributes]);
+    if (!editing) {
+      setDescription(card.description || "");
+      setAttrs(card.attributes || {});
+    }
+  }, [card.description, card.attributes, editing]);
 
-  // URL validation for extra fields
-  const urlErrors: Record<string, string> = {};
+  // Report unsaved-changes state up so the page can warn on navigation (#843).
+  const dirty =
+    editing &&
+    (description !== (card.description || "") ||
+      JSON.stringify(attrs) !== JSON.stringify(card.attributes || {}));
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+    return () => onDirtyChange?.(false);
+  }, [dirty, onDirtyChange]);
+
+  // Per-field validation for extra fields: URL format + the mandatory-field
+  // rule (a required field cannot be left empty when saving this section).
+  const fieldErrors: Record<string, string> = {};
   if (extraFields) {
     for (const f of extraFields) {
       if (f.type === "url") {
         const val = attrs[f.key];
         if (typeof val === "string" && val && !isValidUrl(val)) {
-          urlErrors[f.key] = getUrlErrorMsg(t);
+          fieldErrors[f.key] = getUrlErrorMsg(t);
         }
+      }
+      if (f.type === "percentage") {
+        // Mirrors the server's 0–100 check so the section cannot be saved
+        // into a 422; blanks are fine (clearing is not a range violation).
+        const val = attrs[f.key];
+        if (val !== null && val !== undefined && val !== "") {
+          const n = Number(val);
+          if (!Number.isFinite(n) || n < 0 || n > 100) {
+            fieldErrors[f.key] = t("cards:attributes.percentageRange");
+          }
+        }
+      }
+      if (
+        isEnforcedRequiredField(f) &&
+        !calculatedFieldKeys.includes(f.key) &&
+        isEmptyAttrValue(attrs[f.key])
+      ) {
+        fieldErrors[f.key] = t("validation:requiredEmpty");
       }
     }
   }
-  const hasValidationErrors = Object.keys(urlErrors).length > 0;
+  const hasValidationErrors = Object.keys(fieldErrors).length > 0;
 
   const save = async () => {
     if (hasValidationErrors) return;
@@ -80,8 +166,21 @@ function DescriptionSection({
   };
 
   return (
-    <Accordion defaultExpanded={initialExpanded} disableGutters>
-      <AccordionSummary expandIcon={<MaterialSymbol icon="expand_more" size={20} />}>
+    <Accordion
+      ref={rootRef}
+      id={sectionAnchor("description")}
+      expanded={expanded}
+      onChange={(_, v) => setExpanded(v)}
+      disableGutters
+      sx={{ scrollMarginTop: SECTION_SCROLL_MARGIN }}
+    >
+      <AccordionSummary
+        // A div, not the default <button>: the summary holds icon buttons
+        // (edit, AI suggest), and a button may not contain a button.
+        // ButtonBase keeps role="button", tabindex and Enter/Space.
+        component="div"
+        expandIcon={<MaterialSymbol icon="expand_more" size={20} />}
+      >
         <Box sx={{ display: "flex", alignItems: "center", gap: 1, flex: 1 }}>
           <MaterialSymbol icon="description" size={20} />
           <Typography fontWeight={600}>{t("description.title")}</Typography>
@@ -97,7 +196,7 @@ function DescriptionSection({
                   e.stopPropagation();
                   onAiSuggest();
                 }}
-                sx={{ color: "#1976d2" }}
+                sx={{ color: brand.primary }}
               >
                 <MaterialSymbol icon="auto_awesome" size={20} />
               </IconButton>
@@ -123,17 +222,26 @@ function DescriptionSection({
               fullWidth
               label={t("common:labels.description")}
               value={description}
+              inputRef={descriptionRef}
               onChange={(e) => setDescription(e.target.value)}
               multiline
               rows={4}
               size="small"
               sx={{ mb: 2 }}
             />
-            {extraFields && extraFields.map((field) => (
-              <Box key={field.key} sx={{ mb: 2 }}>
-                <FieldEditor field={field} value={attrs[field.key]} onChange={(v) => setAttrs((prev) => ({ ...prev, [field.key]: v }))} error={urlErrors[field.key]} />
-              </Box>
-            ))}
+            {extraFields && extraFields.map((field) =>
+              field.readonly || calculatedFieldKeys.includes(field.key) ? (
+                <Box key={field.key} sx={{ mb: 2, display: "flex", alignItems: "center", gap: 1 }}>
+                  <Typography variant="body2" color="text.secondary" sx={{ minWidth: 160 }}>{fieldLabel(field)}</Typography>
+                  <FieldValue field={field} value={attrs[field.key]} currencyFmt={currencyFmt} />
+                  <Chip size="small" label={calculatedFieldKeys.includes(field.key) ? t("attributes.calculated") : t("attributes.auto")} sx={{ height: 18, fontSize: "0.6rem", ml: 0.5 }} />
+                </Box>
+              ) : (
+                <Box key={field.key} data-field-key={field.key} sx={{ mb: 2 }}>
+                  <FieldEditor field={field} value={attrs[field.key]} onChange={(v) => setAttrs((prev) => ({ ...prev, [field.key]: v }))} error={fieldErrors[field.key]} />
+                </Box>
+              ),
+            )}
             {saveError && (
               <Alert severity="error" sx={{ mb: 1 }} onClose={() => setSaveError(null)}>
                 {saveError}
@@ -159,26 +267,59 @@ function DescriptionSection({
         ) : (
           <Box sx={{ containerType: "inline-size" }}>
             <Typography variant="body2" color="text.secondary" whiteSpace="pre-wrap" sx={{ mb: extraFields?.length ? 1 : 0 }}>
-              {card.description || t("description.noDescription")}
+              {card.description ? <LinkifiedText text={card.description} /> : t("description.noDescription")}
             </Typography>
             {extraFields && extraFields.length > 0 && (
               <Box sx={{ display: "flex", flexDirection: "column", rowGap: 1 }}>
                 {extraFields.map((field) => {
+                  const requiredMark = isEnforcedRequiredField(field) && (
+                    <Tooltip title={t("common:labels.required")}>
+                      <Box component="span" sx={{ color: "error.main", ml: 0.25 }}>
+                        *
+                      </Box>
+                    </Tooltip>
+                  );
+                  const lockChip = calculatedFieldKeys.includes(field.key) ? (
+                    <Chip component="span" size="small" label={t("attributes.calculated")} sx={{ height: 16, fontSize: "0.55rem", ml: 0.5, verticalAlign: "middle" }} />
+                  ) : field.readonly ? (
+                    <Chip component="span" size="small" label={t("attributes.auto")} sx={{ height: 16, fontSize: "0.55rem", ml: 0.5, verticalAlign: "middle" }} />
+                  ) : null;
+                  const valueCell =
+                    isEnforcedRequiredField(field) &&
+                    isEmptyAttrValue((card.attributes || {})[field.key]) ? (
+                      <Box>
+                        <Chip
+                          size="small"
+                          color="warning"
+                          variant="outlined"
+                          label={t("common:labels.required")}
+                          sx={{ height: 20, fontSize: "0.65rem" }}
+                        />
+                      </Box>
+                    ) : (
+                      <FieldValue field={field} value={(card.attributes || {})[field.key]} currencyFmt={currencyFmt} />
+                    );
                   // Multi-line text breaks out of the 180px label column to get full width.
                   if (field.type === "multiline_text") {
                     return (
                       <Box key={field.key}>
                         <Typography variant="body2" color="text.secondary" sx={{ mb: 0.5 }}>
                           {fieldLabel(field)}
+                          {requiredMark}
+                          {lockChip}
                         </Typography>
-                        <FieldValue field={field} value={(card.attributes || {})[field.key]} currencyFmt={currencyFmt} />
+                        {valueCell}
                       </Box>
                     );
                   }
                   return (
                     <Box key={field.key} sx={{ display: "grid", gridTemplateColumns: "1fr", columnGap: 2, "@container (min-width: 480px)": { gridTemplateColumns: "180px 1fr", alignItems: "center" } }}>
-                      <Typography variant="body2" color="text.secondary">{fieldLabel(field)}</Typography>
-                      <FieldValue field={field} value={(card.attributes || {})[field.key]} currencyFmt={currencyFmt} />
+                      <Typography variant="body2" color="text.secondary">
+                        {fieldLabel(field)}
+                        {requiredMark}
+                        {lockChip}
+                      </Typography>
+                      {valueCell}
                     </Box>
                   );
                 })}

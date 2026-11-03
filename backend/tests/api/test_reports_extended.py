@@ -8,6 +8,8 @@ These endpoints require a PostgreSQL test database.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from sqlalchemy import select
 
@@ -416,6 +418,498 @@ class TestMatrix:
         )
         assert resp.status_code == 403
 
+    async def test_matrix_unknown_card_type(self, client, db, env):
+        """An axis naming a card type that does not exist is a 400, not an empty grid."""
+        resp = await client.get(
+            "/api/v1/reports/matrix",
+            params={"row_type": "Application", "col_type": "NoSuchType"},
+            headers=auth_headers(env["admin"]),
+        )
+        assert resp.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# Matrix — relation semantics (type, direction, attributes) and filtering
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+async def matrix_env(db, env):
+    """Adds attributed relation types and a small App x DataObject landscape.
+
+    The attribute keys here are deliberately arbitrary: the endpoint reads them
+    out of each relation type's ``attributes_schema``, so these tests would pass
+    just the same with any other admin-defined dimension.
+    """
+    admin = env["admin"]
+    await create_card_type(db, key="DataObject", label="Data Object")
+
+    await create_relation_type(
+        db,
+        key="app_to_do",
+        label="uses",
+        source_type_key="Application",
+        target_type_key="DataObject",
+        attributes_schema=[
+            {"key": "flagA", "label": "Flag A", "type": "boolean"},
+            {"key": "flagB", "label": "Flag B", "type": "boolean"},
+            {
+                "key": "usage",
+                "label": "Usage",
+                "type": "single_select",
+                "options": [{"key": "owner", "label": "Owner"}, {"key": "user", "label": "User"}],
+            },
+        ],
+    )
+    # The reverse ordered pair is a distinct relation type — the metamodel
+    # allows one per *ordered* pair, so an axis pair can involve two.
+    await create_relation_type(
+        db,
+        key="do_to_app",
+        label="feeds",
+        source_type_key="DataObject",
+        target_type_key="Application",
+    )
+
+    app_a = await create_card(db, card_type="Application", name="App A", user_id=admin.id)
+    app_b = await create_card(db, card_type="Application", name="App B", user_id=admin.id)
+    do_x = await create_card(db, card_type="DataObject", name="DO X", user_id=admin.id)
+    do_y = await create_card(db, card_type="DataObject", name="DO Y", user_id=admin.id)
+    return {**env, "app_a": app_a, "app_b": app_b, "do_x": do_x, "do_y": do_y}
+
+
+async def _matrix(client, user, **params):
+    resp = await client.get(
+        "/api/v1/reports/matrix",
+        params={"row_type": "Application", "col_type": "DataObject", **params},
+        headers=auth_headers(user),
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def _cell(data, row_id, col_id):
+    for ix in data["intersections"]:
+        if ix["row_id"] == str(row_id) and ix["col_id"] == str(col_id):
+            return ix
+    raise AssertionError(f"no cell for {row_id} x {col_id}")
+
+
+class TestMatrixRelationSemantics:
+    async def test_edge_carries_relation_type_direction_and_attributes(
+        self, client, db, matrix_env
+    ):
+        e = matrix_env
+        await create_relation(
+            db,
+            type_key="app_to_do",
+            source_id=e["app_a"].id,
+            target_id=e["do_x"].id,
+            attributes={"flagA": True, "usage": "owner"},
+        )
+
+        data = await _matrix(client, e["admin"])
+
+        assert data["relation_types"] == ["app_to_do", "do_to_app"]
+        edges = _cell(data, e["app_a"].id, e["do_x"].id)["e"]
+        assert len(edges) == 1
+        rt_idx, orientation, attr_idx = edges[0]
+        assert data["relation_types"][rt_idx] == "app_to_do"
+        assert orientation == "f"  # the row card is the relation's source
+        assert data["attr_sets"][attr_idx] == {"flagA": True, "usage": "owner"}
+
+    async def test_reverse_orientation_when_row_card_is_the_target(self, client, db, matrix_env):
+        e = matrix_env
+        await create_relation(
+            db, type_key="do_to_app", source_id=e["do_x"].id, target_id=e["app_a"].id
+        )
+
+        data = await _matrix(client, e["admin"])
+
+        _, orientation, attr_idx = _cell(data, e["app_a"].id, e["do_x"].id)["e"][0]
+        assert orientation == "r"
+        assert data["attr_sets"][attr_idx] == {}
+
+    async def test_counts_every_relation_between_the_same_pair(self, client, db, matrix_env):
+        """Two relation types linking the same two cards are two edges, not one.
+
+        The endpoint used to collapse intersections into a set, so a cell could
+        never report more than one relation.
+        """
+        e = matrix_env
+        await create_relation(
+            db, type_key="app_to_do", source_id=e["app_a"].id, target_id=e["do_x"].id
+        )
+        await create_relation(
+            db, type_key="do_to_app", source_id=e["do_x"].id, target_id=e["app_a"].id
+        )
+
+        data = await _matrix(client, e["admin"])
+
+        assert len(_cell(data, e["app_a"].id, e["do_x"].id)["e"]) == 2
+
+    async def test_attribute_sets_are_interned(self, client, db, matrix_env):
+        """Repeated attribute bags are stored once and referenced by index."""
+        e = matrix_env
+        for target in (e["do_x"].id, e["do_y"].id):
+            await create_relation(
+                db,
+                type_key="app_to_do",
+                source_id=e["app_a"].id,
+                target_id=target,
+                attributes={"usage": "owner"},
+            )
+        await create_relation(
+            db,
+            type_key="app_to_do",
+            source_id=e["app_b"].id,
+            target_id=e["do_x"].id,
+            attributes={"usage": "owner"},
+        )
+
+        data = await _matrix(client, e["admin"])
+
+        # index 0 is the always-present empty bag, index 1 the shared one
+        assert data["attr_sets"] == [{}, {"usage": "owner"}]
+        indices = {ix["e"][0][2] for ix in data["intersections"] if ix["e"]}
+        assert indices == {1}
+
+    async def test_attributes_not_declared_in_the_schema_are_dropped(self, client, db, matrix_env):
+        e = matrix_env
+        await create_relation(
+            db,
+            type_key="app_to_do",
+            source_id=e["app_a"].id,
+            target_id=e["do_x"].id,
+            attributes={"usage": "user", "strayKey": "leftover"},
+        )
+
+        data = await _matrix(client, e["admin"])
+
+        attr_idx = _cell(data, e["app_a"].id, e["do_x"].id)["e"][0][2]
+        assert data["attr_sets"][attr_idx] == {"usage": "user"}
+
+    async def test_self_matrix_diagonal_carries_no_edges(self, client, db, env):
+        """The diagonal of a same-type matrix is structure, not a relationship."""
+        admin = env["admin"]
+        solo = await create_card(db, card_type="Application", name="Solo", user_id=admin.id)
+
+        resp = await client.get(
+            "/api/v1/reports/matrix",
+            params={"row_type": "Application", "col_type": "Application"},
+            headers=auth_headers(admin),
+        )
+        data = resp.json()
+
+        assert _cell(data, solo.id, solo.id)["e"] == []
+
+
+class TestMatrixFilters:
+    async def test_filter_by_relation_type(self, client, db, matrix_env):
+        e = matrix_env
+        await create_relation(
+            db, type_key="app_to_do", source_id=e["app_a"].id, target_id=e["do_x"].id
+        )
+        await create_relation(
+            db, type_key="do_to_app", source_id=e["do_y"].id, target_id=e["app_b"].id
+        )
+
+        data = await _matrix(client, e["admin"], relation_types="app_to_do")
+
+        # `relation_types` is the index space the edges refer into, not the
+        # filtered set — it always lists the types declared for the pair.
+        assert data["relation_types"] == ["app_to_do", "do_to_app"]
+        edges = _cell(data, e["app_a"].id, e["do_x"].id)["e"]
+        assert len(edges) == 1
+        assert data["relation_types"][edges[0][0]] == "app_to_do"
+        assert all(
+            not ix["e"] for ix in data["intersections"] if ix["row_id"] == str(e["app_b"].id)
+        )
+
+    async def test_filter_by_select_value(self, client, db, matrix_env):
+        e = matrix_env
+        await create_relation(
+            db,
+            type_key="app_to_do",
+            source_id=e["app_a"].id,
+            target_id=e["do_x"].id,
+            attributes={"usage": "owner"},
+        )
+        await create_relation(
+            db,
+            type_key="app_to_do",
+            source_id=e["app_b"].id,
+            target_id=e["do_y"].id,
+            attributes={"usage": "user"},
+        )
+
+        data = await _matrix(client, e["admin"], attr="app_to_do.usage:owner")
+
+        rows_with_edges = {ix["row_id"] for ix in data["intersections"] if ix["e"]}
+        assert rows_with_edges == {str(e["app_a"].id)}
+
+    async def test_filter_by_several_values_of_one_field_ors_them(self, client, db, matrix_env):
+        e = matrix_env
+        await create_relation(
+            db,
+            type_key="app_to_do",
+            source_id=e["app_a"].id,
+            target_id=e["do_x"].id,
+            attributes={"usage": "owner"},
+        )
+        await create_relation(
+            db,
+            type_key="app_to_do",
+            source_id=e["app_b"].id,
+            target_id=e["do_y"].id,
+            attributes={"usage": "user"},
+        )
+
+        resp = await client.get(
+            "/api/v1/reports/matrix",
+            params=[
+                ("row_type", "Application"),
+                ("col_type", "DataObject"),
+                ("attr", "app_to_do.usage:owner"),
+                ("attr", "app_to_do.usage:user"),
+            ],
+            headers=auth_headers(e["admin"]),
+        )
+        data = resp.json()
+
+        rows_with_edges = {ix["row_id"] for ix in data["intersections"] if ix["e"]}
+        assert rows_with_edges == {str(e["app_a"].id), str(e["app_b"].id)}
+
+    async def test_filter_by_boolean_value(self, client, db, matrix_env):
+        e = matrix_env
+        await create_relation(
+            db,
+            type_key="app_to_do",
+            source_id=e["app_a"].id,
+            target_id=e["do_x"].id,
+            attributes={"flagA": True},
+        )
+        await create_relation(
+            db,
+            type_key="app_to_do",
+            source_id=e["app_b"].id,
+            target_id=e["do_x"].id,
+            attributes={"flagA": False},
+        )
+
+        data = await _matrix(client, e["admin"], attr="app_to_do.flagA:true")
+
+        rows_with_edges = {ix["row_id"] for ix in data["intersections"] if ix["e"]}
+        assert rows_with_edges == {str(e["app_a"].id)}
+
+    async def test_filter_on_unset_value(self, client, db, matrix_env):
+        e = matrix_env
+        await create_relation(
+            db,
+            type_key="app_to_do",
+            source_id=e["app_a"].id,
+            target_id=e["do_x"].id,
+            attributes={"usage": "owner"},
+        )
+        await create_relation(
+            db, type_key="app_to_do", source_id=e["app_b"].id, target_id=e["do_x"].id
+        )
+
+        data = await _matrix(client, e["admin"], attr="app_to_do.usage:__empty__")
+
+        rows_with_edges = {ix["row_id"] for ix in data["intersections"] if ix["e"]}
+        assert rows_with_edges == {str(e["app_b"].id)}
+
+    async def test_filter_is_scoped_to_its_own_relation_type(self, client, db, matrix_env):
+        """A filter on one relation type must not discard the other type's edges."""
+        e = matrix_env
+        await create_relation(
+            db,
+            type_key="app_to_do",
+            source_id=e["app_a"].id,
+            target_id=e["do_x"].id,
+            attributes={"usage": "user"},
+        )
+        await create_relation(
+            db, type_key="do_to_app", source_id=e["do_y"].id, target_id=e["app_b"].id
+        )
+
+        data = await _matrix(client, e["admin"], attr="app_to_do.usage:owner")
+
+        rows_with_edges = {ix["row_id"] for ix in data["intersections"] if ix["e"]}
+        assert rows_with_edges == {str(e["app_b"].id)}
+
+    async def test_filter_by_direction(self, client, db, matrix_env):
+        e = matrix_env
+        await create_relation(
+            db, type_key="app_to_do", source_id=e["app_a"].id, target_id=e["do_x"].id
+        )
+        await create_relation(
+            db, type_key="do_to_app", source_id=e["do_y"].id, target_id=e["app_b"].id
+        )
+
+        forward = await _matrix(client, e["admin"], direction="forward")
+        reverse = await _matrix(client, e["admin"], direction="reverse")
+
+        assert {ix["row_id"] for ix in forward["intersections"] if ix["e"]} == {str(e["app_a"].id)}
+        assert {ix["row_id"] for ix in reverse["intersections"] if ix["e"]} == {str(e["app_b"].id)}
+
+    async def test_filters_never_prune_the_card_lists(self, client, db, matrix_env):
+        """Cards always ship in full — pruning them would break the parent chain.
+
+        The client hides cards with no surviving edge; it cannot rebuild a
+        hierarchy whose intermediate nodes the server dropped.
+        """
+        e = matrix_env
+        await create_relation(
+            db,
+            type_key="app_to_do",
+            source_id=e["app_a"].id,
+            target_id=e["do_x"].id,
+            attributes={"usage": "owner"},
+        )
+
+        data = await _matrix(client, e["admin"], attr="app_to_do.usage:user")
+
+        assert len(data["rows"]) == 2
+        assert len(data["columns"]) == 2
+        assert all(not ix["e"] for ix in data["intersections"])
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            "no-separators",
+            "app_to_do.usage",  # missing :value
+            "usage:owner",  # missing relation-type prefix
+            "not_a_type.usage:owner",  # relation type not on these axes
+            "app_to_do.notAField:owner",  # field not declared on that type
+        ],
+    )
+    async def test_malformed_attribute_filter_is_rejected(self, client, db, matrix_env, bad):
+        """A typo must fail loudly — silently widening the result set is worse."""
+        resp = await client.get(
+            "/api/v1/reports/matrix",
+            params={"row_type": "Application", "col_type": "DataObject", "attr": bad},
+            headers=auth_headers(matrix_env["admin"]),
+        )
+        assert resp.status_code == 400
+
+    async def test_relation_type_filter_naming_no_real_type_is_rejected(
+        self, client, db, matrix_env
+    ):
+        """A key that exists nowhere is a typo; one declared elsewhere is not."""
+        resp = await client.get(
+            "/api/v1/reports/matrix",
+            params={
+                "row_type": "Application",
+                "col_type": "DataObject",
+                "relation_types": "not_a_real_relation_type",
+            },
+            headers=auth_headers(matrix_env["admin"]),
+        )
+        assert resp.status_code == 400
+
+    async def test_relation_type_filter_accepts_a_type_declared_for_another_pair(
+        self, client, db, matrix_env
+    ):
+        # `app_to_itc` is declared Application -> ITComponent, but a relation of
+        # that type between an Application and a Data Object still connects the
+        # two axes, so filtering on it is a legitimate question, not an error.
+        e = matrix_env
+        await create_relation(
+            db, type_key="app_to_itc", source_id=e["app_a"].id, target_id=e["do_x"].id
+        )
+
+        data = await _matrix(client, e["admin"], relation_types="app_to_itc")
+
+        assert sum(len(ix["e"]) for ix in data["intersections"]) == 1
+
+
+class TestMatrixRelationTypeCoverage:
+    """Which relations belong in the grid is decided by the cards they connect.
+
+    Restricting to the relation types the metamodel declares for the axis pair
+    silently drops relations whose type was renamed, imported, or declared for
+    another pair — they connect the two cards all the same.
+    """
+
+    async def test_includes_a_relation_whose_type_is_not_declared_for_the_pair(
+        self, client, db, matrix_env
+    ):
+        e = matrix_env
+        await create_relation(
+            db, type_key="app_to_itc", source_id=e["app_a"].id, target_id=e["do_x"].id
+        )
+
+        data = await _matrix(client, e["admin"])
+
+        edges = _cell(data, e["app_a"].id, e["do_x"].id)["e"]
+        assert len(edges) == 1
+        assert data["relation_types"][edges[0][0]] == "app_to_itc"
+
+    async def test_lists_declared_types_first_then_the_ones_found_in_the_data(
+        self, client, db, matrix_env
+    ):
+        e = matrix_env
+        await create_relation(
+            db, type_key="app_to_itc", source_id=e["app_a"].id, target_id=e["do_x"].id
+        )
+
+        data = await _matrix(client, e["admin"])
+
+        assert data["relation_types"][:2] == ["app_to_do", "do_to_app"]
+        assert "app_to_itc" in data["relation_types"]
+
+    async def test_includes_relations_when_the_metamodel_declares_none_for_the_pair(
+        self, client, db, env
+    ):
+        """A pair the metamodel says nothing about still shows what is there."""
+        admin = env["admin"]
+        app = await create_card(db, card_type="Application", name="App", user_id=admin.id)
+        itc = await create_card(db, card_type="ITComponent", name="Component", user_id=admin.id)
+        # ITComponent has no declared relation type back to Application.
+        await create_relation(db, type_key="app_to_itc", source_id=app.id, target_id=itc.id)
+
+        resp = await client.get(
+            "/api/v1/reports/matrix",
+            params={"row_type": "ITComponent", "col_type": "Application"},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+
+        edges = _cell(data, itc.id, app.id)["e"]
+        assert len(edges) == 1
+        assert data["relation_types"][edges[0][0]] == "app_to_itc"
+        # The row card is the relation's target, so the row reads as reverse.
+        assert edges[0][1] == "r"
+
+    async def test_attributes_are_read_through_the_relations_own_schema(
+        self, client, db, matrix_env
+    ):
+        """Even for a type not declared for this pair."""
+        e = matrix_env
+        await create_relation_type(
+            db,
+            key="app_to_do_legacy",
+            label="legacy",
+            source_type_key="Application",
+            target_type_key="ITComponent",
+            attributes_schema=[{"key": "legacyFlag", "label": "Legacy", "type": "boolean"}],
+        )
+        await create_relation(
+            db,
+            type_key="app_to_do_legacy",
+            source_id=e["app_a"].id,
+            target_id=e["do_x"].id,
+            attributes={"legacyFlag": True, "unknownKey": "x"},
+        )
+
+        data = await _matrix(client, e["admin"])
+
+        edges = _cell(data, e["app_a"].id, e["do_x"].id)["e"]
+        assert data["attr_sets"][edges[0][2]] == {"legacyFlag": True}
+
 
 # ---------------------------------------------------------------------------
 # Roadmap
@@ -497,6 +991,80 @@ class TestRoadmap:
         assert len(data["items"]) == 2
         types = {item["type"] for item in data["items"]}
         assert types == {"Application", "BusinessCapability"}
+
+    async def test_roadmap_with_type_carries_the_filter_payload(self, client, db, env):
+        """With a type, the rows carry relations and tags for the shared filters (#1305)."""
+        admin = env["admin"]
+        parent = await create_card(db, card_type="BusinessCapability", name="Operations")
+        child = await create_card(
+            db, card_type="BusinessCapability", name="Shipping", parent_id=parent.id
+        )
+        app = await create_card(
+            db,
+            card_type="Application",
+            name="Dispatch",
+            subtype="microservice",
+            lifecycle={"phaseOut": "2027-01-01"},
+            attributes={"businessCriticality": "mission_critical"},
+        )
+        await create_card(db, card_type="Application", name="Undated")
+        await create_relation(db, type_key="app_to_bc", source_id=app.id, target_id=child.id)
+
+        resp = await client.get(
+            "/api/v1/reports/roadmap",
+            params={"type": "Application"},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert set(data) == {
+            "items",
+            "fields_schema",
+            "relation_types",
+            "groupable_types",
+            "tag_groups",
+        }
+        assert [i["name"] for i in data["items"]] == ["Dispatch"]
+        item = data["items"][0]
+        assert item["type"] == "Application"
+        assert item["subtype"] == "microservice"
+        assert item["attributes"] == {"businessCriticality": "mission_critical"}
+        assert item["tag_ids"] == []
+        assert [(r["relation_type"], r["related_id"]) for r in item["relations"]] == [
+            ("app_to_bc", str(child.id))
+        ]
+        caps = {m["name"]: m for m in data["groupable_types"]["BusinessCapability"]}
+        assert caps["Operations"]["ancestor_only"] is True
+        assert caps["Shipping"]["parent_id"] == str(parent.id)
+        assert data["fields_schema"] == APP_FIELDS_SCHEMA
+
+    async def test_roadmap_without_type_keeps_the_plain_rows(self, client, db, env):
+        """All types: no filter payload, rows unchanged."""
+        await create_card(
+            db, card_type="Application", name="Plain", lifecycle={"active": "2022-01-01"}
+        )
+        resp = await client.get("/api/v1/reports/roadmap", headers=auth_headers(env["admin"]))
+        assert resp.status_code == 200
+        data = resp.json()
+        assert set(data) == {"items"}
+        assert set(data["items"][0]) == {"id", "name", "type", "subtype", "lifecycle", "attributes"}
+
+    async def test_roadmap_unknown_or_hidden_type_is_not_an_error(self, client, db, env):
+        """A saved report naming a type that is gone or hidden still opens."""
+        await create_card_type(db, key="Legacy", label="Legacy", is_hidden=True)
+        await create_card(
+            db, card_type="Legacy", name="Old Box", lifecycle={"active": "2010-01-01"}
+        )
+        for type_key, names in (("Ghost", []), ("Legacy", ["Old Box"])):
+            resp = await client.get(
+                "/api/v1/reports/roadmap",
+                params={"type": type_key},
+                headers=auth_headers(env["admin"]),
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert set(data) == {"items"}
+            assert [i["name"] for i in data["items"]] == names
 
     async def test_roadmap_permission_denied(self, client, db, env):
         """User without reports.ea_dashboard gets 403."""
@@ -1124,6 +1692,56 @@ class TestDependencies:
         assert data["nodes"] == []
         assert data["edges"] == []
 
+    async def test_dependencies_node_carries_subtype(self, client, db, env):
+        """The Layered Dependency View renders a subtype row and carries it into
+        a generated DrawIO diagram, so the node payload has to serialise it."""
+        admin = env["admin"]
+        app1 = await create_card(
+            db,
+            card_type="Application",
+            name="App A",
+            subtype="microservice",
+            user_id=admin.id,
+        )
+        app2 = await create_card(db, card_type="Application", name="App B", user_id=admin.id)
+        await create_relation(db, type_key="app_to_app", source_id=app1.id, target_id=app2.id)
+
+        resp = await client.get(
+            "/api/v1/reports/dependencies",
+            params={"depth": 2},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        by_name = {n["name"]: n for n in resp.json()["nodes"]}
+        assert by_name["App A"]["subtype"] == "microservice"
+        # A card with no subtype still reports the key, as null.
+        assert by_name["App B"]["subtype"] is None
+
+    async def test_dependencies_node_carries_alias(self, client, db, env):
+        """The Layered Dependency View offers the card's alias as an "Alias"
+        row under its name (#1211), so the node payload has to carry it."""
+        admin = env["admin"]
+        app1 = await create_card(
+            db,
+            card_type="Application",
+            name="App A",
+            alias="CRM-v2",
+            user_id=admin.id,
+        )
+        app2 = await create_card(db, card_type="Application", name="App B", user_id=admin.id)
+        await create_relation(db, type_key="app_to_app", source_id=app1.id, target_id=app2.id)
+
+        resp = await client.get(
+            "/api/v1/reports/dependencies",
+            params={"depth": 2},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        by_name = {n["name"]: n for n in resp.json()["nodes"]}
+        assert by_name["App A"]["alias"] == "CRM-v2"
+        # A card with no alias still reports the key, as null.
+        assert by_name["App B"]["alias"] is None
+
     async def test_dependencies_with_data(self, client, db, env):
         """Dependencies returns nodes and edges from relations."""
         admin = env["admin"]
@@ -1152,6 +1770,31 @@ class TestDependencies:
             assert "target" in edge
             assert "type" in edge
             assert "label" in edge
+
+    async def test_dependencies_nodes_carry_lifecycle(self, client, db, env):
+        """Each node exposes its raw lifecycle dict.
+
+        The Dependencies report's time-travel slider filters the graph entirely
+        client-side off this field, so dropping it from the payload would
+        silently break the feature rather than fail a route test.
+        """
+        admin = env["admin"]
+        lifecycle = {"active": "2020-01-01", "endOfLife": "2030-01-01"}
+        await create_card(
+            db,
+            card_type="Application",
+            name="Dated App",
+            user_id=admin.id,
+            lifecycle=lifecycle,
+        )
+
+        resp = await client.get(
+            "/api/v1/reports/dependencies",
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        node = next(n for n in resp.json()["nodes"] if n["name"] == "Dated App")
+        assert node["lifecycle"] == lifecycle
 
     async def test_dependencies_with_center_id_bfs(self, client, db, env):
         """BFS from center_id limits nodes to given depth."""
@@ -1360,6 +2003,42 @@ class TestDataQuality:
         data = resp.json()
         assert data["overall_data_quality"] == 50.0
 
+    async def test_data_quality_reports_eol_coverage_per_type(self, client, db, env):
+        """The EOL coverage chart splits by where the information came from,
+        and counts the same cards the EOL report does (#1065)."""
+        admin = env["admin"]
+        await create_card(
+            db,
+            card_type="ITComponent",
+            name="Linked",
+            attributes={"eol_product": "nginx", "eol_cycle": "1.25"},
+            user_id=admin.id,
+        )
+        await create_card(
+            db,
+            card_type="ITComponent",
+            name="ManualDate",
+            lifecycle={"endOfLife": "2027-01-01"},
+            user_id=admin.id,
+        )
+        await create_card(db, card_type="ITComponent", name="Bare", user_id=admin.id)
+        await create_card(db, card_type="BusinessCapability", name="Cap", user_id=admin.id)
+
+        resp = await client.get("/api/v1/reports/data-quality", headers=auth_headers(admin))
+        assert resp.status_code == 200
+        data = resp.json()
+        itc = next(r for r in data["eol_coverage"] if r["type"] == "ITComponent")
+        assert itc == {
+            "type": "ITComponent",
+            "linked": 1,
+            "manual": 1,
+            "missing": 1,
+            "total": 3,
+        }
+        # Only the EOL-capable types are counted — a Business Capability has
+        # no end of life to record.
+        assert {r["type"] for r in data["eol_coverage"]} <= {"Application", "ITComponent"}
+
     async def test_data_quality_permission_denied(self, client, db, env):
         """User without reports.ea_dashboard gets 403."""
         resp = await client.get(
@@ -1367,3 +2046,247 @@ class TestDataQuality:
             headers=auth_headers(env["noreports"]),
         )
         assert resp.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+
+
+class TestDataQualityCards:
+    """`/reports/data-quality/cards` — the slice behind a dashboard bar segment."""
+
+    async def _names(self, client, admin, **params):
+        resp = await client.get(
+            "/api/v1/reports/data-quality/cards",
+            params=params,
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        return data, [item["name"] for item in data["items"]]
+
+    async def test_band_boundaries_match_the_dashboard(self, client, db, env):
+        """80 is complete, 40 is partial, 39.9 is minimal — same cuts as the
+        dashboard counts, so the panel lists exactly what the segment counted."""
+        admin = env["admin"]
+        for name, score in [
+            ("Exactly80", 80.0),
+            ("Just79", 79.9),
+            ("Exactly40", 40.0),
+            ("Just39", 39.9),
+        ]:
+            await create_card(
+                db, card_type="Application", name=name, user_id=admin.id, data_quality=score
+            )
+
+        _, complete = await self._names(client, admin, band="complete")
+        assert complete == ["Exactly80"]
+        _, partial = await self._names(client, admin, band="partial")
+        assert sorted(partial) == ["Exactly40", "Just79"]
+        _, minimal = await self._names(client, admin, band="minimal")
+        assert minimal == ["Just39"]
+
+    async def test_unscored_card_counts_as_minimal(self, client, db, env):
+        """A card whose score was never computed defaults to 0 and lands in the
+        red segment — matching what the dashboard counted for it."""
+        admin = env["admin"]
+        await create_card(db, card_type="Application", name="NeverScored", user_id=admin.id)
+
+        data, names = await self._names(client, admin, band="minimal")
+        assert names == ["NeverScored"]
+        assert data["items"][0]["data_quality"] == 0
+
+    async def test_type_filter(self, client, db, env):
+        admin = env["admin"]
+        await create_card(db, card_type="Application", name="AnApp", user_id=admin.id)
+        await create_card(db, card_type="BusinessCapability", name="ACap", user_id=admin.id)
+
+        _, names = await self._names(client, admin, type="Application")
+        assert names == ["AnApp"]
+
+    async def test_archived_cards_excluded(self, client, db, env):
+        """Same ACTIVE-only population as the dashboard."""
+        admin = env["admin"]
+        await create_card(db, card_type="Application", name="Live", user_id=admin.id)
+        await create_card(
+            db, card_type="Application", name="Gone", user_id=admin.id, status="ARCHIVED"
+        )
+
+        data, names = await self._names(client, admin)
+        assert names == ["Live"]
+        assert data["total"] == 1
+
+    async def test_scope_orphaned(self, client, db, env):
+        admin = env["admin"]
+        app1 = await create_card(db, card_type="Application", name="Connected", user_id=admin.id)
+        await create_card(db, card_type="Application", name="Orphan", user_id=admin.id)
+        cap = await create_card(db, card_type="BusinessCapability", name="Cap", user_id=admin.id)
+        await create_relation(db, type_key="app_to_bc", source_id=app1.id, target_id=cap.id)
+
+        _, names = await self._names(client, admin, scope="orphaned")
+        assert names == ["Orphan"]
+
+    async def test_scope_stale(self, client, db, env):
+        admin = env["admin"]
+        old = await create_card(db, card_type="Application", name="Dusty", user_id=admin.id)
+        old.updated_at = datetime.now(timezone.utc) - timedelta(days=120)
+        await create_card(db, card_type="Application", name="Fresh", user_id=admin.id)
+        await db.flush()
+
+        _, names = await self._names(client, admin, scope="stale")
+        assert names == ["Dusty"]
+
+    # ── EOL coverage segments ────────────────────────────────────────────
+    # The chart counts these three buckets in Python over loaded cards; the
+    # panel queries one of them in SQL. Both definitions live in `card_flags`,
+    # and `test_eol_buckets_match_the_dashboard_counts` below is what stops
+    # them drifting apart.
+
+    @pytest.fixture
+    async def eol_landscape(self, db, env):
+        """One IT Component per coverage state, plus a card type that has none."""
+        admin = env["admin"]
+        await create_card(
+            db,
+            card_type="ITComponent",
+            name="Linked",
+            attributes={"eol_product": "nginx", "eol_cycle": "1.25"},
+            user_id=admin.id,
+        )
+        await create_card(
+            db,
+            card_type="ITComponent",
+            name="ManualDate",
+            lifecycle={"endOfLife": "2027-01-01"},
+            user_id=admin.id,
+        )
+        await create_card(db, card_type="ITComponent", name="Bare", user_id=admin.id)
+        await create_card(db, card_type="BusinessCapability", name="Cap", user_id=admin.id)
+        await db.flush()
+        return env
+
+    async def test_scope_eol_linked(self, client, db, eol_landscape):
+        _, names = await self._names(
+            client, eol_landscape["admin"], type="ITComponent", scope="eol_linked"
+        )
+        assert names == ["Linked"]
+
+    async def test_scope_eol_manual(self, client, db, eol_landscape):
+        _, names = await self._names(
+            client, eol_landscape["admin"], type="ITComponent", scope="eol_manual"
+        )
+        assert names == ["ManualDate"]
+
+    async def test_scope_eol_missing(self, client, db, eol_landscape):
+        _, names = await self._names(
+            client, eol_landscape["admin"], type="ITComponent", scope="eol_missing"
+        )
+        assert names == ["Bare"]
+
+    async def test_half_a_link_reads_as_missing(self, client, db, eol_landscape):
+        """A product with no cycle resolves to nothing upstream, so it is not
+        linked. This is also the row a naive `NOT (product AND cycle)` would
+        drop: `attributes->'eol_cycle'` is SQL NULL, and NOT NULL is NULL."""
+        await create_card(
+            db,
+            card_type="ITComponent",
+            name="HalfLinked",
+            attributes={"eol_product": "nginx"},
+            user_id=eol_landscape["admin"].id,
+        )
+        await db.flush()
+
+        _, names = await self._names(
+            client, eol_landscape["admin"], type="ITComponent", scope="eol_missing"
+        )
+        assert sorted(names) == ["Bare", "HalfLinked"]
+
+    async def test_eol_scopes_ignore_types_that_carry_no_eol(self, client, db, eol_landscape):
+        """Without a `type`, the scopes still cover only the EOL-capable types."""
+        for bucket in ("linked", "manual", "missing"):
+            _, names = await self._names(client, eol_landscape["admin"], scope=f"eol_{bucket}")
+            assert "Cap" not in names
+
+    async def test_eol_buckets_match_the_dashboard_counts(self, client, db, eol_landscape):
+        """The panel's total must equal the bar the user clicked — the whole
+        premise of the drill-down, and the one thing two implementations of
+        "covered" could break."""
+        admin = eol_landscape["admin"]
+        resp = await client.get("/api/v1/reports/data-quality", headers=auth_headers(admin))
+        assert resp.status_code == 200
+        row = next(r for r in resp.json()["eol_coverage"] if r["type"] == "ITComponent")
+
+        for bucket in ("linked", "manual", "missing"):
+            data, _ = await self._names(client, admin, type="ITComponent", scope=f"eol_{bucket}")
+            assert data["total"] == row[bucket], bucket
+
+    async def test_unknown_scope_rejected(self, client, db, env):
+        resp = await client.get(
+            "/api/v1/reports/data-quality/cards",
+            params={"scope": "eol_bogus"},
+            headers=auth_headers(env["admin"]),
+        )
+        assert resp.status_code == 400
+
+    async def test_limit_truncates_items_but_not_total(self, client, db, env):
+        """`total` drives the panel's "showing N of M" — it must not be capped."""
+        admin = env["admin"]
+        for i in range(5):
+            await create_card(
+                db,
+                card_type="Application",
+                name=f"App {i}",
+                user_id=admin.id,
+                data_quality=float(i),
+            )
+
+        data, names = await self._names(client, admin, limit=2)
+        assert data["total"] == 5
+        assert len(data["items"]) == 2
+        # Worst first, so the panel opens on the cards that need work.
+        assert names == ["App 0", "App 1"]
+
+    async def test_unknown_band_rejected(self, client, db, env):
+        resp = await client.get(
+            "/api/v1/reports/data-quality/cards",
+            params={"band": "excellent"},
+            headers=auth_headers(env["admin"]),
+        )
+        assert resp.status_code == 400
+
+    async def test_permission_denied(self, client, db, env):
+        resp = await client.get(
+            "/api/v1/reports/data-quality/cards",
+            headers=auth_headers(env["noreports"]),
+        )
+        assert resp.status_code == 403
+
+
+class TestCapabilityHeatmapSelfReferencing:
+    async def test_app_to_app_relation_lands_on_both_apps_per_side(self, client, db, env):
+        """An application-to-application relation used to be dropped entirely.
+
+        Both ends were excluded from `related_map` as applications, so the
+        filter maps never saw the row. Each application now carries it under a
+        per-side key so the report can offer the two verbs as separate facets.
+        """
+        admin = env["admin"]
+        bc = await create_card(db, card_type="BusinessCapability", name="Sales", user_id=admin.id)
+        crm = await create_card(db, card_type="Application", name="CRM", user_id=admin.id)
+        erp = await create_card(db, card_type="Application", name="ERP", user_id=admin.id)
+        await create_relation(db, type_key="app_to_bc", source_id=crm.id, target_id=bc.id)
+        await create_relation(db, type_key="app_to_bc", source_id=erp.id, target_id=bc.id)
+        await create_relation(db, type_key="app_to_app", source_id=crm.id, target_id=erp.id)
+
+        resp = await client.get(
+            "/api/v1/reports/capability-heatmap",
+            params={"metric": "app_count"},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        (sales,) = resp.json()["items"]
+        by_name = {a["name"]: a for a in sales["apps"]}
+        assert by_name["CRM"]["related_by_rel_type"]["app_to_app__out"] == [str(erp.id)]
+        assert "app_to_app__in" not in by_name["CRM"]["related_by_rel_type"]
+        assert by_name["ERP"]["related_by_rel_type"]["app_to_app__in"] == [str(crm.id)]
+        # The card-type union still lists the peer once, either way round.
+        assert by_name["CRM"]["related_by_type"]["Application"] == [str(erp.id)]

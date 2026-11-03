@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import CircularProgress from "@mui/material/CircularProgress";
 import Stack from "@mui/material/Stack";
 import Typography from "@mui/material/Typography";
+import { useTheme } from "@mui/material/styles";
 import { api } from "@/api/client";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import AdrGrid from "@/features/ea-delivery/AdrGrid";
@@ -15,11 +16,34 @@ import AdrFilterSidebar, {
   EMPTY_ADR_FILTERS,
 } from "@/features/ea-delivery/AdrFilterSidebar";
 import { exportAdrsToDocx } from "@/features/ea-delivery/adrExport";
+import {
+  loadAdrGridPrefs,
+  updateAdrGridPrefs,
+} from "@/features/ea-delivery/adrGridPrefs";
 import CreateAdrDialog from "@/features/ea-delivery/CreateAdrDialog";
 import { useAuthContext } from "@/hooks/AuthContext";
+import { useExtensionAdrGridColumns } from "@/lib/extensionHost";
 import { useMetamodel } from "@/hooks/useMetamodel";
 import { useTypeLabel } from "@/hooks/useResolveLabel";
+import { toIsoDate, toLocalDate } from "@/lib/dates";
 import type { ArchitectureDecision } from "@/types";
+
+/**
+ * A timestamp's local calendar day as `YYYY-MM-DD` — the day the grid shows
+ * it on. The From / To filters compare on this, so both days are inclusive
+ * whatever offset or fraction the stored timestamp carries.
+ */
+function dayOf(value: string | null | undefined): string | null {
+  const d = toLocalDate(value);
+  return d ? toIsoDate(d) : null;
+}
+
+/** Whether `value` falls on or after `from` and on or before `to` (empty = unbounded). */
+function inDayRange(value: string | null | undefined, from: string, to: string): boolean {
+  const day = dayOf(value);
+  if (!day) return false;
+  return (!from || day >= from) && (!to || day <= to);
+}
 
 export default function DecisionsPanel() {
   const { t } = useTranslation(["grc", "delivery", "common"]);
@@ -27,6 +51,8 @@ export default function DecisionsPanel() {
   const { user } = useAuthContext();
   const { types: metamodelTypes } = useMetamodel();
   const typeLabel = useTypeLabel();
+  // A linked card whose type the metamodel does not know gets a neutral swatch.
+  const unknownTypeColor = useTheme().palette.text.secondary;
 
   const canManage = !!user?.permissions?.["*"] || !!user?.permissions?.["adr.manage"];
 
@@ -38,6 +64,61 @@ export default function DecisionsPanel() {
   const [adrSidebarWidth, setAdrSidebarWidth] = useState(280);
   const [createOpen, setCreateOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Grid column visibility (sidebar Columns tab), persisted alongside the
+  // grid's own filter/layout prefs in localStorage.
+  const [hiddenColumns, setHiddenColumns] = useState<Set<string>>(
+    () => new Set(loadAdrGridPrefs()?.hiddenColumns ?? []),
+  );
+  const handleHiddenColumnsChange = useCallback((next: Set<string>) => {
+    setHiddenColumns(next);
+    updateAdrGridPrefs({ hiddenColumns: [...next] });
+  }, []);
+
+  // Frozen (pinned) columns, owned here for the same reason visibility is:
+  // the column chooser lives in the sidebar, a sibling of the grid.
+  const [frozenColumns, setFrozenColumns] = useState<string[]>(
+    () => loadAdrGridPrefs()?.frozenColumns ?? [],
+  );
+  const handleFrozenColumnsChange = useCallback((next: string[]) => {
+    setFrozenColumns(next);
+    updateAdrGridPrefs({ frozenColumns: next });
+  }, []);
+  const frozenColumnSet = useMemo(() => new Set(frozenColumns), [frozenColumns]);
+
+  // Column order, owned here for the same reason visibility and freezing are:
+  // the Columns tab lives in the sidebar, a sibling of the grid. Seeded from
+  // the positions of a layout saved before ordering had its own pref.
+  const [columnOrder, setColumnOrder] = useState<string[]>(() => {
+    const prefs = loadAdrGridPrefs();
+    return (
+      prefs?.columnOrder ??
+      (prefs?.columnState ?? []).map((c) => c.colId).filter((id): id is string => !!id)
+    );
+  });
+  const handleColumnOrderChange = useCallback((next: string[]) => {
+    setColumnOrder(next);
+    updateAdrGridPrefs({ columnOrder: next });
+  }, []);
+  const toggleFrozenColumn = useCallback(
+    (colId: string) =>
+      handleFrozenColumnsChange(
+        frozenColumns.includes(colId)
+          ? frozenColumns.filter((id) => id !== colId)
+          : [...frozenColumns, colId],
+      ),
+    [frozenColumns, handleFrozenColumnsChange],
+  );
+
+  const extGridColumns = useExtensionAdrGridColumns();
+  const extensionColumns = useMemo(
+    () =>
+      extGridColumns.map((c) => ({
+        colId: `ext-${c.extKey}-${c.contribution.id}`,
+        label: c.contribution.label,
+      })),
+    [extGridColumns],
+  );
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -116,31 +197,16 @@ export default function DecisionsPanel() {
         (a.linked_cards ?? []).some((c) => adrFilters.linkedCards.includes(c.id)),
       );
     }
-    if (adrFilters.dateCreatedFrom) {
-      list = list.filter((a) => a.created_at && a.created_at >= adrFilters.dateCreatedFrom);
+    const { dateCreatedFrom, dateCreatedTo, dateModifiedFrom, dateModifiedTo } = adrFilters;
+    const { dateSignedFrom, dateSignedTo } = adrFilters;
+    if (dateCreatedFrom || dateCreatedTo) {
+      list = list.filter((a) => inDayRange(a.created_at, dateCreatedFrom, dateCreatedTo));
     }
-    if (adrFilters.dateCreatedTo) {
-      list = list.filter(
-        (a) => a.created_at && a.created_at <= adrFilters.dateCreatedTo + "T23:59:59",
-      );
+    if (dateModifiedFrom || dateModifiedTo) {
+      list = list.filter((a) => inDayRange(a.updated_at, dateModifiedFrom, dateModifiedTo));
     }
-    if (adrFilters.dateModifiedFrom) {
-      list = list.filter(
-        (a) => a.updated_at && a.updated_at >= adrFilters.dateModifiedFrom,
-      );
-    }
-    if (adrFilters.dateModifiedTo) {
-      list = list.filter(
-        (a) => a.updated_at && a.updated_at <= adrFilters.dateModifiedTo + "T23:59:59",
-      );
-    }
-    if (adrFilters.dateSignedFrom) {
-      list = list.filter((a) => a.signed_at && a.signed_at >= adrFilters.dateSignedFrom);
-    }
-    if (adrFilters.dateSignedTo) {
-      list = list.filter(
-        (a) => a.signed_at && a.signed_at <= adrFilters.dateSignedTo + "T23:59:59",
-      );
+    if (dateSignedFrom || dateSignedTo) {
+      list = list.filter((a) => inDayRange(a.signed_at, dateSignedFrom, dateSignedTo));
     }
     if (adrFilters.signedBy.length > 0) {
       list = list.filter((a) =>
@@ -162,10 +228,10 @@ export default function DecisionsPanel() {
       return {
         key,
         label: mt ? typeLabel(mt) : key,
-        color: mt?.color ?? "#666",
+        color: mt?.color ?? unknownTypeColor,
       };
     });
-  }, [adrs, metamodelTypes, typeLabel]);
+  }, [adrs, metamodelTypes, typeLabel, unknownTypeColor]);
 
   const availableLinkedCards = useMemo(() => {
     const seen = new Map<
@@ -183,13 +249,13 @@ export default function DecisionsPanel() {
             id: c.id,
             name: c.name,
             type: c.type,
-            color: mt?.color ?? "#666",
+            color: mt?.color ?? unknownTypeColor,
           });
         }
       }
     }
     return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name));
-  }, [adrs, metamodelTypes, adrFilters.cardTypes]);
+  }, [adrs, metamodelTypes, adrFilters.cardTypes, unknownTypeColor]);
 
   const availableSignatories = useMemo(() => {
     const seen = new Map<string, { userId: string; displayName: string }>();
@@ -262,6 +328,13 @@ export default function DecisionsPanel() {
               availableCardTypes={availableCardTypes}
               availableLinkedCards={availableLinkedCards}
               availableSignatories={availableSignatories}
+              hiddenColumns={hiddenColumns}
+              onHiddenColumnsChange={handleHiddenColumnsChange}
+              frozenColumns={frozenColumnSet}
+              onToggleFrozen={toggleFrozenColumn}
+              columnOrder={columnOrder}
+              onColumnOrderChange={handleColumnOrderChange}
+              extensionColumns={extensionColumns}
             />
           </Box>
           <Box sx={{ flex: 1, minWidth: 0 }}>
@@ -271,6 +344,11 @@ export default function DecisionsPanel() {
               loading={false}
               quickFilterText={adrSearch}
               onQuickFilterChange={setAdrSearch}
+              hiddenColumns={hiddenColumns}
+              frozenColumns={frozenColumns}
+              onFrozenColumnsChange={handleFrozenColumnsChange}
+              columnOrder={columnOrder}
+              onColumnOrderChange={handleColumnOrderChange}
               onEdit={(adr) => navigate(`/ea-delivery/adr/${adr.id}`)}
               onPreview={(adr) => navigate(`/ea-delivery/adr/${adr.id}/preview`)}
               onDuplicate={handleDuplicate}

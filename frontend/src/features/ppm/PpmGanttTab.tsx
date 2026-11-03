@@ -14,7 +14,8 @@ import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import CircularProgress from "@mui/material/CircularProgress";
 import IconButton from "@mui/material/IconButton";
 import Tooltip from "@mui/material/Tooltip";
-import { useTheme } from "@mui/material/styles";
+import { alpha, useTheme } from "@mui/material/styles";
+import useMediaQuery from "@mui/material/useMediaQuery";
 import { useTranslation } from "react-i18next";
 import {
   Gantt,
@@ -28,7 +29,6 @@ import type {
   OnDateChange,
   OnProgressChange,
   OnRelationChange,
-  Dependency,
   TaskOrEmpty,
   Column,
   ColumnProps,
@@ -42,87 +42,40 @@ import Snackbar from "@mui/material/Snackbar";
 import Typography from "@mui/material/Typography";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { api, ApiError } from "@/api/client";
-import { brand } from "@/theme/tokens";
+import { CHART_SEQUENTIAL, brand } from "@/theme/tokens";
 import PpmWbsDialog from "./PpmWbsDialog";
 import PpmTaskDialog from "./PpmTaskDialog";
-import type { PpmDependency, PpmWbs, PpmTask, PpmTaskStatus } from "@/types";
-
-/** Bar colors per task status — reuses the standard palette from PpmTaskBoard. */
-const TASK_STATUS_BAR_COLORS: Record<
-  PpmTaskStatus,
-  {
-    barBackgroundColor: string;
-    barProgressColor: string;
-    barBackgroundSelectedColor: string;
-    barProgressSelectedColor: string;
-  }
-> = {
-  todo: {
-    barBackgroundColor: "#9e9e9e",
-    barProgressColor: "#757575",
-    barBackgroundSelectedColor: "#757575",
-    barProgressSelectedColor: "#616161",
-  },
-  in_progress: {
-    barBackgroundColor: "#90caf9",
-    barProgressColor: "#1976d2",
-    barBackgroundSelectedColor: "#1565c0",
-    barProgressSelectedColor: "#1976d2",
-  },
-  done: {
-    barBackgroundColor: "#a5d6a7",
-    barProgressColor: "#2e7d32",
-    barBackgroundSelectedColor: "#1b5e20",
-    barProgressSelectedColor: "#2e7d32",
-  },
-  blocked: {
-    barBackgroundColor: "#d32f2f",
-    barProgressColor: "#c62828",
-    barBackgroundSelectedColor: "#b71c1c",
-    barProgressSelectedColor: "#c62828",
-  },
-};
-
-/** Ordered view scale used by both the picker and the +/- zoom buttons.
- *  Index 0 = most zoomed-in (Day), last = most zoomed-out (Year). */
-const VIEW_SCALE: ViewMode[] = [
-  ViewMode.Day,
-  ViewMode.Week,
-  ViewMode.Month,
-  ViewMode.QuarterYear,
-  ViewMode.Year,
-];
-
-const VIEW_MODE_KEY = "ppm.gantt.viewMode";
-/** Per-initiative key — the centre date the user last had the viewport
- *  scrolled to, persisted as an ISO string so we restore the same focus
- *  on next visit. Different initiatives remember independent positions. */
-const VIEW_CENTER_KEY_PREFIX = "ppm.gantt.viewCenter.";
-
-function loadInitialViewMode(): ViewMode {
-  try {
-    const raw = localStorage.getItem(VIEW_MODE_KEY) as ViewMode | null;
-    if (raw && VIEW_SCALE.includes(raw)) return raw;
-  } catch {
-    /* localStorage unavailable */
-  }
-  return ViewMode.Week;
-}
-
-/** Convert a Gantt task id ("task-uuid" / "wbs-uuid") to the API's
- *  (kind, id) pair. Returns null for the placeholder __empty__ row. */
-function parseGanttId(
-  ganttId: string,
-): { kind: "task" | "wbs"; id: string } | null {
-  if (ganttId.startsWith("task-")) return { kind: "task", id: ganttId.slice(5) };
-  if (ganttId.startsWith("wbs-")) return { kind: "wbs", id: ganttId.slice(4) };
-  return null;
-}
-
-/** Build the gantt task id for a (kind, id) pair from a PpmDependency. */
-function depEndpointToGanttId(kind: "task" | "wbs", id: string): string {
-  return `${kind}-${id}`;
-}
+import GanttAddItemMenu from "./GanttAddItemMenu";
+import { TASK_PROGRESS_MARKS, statusFromPercent } from "./taskProgress";
+import type { PpmDependency, PpmWbs, PpmTask } from "@/types";
+import { toIsoDate } from "@/lib/dates";
+import { buildGanttArrowPath } from "./ganttArrowPath";
+import {
+  EMPTY_ROW_ID,
+  VIEW_CENTER_KEY_PREFIX,
+  VIEW_MODE_KEY,
+  VIEW_SCALE,
+  alignTaskPatch,
+  alignWbsPatch,
+  addDaysIso,
+  buildGanttRows,
+  buildRowMeta,
+  checkIsWeekend,
+  dateAtPixel,
+  defaultNewDate as defaultNewDateFor,
+  dependenciesBySuccessor,
+  dependencyFromDrag,
+  deriveRange,
+  endDateOf,
+  ganttIdOf,
+  geometryFor,
+  getParentIds,
+  leftEdgeFor,
+  loadInitialViewMode,
+  parseDate,
+  roundToDay,
+  zoomBounds,
+} from "./ppmGanttModel";
 
 /** Geometry passed from parent to the dependency overlay.
  *  Coordinates are already in the overlay's local SVG coordinate system
@@ -231,161 +184,23 @@ function DependencyArrowOverlay({
   );
 }
 
-/** Per-viewMode geometry: column width in pixels and approximate
- *  calendar units per column (in days). Used both for our
- *  measurements and for the lib's pixel-per-date scaling — they
- *  must match the columnWidth we pass via the `distances` prop. */
-function geometryFor(mode: ViewMode): { colWidth: number; daysPerCol: number } {
-  switch (mode) {
-    case ViewMode.Day:
-      return { colWidth: 32, daysPerCol: 1 };
-    case ViewMode.Week:
-      return { colWidth: 200, daysPerCol: 7 };
-    case ViewMode.Month:
-      return { colWidth: 300, daysPerCol: 30.44 };
-    case ViewMode.QuarterYear:
-      return { colWidth: 180, daysPerCol: 91.31 };
-    case ViewMode.Year:
-      return { colWidth: 240, daysPerCol: 365.25 };
-    default:
-      return { colWidth: 200, daysPerCol: 7 };
-  }
-}
-
-/** Extra metadata for Gantt rows, keyed by gantt task id (e.g. "wbs-xxx", "task-xxx"). */
-interface GanttRowMeta {
-  completion: number;
-  assigneeName: string | null;
-  hasChildren: boolean;
-}
-
 interface Props {
   initiativeId: string;
   card?: { attributes?: Record<string, unknown> };
 }
 
-/** Derive timeline range from initiative card dates or sensible defaults. */
-function deriveRange(card?: { attributes?: Record<string, unknown> }): {
-  start: Date;
-  end: Date;
-} {
-  const now = new Date();
-  let start = new Date(now);
-  start.setDate(start.getDate() - 14);
-  let end = new Date(now);
-  end.setDate(end.getDate() + 90);
-  if (card?.attributes) {
-    const s = card.attributes.startDate;
-    const e = card.attributes.endDate;
-    if (typeof s === "string" && s) {
-      const d = parseDate(s, start);
-      if (d !== start) start = d;
-    }
-    if (typeof e === "string" && e) {
-      const d = parseDate(e, end);
-      if (d !== end) end = d;
-    }
-  }
-  return { start, end };
-}
-
-/** Parse a "YYYY-MM-DD" string as a local-timezone date at start-of-day. */
-function parseDate(s: string | null, fallback: Date): Date {
-  if (!s) return fallback;
-  // "YYYY-MM-DD" → new Date() treats as UTC midnight, which can shift the day
-  // in positive timezones. Split and construct as local date instead.
-  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
-  if (m) return new Date(+m[1], +m[2] - 1, +m[3], 0, 0, 0, 0);
-  const d = new Date(s);
-  if (isNaN(d.getTime())) return fallback;
-  // Normalize to start-of-day local
-  d.setHours(0, 0, 0, 0);
-  return d;
-}
-
-/** Snap a Date to start-of-day (00:00) in local timezone. */
-function startOfDay(d: Date): Date {
-  const r = new Date(d);
-  r.setHours(0, 0, 0, 0);
-  return r;
-}
-
-/** Snap a Date to end-of-day (23:59:59.999) in local timezone. */
-function endOfDay(d: Date): Date {
-  const r = new Date(d);
-  r.setHours(23, 59, 59, 999);
-  return r;
-}
-
-/** Format a Date to "YYYY-MM-DD" using local date components (not UTC). */
-function toIso(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
-
-/** Add a number of whole days to a "YYYY-MM-DD" string and return the same
- *  ISO format. Used by the FS-dependency align action so the successor
- *  starts on the calendar day AFTER the predecessor finishes (the natural
- *  reading of finish-to-start: pred ends day X, succ starts day X+1). */
-function addDaysIso(iso: string, days: number): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso);
-  if (!m) return iso;
-  const d = new Date(+m[1], +m[2] - 1, +m[3]);
-  d.setDate(d.getDate() + days);
-  return toIso(d);
-}
-
-/** Whole-day difference `to - from` between two ISO dates. Returned as
- *  signed integer days, suitable for feeding back into `addDaysIso`. */
-function daysBetweenIso(from: string, to: string): number {
-  const a = /^(\d{4})-(\d{2})-(\d{2})/.exec(from);
-  const b = /^(\d{4})-(\d{2})-(\d{2})/.exec(to);
-  if (!a || !b) return 0;
-  const da = new Date(+a[1], +a[2] - 1, +a[3]);
-  const db = new Date(+b[1], +b[2] - 1, +b[3]);
-  return Math.round((db.getTime() - da.getTime()) / 86_400_000);
-}
-
-/** Round a date to day boundaries during drag/resize.
- *  The library passes (date, viewMode, dateExtremity, action). Snap start→00:00, end→23:59. */
-function roundToDay(
-  date: Date,
-  _viewMode?: ViewMode,
-  dateExtremity?: string,
-): Date {
-  if (dateExtremity === "endOfTask") return endOfDay(date);
-  return startOfDay(date);
-}
-
-/** Check if a date falls on Saturday or Sunday (unused params from library API). */
-function checkIsWeekend(date: Date): boolean {
-  const day = date.getDay();
-  return day === 0 || day === 6;
-}
-
-/** Build a set of WBS IDs that have at least one child. */
-function getParentIds(wbsList: PpmWbs[], tasks: PpmTask[]): Set<string> {
-  const ids = new Set<string>();
-  for (const w of wbsList) {
-    if (w.parent_id) ids.add(w.parent_id);
-  }
-  for (const t of tasks) {
-    if (t.wbs_id) ids.add(t.wbs_id);
-  }
-  return ids;
-}
-
 export default function PpmGanttTab({ initiativeId, card }: Props) {
   const { t } = useTranslation("ppm");
   const theme = useTheme();
+  const isNarrow = useMediaQuery(theme.breakpoints.down("md"));
 
   const [wbsList, setWbsList] = useState<PpmWbs[]>([]);
   const [tasks, setTasks] = useState<PpmTask[]>([]);
   const [dependencies, setDependencies] = useState<PpmDependency[]>([]);
   const [loading, setLoading] = useState(true);
-  const [viewMode, _setViewMode] = useState<ViewMode>(() => loadInitialViewMode());
+  const [viewMode, _setViewMode] = useState<ViewMode>(() =>
+    loadInitialViewMode(window.innerWidth),
+  );
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [snack, setSnack] = useState<string>("");
   /** Optional action button shown next to the snackbar message (e.g.
@@ -452,14 +267,10 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
     }
     if (!ref) return undefined;
 
-    // Days per pixel for the current scale. Approximate for Month/
-    // Quarter/Year since calendar months and years vary slightly in
-    // length — close enough for an anchor (we just need the right
-    // ballpark date for the lib's setViewDate to scroll to).
-    const { colWidth, daysPerCol } = geometryFor(viewMode);
-    const daysPerPx = daysPerCol / colWidth;
-    const dayDelta = (centerX - (ref as Ref).x) * daysPerPx;
-    return new Date((ref as Ref).date.getTime() + dayDelta * 86400000);
+    // Days per pixel are approximate for Month/Quarter/Year since calendar
+    // months and years vary slightly in length — close enough for an anchor
+    // (we just need the right ballpark date for the lib's setViewDate).
+    return dateAtPixel(ref as Ref, centerX, viewMode);
   }, [tasks, wbsList, viewMode]);
 
   /** Persist scale changes so they survive a reload, and keep the user's
@@ -482,9 +293,7 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
       const root = ganttRef.current?.querySelector("[class*='ganttTaskRoot_']");
       const viewportPx =
         root instanceof Element ? root.getBoundingClientRect().width : 0;
-      const { colWidth, daysPerCol } = geometryFor(mode);
-      const halfDays = (viewportPx / 2) * (daysPerCol / colWidth);
-      const leftEdge = new Date(centerDate.getTime() - halfDays * 86400000);
+      const leftEdge = leftEdgeFor(centerDate, viewportPx, mode);
       _setViewMode(mode);
       // Force a NEW Date reference even if equal, so the lib re-scrolls
       // (the prop is reference-compared, not value-compared).
@@ -499,8 +308,7 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
   );
 
   const viewIndex = VIEW_SCALE.indexOf(viewMode);
-  const canZoomIn = viewIndex > 0;
-  const canZoomOut = viewIndex >= 0 && viewIndex < VIEW_SCALE.length - 1;
+  const { canZoomIn, canZoomOut } = zoomBounds(viewMode);
 
   // WBS dialog state
   const [wbsDialogOpen, setWbsDialogOpen] = useState(false);
@@ -515,12 +323,7 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
   const [preselectedWbsId, setPreselectedWbsId] = useState<string>("");
 
   /** Compute a sensible default start date for new items: today if in range, else range start. */
-  const defaultNewDate = useMemo(() => {
-    const now = new Date();
-    const range = deriveRange(card);
-    if (now >= range.start && now <= range.end) return toIso(now);
-    return toIso(range.start);
-  }, [card]);
+  const defaultNewDate = useMemo(() => defaultNewDateFor(deriveRange(card)), [card]);
 
   // Today button → scroll gantt to current date
   const [viewDate, setViewDate] = useState<Date | undefined>();
@@ -578,10 +381,7 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
       const viewportPx =
         root instanceof Element ? root.getBoundingClientRect().width : 0;
       if (viewportPx === 0) return;
-      const { colWidth, daysPerCol } = geometryFor(viewMode);
-      const halfDays = (viewportPx / 2) * (daysPerCol / colWidth);
-      const leftEdge = new Date(centerDate.getTime() - halfDays * 86400000);
-      setViewDate(new Date(leftEdge.getTime()));
+      setViewDate(leftEdgeFor(centerDate, viewportPx, viewMode));
       restoredCenterRef.current = true;
     }, 50);
     return () => window.clearTimeout(tid);
@@ -623,141 +423,40 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
   /** Per-successor list of arrows the library should draw.
    *  Library shape: { sourceId, sourceTarget: "endOfTask", ownTarget: "startOfTask" }
    *  for finish-to-start. */
-  const depsBySuccessor = useMemo(() => {
-    const map = new Map<string, Dependency[]>();
-    for (const d of dependencies) {
-      const succGanttId = depEndpointToGanttId(d.succ_kind, d.succ_id);
-      const predGanttId = depEndpointToGanttId(d.pred_kind, d.pred_id);
-      const arr = map.get(succGanttId) ?? [];
-      arr.push({
-        sourceId: predGanttId,
-        sourceTarget: "endOfTask",
-        ownTarget: "startOfTask",
-      });
-      map.set(succGanttId, arr);
-    }
-    return map;
-  }, [dependencies]);
+  const depsBySuccessor = useMemo(() => dependenciesBySuccessor(dependencies), [dependencies]);
 
   /** Map WBS + Tasks → gantt-task-react Task[] with trailing empty row. */
-  const ganttTasks: TaskOrEmpty[] = useMemo(() => {
-    const items: TaskOrEmpty[] = [];
-    const defStart = timelineRange.start;
-    const defEnd = timelineRange.end;
-
-    // WBS items as "project" or "milestone" type
-    for (const w of wbsList) {
-      const wbsId = `wbs-${w.id}`;
-      const start = startOfDay(parseDate(w.start_date, defStart));
-      const deps = depsBySuccessor.get(wbsId);
-      if (w.is_milestone) {
-        items.push({
-          id: wbsId,
-          name: w.title,
-          type: "milestone",
-          start,
-          end: start,
-          progress: w.completion,
-          parent: w.parent_id ? `wbs-${w.parent_id}` : undefined,
-          dependencies: deps,
-          isDisabled: false,
-        });
-      } else {
-        let end = endOfDay(parseDate(w.end_date, defEnd));
-        if (end <= start) {
-          end = endOfDay(new Date(start));
-          end.setDate(end.getDate() + 7);
-        }
-        items.push({
-          id: wbsId,
-          name: w.title,
-          type: "project",
-          start,
-          end,
-          progress: w.completion,
-          parent: w.parent_id ? `wbs-${w.parent_id}` : undefined,
-          hideChildren: collapsed.has(w.id),
-          dependencies: deps,
-          isDisabled: false,
-          styles: {
-            projectBackgroundColor: theme.palette.primary.light,
-            projectProgressColor: theme.palette.primary.main,
-            projectBackgroundSelectedColor: theme.palette.primary.dark,
-            projectProgressSelectedColor: theme.palette.primary.main,
-          },
-        });
-      }
-    }
-
-    // Tasks as "task" type
-    for (const tk of tasks) {
-      const taskId = `task-${tk.id}`;
-      const start = startOfDay(
-        parseDate(tk.start_date, parseDate(tk.created_at, defStart)),
-      );
-      let end = endOfDay(
-        parseDate(tk.due_date, new Date(start.getTime() + 7 * 86400000)),
-      );
-      if (end <= start) {
-        end = endOfDay(new Date(start));
-        end.setDate(end.getDate() + 1);
-      }
-      const progress =
-        tk.status === "done" ? 100 : tk.status === "in_progress" ? 50 : 0;
-      const barColors = TASK_STATUS_BAR_COLORS[tk.status] ?? TASK_STATUS_BAR_COLORS.todo;
-      items.push({
-        id: taskId,
-        name: tk.title,
-        type: "task",
-        start,
-        end,
-        progress,
-        parent: tk.wbs_id ? `wbs-${tk.wbs_id}` : undefined,
-        dependencies: depsBySuccessor.get(taskId),
-        isDisabled: false,
-        styles: barColors,
-      });
-    }
-
-    // Always add an empty row at the bottom for creating new items
-    items.push({
-      id: "__empty__",
-      type: "empty",
-      name: "",
-    });
-
-    return items;
-  }, [wbsList, tasks, collapsed, theme, timelineRange, depsBySuccessor]);
+  const ganttTasks: TaskOrEmpty[] = useMemo(
+    () =>
+      buildGanttRows({
+        wbsList,
+        tasks,
+        dependencies: depsBySuccessor,
+        collapsed,
+        range: timelineRange,
+        projectStyles: {
+          projectBackgroundColor: theme.palette.primary.light,
+          projectProgressColor: theme.palette.primary.main,
+          projectBackgroundSelectedColor: theme.palette.primary.dark,
+          projectProgressSelectedColor: theme.palette.primary.main,
+        },
+      }),
+    [wbsList, tasks, collapsed, theme, timelineRange, depsBySuccessor],
+  );
 
   /** Metadata map for custom Gantt columns (completion, assignee). */
-  const rowMeta = useMemo(() => {
-    const map = new Map<string, GanttRowMeta>();
-    for (const w of wbsList) {
-      map.set(`wbs-${w.id}`, {
-        completion: w.completion,
-        assigneeName: w.assignee_name,
-        hasChildren: parentIds.has(w.id),
-      });
-    }
-    for (const tk of tasks) {
-      const pct =
-        tk.status === "done" ? 100 : tk.status === "in_progress" ? 50 : 0;
-      map.set(`task-${tk.id}`, {
-        completion: pct,
-        assigneeName: tk.assignee_name,
-        hasChildren: false,
-      });
-    }
-    return map;
-  }, [wbsList, tasks, parentIds]);
+  const rowMeta = useMemo(
+    () => buildRowMeta(wbsList, tasks, parentIds),
+    [wbsList, tasks, parentIds],
+  );
 
   const handleDateChange: OnDateChange = useCallback(
     async (task) => {
       if (!("start" in task)) return;
       const t = task as Task;
       const id = t.id;
-      const newStart = toIso(t.start);
-      const newEnd = toIso(t.end);
+      const newStart = toIsoDate(t.start);
+      const newEnd = toIsoDate(t.end);
 
       // Optimistic local update — prevents the bar from jumping back to old dates
       if (id.startsWith("wbs-")) {
@@ -792,22 +491,26 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
           completion: Math.round(task.progress),
         });
         await loadData();
+      } else if (id.startsWith("task-")) {
+        // A task's fill follows its status, so a drag picks the status the
+        // dragged value means. Reload either way: the library has already
+        // painted the dragged fill, and the bar must snap back to its stop.
+        const tk = tasks.find((x) => x.id === id.slice(5));
+        if (!tk) return;
+        const status = statusFromPercent(task.progress, tk.status);
+        if (status !== tk.status) {
+          await api.patch(`/ppm/tasks/${tk.id}`, { status });
+        }
+        await loadData();
       }
     },
-    [loadData, parentIds],
+    [loadData, parentIds, tasks],
   );
 
   /** Lookup helpers — read end-/start-dates from our state, accounting
    *  for milestones (where start == end). Returns ISO date string or null. */
   const getEndDate = useCallback(
-    (kind: "task" | "wbs", id: string): string | null => {
-      if (kind === "task") {
-        return tasks.find((tk) => tk.id === id)?.due_date ?? null;
-      }
-      const w = wbsList.find((w) => w.id === id);
-      if (!w) return null;
-      return w.is_milestone ? w.start_date : w.end_date;
-    },
+    (kind: "task" | "wbs", id: string): string | null => endDateOf(kind, id, tasks, wbsList),
     [tasks, wbsList],
   );
 
@@ -822,26 +525,10 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
       try {
         if (succKind === "task") {
           const tk = tasks.find((t2) => t2.id === succId);
-          const patch: Record<string, string> = { start_date: newStart };
-          if (tk?.start_date && tk?.due_date) {
-            const delta = daysBetweenIso(tk.start_date, newStart);
-            patch.due_date = addDaysIso(tk.due_date, delta);
-          } else if (tk?.due_date && tk.due_date < newStart) {
-            patch.due_date = newStart;
-          }
-          await api.patch(`/ppm/tasks/${succId}`, patch);
+          await api.patch(`/ppm/tasks/${succId}`, alignTaskPatch(tk, newStart));
         } else {
           const w = wbsList.find((w2) => w2.id === succId);
-          const patch: Record<string, string> = { start_date: newStart };
-          if (w?.is_milestone) {
-            patch.end_date = newStart;
-          } else if (w?.start_date && w?.end_date) {
-            const delta = daysBetweenIso(w.start_date, newStart);
-            patch.end_date = addDaysIso(w.end_date, delta);
-          } else if (w?.end_date && w.end_date < newStart) {
-            patch.end_date = newStart;
-          }
-          await api.patch(`/ppm/wbs/${succId}`, patch);
+          await api.patch(`/ppm/wbs/${succId}`, alignWbsPatch(w, newStart));
         }
         await loadData();
       } catch {
@@ -866,11 +553,9 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
       const [toTask] = to;
       // We only model FS today: predecessor's "endOfTask" → successor's "startOfTask".
       // If the user dragged backwards (left dot first, right dot second), swap roles.
-      const [predTask, succTask] =
-        fromTarget === "endOfTask" ? [fromTask, toTask] : [toTask, fromTask];
-      const pred = parseGanttId(predTask.id);
-      const succ = parseGanttId(succTask.id);
-      if (!pred || !succ) return;
+      const link = dependencyFromDrag(fromTask.id, fromTarget, toTask.id);
+      if (!link) return;
+      const { pred, succ } = link;
       try {
         await api.post(`/ppm/initiatives/${initiativeId}/dependencies`, {
           pred_kind: pred.kind,
@@ -961,6 +646,19 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
     }
   }, []);
 
+  /** The "+" row asks what to create instead of assuming a work package. */
+  const [emptyRowMenuAnchor, setEmptyRowMenuAnchor] = useState<HTMLElement | null>(null);
+  const openNewWbs = useCallback((milestone: boolean) => {
+    setEditingWbs(undefined);
+    setMilestoneDefault(milestone);
+    setWbsDialogOpen(true);
+  }, []);
+  const openNewTask = useCallback((wbsId: string) => {
+    setEditingTask(undefined);
+    setPreselectedWbsId(wbsId);
+    setTaskDialogOpen(true);
+  }, []);
+
   const contextMenuOptions: ContextMenuOptionType[] = useMemo(
     () => [
       {
@@ -973,30 +671,19 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
         icon: <MaterialSymbol icon="add_task" size={16} />,
         action: (meta) => {
           if (!meta.task.id.startsWith("wbs-")) return;
-          const wbsRealId = meta.task.id.slice(4);
-          setEditingTask(undefined);
-          setPreselectedWbsId(wbsRealId);
-          setTaskDialogOpen(true);
+          openNewTask(meta.task.id.slice(4));
         },
         checkIsAvailable: (meta) => meta.task.id.startsWith("wbs-"),
       },
       {
         label: t("addWbs"),
         icon: <MaterialSymbol icon="add" size={16} />,
-        action: () => {
-          setEditingWbs(undefined);
-          setMilestoneDefault(false);
-          setWbsDialogOpen(true);
-        },
+        action: () => openNewWbs(false),
       },
       {
         label: t("addMilestone"),
         icon: <MaterialSymbol icon="flag" size={16} />,
-        action: () => {
-          setEditingWbs(undefined);
-          setMilestoneDefault(true);
-          setWbsDialogOpen(true);
-        },
+        action: () => openNewWbs(true),
       },
       {
         label: t("markDone"),
@@ -1027,7 +714,7 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
         },
       },
     ],
-    [t, openDialogForId, loadData],
+    [t, openDialogForId, loadData, openNewTask, openNewWbs],
   );
 
   /** State for inline completion slider popover. */
@@ -1040,15 +727,22 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
     async (val: number) => {
       const id = completionEditId;
       if (id.startsWith("wbs-")) {
+        if (val === rowMeta.get(id)?.completion) return;
         await api.patch(`/ppm/wbs/${id.slice(4)}`, { completion: val });
       } else if (id.startsWith("task-")) {
-        const status = val >= 100 ? "done" : val > 0 ? "in_progress" : "todo";
-        await api.patch(`/ppm/tasks/${id.slice(5)}`, { status });
+        const tk = tasks.find((x) => x.id === id.slice(5));
+        if (!tk) return;
+        const status = statusFromPercent(val, tk.status);
+        // Closing the popover untouched (or on a Blocked task, whose 0 % is
+        // shared with To Do) must not PATCH anything.
+        if (status === tk.status) return;
+        await api.patch(`/ppm/tasks/${tk.id}`, { status });
       }
       await loadData();
     },
-    [completionEditId, loadData],
+    [completionEditId, loadData, rowMeta, tasks],
   );
+
 
   /** Custom title column: name is clickable (opens edit dialog), plus
    *  expander arrow for WBS parents. Avoids the library's broken onClick. */
@@ -1065,12 +759,12 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
       const handleExpand = () => {
         if (task.type !== "empty") onExpanderClick(task as Task);
       };
-      const handleNameClick = (e: { stopPropagation: () => void }) => {
+      const handleNameClick = (e: React.MouseEvent<HTMLDivElement>) => {
         e.stopPropagation();
-        if (task.id === "__empty__") {
-          setEditingWbs(undefined);
-          setMilestoneDefault(false);
-          setWbsDialogOpen(true);
+        if (task.id === EMPTY_ROW_ID) {
+          // useState setters are referentially stable, so the memo below
+          // keeps `openDialogForId` as its only dependency.
+          setEmptyRowMenuAnchor(e.currentTarget);
           return;
         }
         openDialogForId(task.id);
@@ -1108,7 +802,7 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
             onClick={handleNameClick}
             title={task.name}
           >
-            {task.name || (task.id === "__empty__" ? "+" : "")}
+            {task.name || (task.id === EMPTY_ROW_ID ? "+" : "")}
           </div>
         </div>
       );
@@ -1192,62 +886,70 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
   }, [rowMeta]);
 
   const ganttColumns: Column[] = useMemo(
-    () => [
-      {
-        id: "title",
-        Cell: NameCell,
-        width: 200,
-        title: t("wbsTitle"),
-        canResize: true,
-      },
-      {
-        id: "completion",
-        Cell: CompletionCell,
-        width: 56,
-        title: "%",
-        canResize: false,
-      },
-      {
-        id: "assignee",
-        Cell: AssigneeCell,
-        width: 100,
-        title: t("wbsAssignee"),
-        canResize: true,
-      },
-      {
-        id: "start",
-        Cell: DateStartColumn,
-        width: 90,
-        title: t("startDate"),
-        canResize: true,
-      },
-      {
-        id: "end",
-        Cell: DateEndColumn,
-        width: 90,
-        title: t("endDate"),
-        canResize: true,
-      },
-    ],
-    [t, NameCell, CompletionCell, AssigneeCell],
+    () =>
+      // The full set is 200+56+100+90+90 = 536px of task list before the chart
+      // even starts, so a phone would render no timeline at all. Keep the two
+      // columns that identify a row and drop the rest; the dates and assignee
+      // are still on the bar tooltip and in the task dialog.
+      isNarrow
+        ? [
+            {
+              id: "title",
+              Cell: NameCell,
+              width: 150,
+              title: t("wbsTitle"),
+              canResize: true,
+            },
+            {
+              id: "completion",
+              Cell: CompletionCell,
+              width: 48,
+              title: "%",
+              canResize: false,
+            },
+          ]
+        : [
+            {
+              id: "title",
+              Cell: NameCell,
+              width: 200,
+              title: t("wbsTitle"),
+              canResize: true,
+            },
+            {
+              id: "completion",
+              Cell: CompletionCell,
+              width: 56,
+              title: "%",
+              canResize: false,
+            },
+            {
+              id: "assignee",
+              Cell: AssigneeCell,
+              width: 100,
+              title: t("wbsAssignee"),
+              canResize: true,
+            },
+            {
+              id: "start",
+              Cell: DateStartColumn,
+              width: 90,
+              title: t("startDate"),
+              canResize: true,
+            },
+            {
+              id: "end",
+              Cell: DateEndColumn,
+              width: 90,
+              title: t("endDate"),
+              canResize: true,
+            },
+          ],
+    [t, NameCell, CompletionCell, AssigneeCell, isNarrow],
   );
 
-  const columnWidth = useMemo(() => {
-    switch (viewMode) {
-      case ViewMode.Day:
-        return 32;
-      case ViewMode.Week:
-        return 200;
-      case ViewMode.Month:
-        return 300;
-      case ViewMode.QuarterYear:
-        return 180;
-      case ViewMode.Year:
-        return 240;
-      default:
-        return 200;
-    }
-  }, [viewMode]);
+  // The same width findCenterAnchorDate and leftEdgeFor measure with.
+  const columnWidth = geometryFor(viewMode).colWidth;
 
   /**
    * Context menu dismiss workaround: the library's ContextMenu uses floating-ui
@@ -1689,8 +1391,8 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
       "[class*='barBackground_'], [class*='projectBackground_'], [class*='milestoneBackground_']";
 
     for (const d of dependencies) {
-      const predId = `${d.pred_kind === "task" ? "task" : "wbs"}-${d.pred_id}`;
-      const succId = `${d.succ_kind === "task" ? "task" : "wbs"}-${d.succ_id}`;
+      const predId = ganttIdOf(d.pred_kind, d.pred_id);
+      const succId = ganttIdOf(d.succ_kind, d.succ_id);
       const predEl = el.querySelector(`[id="${predId}"]`);
       const succEl = el.querySelector(`[id="${succId}"]`);
       if (!predEl || !succEl) continue;
@@ -1711,114 +1413,6 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
     return out;
   }, [dependencies, arrowTick, portalTarget]);
 
-  /** Build the SVG path for one arrow.  Coordinates are already overlay-local.
-   *
-   *  When `clickSafe` is true we return a "click target" variant of the
-   *  same shape that stays clear of both bars' relation-circle handles
-   *  (which sit at `bar.right + 10` / `bar.left - 10`). Without that
-   *  clear zone, our 12 px wide transparent click stroke covers the
-   *  hover region for the lib's `:hover` rule that toggles the dots
-   *  from opacity 0 → 1, so once a bar has any outgoing dependency the
-   *  dot is hidden + ungrabbable and the user can't pull a second arrow
-   *  out of it. Routing decisions still use the original endpoints so
-   *  visible and clickable paths follow the exact same shape. */
-  const buildArrowPath = useCallback(
-    (
-      fromX: number,
-      fromY: number,
-      toX: number,
-      toY: number,
-      clickSafe = false,
-    ): string => {
-      const RADIUS = 6;
-      const STUB = 14; // horizontal exit/entry length for loop-back routing
-      const DETOUR_PAD = 18; // gap between detour line and bars
-      const SAFE = 18; // clear zone in px around each bar's relation handle
-
-      // Same row → one straight segment. Inset both ends linearly.
-      if (Math.abs(toY - fromY) < 1) {
-        const sx = clickSafe ? fromX + SAFE : fromX;
-        const ex = clickSafe ? toX - SAFE : toX;
-        return `M ${sx} ${fromY} H ${ex}`;
-      }
-
-      const vDir = toY > fromY ? 1 : -1; // +1 down, -1 up
-
-      // Forward routing — clean 3-segment H/V/H with 2 rounded corners
-      if (toX > fromX + 2 * RADIUS) {
-        const midX = (fromX + toX) / 2;
-        const r = Math.min(
-          RADIUS,
-          (toX - fromX) / 4,
-          Math.abs(toY - fromY) / 2,
-        );
-        // Cap inset so the click M never crosses past the first arc /
-        // the click H never crosses past the last arc — otherwise the
-        // segment would double back over the bar's edge.
-        const sx = clickSafe ? Math.min(fromX + SAFE, midX - r) : fromX;
-        const ex = clickSafe ? Math.max(toX - SAFE, midX + r) : toX;
-        if (r < 1) {
-          return `M ${sx} ${fromY} H ${midX} V ${toY} H ${ex}`;
-        }
-        // sweep flags: R→D=1, D→R=0; flip both for vDir=-1
-        const s1 = vDir > 0 ? 1 : 0;
-        const s2 = vDir > 0 ? 0 : 1;
-        return [
-          `M ${sx} ${fromY}`,
-          `H ${midX - r}`,
-          `A ${r} ${r} 0 0 ${s1} ${midX} ${fromY + vDir * r}`,
-          `V ${toY - vDir * r}`,
-          `A ${r} ${r} 0 0 ${s2} ${midX + r} ${toY}`,
-          `H ${ex}`,
-        ].join(" ");
-      }
-
-      // Loop-back — exit right, drop past source row, run LEFT past both
-      // bars, drop to target row, re-enter target.
-      const r = RADIUS;
-      const exitX = fromX + STUB;
-      const turnY = fromY + vDir * STUB;
-      const detourX = Math.min(fromX, toX) - DETOUR_PAD;
-      // Sweep flags by direction:
-      //   vDir +1 (down):  R→D=1, D→L=1, L→D=0, D→R=0
-      //   vDir -1 (up):    R→U=0, U→L=0, L→U=1, U→R=1
-      const s1 = vDir > 0 ? 1 : 0;
-      const s2 = vDir > 0 ? 1 : 0;
-      const s3 = vDir > 0 ? 0 : 1;
-      const s4 = vDir > 0 ? 0 : 1;
-      const ex = clickSafe ? toX - SAFE : toX;
-      // For the click path in loop-back routing we skip the first three
-      // segments (H exit → arc down → V) entirely. Those segments hug the
-      // source bar's row (only ~6 px below the bar centre) and any click
-      // stroke covering them would still overlap the source's right
-      // relation handle. Starting the click path at the END of the second
-      // arc — where the path begins running LEFT under both bars — keeps
-      // the bar's hover region completely clear.
-      if (clickSafe) {
-        return [
-          `M ${exitX - r} ${turnY}`,
-          `H ${detourX + r}`,
-          `A ${r} ${r} 0 0 ${s3} ${detourX} ${turnY + vDir * r}`,
-          `V ${toY - vDir * r}`,
-          `A ${r} ${r} 0 0 ${s4} ${detourX + r} ${toY}`,
-          `H ${ex}`,
-        ].join(" ");
-      }
-      return [
-        `M ${fromX} ${fromY}`,
-        `H ${exitX - r}`,
-        `A ${r} ${r} 0 0 ${s1} ${exitX} ${fromY + vDir * r}`,
-        `V ${turnY - vDir * r}`,
-        `A ${r} ${r} 0 0 ${s2} ${exitX - r} ${turnY}`,
-        `H ${detourX + r}`,
-        `A ${r} ${r} 0 0 ${s3} ${detourX} ${turnY + vDir * r}`,
-        `V ${toY - vDir * r}`,
-        `A ${r} ${r} 0 0 ${s4} ${detourX + r} ${toY}`,
-        `H ${ex}`,
-      ].join(" ");
-    },
-    [],
-  );
 
   /** Click handler for arrows: confirm + delete. */
   const handleArrowClick = useCallback(
@@ -1844,7 +1438,7 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
   }
 
   return (
-    <Box sx={{ mx: { xs: -2, md: -3 } }}>
+    <Box sx={{ mx: { xs: -1.5, sm: -3 } }}>
       {/* Toolbar */}
       <Box
         display="flex"
@@ -1852,17 +1446,13 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
         gap={1}
         mb={2}
         flexWrap="wrap"
-        px={{ xs: 2, md: 3 }}
+        px={{ xs: 1.5, sm: 3 }}
       >
         <Button
           variant="contained"
           size="small"
           startIcon={<MaterialSymbol icon="add" size={18} />}
-          onClick={() => {
-            setEditingWbs(undefined);
-            setMilestoneDefault(false);
-            setWbsDialogOpen(true);
-          }}
+          onClick={() => openNewWbs(false)}
         >
           {t("addWbs")}
         </Button>
@@ -1870,11 +1460,7 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
           variant="outlined"
           size="small"
           startIcon={<MaterialSymbol icon="flag" size={18} />}
-          onClick={() => {
-            setEditingWbs(undefined);
-            setMilestoneDefault(true);
-            setWbsDialogOpen(true);
-          }}
+          onClick={() => openNewWbs(true)}
         >
           {t("addMilestone")}
         </Button>
@@ -1882,11 +1468,7 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
           variant="outlined"
           size="small"
           startIcon={<MaterialSymbol icon="add_task" size={18} />}
-          onClick={() => {
-            setEditingTask(undefined);
-            setPreselectedWbsId("");
-            setTaskDialogOpen(true);
-          }}
+          onClick={() => openNewTask("")}
         >
           {t("createTask")}
         </Button>
@@ -1956,7 +1538,7 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
             borderBottom: `1px solid ${theme.palette.divider}`,
           },
           /* White text on bar labels only (SVG), not on table list */
-          "& [class*='barLabel_']": { fill: "#fff !important" },
+          "& [class*='barLabel_']": { fill: `${theme.palette.common.white} !important` },
           "& [class*='barLabelOutside_']": {
             fill: `${theme.palette.text.primary} !important`,
           },
@@ -1993,11 +1575,13 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
              The library sets a solid background on the SVG and renders column
              lines + alternating bands via a wrapper div's backgroundImage.
              We override the wrapper div's gradient in dark mode and add 1px
-             horizontal dividers on the SVG itself. */
+             horizontal dividers on the SVG itself.
+             COUPLED: the 40px/39px stops below must match the `rowHeight`
+             passed to <Gantt distances> or the stripes drift off the rows. */
           "& [class*='ganttTaskContent_'] > div": {
             backgroundImage: `
               linear-gradient(to right, ${theme.palette.divider} 1px, transparent 2px),
-              linear-gradient(to bottom, transparent 40px, ${theme.palette.mode === "dark" ? theme.palette.background.paper : "#f5f5f5"} 40px)
+              linear-gradient(to bottom, transparent 40px, ${theme.palette.mode === "dark" ? theme.palette.background.paper : theme.palette.grey[100]} 40px)
             !important`,
           },
           "& [class*='ganttTaskContent_'] > div > svg": {
@@ -2070,7 +1654,7 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
             },
             /* Scrollbar */
             "& [class*='ganttTableWrapper']::-webkit-scrollbar-thumb": {
-              background: "rgba(255, 255, 255, 0.2) !important",
+              background: `${alpha(theme.palette.common.white, 0.2)} !important`,
             },
           }),
         }}
@@ -2098,21 +1682,21 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
             evenTaskBackgroundColor:
               theme.palette.mode === "dark"
                 ? theme.palette.background.paper
-                : "#f5f5f5",
+                : theme.palette.grey[100],
             oddTaskBackgroundColor: theme.palette.background.default,
             /* Opaque selection colors — semi-transparent values cause white
                flash on some rows because the library's internal MUI theme is
                always "light", which paints white focus/hover overlays. */
             selectedTaskBackgroundColor:
-              theme.palette.mode === "dark" ? "#1a3a5c" : "#e3f2fd",
+              CHART_SEQUENTIAL[theme.palette.mode][0],
             todayColor:
               theme.palette.mode === "dark"
-                ? "rgba(25, 118, 210, 0.15)"
-                : "rgba(25, 118, 210, 0.08)",
+                ? alpha(theme.palette.primary.main, 0.15)
+                : alpha(theme.palette.primary.main, 0.08),
             holidayBackgroundColor:
               theme.palette.mode === "dark"
-                ? "rgba(255, 255, 255, 0.03)"
-                : "rgba(0, 0, 0, 0.04)",
+                ? alpha(theme.palette.common.white, 0.03)
+                : alpha(theme.palette.common.black, 0.04),
             /* Text — barLabelColor defaults to #000, applied as inline
                style on the wrapper div and inherited by table text. */
             barLabelColor: theme.palette.text.primary,
@@ -2134,6 +1718,10 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
           }}
           distances={{
             columnWidth,
+            // COUPLED: the row stripes and dividers are drawn by hardcoded
+            // 40px/39px stops in the backgroundImage gradients above (search
+            // "ganttTaskContent_"). Changing rowHeight without updating all
+            // four of those literals desyncs the stripes from the rows.
             rowHeight: 40,
             headerHeight: 50,
             barCornerRadius: 4,
@@ -2143,12 +1731,12 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
           createPortal(
             <DependencyArrowOverlay
               arrows={arrowGeometry}
-              buildPath={buildArrowPath}
+              buildPath={buildGanttArrowPath}
               onClick={handleArrowClick}
               color={
                 theme.palette.mode === "dark"
-                  ? "rgba(255, 255, 255, 0.38)"
-                  : "rgba(0, 0, 0, 0.32)"
+                  ? alpha(theme.palette.common.white, 0.38)
+                  : alpha(theme.palette.common.black, 0.32)
               }
               dangerColor={theme.palette.error.main}
             />,
@@ -2156,7 +1744,9 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
           )}
       </Box>
 
-      {/* Inline completion slider popover */}
+      {/* Inline completion slider popover. A task's stops are its three
+          statuses, labelled as such; a leaf work package gets a free 5 % slider
+          — the same one its dialog offers. */}
       <Popover
         open={Boolean(completionAnchor)}
         anchorEl={completionAnchor}
@@ -2168,25 +1758,56 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
         transformOrigin={{ vertical: "top", horizontal: "center" }}
         disableRestoreFocus
       >
-        <Box sx={{ px: 2, py: 1.5, width: 180 }}>
+        <Box sx={{ px: 2, py: 1.5, width: completionEditId.startsWith("task-") ? 260 : 200 }}>
           <Typography variant="caption" fontWeight={600}>
             {t("completion")}: {Math.round(completionEditValue)}%
           </Typography>
-          <Slider
-            value={completionEditValue}
-            onChange={(_, v) => setCompletionEditValue(v as number)}
-            onChangeCommitted={(_, v) => {
-              handleCompletionSave(v as number);
-              setCompletionAnchor(null);
-            }}
-            min={0}
-            max={100}
-            step={50}
-            marks
-            size="small"
-          />
+          {completionEditId.startsWith("task-") ? (
+            <>
+              <Slider
+                value={completionEditValue}
+                onChange={(_, v) => setCompletionEditValue(v as number)}
+                onChangeCommitted={(_, v) => {
+                  handleCompletionSave(v as number);
+                  setCompletionAnchor(null);
+                }}
+                min={0}
+                max={100}
+                step={null}
+                marks={TASK_PROGRESS_MARKS.map((m) => ({ value: m.value, label: t(m.labelKey) }))}
+                size="small"
+                sx={{ mx: 1, width: "calc(100% - 16px)", "& .MuiSlider-markLabel": { fontSize: 11 } }}
+              />
+              <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1.5 }}>
+                {t("completionFollowsStatus")}
+              </Typography>
+            </>
+          ) : (
+            <Slider
+              value={completionEditValue}
+              onChange={(_, v) => setCompletionEditValue(v as number)}
+              onChangeCommitted={(_, v) => {
+                handleCompletionSave(v as number);
+                setCompletionAnchor(null);
+              }}
+              min={0}
+              max={100}
+              step={5}
+              valueLabelDisplay="auto"
+              valueLabelFormat={(v) => `${v}%`}
+              size="small"
+            />
+          )}
         </Box>
       </Popover>
+
+      <GanttAddItemMenu
+        anchorEl={emptyRowMenuAnchor}
+        onClose={() => setEmptyRowMenuAnchor(null)}
+        onAddWbs={() => openNewWbs(false)}
+        onAddMilestone={() => openNewWbs(true)}
+        onAddTask={() => openNewTask("")}
+      />
 
       {/* WBS Dialog */}
       {wbsDialogOpen && (
@@ -2194,6 +1815,7 @@ export default function PpmGanttTab({ initiativeId, card }: Props) {
           initiativeId={initiativeId}
           wbs={editingWbs}
           wbsList={wbsList}
+          hasTasks={!!editingWbs && tasks.some((x) => x.wbs_id === editingWbs.id)}
           defaultMilestone={milestoneDefault}
           defaultStartDate={editingWbs ? undefined : defaultNewDate}
           onClose={() => {

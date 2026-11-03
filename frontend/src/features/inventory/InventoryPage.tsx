@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Link as RouterLink, useNavigate, useSearchParams } from "react-router-dom";
+import { Link as RouterLink, useNavigate, useSearchParams } from "react-router";
 import { AgGridReact } from "ag-grid-react";
 import type { ColDef, CellValueChangedEvent, SelectionChangedEvent, RowClickedEvent, SortChangedEvent, GridReadyEvent, ColumnState } from "ag-grid-community";
 import Box from "@mui/material/Box";
@@ -13,15 +13,16 @@ import Select from "@mui/material/Select";
 import MenuItem from "@mui/material/MenuItem";
 import Menu from "@mui/material/Menu";
 import ListItemText from "@mui/material/ListItemText";
+import CircularProgress from "@mui/material/CircularProgress";
 import Divider from "@mui/material/Divider";
 import TextField from "@mui/material/TextField";
 import Chip from "@mui/material/Chip";
-import LinearProgress from "@mui/material/LinearProgress";
 import Dialog from "@mui/material/Dialog";
 import DialogTitle from "@mui/material/DialogTitle";
 import DialogContent from "@mui/material/DialogContent";
 import DialogActions from "@mui/material/DialogActions";
 import Alert from "@mui/material/Alert";
+import Snackbar from "@mui/material/Snackbar";
 import Drawer from "@mui/material/Drawer";
 import Tooltip from "@mui/material/Tooltip";
 import ListSubheader from "@mui/material/ListSubheader";
@@ -29,49 +30,222 @@ import Autocomplete from "@mui/material/Autocomplete";
 import ToggleButton from "@mui/material/ToggleButton";
 import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import useMediaQuery from "@mui/material/useMediaQuery";
-import { useTheme } from "@mui/material/styles";
+import { alpha, useTheme, darken, lighten, type Theme } from "@mui/material/styles";
 import MaterialSymbol from "@/components/MaterialSymbol";
-import LifecycleBadge from "@/components/LifecycleBadge";
+import OriginChip from "@/components/OriginChip";
+import LifecycleBadge, { getCurrentPhase } from "@/components/LifecycleBadge";
 import ArchiveDeleteDialog from "@/features/cards/ArchiveDeleteDialog";
 import BulkRestoreDialog from "@/features/cards/BulkRestoreDialog";
 import CreateCardDialog from "@/components/CreateCardDialog";
+import CardPicker, { type CardOption } from "@/components/CardPicker";
 import CardDetailSidePanel from "@/components/CardDetailSidePanel";
 import InventoryFilterSidebar, {
+  APPROVAL_STATUS_OPTIONS,
   CORE_COLUMN_KEYS,
+  LIFECYCLE_PHASES,
   LOCKED_COLUMN_KEYS,
+  LOGO_COLUMN_KEY,
+  EOL_COLUMN_KEY,
   EMPTY_VALUE,
+  eolColumnApplies,
+  hierarchyLabelColumnApplies,
+  logoColumnApplies,
+  normalizeRelationFilterKeys,
+  normalizeSelectAttributeFilters,
   valueIsEmpty,
   tagsToFilterText,
   type Filters,
 } from "./InventoryFilterSidebar";
+import CardLogoMenu from "@/components/CardLogoMenu";
+import LogoCell, {
+  INVENTORY_LOGO_ROW_HEIGHT,
+} from "./LogoCell";
+import { type GroupAxis, type GroupedRow } from "@/components/grid/rowGrouping";
+import { GroupByMenuButton, useRowGrouping } from "@/components/grid/useRowGrouping";
 import ImportDialog from "./ImportDialog";
+import {
+  bandColor,
+  bandOf,
+  DATA_QUALITY_BANDS,
+  isDataQualityBand,
+  normalizeDataQualityFilter,
+} from "@/lib/dataQualityBands";
 import { exportToExcel, exportCurrentViewToExcel } from "./excelExport";
-import { dateColumnFilterDef } from "./dateColumnFilter";
+import { dateColumnFilterDef } from "@/lib/dateColumnFilter";
+import { booleanColumnDef } from "./booleanColumn";
 import RelationCellPopover from "./RelationCellPopover";
+import ExtFieldCell from "./ExtFieldCell";
+import LinkifiedText from "@/components/LinkifiedText";
+import MuiLink from "@mui/material/Link";
+import { isLinkableHref } from "@/lib/linkify";
+import { PercentBar, percentValue } from "@/components/PercentBar";
+
+/**
+ * A `percentage` attribute column: the same bar card detail draws, and the
+ * export carries the caption it is labelled with. Shared by the single-type
+ * and common-fields branches below so the two cannot drift.
+ */
+const percentageColumnDef = {
+  valueFormatter: (p: { value?: unknown }) =>
+    p.value === null || p.value === undefined || p.value === ""
+      ? ""
+      : `${percentValue(Number(p.value))}%`,
+  cellRenderer: (p: { value: unknown }) =>
+    p.value === null || p.value === undefined || p.value === "" ? null : (
+      <PercentBar value={Number(p.value)} width={72} height={6} />
+    ),
+} as const;
+
+/**
+ * A free-text column (`description`, a `text` / `multiline_text` attribute)
+ * renders through the same linkifier card detail uses, so an address pasted
+ * into a description is a link in the grid too. The value stays a plain
+ * string — no `valueFormatter` needed, the export reads the raw text. A
+ * `url`-typed value is one whole link when it passes the scheme allowlist
+ * (mailto included), else plain text.
+ */
+const linkifiedCell = {
+  cellRenderer: (p: { value?: unknown }) =>
+    p.value === null || p.value === undefined || p.value === "" ? null : (
+      <LinkifiedText text={String(p.value)} />
+    ),
+} as const;
+const urlCell = {
+  cellRenderer: (p: { value?: unknown }) => {
+    if (p.value === null || p.value === undefined || p.value === "") return null;
+    const href = String(p.value);
+    if (!isLinkableHref(href)) return href;
+    return (
+      <MuiLink
+        href={href.trim()}
+        target="_blank"
+        rel="noopener noreferrer"
+        underline="hover"
+        onClick={(e) => {
+          e.stopPropagation();
+          // Second click of a double-click: edit the cell, don't open a
+          // second tab (same rule as LinkifiedText).
+          if (e.detail > 1) e.preventDefault();
+        }}
+      >
+        {href}
+      </MuiLink>
+    );
+  },
+} as const;
+const isFreeTextField = (type: string) => type === "text" || type === "multiline_text";
 import { useMetamodel } from "@/hooks/useMetamodel";
+import { readableCardTypes } from "@/hooks/useReadableCardTypes";
+import { canCreateAnyCardType, hasTypePermission } from "@/components/RequirePermission";
+import { useCardSearch } from "@/hooks/useCardSearch";
 import { useTypeLabel, useRelationLabel, useFieldLabel, useOptionLabel, useSubtypeLabel } from "@/hooks/useResolveLabel";
+import { OptionChip } from "@/components/OptionChip";
+import { readableTextColor } from "@/lib/color";
+import { booleanOption, facetOptions, facetValues, isGroupableField } from "@/lib/fieldFacets";
+import { orderByOptions } from "@/lib/optionOrder";
 import { useAuth } from "@/hooks/useAuth";
 import { useThemeMode } from "@/hooks/useThemeMode";
 import { useIsRtl } from "@/hooks/useIsRtl";
 import { useDateFormat } from "@/hooks/useDateFormat";
-import { api, ApiError } from "@/api/client";
-import { APPROVAL_STATUS_COLORS } from "@/theme/tokens";
+import { useCurrency } from "@/hooks/useCurrency";
+import { useCalculatedFields } from "@/hooks/useCalculatedFields";
+import { FieldEditor } from "@/features/cards/sections/cardDetailUtils";
+import RelationAttributesEditor, {
+  hasEditableRelationAttributes,
+  type RelationAttributes,
+} from "@/features/cards/sections/RelationAttributesEditor";
+import { useLatestRequest } from "@/hooks/useLatestRequest";
+import { useApiQuery } from "@/hooks/useApiQuery";
+import { EOL_STATUS_COLORS, EOL_STATUS_LABEL_KEYS, isEolType } from "@/lib/eol";
+import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { api, ApiError, isAbortError } from "@/api/client";
+import { sideKey } from "@/lib/relationSort";
+import { buildRelationIndex } from "./relationIndex";
+import { APPROVAL_STATUS_COLORS, STATUS_CHIP_COLORS, STATUS_COLORS } from "@/theme/tokens";
 import TagPicker from "@/components/TagPicker";
+import { useColumnFreeze } from "@/components/grid/useColumnFreeze";
+import { useColumnOrder } from "@/components/grid/useColumnOrder";
+import { colIdOf, isInternalColId, isOrderableColumn } from "@/components/grid/columnOrder";
+import type { ColumnOrderItem } from "@/components/grid/ColumnOrderSection";
+import {
+  useCellContextMenu,
+  MAX_SPLIT_VALUES,
+  type CellMenuContext,
+  type CellPickTarget,
+  type CellSplitValue,
+} from "@/components/grid/useCellContextMenu";
+import { useFacetColumnSync } from "@/components/grid/useFacetColumnSync";
+import type { FacetBinding } from "@/components/grid/facetColumnSync";
+import { useDragFill } from "@/components/grid/useDragFill";
+import type {
+  FillFailure,
+  FillOutcome,
+  FillRequest,
+} from "@/components/grid/useDragFill";
+import { cloneFillValue, runWithConcurrency } from "@/components/grid/dragFill";
 import TagsCellEditor from "@/features/inventory/TagsCellEditor";
-import type { Card, CardListResponse, ColumnLayoutItem, FieldDef, Relation, RelationType, TagGroup, TagRef } from "@/types";
-import "ag-grid-community/styles/ag-grid.css";
-import "ag-grid-community/styles/ag-theme-quartz.css";
+import MultiSelectCellEditor from "@/features/inventory/MultiSelectCellEditor";
+import ParentCellEditor from "@/features/inventory/ParentCellEditor";
+import StakeholdersCellEditor from "@/features/inventory/StakeholdersCellEditor";
+import type { Card, CardListResponse, EolCardStatus, EolCardStatusResponse, CardType, ColumnLayoutItem, FieldDef, FieldOption, RelatedCardRef, Relation, RelationType, StakeholderRef, StakeholderRoleOption, TagGroup, TagRef } from "@/types";
+import { gridThemeDark, gridThemeLight } from "@/lib/agGridSetup";
 
 const DEFAULT_SIDEBAR_WIDTH = 300;
 
-function getLifecyclePhase(card: Card): string {
-  const lc = card.lifecycle || {};
-  const now = new Date().toISOString().slice(0, 10);
-  for (const phase of ["endOfLife", "phaseOut", "active", "phaseIn", "plan"]) {
-    if (lc[phase] && lc[phase] <= now) return phase;
-  }
-  return "";
+/** Display names for one role's stakeholder refs, joined — used for
+ * sorting and (together with emails) column filtering, matching the chips
+ * the user sees. */
+function stakeholdersToText(refs?: StakeholderRef[]): string {
+  return (refs || [])
+    .map((s) => s.user_display_name || s.user_email || s.user_id)
+    .join("; ");
 }
+
+/** Emails for one role's stakeholder refs, joined — the export/copy value
+ * (valueFormatter). Emails are the only unambiguous user reference, so the
+ * current-view export and clipboard carry them, mirroring the full-workbook
+ * `stakeholder:<role>` cells and LeanIX's subscriptions columns. */
+function stakeholdersToEmails(refs?: StakeholderRef[]): string {
+  return (refs || [])
+    .map((s) => s.user_email || s.user_display_name || s.user_id)
+    .join("; ");
+}
+
+/** The phase a card is currently in, as a key ("active", "plan", …), or "".
+ *
+ * Delegates to `getCurrentPhase` — the very function `LifecycleBadge` renders
+ * from — so the sidebar's Lifecycle filter, the grid's Lifecycle column and the
+ * badge in that column can never disagree. There used to be two hand-rolled
+ * copies of the phase walk here (this one and an inline `valueGetter`), both
+ * missing the badge's "a plan date in the future still counts as Plan" rule: a
+ * card planned for next year showed a Plan chip but filtered as "(empty)" and
+ * exported a blank cell. */
+function getLifecyclePhase(card: Card): string {
+  return getCurrentPhase(card.lifecycle as Record<string, string> | undefined) ?? "";
+}
+
+/**
+ * Shared styling for the action buttons in the selection bar.
+ *
+ * Those buttons sit on a `primary.main` (blue) bar and carry their own text
+ * colour on a `background.paper` chip. The hover state must therefore be an
+ * *opaque* colour: `action.selected` is a translucent overlay, so it let the
+ * blue bar show through and the button's own coloured text lost contrast —
+ * most visibly on Mass Edit, whose blue text ended up on a blue background.
+ * Deriving the hover shade from the real paper colour keeps the same
+ * text-contrast relationship as the resting state, in light and dark alike.
+ */
+const SELECTION_BAR_BUTTON_SX = {
+  bgcolor: "background.paper",
+  textTransform: "none",
+  whiteSpace: "nowrap",
+  "&:hover": {
+    bgcolor: (theme: Theme) =>
+      theme.palette.mode === "dark"
+        ? lighten(theme.palette.background.paper, 0.12)
+        : darken(theme.palette.background.paper, 0.08),
+  },
+} as const;
 
 /**
  * Pre-compute the breadcrumb path *up to* each card's parent (i.e. excluding
@@ -119,30 +293,428 @@ function buildParentPaths(items: Card[]): Map<string, string> {
 }
 
 /**
- * Build a lookup: for each relation type, map cardId → array of related names.
- * When the selected type is the source, we index by source_id and show target names.
- * When the selected type is the target, we index by target_id and show source names.
+ * Index the loaded rows by id, so the Parent column can resolve a `parent_id`
+ * to a display name. Parents outside the loaded page resolve to an empty
+ * label — the inventory pages at 10 000 rows, so in practice the parent of a
+ * same-typed card is always present.
+ *
+ * The Parent column deliberately keeps the raw `parent_id` as its *cell
+ * value* and resolves the name only at render time. An earlier version had
+ * `valueGetter` return a `{id, name}` object out of a `data`-keyed memo while
+ * `valueSetter` mutated the row in place: the array reference never changed,
+ * so the memo never recomputed, and AG Grid's post-setter re-read handed
+ * `onCellValueChanged` the stale value. The move then "applied" the parent the
+ * card already had. Keeping the value primitive makes getter and setter
+ * consistent by construction.
  */
-function buildRelationIndex(
-  relations: Relation[],
-  relationType: RelationType,
-  selectedType: string
-): Map<string, string[]> {
-  const index = new Map<string, string[]>();
-  const isSource = relationType.source_type_key === selectedType;
+function buildCardIndex(items: Card[]): Map<string, Card> {
+  return new Map(items.map((card) => [card.id, card]));
+}
 
-  for (const rel of relations) {
-    const myId = isSource ? rel.source_id : rel.target_id;
-    const otherName = isSource ? rel.target?.name : rel.source?.name;
-    if (!otherName) continue;
-    const existing = index.get(myId);
-    if (existing) {
-      existing.push(otherName);
-    } else {
-      index.set(myId, [otherName]);
+/**
+ * Map each card to itself plus every descendant, so the parent picker can hide
+ * the choices that would obviously cycle. The server rejects cycles regardless
+ * (it is the only place that can see the full tree), but excluding them here
+ * avoids offering a choice that is guaranteed to fail.
+ */
+function buildDescendantIndex(items: Card[]): Map<string, string[]> {
+  const childrenOf = new Map<string, string[]>();
+  for (const card of items) {
+    if (!card.parent_id) continue;
+    const siblings = childrenOf.get(card.parent_id);
+    if (siblings) siblings.push(card.id);
+    else childrenOf.set(card.parent_id, [card.id]);
+  }
+
+  const index = new Map<string, string[]>();
+  for (const card of items) {
+    const collected: string[] = [card.id];
+    // Iterative walk with a seen-set: a pre-existing cycle in the data must
+    // not hang the grid.
+    const seen = new Set<string>([card.id]);
+    for (let i = 0; i < collected.length; i++) {
+      for (const childId of childrenOf.get(collected[i]) ?? []) {
+        if (seen.has(childId)) continue;
+        seen.add(childId);
+        collected.push(childId);
+      }
     }
+    index.set(card.id, collected);
   }
   return index;
+}
+
+
+/** An inventory grid row: a card, or a member clone marked as group header. */
+type InventoryRow = GroupedRow<Card>;
+
+/** True when the URL carries filter state (a deep-link) — it then wins over
+ * the persisted prefs for both the sidebar filters and the group-by axis. */
+function urlHasFilterParams(searchParams: URLSearchParams): boolean {
+  return (
+    searchParams.has("type") ||
+    searchParams.has("subtype") ||
+    searchParams.has("search") ||
+    searchParams.has("approval_status") ||
+    searchParams.has("show_archived") ||
+    searchParams.has("mine") ||
+    searchParams.has("tag") ||
+    searchParams.has("dq") ||
+    searchParams.has("orphaned") ||
+    searchParams.has("stale") ||
+    searchParams.has("eol") ||
+    searchParams.has("link") ||
+    searchParams.has("created_via") ||
+    Array.from(searchParams.keys()).some((k) => k.startsWith("attr_") || k.startsWith("rel_"))
+  );
+}
+
+/** How many chips a multi-valued cell shows before collapsing into "+N". */
+const CHIP_CELL_MAX = 3;
+
+/**
+ * The cards a right-clicked cell names, offered as the context menu's Preview
+ * action:
+ *
+ *   core_name    → the row's own card
+ *   core_parent  → its immediate parent
+ *   rel_<type>   → every related card behind the cell
+ *
+ * Every other column names none: `core_path` is a joined ancestor chain rather
+ * than one card, and the stakeholder columns name *users*.
+ *
+ * Related cards come back in the same order and with the same cap the cell
+ * text and the menu's per-value filter stage use, so the three can't disagree
+ * about which cards a cell holds. Deduplication is by **id**, so two related
+ * cards that happen to share a name yield two identically labelled items —
+ * they are two different cards, and dropping one would preview an arbitrary
+ * pick. Exported for tests.
+ */
+export function inventoryPreviewTargets(
+  ctx: CellMenuContext<InventoryRow>,
+  deps: {
+    relatedRefsOf: (cardId: string | undefined, otherTypeKey: string) => RelatedCardRef[];
+    /** Metamodel lookup — a row wears its card type's icon and colour. */
+    typeGlyph: (typeKey: string) => { icon?: string; color?: string };
+    locale: string;
+  },
+): CellPickTarget[] {
+  const card = ctx.data;
+  if (!card?.id) return [];
+  const target = (key: string, label: string, typeKey: string): CellPickTarget => ({
+    key,
+    label,
+    ...deps.typeGlyph(typeKey),
+  });
+
+  if (ctx.colId === "core_name") {
+    return [target(card.id, card.name, card.type)];
+  }
+  if (ctx.colId === "core_parent") {
+    // The column's valueFormatter already resolved the parent to a name, so
+    // displayValue is the label. A parent outside the loaded page resolves to
+    // "" — offer nothing rather than a nameless item. A hierarchy parent is
+    // always the same card type as its child.
+    if (!card.parent_id || !ctx.displayValue) return [];
+    return [target(card.parent_id, ctx.displayValue, card.type)];
+  }
+  if (ctx.colId.startsWith("rel_")) {
+    const otherTypeKey = ctx.colId.slice("rel_".length);
+    const seen = new Set<string>();
+    const unique: RelatedCardRef[] = [];
+    for (const ref of deps.relatedRefsOf(card.id, otherTypeKey)) {
+      if (seen.has(ref.id)) continue;
+      seen.add(ref.id);
+      unique.push(ref);
+    }
+    return unique
+      .sort((a, b) => a.name.localeCompare(b.name, deps.locale, { sensitivity: "base" }))
+      .slice(0, MAX_SPLIT_VALUES)
+      .map((ref) => target(ref.id, ref.name, ref.type || otherTypeKey));
+  }
+  return [];
+}
+
+/**
+ * A multi-valued grid cell, rendered as compact chips with a "+N" overflow.
+ *
+ * Grid rows are one line tall, so a cell cannot use the full-size chips a form
+ * uses — they clip, and a card with six values pushes the row's content out of
+ * view. The tags column solved that; multi-select attribute columns rendered
+ * their own full-size chips and looked like a different product next to it.
+ * One renderer now serves both so they cannot drift again.
+ *
+ * The cap is visual only: the column's `valueFormatter` still emits every
+ * value, so export, the column filter and the cell context menu all see the
+ * full list, and the native tooltip surfaces what the "+N" hides.
+ */
+function ChipListCell({ items }: { items: { key: string; label: string; color?: string }[] }) {
+  if (items.length === 0) return null;
+  const visible = items.slice(0, CHIP_CELL_MAX);
+  const overflow = items.length - visible.length;
+  const chipSx = { height: 16, fontSize: 11, "& .MuiChip-label": { px: 0.75 } };
+  return (
+    <Box
+      title={items.map((it) => it.label).join(", ")}
+      sx={{
+        display: "flex",
+        flexWrap: "wrap",
+        gap: 0.25,
+        rowGap: "2px",
+        alignItems: "center",
+        lineHeight: 1,
+      }}
+    >
+      {visible.map((it) => (
+        <Chip
+          key={it.key}
+          label={it.label}
+          size="small"
+          sx={{ ...chipSx, ...(it.color ? { bgcolor: it.color, color: "common.white" } : {}) }}
+        />
+      ))}
+      {overflow > 0 && <Chip label={`+${overflow}`} size="small" variant="outlined" sx={chipSx} />}
+    </Box>
+  );
+}
+
+/**
+ * A multi-select attribute cell's stored value → chip items.
+ *
+ * Values are option keys; a key the metamodel no longer declares still renders
+ * as its raw text rather than vanishing, so a stale or hand-written value stays
+ * visible and fixable. Chips follow the field's option order (`orderByOptions`,
+ * #1292), the same order card detail shows them in. Exported for tests.
+ */
+export function optionChipItems(
+  options: FieldOption[] | undefined,
+  value: unknown,
+  optLabel: (opt: FieldOption) => string,
+): { key: string; label: string; color?: string }[] {
+  const arr = Array.isArray(value) ? orderByOptions(value, options) : [];
+  return arr.map((v) => {
+    const opt = options?.find((o) => o.key === v);
+    return { key: String(v), label: opt ? optLabel(opt) : String(v), color: opt?.color };
+  });
+}
+
+/**
+ * The value an attribute write should persist: an empty *shape* clears the
+ * field, but `false` and `0` are real values a user deliberately chose.
+ *
+ * The mass-edit path used to write `massEditValue || null`, which wiped a
+ * boolean set to false and a number set to 0, and stored an emptied
+ * multi-select as `[]` — which the backend's mandatory-field gate reads as
+ * empty while its scorer read as filled (#940). Exported for tests.
+ */
+export function normalizeAttrValue(value: unknown): unknown {
+  return valueIsEmpty(value) ? null : value;
+}
+
+/**
+ * How many fill writes run at once. The browser's own per-host connection cap
+ * is around six; going wider just queues in the socket pool while making the
+ * progress bar lie about how far along the fill really is.
+ */
+const FILL_CONCURRENCY = 6;
+
+/**
+ * Which columns offer a drag-fill handle in grid-edit mode. Exported for tests.
+ *
+ * Everything else is gated by AG Grid's own `editable`, which the hook already
+ * consults — so the readonly attributes, the Parent column outside a single
+ * hierarchical type, and the stakeholder columns without the manage permission
+ * need no special case here. Three exclusions are ours:
+ *
+ *  - **Name** is the card's identity. Copying one name down a column produces
+ *    duplicates that the backend rejects on sibling-name uniqueness for every
+ *    hierarchical type, so the affordance would be an invitation to fail.
+ *  - **Relation columns** are driven by a popover, not an AG Grid editor;
+ *    they carry no `editable` and no `field` to write through.
+ *  - **Logo** is an identity, and one drag would rewrite the mark on every row
+ *    it covered with no per-cell undo — re-uploading two hundred marks by hand
+ *    is not a recovery. It is excluded here *by name* rather than left to the
+ *    `colDef.field` test below, which it happens to fail today: that is a
+ *    property of how the column is built, and an unrelated edit could take it
+ *    away silently.
+ */
+export function isInventoryFillable(colId: string, colDef: { field?: string }): boolean {
+  if (colId === "core_name") return false;
+  if (colId === LOGO_COLUMN_KEY) return false;
+  if (colId.startsWith("rel_")) return false;
+  // AG Grid's own selection / controls column, and anything with no field to
+  // persist through (Path, Data Quality, …).
+  if (colId.startsWith("ag-Grid-")) return false;
+  return Boolean(colDef.field);
+}
+
+/**
+ * The value `persistCellValue` should treat as a target row's *current* value
+ * during a fill.
+ *
+ * Tags and stakeholders persist as a diff, and the fill semantic is "make this
+ * row's set equal the source's set" — which only comes out right when the diff
+ * runs against each target's own set rather than the source's.
+ */
+export function currentFieldValue(card: Card, field: string): unknown {
+  if (field === "tags") return card.tags ?? [];
+  if (field.startsWith("stakeholder_")) {
+    const role = field.slice("stakeholder_".length);
+    return (card.stakeholders ?? []).filter((s) => s.role === role);
+  }
+  if (field.startsWith("attr_")) return (card.attributes ?? {})[field.slice("attr_".length)];
+  if (field === "parent_id") return card.parent_id ?? null;
+  if (field === "parent_label") return card.parent_label ?? null;
+  return (card as unknown as Record<string, unknown>)[field];
+}
+
+/**
+ * Split a multi-valued cell into its values for the context menu's per-value
+ * filter stage. Separators follow what each column's valueGetter/formatter
+ * joins with: tags and multi-select attributes use ", ", relation and
+ * stakeholder columns use "; ". Multi-select attribute cells display option
+ * labels but filter on raw keys, so labels come from the display text and
+ * filters from the raw array value. Exported for tests.
+ */
+export function splitInventoryCellValues(
+  ctx: CellMenuContext<InventoryRow>,
+): CellSplitValue[] | null {
+  if (ctx.colId.startsWith("attr_")) {
+    if (!Array.isArray(ctx.filterValue)) return null;
+    const labels = ctx.displayValue ? ctx.displayValue.split(", ") : [];
+    return ctx.filterValue.map((key, i) => ({
+      label: labels[i] ?? String(key),
+      filter: String(key),
+    }));
+  }
+  const sep =
+    ctx.colId === "core_tags"
+      ? ", "
+      : ctx.colId.startsWith("rel_") || ctx.colId.startsWith("stakeholder_")
+        ? "; "
+        : null;
+  if (!sep || !ctx.displayValue) return null;
+  return ctx.displayValue
+    .split(sep)
+    .filter(Boolean)
+    .map((v) => ({ label: v, filter: v }));
+}
+
+/**
+ * Facet bindings for the cell menu's "Show matching" (see
+ * components/grid/useFacetColumnSync). Only columns whose sidebar facet has
+ * the SAME semantics as an equals filter are bound:
+ *
+ *  - not bound: name/reference/path/parent/description/status/metadata (no
+ *    facet), tags / relations / stakeholders / multi-select attributes
+ *    (multi-valued), and text / number / cost / date attributes — the sidebar
+ *    matches those with *contains* / *minimum*, so mirroring an equals cell
+ *    into them would silently change what the filter means.
+ *
+ *  - data quality is bound but `columnFilter: false`: the cell is a score and
+ *    the facet is the band containing it, so the facet can mirror the cell
+ *    while an equals filter on "85" could not.
+ *
+ * Exported for tests.
+ */
+export function buildInventoryFacetBindings(
+  filtersRef: { current: Filters },
+  setFilters: (updater: (prev: Filters) => Filters) => void,
+  typeConfig: CardType | undefined,
+): Record<string, FacetBinding<InventoryRow>> {
+  const asArray = (v: string | string[] | undefined): string[] =>
+    Array.isArray(v) ? v : v ? [v] : [];
+  /** A raw cell value → facet value, treating blanks as the sidebar's "(empty)". */
+  const orEmpty = (ctx: CellMenuContext<InventoryRow>): string =>
+    ctx.filterValue === null || ctx.filterValue === undefined || ctx.filterValue === ""
+      ? EMPTY_VALUE
+      : String(ctx.filterValue);
+  const nonBlank = (ctx: CellMenuContext<InventoryRow>): string | null =>
+    ctx.filterValue === null || ctx.filterValue === undefined || ctx.filterValue === ""
+      ? null
+      : String(ctx.filterValue);
+
+  const bindings: Record<string, FacetBinding<InventoryRow>> = {
+    core_type: {
+      // Facet-only. The type facet is a *server-side* query param, so the
+      // fetched rows are already just that type and an equals column filter
+      // adds nothing; and selecting a type rebuilds the whole column set
+      // (attribute/relation columns are per-type), which re-runs the model
+      // restore and would strand the mirrored entry.
+      columnFilter: false,
+      toFacetValue: nonBlank,
+      getValues: () => filtersRef.current.types,
+      setValues: (values) =>
+        setFilters((prev) => {
+          const next = values[0] ?? null;
+          if (prev.types.length === (next ? 1 : 0) && (!next || prev.types[0] === next)) {
+            return prev;
+          }
+          // Selecting a type hides the subtype/attribute/relation facets of
+          // the previous one — leaving them set would keep filtering by an
+          // invisible criterion (issue #686), so reset them exactly as
+          // `filtersAfterTypeToggle` does.
+          return { ...prev, types: next ? [next] : [], subtypes: [], attributes: {}, relations: {} };
+        }),
+    },
+    core_subtype: {
+      toFacetValue: orEmpty,
+      getValues: () => filtersRef.current.subtypes,
+      setValues: (values) => setFilters((prev) => ({ ...prev, subtypes: values })),
+    },
+    core_lifecycle: {
+      toFacetValue: orEmpty,
+      getValues: () => filtersRef.current.lifecyclePhases,
+      setValues: (values) => setFilters((prev) => ({ ...prev, lifecyclePhases: values })),
+    },
+    core_approval_status: {
+      // The Approval Status facet has no "(empty)" option — a blank cell
+      // falls back to a plain blank column filter.
+      toFacetValue: nonBlank,
+      getValues: () => filtersRef.current.approvalStatuses,
+      setValues: (values) => setFilters((prev) => ({ ...prev, approvalStatuses: values })),
+    },
+    core_data_quality: {
+      // Facet-only. `filterKind` for this column resolves to "text", so a
+      // mirrored equals filter would narrow the grid to the one exact score
+      // while the facet header says "Complete (≥80%)".
+      columnFilter: false,
+      toFacetValue: (ctx) => {
+        const score = Number(ctx.filterValue);
+        return Number.isNaN(score) ? null : bandOf(score);
+      },
+      getValues: () => filtersRef.current.dataQualityBands,
+      setValues: (values) =>
+        setFilters((prev) => ({
+          ...prev,
+          dataQualityBands: values.filter(isDataQualityBand),
+        })),
+    },
+  };
+
+  // Attribute columns exist only while a single type is selected — exactly
+  // when the sidebar shows that type's Attributes section.
+  for (const section of typeConfig?.fields_schema ?? []) {
+    for (const field of section.fields) {
+      if (field.type !== "single_select" && field.type !== "boolean") continue;
+      const colId = `attr_${field.key}`;
+      const isBoolean = field.type === "boolean";
+      bindings[colId] = {
+        toFacetValue: isBoolean ? nonBlank : orEmpty,
+        getValues: () => asArray(filtersRef.current.attributes[field.key]),
+        setValues: (values) =>
+          setFilters((prev) => {
+            const attributes = { ...prev.attributes };
+            if (values.length === 0) delete attributes[field.key];
+            // Boolean facets are scalar ("true"/"false"); selects are arrays.
+            else attributes[field.key] = isBoolean ? values[0] : values;
+            return { ...prev, attributes };
+          }),
+      };
+    }
+  }
+
+  return bindings;
 }
 
 /* ---- localStorage persistence helpers ---- */
@@ -151,9 +723,19 @@ const LS_KEY = "turboea_inventory";
 interface InventoryPrefs {
   filters?: Filters;
   columns?: string[];
-  // AG Grid column layout (order/width/pinning), captured via getColumnState().
-  // Visibility still flows from `columns` → `selectedColumns` → colDef `hide`.
+  // AG Grid column layout, captured via getColumnState(). It owns **width and
+  // sort only** — visibility flows from `columns` → `selectedColumns`, freezing
+  // from `frozenColumns` and order from `columnOrder`, all via colDefs.
   columnState?: ColumnLayoutItem[];
+  // colId order. Owned separately from `columnState` for the same reason
+  // `frozenColumns` is: the layout's restore stops re-applying the moment the
+  // user first rearranges a column, which is not a window an order can depend
+  // on. A colDef carries its position from the first render it appears in.
+  columnOrder?: string[];
+  // Frozen colIds. Owned separately from `columnState` because the layout's
+  // restore only runs until the user first rearranges a column, which is not
+  // a window a freeze can depend on.
+  frozenColumns?: string[];
   // AG Grid column-filter model (api.getFilterModel()), a layer separate from
   // `filters` (the sidebar filters). Persisted so column filters survive reload.
   columnFilterModel?: Record<string, unknown>;
@@ -163,6 +745,9 @@ interface InventoryPrefs {
   // flag, existing users would suddenly stop seeing the Tags column once
   // it became togglable.
   coreTagsMerged?: boolean;
+  // Active group-by axis in wire format ("subtype" | "lifecycle" |
+  // "approval_status" | "attr_<fieldKey>"), or null for no grouping.
+  groupBy?: string | null;
 }
 
 function loadPrefs(): InventoryPrefs | null {
@@ -183,10 +768,19 @@ function savePrefs(prefs: InventoryPrefs) {
 }
 
 export default function InventoryPage() {
-  const { t } = useTranslation(["inventory", "common"]);
+  const { t, i18n } = useTranslation(["inventory", "common"]);
+  // EOL status labels belong to the EOL report; the grid borrows them rather
+  // than keeping a second copy that can drift.
+  const { t: tReports } = useTranslation("reports");
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { formatDate, formatDateTime } = useDateFormat();
+  // Text for the Created via / Modified via columns (filtering, export); the
+  // cell itself renders `OriginChip`, which shows nothing for the web UI.
+  const originLabel = useCallback(
+    (value?: string | null) => (value ? t(`common:origin.${value}`) : ""),
+    [t],
+  );
   const { types, relationTypes } = useMetamodel();
   const typeLabel = useTypeLabel();
   const relLabel = useRelationLabel();
@@ -194,6 +788,10 @@ export default function InventoryPage() {
   const optLabel = useOptionLabel();
   const stLabel = useSubtypeLabel();
   const { user } = useAuth();
+  // The types this user may browse. The metamodel stays complete (a card held
+  // through a stakeholder role can be of a type they cannot browse), but the
+  // type filter, the relation columns and mass-edit only offer these.
+  const readableTypes = useMemo(() => readableCardTypes(types, user), [types, user]);
   const { mode } = useThemeMode();
   const isRtl = useIsRtl();
   const canArchive = !!(user?.permissions?.["*"] || user?.permissions?.["inventory.archive"]);
@@ -201,6 +799,8 @@ export default function InventoryPage() {
   const canShareBookmarks = !!(user?.permissions?.["*"] || user?.permissions?.["bookmarks.share"]);
   const canOdataBookmarks = !!(user?.permissions?.["*"] || user?.permissions?.["bookmarks.odata"]);
   const canViewCostsGlobally = !!(user?.permissions?.["*"] || user?.permissions?.["costs.view"]);
+  const canManageStakeholders = !!(user?.permissions?.["*"] || user?.permissions?.["stakeholders.manage"]);
+  const { symbol: currencySymbol } = useCurrency();
   const gridRef = useRef<AgGridReact>(null);
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down("md"));
@@ -226,30 +826,42 @@ export default function InventoryPage() {
 
   const [filters, setFilters] = useState<Filters>(() => {
     // URL params take precedence over localStorage
-    const hasUrlParams = searchParams.has("type") || searchParams.has("search") ||
-      searchParams.has("approval_status") || searchParams.has("show_archived") ||
-      searchParams.has("mine") ||
-      Array.from(searchParams.keys()).some((k) => k.startsWith("attr_"));
-
-    if (hasUrlParams) {
-      const attributes: Record<string, string> = {};
-      searchParams.forEach((value, key) => {
+    if (urlHasFilterParams(searchParams)) {
+      // attr_/rel_ params may repeat (a report carrying multi-value filters):
+      // one value stays scalar for attr_ (the select-normalization effect
+      // below promotes it once the field types are known), several land as
+      // an array. rel_<relTypeKey>=<related card name> is name-based to
+      // match the sidebar's relation filter values.
+      const attributes: Record<string, string | string[]> = {};
+      const relations: Record<string, string[]> = {};
+      for (const key of new Set(searchParams.keys())) {
         if (key.startsWith("attr_")) {
-          attributes[key.slice(5)] = value;
+          const values = searchParams.getAll(key);
+          attributes[key.slice(5)] = values.length > 1 ? values : values[0];
+        } else if (key.startsWith("rel_")) {
+          relations[key.slice(4)] = searchParams.getAll(key);
         }
-      });
+      }
       return {
         types: searchParams.get("type") ? [searchParams.get("type")!] : [],
         search: searchParams.get("search") || "",
-        subtypes: [],
+        // Repeatable, like the sidebar's subtype filter (client-side over the
+        // fetched page — GET /cards has no subtype param).
+        subtypes: searchParams.getAll("subtype"),
         lifecyclePhases: [],
-        dataQualityMin: null,
+        dataQualityBands: searchParams.getAll("dq").filter(isDataQualityBand),
         approvalStatuses: searchParams.get("approval_status") ? [searchParams.get("approval_status")!] : [],
         showArchived: searchParams.get("show_archived") === "true",
         attributes,
-        relations: {},
-        tagIds: [],
+        relations,
+        tagIds: searchParams.getAll("tag"),
         mineScope: searchParams.get("mine") === "stakeholder" ? "stakeholder" : null,
+        orphanedOnly: searchParams.get("orphaned") === "true",
+        staleOnly: searchParams.get("stale") === "true",
+        eolStatuses: searchParams.getAll("eol"),
+        linkTypes: searchParams.getAll("link"),
+        // Repeatable, like the sidebar's Origin facet (`created_via=mcp`).
+        origins: searchParams.getAll("created_via"),
       };
     }
 
@@ -261,13 +873,19 @@ export default function InventoryPage() {
         search: saved.filters.search || "",
         subtypes: saved.filters.subtypes || [],
         lifecyclePhases: saved.filters.lifecyclePhases || [],
-        dataQualityMin: saved.filters.dataQualityMin ?? null,
+        // Prefs written before bands existed carry a `dataQualityMin`.
+        dataQualityBands: normalizeDataQualityFilter(saved.filters),
         approvalStatuses: saved.filters.approvalStatuses || [],
         showArchived: saved.filters.showArchived || false,
         attributes: saved.filters.attributes || {},
         relations: saved.filters.relations || {},
         tagIds: saved.filters.tagIds || [],
         mineScope: saved.filters.mineScope ?? null,
+        orphanedOnly: saved.filters.orphanedOnly || false,
+        staleOnly: saved.filters.staleOnly || false,
+        eolStatuses: saved.filters.eolStatuses || [],
+        linkTypes: saved.filters.linkTypes || [],
+        origins: saved.filters.origins || [],
       };
     }
 
@@ -276,32 +894,82 @@ export default function InventoryPage() {
       search: "",
       subtypes: [],
       lifecyclePhases: [],
-      dataQualityMin: null,
+      dataQualityBands: [],
       approvalStatuses: [],
       showArchived: false,
       attributes: {},
       relations: {},
       tagIds: [],
       mineScope: null,
+      orphanedOnly: false,
+      staleOnly: false,
+      eolStatuses: [],
+      linkTypes: [],
+      origins: [],
     };
   });
+  // Current filters, readable from the facet bindings' stable callbacks
+  // without rebuilding them on every filter change.
+  const filtersRef = useRef(filters);
+  filtersRef.current = filters;
 
   // Sort model for AG Grid persistence
   const [sortModel, setSortModel] = useState<{ colId: string; sort: string }[]>(
     () => savedPrefsRef.current?.sortModel || [],
   );
 
+  // --- Group-by (collapsible group headers, discussion #933) -----------------
+  // Axis key string (see the groupAxes memo). URL wins so deep-links land
+  // grouped; ?group_by= alone deliberately does NOT count as "URL params
+  // present" for the filters above — sharing a grouped link must not wipe the
+  // recipient's saved filters. But when the URL DOES carry filter params (a
+  // "View in inventory" deep-link), the saved group-by must not apply either:
+  // landing on the "Invest" slice still grouped by a stale axis reads as two
+  // filters fighting each other (#933 follow-up).
+  const [groupBy, setGroupBy] = useState<string | null>(() => {
+    const fromUrl = searchParams.get("group_by");
+    if (fromUrl) return fromUrl;
+    return urlHasFilterParams(searchParams) ? null : (savedPrefsRef.current?.groupBy ?? null);
+  });
+  // ?expand_group=<key> — the report group the user clicked. Consumed once by
+  // the grouping hook: that group lands expanded, all others collapsed.
+  const initialFocusGroupRef = useRef(
+    searchParams.get("group_by") ? searchParams.get("expand_group") : null,
+  );
+
   const [data, setData] = useState<Card[]>([]);
   const [, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [gridEditMode, setGridEditMode] = useState(false);
   // Card-detail side panel: opened from the eye icon in the Name column.
   const [previewCardId, setPreviewCardId] = useState<string | null>(null);
 
-  // Relations data: relTypeKey → Map<cardId, relatedNames[]>
-  const [relationsMap, setRelationsMap] = useState<Map<string, Map<string, string[]>>>(new Map());
+  // Logo column: the cell the change-logo menu hangs off, and the card it acts
+  // on. The target deliberately outlives the menu closing — the file dialog is
+  // browser-modal and comes back long after.
+  const [logoMenuAnchor, setLogoMenuAnchor] = useState<HTMLElement | null>(null);
+  const [logoTarget, setLogoTarget] = useState<Card | null>(null);
+  const [logoSnack, setLogoSnack] = useState("");
+  const openLogoMenu = useCallback((anchor: HTMLElement, card: Card) => {
+    setLogoTarget(card);
+    setLogoMenuAnchor(anchor);
+  }, []);
+  // A logo write touches nothing else on the card, so refreshing the row in
+  // place beats a reload of every row in the grid.
+  const applyLogoUpdate = useCallback((cardId: string, logoUpdatedAt: string | null) => {
+    setData((prev) =>
+      prev.map((c) => (c.id === cardId ? { ...c, logo_updated_at: logoUpdatedAt } : c)),
+    );
+    setLogoTarget((prev) =>
+      prev && prev.id === cardId ? { ...prev, logo_updated_at: logoUpdatedAt } : prev,
+    );
+  }, []);
+
+  // Relations data: relTypeKey → Map<cardId, relatedCards[]>
+  const [relationsMap, setRelationsMap] = useState<Map<string, Map<string, RelatedCardRef[]>>>(new Map());
 
   // Tag groups (for filter + column rendering)
   const [tagGroups, setTagGroups] = useState<TagGroup[]>([]);
@@ -321,6 +989,13 @@ export default function InventoryPage() {
       })
       .catch(() => setUserNameMap({}));
   }, []);
+
+  // Stakeholder roles for the selected type — drives the per-role
+  // "Stakeholders: <role>" columns. Fetched from /stakeholder-roles (the
+  // authoritative source: role-definition table first, legacy JSONB fallback,
+  // then the built-in Responsible/Observer defaults) rather than
+  // typeConfig.stakeholder_roles, which can lag behind the table.
+  const [stakeholderRoles, setStakeholderRoles] = useState<StakeholderRoleOption[]>([]);
 
   // Dynamic column visibility: set of column keys the user has opted to show
   // Initialized from localStorage if available, otherwise defaults to all when type selected
@@ -362,6 +1037,25 @@ export default function InventoryPage() {
   const [columnState, setColumnState] = useState<ColumnLayoutItem[] | undefined>(
     () => savedPrefsRef.current?.columnState,
   );
+  // Frozen colIds. Seeded from their own pref, falling back to the `pinned`
+  // flags of a layout saved before freezing had one, so an existing user's
+  // frozen columns carry over.
+  const [frozenColumns, setFrozenColumns] = useState<string[]>(
+    () =>
+      savedPrefsRef.current?.frozenColumns ??
+      (savedPrefsRef.current?.columnState ?? [])
+        .filter((c) => c.pinned === "left" && c.colId && !isInternalColId(c.colId))
+        .map((c) => c.colId),
+  );
+  // colId order. Seeded from the order of a layout saved before ordering had
+  // its own pref, so an existing user's arrangement carries over.
+  const [columnOrder, setColumnOrder] = useState<string[]>(
+    () =>
+      savedPrefsRef.current?.columnOrder ??
+      (savedPrefsRef.current?.columnState ?? [])
+        .map((c) => c.colId)
+        .filter((id): id is string => !!id && !isInternalColId(id)),
+  );
   // Mirror of the latest columnState for the apply effect (which keys on
   // columnDefs, not columnState, to avoid re-applying on every capture).
   const columnStateRef = useRef(columnState);
@@ -384,8 +1078,45 @@ export default function InventoryPage() {
   const applyColumnLayout = useCallback((layout: ColumnLayoutItem[] | null) => {
     restorePendingRef.current = true;
     setColumnState(layout ?? undefined);
+    // A view carries its freezes inside the layout's `pinned`; hand them to
+    // `frozenColumns`, which is what actually drives the grid.
+    setFrozenColumns(
+      (layout ?? [])
+        .filter((c) => c.pinned === "left" && c.colId && !isInternalColId(c.colId))
+        .map((c) => c.colId),
+    );
+    // A view's order rides in its layout's array positions; hand it to
+    // `columnOrder`, which is what actually drives the grid.
+    setColumnOrder(
+      (layout ?? [])
+        .map((c) => c.colId)
+        .filter((id): id is string => !!id && !isInternalColId(id)),
+    );
     setLayoutNonce((n) => n + 1);
   }, []);
+
+  // --- Frozen (pinned) columns ----------------------------------------------
+  // Kept as their own list of colIds and stamped onto the column defs by
+  // `applyFrozen()`, rather than read back out of the layout snapshot above.
+  // The snapshot is the wrong owner: its restore stops re-applying the moment
+  // the user drags or resizes anything (`restorePendingRef`), so a freeze made
+  // after that was persisted but never restored on the next load. A colDef
+  // carries `pinned` from the first render, with no restore window to miss —
+  // the same shape every other grid uses.
+  const columnFreeze = useColumnFreeze(gridRef, {
+    frozen: frozenColumns,
+    onFrozenChange: setFrozenColumns,
+  });
+
+  // --- Column order ---------------------------------------------------------
+  // Same ownership story as `frozenColumns` above: a list of colIds stamped
+  // onto the column defs, not a slice of the layout snapshot. This is also why
+  // `maintainColumnOrder` is deliberately absent from the grid below — it makes
+  // AG Grid ignore a colDefs order, which would make the pref invisible.
+  const gridColumnOrder = useColumnOrder(gridRef, {
+    order: columnOrder,
+    onOrderChange: setColumnOrder,
+  });
 
   // --- Column filters (AG Grid filter model) --------------------------------
   // The grid's own column-filter model, persisted to localStorage and saved
@@ -403,11 +1134,19 @@ export default function InventoryPage() {
   const applyingFilterRef = useRef(false);
   const [filterNonce, setFilterNonce] = useState(0);
 
+  // Set below, once useFacetColumnSync exists — applyColumnFilters is defined
+  // before it and only needs to *call* the reset.
+  const resetFacetRegistryRef = useRef<() => void>(() => {});
+
   // Apply a filter model (or clear with null). Used by the toolbar Clear button,
   // the sidebar "Clear all", and applying a saved view. Updates state/ref and
   // bumps the nonce; the restore effect performs the actual setFilterModel.
   const applyColumnFilters = useCallback((model: Record<string, unknown> | null) => {
     const next = model ?? {};
+    // Every model here is authored wholesale (view apply / clear-all), so no
+    // menu-created mirror survives it. Dropping the provenance first stops the
+    // facet-prune from racing the apply and deleting the incoming model.
+    resetFacetRegistryRef.current();
     columnFilterModelRef.current = next;
     setColumnFilterModel(next);
     setFilterNonce((n) => n + 1);
@@ -434,11 +1173,21 @@ export default function InventoryPage() {
     }[]
   >([]);
   const [massEditSucceeded, setMassEditSucceeded] = useState(0);
-  // Relation mass-edit state
+  // Relation mass-edit state. `massEditRelMode` is shared by the relation,
+  // tag and parent fields — all three are add/remove (set/clear) toggles.
   const [massEditRelMode, setMassEditRelMode] = useState<"add" | "remove">("add");
   const [massEditRelTargets, setMassEditRelTargets] = useState<{ id: string; name: string; type: string }[]>([]);
   const [massEditRelSearch, setMassEditRelSearch] = useState("");
-  const [massEditRelOptions, setMassEditRelOptions] = useState<{ id: string; name: string; type: string }[]>([]);
+  const [massEditRelSearchDebounced, setMassEditRelSearchDebounced] = useState("");
+  // The relation-type attributes an Add sets on every link (#1293): flow
+  // direction, usage type, CRUD flags… Only keys the user set are present —
+  // the editor deletes a cleared one.
+  const [massEditRelAttrs, setMassEditRelAttrs] = useState<RelationAttributes>({});
+  // Parent mass-edit state
+  const [massEditParent, setMassEditParent] = useState<CardOption | null>(null);
+  // Inline (Grid Edit) failures that the user needs a reason for — a rejected
+  // re-parent is the first, since the server owns every hierarchy rule.
+  const [cellEditError, setCellEditError] = useState("");
 
   // Mass archive / delete state
   const [massArchiveOpen, setMassArchiveOpen] = useState(false);
@@ -449,17 +1198,49 @@ export default function InventoryPage() {
   const [relEditOpen, setRelEditOpen] = useState(false);
   const [relEditFsId, setRelEditFsId] = useState("");
   const [relEditFsName, setRelEditFsName] = useState("");
-  const [relEditRelType, setRelEditRelType] = useState<RelationType | null>(null);
+  // Every relation type the clicked column stands for — a column is keyed by the
+  // related card type, and several relation types may share that pair.
+  const [relEditRelTypes, setRelEditRelTypes] = useState<RelationType[]>([]);
 
-  // React to ?create=true search param
+  // Exactly one faceted type drives the per-type affordances below.
+  const facetedType = filters.types.length === 1 ? filters.types[0] : "";
+
+  // Per-card-type permission overrides (discussion #1068). With exactly one
+  // type faceted the affordances follow that type; with none or several, the
+  // Create button only needs *some* creatable type — the dialog's own picker
+  // then narrows it, and the server enforces the rest.
+  const canCreateAnyType = useMemo(() => canCreateAnyCardType(user, types), [types, user]);
+  const canCreateSelectedType = facetedType
+    ? hasTypePermission(user, "inventory.create", facetedType)
+    : canCreateAnyType;
+  // Grid edit mode writes to the faceted type, so it needs edit on that type.
+  // Without a single faceted type the rows span types and the server decides
+  // per card, which is the same posture as the archive/delete buttons below.
+  const canGridEditSelectedType = facetedType
+    ? hasTypePermission(user, "inventory.edit", facetedType)
+    : true;
+
+  // Leaving edit mode on when the user facets to a type they may not edit would
+  // offer editable cells whose every write 403s. The toggle is hidden in that
+  // state, so without this the mode would also be un-exitable.
   useEffect(() => {
-    if (searchParams.get("create") === "true") {
+    if (!canGridEditSelectedType) setGridEditMode(false);
+  }, [canGridEditSelectedType]);
+
+  // React to ?create=true search param. A deep link must not open a dialog for
+  // a type this role may not create — the button is hidden in that case too.
+  useEffect(() => {
+    if (searchParams.get("create") === "true" && canCreateSelectedType) {
       setCreateOpen(true);
     }
-  }, [searchParams]);
+  }, [searchParams, canCreateSelectedType]);
 
-  // Sync ?search= URL param into filters when navigating to inventory from elsewhere (e.g. toolbar)
+  // Sync ?search= URL param into filters when navigating to inventory from elsewhere (e.g. toolbar).
+  // Only a URL that actually carries `search` may set it: typing in the sidebar never writes
+  // `?search=`, so Back from a card (`navigate(-1)`) lands on a bare `/inventory` whose restored
+  // search must survive (#1287) — as must closing the create dialog, which clears the params.
   useEffect(() => {
+    if (!searchParams.has("search")) return;
     const urlSearch = searchParams.get("search") || "";
     if (urlSearch !== filters.search) {
       setFilters((prev) => ({ ...prev, search: urlSearch }));
@@ -468,8 +1249,172 @@ export default function InventoryPage() {
   }, [searchParams]);
 
   // Derive the single selected type for column rendering (only when exactly one type selected)
-  const selectedType = filters.types.length === 1 ? filters.types[0] : "";
+  const selectedType = facetedType;
+  // A field written by an active calculation is read-only everywhere card
+  // detail locks it; the grid and the mass-edit picker owe the same lock.
+  const { calculatedFields } = useCalculatedFields();
+  const calculatedKeys = useMemo(
+    () => new Set(selectedType ? calculatedFields[selectedType] ?? [] : []),
+    [calculatedFields, selectedType],
+  );
   const typeConfig = types.find((t) => t.key === selectedType);
+
+  // --- Logo column -----------------------------------------------------------
+  // Offered only when a type in view can carry a logo (same rule the column
+  // picker applies, from the same helper), and shown only when the user has
+  // ticked it — every row grows taller while it is on screen.
+  const logoColumnAvailable = useMemo(
+    () => logoColumnApplies(types, filters.types),
+    [types, filters.types],
+  );
+  const logoColumnShown = logoColumnAvailable && selectedColumns.has(LOGO_COLUMN_KEY);
+  // The backend authorises each write against the card, but the affordance is
+  // gated here so a viewer is not offered an edit that can only 403.
+  const canEditLogos = hasTypePermission(user, "inventory.edit", selectedType || null);
+  // AG Grid measures each row once; toggling the column changes `rowHeight` but
+  // leaves the rows already laid out at the old height until they are re-measured.
+  useEffect(() => {
+    gridRef.current?.api?.resetRowHeights();
+  }, [logoColumnShown, gridReady]);
+
+  // --- End of life -----------------------------------------------------------
+  // The card stores only the endoflife.date link (or a manual date); the dates
+  // behind it are resolved server-side, so the column and facet need one call
+  // per selected type. Only for a SINGLE EOL-capable type: the endpoint is
+  // per-type, and a column of dates from two different populations answers
+  // nothing. Through `useApiQuery` rather than a bare `api.get` in an effect,
+  // so a slow response for the previous type cannot overwrite the current one
+  // (#882).
+  const eolTypeKey =
+    filters.types.length === 1 && isEolType(filters.types[0]) ? filters.types[0] : null;
+  const canViewEol = !!(user?.permissions?.["*"] || user?.permissions?.["eol.view"]);
+  const { data: eolStatusData, loading: eolLoading } = useApiQuery<EolCardStatusResponse>(
+    eolTypeKey && canViewEol ? `/eol/card-status?type=${encodeURIComponent(eolTypeKey)}` : null,
+  );
+  const eolStatusMap = eolStatusData?.items;
+  const eolOf = useCallback(
+    (card: Card): EolCardStatus | undefined => eolStatusMap?.[card.id],
+    [eolStatusMap],
+  );
+  // Same rule the column picker and the facet use, so all three appear and
+  // disappear together.
+  const eolColumnAvailable = canViewEol && eolColumnApplies(filters.types);
+
+  // --- Hierarchy link labels (#1100) -----------------------------------------
+  // The vocabulary a parent link is labelled from, and whether the column is
+  // offered at all. Same helper the column picker uses, so the checkbox and the
+  // column can never disagree.
+  const hierarchyLabelOptions = useMemo(
+    () => (filters.types.length === 1 ? typeConfig?.hierarchy_labels ?? [] : []),
+    [filters.types, typeConfig],
+  );
+  const hierarchyLabelColumnAvailable = hierarchyLabelColumnApplies(types, filters.types);
+  // Resolve a stored key to its localized label for filtering, sorting and
+  // export. An unknown key falls back to the raw value so a stale one stays
+  // visible and searchable rather than becoming an empty cell.
+  const hierarchyLabelText = useCallback(
+    (key: string | null | undefined): string => {
+      if (!key) return "";
+      const option = hierarchyLabelOptions.find((o) => o.key === key);
+      return option ? optLabel(option) : key;
+    },
+    [hierarchyLabelOptions, optLabel],
+  );
+
+  // URL deep-links seed attribute filters as scalar strings (the URL block
+  // above runs before the metamodel loads, so it can't know which fields are
+  // selects). Once the type's schema is known, promote scalars on select
+  // fields to arrays so the sidebar highlights the filtered value and the
+  // matcher compares option keys exactly (#933 follow-up).
+  useEffect(() => {
+    if (!typeConfig) return;
+    const fields = typeConfig.fields_schema.flatMap((s) => s.fields);
+    setFilters((prev) => {
+      const attributes = normalizeSelectAttributeFilters(prev.attributes, fields);
+      return attributes === prev.attributes ? prev : { ...prev, attributes };
+    });
+  }, [typeConfig]);
+
+  // Axes offered by the Group-by picker (consumed by useRowGrouping, which
+  // resolves an unknown/stale axis key to "no grouping"). Lifecycle and
+  // approval status work for any type mix; subtype and single-select
+  // attributes follow the same single-selected-type rule as their columns.
+  const groupAxes = useMemo<GroupAxis<Card>[]>(() => {
+    const axes: GroupAxis<Card>[] = [];
+    const yesNo = { yes: t("common:labels.yes"), no: t("common:labels.no") };
+    if (typeConfig?.subtypes?.length) {
+      axes.push({
+        key: "subtype",
+        label: t("common:labels.subtype"),
+        groupKeyOf: (c) => c.subtype,
+        vocab: typeConfig.subtypes.map((st) => ({ key: st.key, label: stLabel(st) })),
+      });
+    }
+    axes.push({
+      key: "lifecycle",
+      label: t("columns.lifecycle"),
+      groupKeyOf: (c) => getLifecyclePhase(c),
+      vocab: LIFECYCLE_PHASES.map((p) => ({ key: p.key, label: t(p.tKey), color: p.color })),
+    });
+    axes.push({
+      key: "approval_status",
+      label: t("columns.approvalStatus"),
+      groupKeyOf: (c) => c.approval_status,
+      vocab: APPROVAL_STATUS_OPTIONS.map((o) => ({ key: o.key, label: t(o.tKey), color: o.color })),
+    });
+    // Every card has a score, so this axis works for any type mix — and it is
+    // what the Data Quality report's "View in inventory" deep-link lands on.
+    axes.push({
+      key: "data_quality",
+      label: t("columns.dataQuality"),
+      groupKeyOf: (c) => bandOf(c.data_quality),
+      vocab: DATA_QUALITY_BANDS.map((b) => ({ key: b.key, label: t(b.tKey), color: b.color })),
+    });
+    if (typeConfig) {
+      for (const section of typeConfig.fields_schema) {
+        for (const f of section.fields) {
+          // A single_select with options or a yes/no field (Yes / No); a
+          // multi-select cannot put a card in exactly one group.
+          if (isGroupableField(f)) {
+            const localised = { ...f, options: f.options?.map((o) => ({ ...o, label: optLabel(o) })) };
+            axes.push({
+              key: `attr_${f.key}`,
+              label: fieldLabel(f),
+              // single_select stores a scalar; a stray array groups by its first value.
+              groupKeyOf: (c) => facetValues(f, (c.attributes || {})[f.key])[0],
+              vocab: facetOptions(localised, yesNo).map((o) => ({
+                key: o.key,
+                label: o.label,
+                color: o.color,
+              })),
+            });
+          }
+        }
+      }
+    }
+    return axes;
+  }, [typeConfig, stLabel, optLabel, fieldLabel, t]);
+
+  // Load the selected type's stakeholder roles (per-role columns follow the
+  // same single-type rule as attribute/relation columns).
+  useEffect(() => {
+    if (!selectedType) {
+      setStakeholderRoles([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .get<StakeholderRoleOption[]>(`/stakeholder-roles?type_key=${encodeURIComponent(selectedType)}`)
+      .then((roles) => {
+        if (!cancelled) setStakeholderRoles(Array.isArray(roles) ? roles : []);
+      })
+      .catch(() => {
+        if (!cancelled) setStakeholderRoles([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedType]);
 
   // Common fields across multiple selected types (for dynamic columns)
   const commonFields = useMemo<FieldDef[]>(() => {
@@ -497,14 +1442,17 @@ export default function InventoryPage() {
     return common;
   }, [types, filters.types]);
 
-  // Relevant relation types for the selected type (excluding relations to hidden types)
-  // Since the API excludes hidden types, check that the other-end type exists in visible types
-  // Deduplicated by other-end type key to avoid showing duplicate columns (e.g. two relation
-  // types both connecting Platform ↔ ITComponent)
-  const visibleTypeKeys = useMemo(() => new Set(types.map((t) => t.key)), [types]);
-  const relevantRelTypes = useMemo(() => {
+  // Every relation type touching the selected type (excluding relations to hidden
+  // types). Several may connect the same pair of card types — this list keeps them
+  // all, and is what the sidebar facets are built from so a card related only
+  // through the second type stays filterable.
+  const visibleTypeKeys = useMemo(
+    () => new Set(readableTypes.map((t) => t.key)),
+    [readableTypes],
+  );
+  const allRelevantRelTypes = useMemo(() => {
     if (!selectedType) return [];
-    const filtered = relationTypes.filter(
+    return relationTypes.filter(
       (rt) =>
         !rt.is_hidden &&
         (rt.source_type_key === selectedType || rt.target_type_key === selectedType) &&
@@ -512,33 +1460,69 @@ export default function InventoryPage() {
           rt.source_type_key === selectedType ? rt.target_type_key : rt.source_type_key
         )
     );
-    // Deduplicate by other-end type key — keep first occurrence
+  }, [selectedType, relationTypes, visibleTypeKeys]);
+
+  // One grid column per *related card type*, so relation types sharing a pair
+  // collapse to a single column here. The cell merges their data (`relatedRefsOf`)
+  // and the editor opens a section per type (`relTypeObjGroupMap`) — the column is
+  // the union, never just the first type.
+  const relevantRelTypes = useMemo(() => {
     const seenOtherKeys = new Set<string>();
-    return filtered.filter((rt) => {
+    return allRelevantRelTypes.filter((rt) => {
       const otherKey =
         rt.source_type_key === selectedType ? rt.target_type_key : rt.source_type_key;
       if (seenOtherKeys.has(otherKey)) return false;
       seenOtherKeys.add(otherKey);
       return true;
     });
-  }, [selectedType, relationTypes, visibleTypeKeys]);
+  }, [allRelevantRelTypes, selectedType]);
 
-  // Map from other-end type key to all matching relation type keys (for merging data)
-  const relTypeGroupMap = useMemo(() => {
-    if (!selectedType) return new Map<string, string[]>();
-    const map = new Map<string, string[]>();
-    for (const rt of relationTypes) {
-      if (rt.is_hidden) continue;
-      if (rt.source_type_key !== selectedType && rt.target_type_key !== selectedType) continue;
+  // Map from other-end type key to the matching relation types (objects), and the
+  // same grouping reduced to keys (for merging fetched relation data).
+  const relTypeObjGroupMap = useMemo(() => {
+    const map = new Map<string, RelationType[]>();
+    for (const rt of allRelevantRelTypes) {
       const otherKey =
         rt.source_type_key === selectedType ? rt.target_type_key : rt.source_type_key;
-      if (!visibleTypeKeys.has(otherKey)) continue;
       const existing = map.get(otherKey);
-      if (existing) existing.push(rt.key);
-      else map.set(otherKey, [rt.key]);
+      if (existing) existing.push(rt);
+      else map.set(otherKey, [rt]);
     }
     return map;
-  }, [selectedType, relationTypes, visibleTypeKeys]);
+  }, [allRelevantRelTypes, selectedType]);
+
+  const relTypeGroupMap = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const [otherKey, rts] of relTypeObjGroupMap) {
+      map.set(
+        otherKey,
+        rts.map((rt) => rt.key)
+      );
+    }
+    return map;
+  }, [relTypeObjGroupMap]);
+
+  // Deep links seed relation filters keyed by the RELATED CARD TYPE
+  // (`rel_Provider=Altium`) because the report thinks in related types, but
+  // the inventory's relation filters are keyed by relation-type key
+  // everywhere. Translate once the metamodel is known — an untranslated key
+  // matches nothing and silently empties the grid (#933 follow-up).
+  useEffect(() => {
+    if (!selectedType || relationTypes.length === 0) return;
+    // Side keys too (`<key>__out` / `__in`): a persisted facet on one side of
+    // a self-referencing type must not be dropped as unresolvable.
+    const relTypeKeys = new Set(
+      relationTypes.flatMap((rt) =>
+        rt.source_type_key === rt.target_type_key
+          ? [rt.key, sideKey(rt, true), sideKey(rt, false)]
+          : [rt.key],
+      ),
+    );
+    setFilters((prev) => {
+      const relations = normalizeRelationFilterKeys(prev.relations, relTypeKeys, relTypeGroupMap);
+      return relations === prev.relations ? prev : { ...prev, relations };
+    });
+  }, [selectedType, relationTypes, relTypeGroupMap]);
 
   // Compute the "default" set of columns: all core columns + all attribute +
   // all relation columns checked. The core keys (type, name, path, etc.) used
@@ -563,8 +1547,11 @@ export default function InventoryPage() {
         rt.source_type_key === selectedType ? rt.target_type_key : rt.source_type_key;
       cols.add(`rel_${otherKey}`);
     }
+    for (const role of stakeholderRoles) {
+      cols.add(`stakeholder_${role.key}`);
+    }
     return cols;
-  }, [typeConfig, commonFields, relevantRelTypes, selectedType]);
+  }, [typeConfig, commonFields, relevantRelTypes, selectedType, stakeholderRoles]);
 
   // Auto-populate columns with all-checked defaults when type changes (and not yet initialized)
   useEffect(() => {
@@ -582,37 +1569,90 @@ export default function InventoryPage() {
       filters,
       columns: Array.from(selectedColumns),
       columnState,
+      columnOrder,
+      frozenColumns,
       columnFilterModel,
       sortModel,
       coreTagsMerged: true,
+      groupBy,
     });
-  }, [filters, selectedColumns, sortModel, columnState, columnFilterModel]);
+  }, [
+    filters,
+    selectedColumns,
+    sortModel,
+    columnState,
+    columnOrder,
+    frozenColumns,
+    columnFilterModel,
+    groupBy,
+  ]);
+
+  // Free-text search is debounced; every other filter stays instant. Typing
+  // "SAP ERP" used to fire seven whole-repository requests, one per keystroke.
+  // `filters.search` itself is left untouched so the sidebar text field and the
+  // localStorage persistence keep their current behaviour.
+  const [debouncedSearch, searchPending] = useDebouncedValue(filters.search, 300);
+
+  // Only the newest card request may write the grid. Clearing the type filter
+  // fetches the whole repository, so it can easily land after a later, narrower
+  // request and overwrite it — that was #882.
+  const cardsRequest = useLatestRequest();
 
   const loadData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const params = new URLSearchParams();
-      if (filters.types.length === 1) params.set("type", filters.types[0]);
-      if (filters.search) params.set("search", filters.search);
-      if (filters.approvalStatuses.length > 0) {
-        params.set("approval_status", filters.approvalStatuses.join(","));
+    await cardsRequest.run(async ({ signal, isCurrent }) => {
+      setLoading(true);
+      try {
+        const params = new URLSearchParams();
+        if (filters.types.length === 1) params.set("type", filters.types[0]);
+        if (debouncedSearch) params.set("search", debouncedSearch);
+        if (filters.approvalStatuses.length > 0) {
+          params.set("approval_status", filters.approvalStatuses.join(","));
+        }
+        if (filters.showArchived) {
+          params.set("status", "ARCHIVED");
+        }
+        if (filters.mineScope) {
+          params.set("mine", filters.mineScope);
+        }
+        // Server-evaluated, unlike the other facets: "orphaned" needs the
+        // whole relation graph, which the client never holds.
+        if (filters.orphanedOnly) {
+          params.set("orphaned", "true");
+        }
+        if (filters.staleOnly) {
+          params.set("stale", "true");
+        }
+        // One origin narrows on the server; several are applied client-side
+        // (GET /cards takes a single `created_via`), like the audit log does.
+        if (filters.origins?.length === 1) {
+          params.set("created_via", filters.origins[0]);
+        }
+        params.set("page_size", "10000");
+        const res = await api.get<CardListResponse>(`/cards?${params}`, { signal });
+        if (!isCurrent()) return; // superseded — the newer request owns the grid
+        setData(res.items);
+        setTotal(res.total);
+        setLoadError(false);
+      } catch (err) {
+        if (!isCurrent() || isAbortError(err)) return;
+        setLoadError(true);
+      } finally {
+        // Only the winner clears the spinner. An aborted predecessor rejecting
+        // first would otherwise flash "done" over the previous filter's rows.
+        if (isCurrent()) setLoading(false);
       }
-      if (filters.showArchived) {
-        params.set("status", "ARCHIVED");
-      }
-      if (filters.mineScope) {
-        params.set("mine", filters.mineScope);
-      }
-      params.set("page_size", "10000");
-      const res = await api.get<CardListResponse>(
-        `/cards?${params}`
-      );
-      setData(res.items);
-      setTotal(res.total);
-    } finally {
-      setLoading(false);
-    }
-  }, [filters.types, filters.search, filters.approvalStatuses, filters.showArchived, filters.mineScope]);
+    });
+  }, [
+    cardsRequest,
+    filters.types,
+    debouncedSearch,
+    filters.approvalStatuses,
+    filters.showArchived,
+    filters.mineScope,
+    filters.orphanedOnly,
+    filters.staleOnly,
+    filters.origins,
+  ]);
 
   useEffect(() => {
     loadData();
@@ -627,46 +1667,122 @@ export default function InventoryPage() {
     return keys;
   }, [relTypeGroupMap]);
 
-  // Fetch and index relations for each relevant relation type
+  /**
+   * Every card behind one relation cell, merged across the relation types
+   * that connect the selected type to `otherTypeKey` (a relation column is
+   * keyed by the *other end's type*, so several relation types can feed it).
+   *
+   * The cell's valueGetter and the context menu's Preview list both go
+   * through here: they used to be two separate merges, which is exactly how a
+   * cell's text and its menu drift apart.
+   */
+  const relatedRefsOf = useCallback(
+    (cardId: string | undefined, otherTypeKey: string): RelatedCardRef[] => {
+      if (!cardId) return [];
+      const out: RelatedCardRef[] = [];
+      for (const rk of relTypeGroupMap.get(otherTypeKey) ?? []) {
+        const refs = relationsMap.get(rk)?.get(cardId);
+        if (refs) out.push(...refs);
+      }
+      return out;
+    },
+    [relTypeGroupMap, relationsMap],
+  );
+
+  // True while the relation request is in flight. Relation cells render a
+  // placeholder instead of looking empty — an empty cell is indistinguishable
+  // from "no relations", which is what made slow loads read as missing data
+  // (and made "Export current view" silently lossy).
+  const [relationsLoading, setRelationsLoading] = useState(false);
+  // Only the newest relations request may write `relationsMap` — otherwise a
+  // slow request for type A lands after a fast one for type B and overwrites it.
+  const relationsRequest = useLatestRequest();
+  // The in-flight fetch, so "Export current view" can await it.
+  const relationsInflightRef = useRef<Promise<void> | null>(null);
+
+  // Fetch and index every relation touching the selected card type.
+  //
+  // One request, filtered server-side to `card_type` + the relation types this
+  // grid actually renders. This used to be N parallel `?type=<key>` requests
+  // (10+ for Application), each returning every relation of that type in the
+  // instance, of which `buildRelationIndex` kept only the edges touching the
+  // selected type.
   const fetchRelations = useCallback(async () => {
     if (!selectedType || allRelTypeKeys.length === 0) {
+      relationsRequest.cancel();
+      relationsInflightRef.current = null;
       setRelationsMap(new Map());
+      setRelationsLoading(false);
       return;
     }
 
-    // Fetch all relation types (including grouped duplicates)
-    const allRts = allRelTypeKeys.map((key) => relationTypes.find((rt) => rt.key === key)!).filter(Boolean);
-    const newMap = new Map<string, Map<string, string[]>>();
-    const results = await Promise.all(
-      allRts.map((rt) =>
-        api.get<Relation[]>(`/relations?type=${rt.key}`).catch(() => [] as Relation[])
-      )
-    );
+    setRelationsLoading(true);
+    const run = relationsRequest.run(async ({ signal, isCurrent }) => {
+      let rels: Relation[] = [];
+      try {
+        const params = new URLSearchParams({
+          card_type: selectedType,
+          types: allRelTypeKeys.join(","),
+        });
+        rels = await api.get<Relation[]>(`/relations?${params}`, { signal });
+      } catch {
+        rels = [];
+      }
+      // A newer fetch has started; its result wins and it owns the flags.
+      if (!isCurrent()) return;
 
-    for (let i = 0; i < allRts.length; i++) {
-      const rt = allRts[i];
-      const rels = results[i];
-      newMap.set(rt.key, buildRelationIndex(rels, rt, selectedType));
-    }
-    setRelationsMap(newMap);
-  }, [selectedType, allRelTypeKeys, relationTypes]);
+      // Bucket the flat response per relation type, then index each bucket
+      // exactly as before — `relationsMap` keeps its shape, so the column
+      // defs, sidebar filters and relation popover are unaffected.
+      const byType = new Map<string, Relation[]>();
+      for (const rel of rels) {
+        const bucket = byType.get(rel.type);
+        if (bucket) bucket.push(rel);
+        else byType.set(rel.type, [rel]);
+      }
+      const newMap = new Map<string, Map<string, RelatedCardRef[]>>();
+      for (const key of allRelTypeKeys) {
+        const rt = relationTypes.find((r) => r.key === key);
+        if (!rt) continue;
+        const bucket = byType.get(key) ?? [];
+        // The union drives the cell, Preview, export and the card-type deep
+        // link; a self-referencing type ALSO gets one index per side so the
+        // sidebar can offer "has site" and "is site of" as separate facets.
+        newMap.set(key, buildRelationIndex(bucket, rt, selectedType));
+        if (rt.source_type_key === rt.target_type_key) {
+          newMap.set(sideKey(rt, true), buildRelationIndex(bucket, rt, selectedType, "out"));
+          newMap.set(sideKey(rt, false), buildRelationIndex(bucket, rt, selectedType, "in"));
+        }
+      }
+      setRelationsMap(newMap);
+      setRelationsLoading(false);
+      relationsInflightRef.current = null;
+    });
+    relationsInflightRef.current = run;
+    await run;
+  }, [selectedType, allRelTypeKeys, relationTypes, relationsRequest]);
 
-  // Fetch relations when data or relevant types change
+  // Relations depend only on the selected type and its relation types — the
+  // server filters by `card_type`, so the result is the same regardless of
+  // which cards happen to be loaded. Deliberately NOT keyed on `data`: that
+  // dependency re-fetched every relation in the instance on each search
+  // keystroke, filter toggle, archive and inline edit. Explicit refreshes
+  // after a relation edit still call `fetchRelations()` directly.
   useEffect(() => {
-    if (data.length === 0) {
-      setRelationsMap(new Map());
-      return;
-    }
-
-    let cancelled = false;
-    fetchRelations().then(() => { if (cancelled) return; });
-    return () => { cancelled = true; };
-  }, [fetchRelations, data]);
+    fetchRelations();
+  }, [fetchRelations]);
 
   // Pre-computed hierarchy display paths (id → "Parent / Child").
   // Built once from raw API data; completely detached from the mutable row objects
   // that AG Grid holds, so grid-internal writes to data[field] cannot corrupt paths.
   const parentPaths = useMemo(() => buildParentPaths(data), [data]);
+  const cardsById = useMemo(() => buildCardIndex(data), [data]);
+  const descendantIndex = useMemo(() => buildDescendantIndex(data), [data]);
+  const parentNameOf = useCallback(
+    (parentId: string | null | undefined) =>
+      (parentId ? cardsById.get(parentId)?.name : "") ?? "",
+    [cardsById],
+  );
 
   // Client-side filtering
   const filteredData = useMemo(() => {
@@ -687,15 +1803,36 @@ export default function InventoryPage() {
       result = result.filter((card) => filters.lifecyclePhases.includes(getLifecyclePhase(card) || EMPTY_VALUE));
     }
 
-    // Data quality filter
-    if (filters.dataQualityMin !== null) {
-      const min = filters.dataQualityMin;
-      if (min === 0) {
-        // "Poor" = below 50
-        result = result.filter((card) => (card.data_quality ?? 0) < 50);
-      } else {
-        result = result.filter((card) => (card.data_quality ?? 0) >= min);
-      }
+    // Origin filter — the channel each card was created through. Server-side
+    // already when exactly one is picked; re-applying it then is a no-op.
+    // A card made before the channel was tracked (null) matches none.
+    const origins = filters.origins ?? [];
+    if (origins.length > 0) {
+      result = result.filter((card) => !!card.created_via && origins.includes(card.created_via));
+    }
+
+    // End-of-life filter. "(empty)" matches cards with nothing recorded —
+    // absent from the resolved map is exactly that state, which is why the
+    // endpoint omits them rather than returning a null status.
+    if (filters.eolStatuses.length > 0) {
+      result = result.filter((card) =>
+        filters.eolStatuses.includes(eolOf(card)?.status ?? EMPTY_VALUE),
+      );
+    }
+
+    // Link type — the qualifier on this card's link to its parent (#1100).
+    // "(empty)" matches a child whose link carries no type, and a root, since
+    // neither has one recorded.
+    if ((filters.linkTypes?.length ?? 0) > 0) {
+      result = result.filter((card) =>
+        filters.linkTypes.includes(card.parent_label || EMPTY_VALUE),
+      );
+    }
+
+    // Data quality filter — disjoint bands, OR'd (see dataQualityBands.ts)
+    if (filters.dataQualityBands.length > 0) {
+      const bands = filters.dataQualityBands;
+      result = result.filter((card) => bands.includes(bandOf(card.data_quality)));
     }
 
     // Attribute filters (client-side) — supports different field types
@@ -710,9 +1847,13 @@ export default function InventoryPage() {
           if (Array.isArray(val)) {
             if (val.length === 0) return true;
             if (valueIsEmpty(actual)) return val.includes(EMPTY_VALUE);
-            if (Array.isArray(actual)) return actual.some((a) => val.includes(a as string));
-            return val.includes(actual as string);
+            // Compared as strings, so a yes/no value matches "true" / "false".
+            if (Array.isArray(actual)) return actual.some((a) => val.includes(String(a)));
+            return val.includes(String(actual));
           }
+          // "(empty)" as a scalar — URL deep-links seed scalar values, and the
+          // report's "Not set" group links land here as attr_<key>=__empty__.
+          if (val === EMPTY_VALUE) return valueIsEmpty(actual);
           // number/cost: filter as minimum value
           if (!isNaN(Number(val)) && val !== "" && typeof actual === "number") {
             return actual >= Number(val);
@@ -737,12 +1878,21 @@ export default function InventoryPage() {
       result = result.filter((card) => {
         return relEntries.every(([relTypeKey, selectedNames]) => {
           if (!Array.isArray(selectedNames) || selectedNames.length === 0) return true;
-          const index = relationsMap.get(relTypeKey);
-          const names = index?.get(card.id);
+          // A key is normally a relation type. A deep link whose related card
+          // type is reached by several relation types keeps the CARD-TYPE key
+          // instead (see normalizeRelationFilterKeys), and resolves to the union
+          // across them — "related to this card type at all".
+          const refs = relationsMap.has(relTypeKey)
+            ? relationsMap.get(relTypeKey)?.get(card.id)
+            : relTypeGroupMap.has(relTypeKey)
+              ? relatedRefsOf(card.id, relTypeKey)
+              : undefined;
           const wantEmpty = selectedNames.includes(EMPTY_VALUE);
           // No related cards of this type → only matches when "(empty)" is selected.
-          if (!names || names.length === 0) return wantEmpty;
-          return selectedNames.some((n) => n !== EMPTY_VALUE && names.includes(n));
+          if (!refs || refs.length === 0) return wantEmpty;
+          return selectedNames.some(
+            (n) => n !== EMPTY_VALUE && refs.some((r) => r.name === n),
+          );
         });
       });
     }
@@ -800,34 +1950,243 @@ export default function InventoryPage() {
     }
 
     return result;
-  }, [data, filters.types, filters.subtypes, filters.lifecyclePhases, filters.dataQualityMin, filters.attributes, filters.relations, filters.tagIds, relationsMap, tagGroups]);
+  }, [data, filters.types, filters.subtypes, filters.lifecyclePhases, filters.origins, filters.eolStatuses, eolOf, filters.linkTypes, filters.dataQualityBands, filters.attributes, filters.relations, filters.tagIds, relationsMap, relTypeGroupMap, relatedRefsOf, tagGroups]);
+
+  // --- Grouped row data (shared hook — see components/grid/useRowGrouping) ---
+  const grouping = useRowGrouping<Card>(gridRef, {
+    rows: filteredData,
+    axes: groupAxes,
+    groupBy,
+    initialFocusGroup: initialFocusGroupRef.current,
+  });
+
+  // Sidebar-facet mirroring: "Show matching" on a facet-backed column also
+  // selects the value in the filter panel, so the sidebar, the grid's column
+  // filter, and a saved view built from both can never disagree.
+  const facetBindings = useMemo(
+    () => buildInventoryFacetBindings(filtersRef, setFilters, typeConfig),
+    [typeConfig],
+  );
+  const facetSync = useFacetColumnSync<InventoryRow>(gridRef, {
+    bindings: facetBindings,
+    facetState: filters,
+  });
+  resetFacetRegistryRef.current = facetSync.resetRegistry;
+
+  // Right-click / long-press cell menu (Show matching, Filter out, …).
+  // Suppressed in grid-edit mode so it never fights the cell editors; filters
+  // land in the grid's column filter model, which handleFilterChanged already
+  // persists to localStorage and saved views.
+  //
+  // Preview: on any cell that names a card, open it in the side panel without
+  // leaving the grid. A cell naming several cards lists them in a pick stage,
+  // exactly as Show matching does for a multi-valued cell.
+  const previewTargets = useCallback(
+    (ctx: CellMenuContext<InventoryRow>): CellPickTarget[] =>
+      inventoryPreviewTargets(ctx, {
+        relatedRefsOf,
+        typeGlyph: (typeKey) => {
+          const ct = types.find((ty) => ty.key === typeKey);
+          return { icon: ct?.icon, color: ct?.color };
+        },
+        locale: i18n.language,
+      }),
+    [relatedRefsOf, types, i18n.language],
+  );
+
+  const cellMenu = useCellContextMenu<InventoryRow>(gridRef, {
+    disabled: () => gridEditMode,
+    suppressForRow: (data) => !!data?.__group,
+    splitValues: splitInventoryCellValues,
+    facetSync: facetSync.cellMenu,
+    pickAction: {
+      icon: "visibility",
+      label: t("actions.previewCard"),
+      targets: previewTargets,
+      onPick: (target) => setPreviewCardId(target.key),
+    },
+  });
+
+  /**
+   * Persist one cell's new value.
+   *
+   * Throws on failure and never reloads — surfacing the error and deciding
+   * whether to re-read is the caller's job, because the two callers want
+   * different things: the inline editor reverts one optimistic cell right
+   * away, while a drag-fill collects every failure and reloads once at the end.
+   *
+   * Returns whether the write needs a reload to be reflected correctly (a
+   * re-parent cascades levels and the Path column down the whole subtree).
+   */
+  const persistCellValue = useCallback(
+    async (
+      card: Card,
+      field: string,
+      newValue: unknown,
+      oldValue: unknown,
+    ): Promise<{ needsReload: boolean }> => {
+      if (field === "name" || field === "description") {
+        await api.patch(`/cards/${card.id}`, { [field]: newValue });
+      } else if (field === "subtype" || field === "alias") {
+        // An emptied cell clears the column. The grid and the card are the two
+        // places where that intent is unambiguous, which is exactly why the
+        // Excel importer treats an empty cell as "leave it alone" instead.
+        await api.patch(`/cards/${card.id}`, { [field]: (newValue as string) || null });
+      } else if (field.startsWith("attr_")) {
+        const key = field.replace("attr_", "");
+        const fieldDef = typeConfig?.fields_schema
+          .flatMap((s) => s.fields)
+          .find((f) => f.key === key);
+        if (fieldDef?.readonly) return { needsReload: false };
+        // Merge onto the card's own attributes. Never PATCH /cards/bulk with an
+        // `attributes` payload — that endpoint replaces the whole JSONB blob
+        // per card and would wipe every other attribute.
+        const attrs = { ...card.attributes, [key]: normalizeAttrValue(newValue) };
+        await api.patch(`/cards/${card.id}`, { attributes: attrs });
+      } else if (field === "parent_id") {
+        await api.patch(`/cards/${card.id}`, { parent_id: (newValue as string | null) ?? null });
+        return { needsReload: true };
+      } else if (field === "parent_label") {
+        // Per card, never PATCH /cards/bulk — and unlike parent_id this moves
+        // no subtree, so nothing downstream needs reloading.
+        await api.patch(`/cards/${card.id}`, {
+          parent_label: (newValue as string | null) || null,
+        });
+      } else if (field === "tags") {
+        const oldIds = new Set<string>(((oldValue as TagRef[] | undefined) ?? []).map((v) => v.id));
+        const newIds = new Set<string>(((newValue as TagRef[] | undefined) ?? []).map((v) => v.id));
+        const toAdd = [...newIds].filter((id) => !oldIds.has(id));
+        const toRemove = [...oldIds].filter((id) => !newIds.has(id));
+        if (toAdd.length > 0) {
+          await api.post(`/cards/${card.id}/tags`, toAdd);
+        }
+        for (const id of toRemove) {
+          await api.delete(`/cards/${card.id}/tags/${id}`);
+        }
+      } else if (field.startsWith("stakeholder_")) {
+        const role = field.slice("stakeholder_".length);
+        const oldUserIds = new Set(
+          ((oldValue as StakeholderRef[] | undefined) ?? []).map((s) => s.user_id),
+        );
+        const newUserIds = new Set(
+          ((newValue as StakeholderRef[] | undefined) ?? []).map((s) => s.user_id),
+        );
+        const operations = [
+          ...[...newUserIds]
+            .filter((id) => !oldUserIds.has(id))
+            .map((id) => ({ action: "add", card_id: card.id, user_id: id, role })),
+          ...[...oldUserIds]
+            .filter((id) => !newUserIds.has(id))
+            .map((id) => ({ action: "remove", card_id: card.id, user_id: id, role })),
+        ];
+        if (operations.length > 0) {
+          const res = await api.post<{ failed: number }>("/stakeholders/bulk", { operations });
+          // Partial denial (a per-card permission) is reported as a count, not
+          // an error — reload so the row shows what actually stuck.
+          if (res.failed > 0) return { needsReload: true };
+        }
+      }
+      return { needsReload: false };
+    },
+    [typeConfig],
+  );
+
+  /** Fallback message when the server sends no reason of its own. */
+  const cellEditFallback = useCallback(
+    (field: string): string => {
+      if (field === "parent_id") return t("gridEdit.parentFailed");
+      if (field === "parent_label") return t("gridEdit.parentLabelFailed");
+      if (field.startsWith("attr_")) return t("gridEdit.attrFailed");
+      return t("gridEdit.saveFailed");
+    },
+    [t],
+  );
 
   const handleCellEdit = async (event: CellValueChangedEvent) => {
     const card = event.data as Card;
     const field = event.colDef.field!;
-    if (field === "name" || field === "description") {
-      await api.patch(`/cards/${card.id}`, { [field]: event.newValue });
-    } else if (field.startsWith("attr_")) {
-      const key = field.replace("attr_", "");
-      const fieldDef = typeConfig?.fields_schema
-        .flatMap((s) => s.fields)
-        .find((f) => f.key === key);
-      if (fieldDef?.readonly) return;
-      const attrs = { ...card.attributes, [key]: event.newValue };
-      await api.patch(`/cards/${card.id}`, { attributes: attrs });
-    } else if (field === "tags") {
-      const oldIds = new Set<string>((event.oldValue as TagRef[] | undefined ?? []).map((t) => t.id));
-      const newIds = new Set<string>((event.newValue as TagRef[] | undefined ?? []).map((t) => t.id));
-      const toAdd = [...newIds].filter((id) => !oldIds.has(id));
-      const toRemove = [...oldIds].filter((id) => !newIds.has(id));
-      if (toAdd.length > 0) {
-        await api.post(`/cards/${card.id}/tags`, toAdd);
-      }
-      for (const id of toRemove) {
-        await api.delete(`/cards/${card.id}/tags/${id}`);
-      }
+    try {
+      const { needsReload } = await persistCellValue(card, field, event.newValue, event.oldValue);
+      if (needsReload) loadData();
+    } catch (err) {
+      // The server owns the rules — a cycle or name collision on a re-parent, a
+      // cleared required attribute, a per-card permission denial. Surface the
+      // reason and reload to revert the optimistic cell value.
+      setCellEditError(err instanceof Error ? err.message : cellEditFallback(field));
+      loadData();
     }
   };
+
+  /**
+   * Apply a drag-fill: write the anchor's value into every covered row.
+   *
+   * Write-then-reload, deliberately: the rows are persisted first and the grid
+   * re-reads once at the end, rather than painting optimistically and rolling
+   * back per row. That keeps the fill clear of the in-place `valueSetter`
+   * mutation trap documented at the top of this file, and means no path here
+   * can fire `onCellValueChanged` — so a filled row is never written twice.
+   * The confirm dialog covers the grid for the whole window, so the brief
+   * staleness is invisible.
+   */
+  const handleGridFill = useCallback(
+    async (
+      request: FillRequest<InventoryRow>,
+      onProgress: (done: number, total: number) => void,
+    ): Promise<FillOutcome> => {
+      const field = request.field;
+      if (!field) return { succeeded: 0, failures: [] };
+      const targets = request.targets.filter((target) => !target.data.__group);
+
+      const results = await runWithConcurrency(
+        targets,
+        FILL_CONCURRENCY,
+        async (target) => {
+          const card = target.data as Card;
+          await persistCellValue(
+            card,
+            field,
+            // A fresh copy per row: the setters mutate in place, so a shared
+            // array would give every filled row the same identity.
+            cloneFillValue(request.value),
+            currentFieldValue(card, field),
+          );
+        },
+        onProgress,
+      );
+
+      const failures: FillFailure[] = [];
+      let succeeded = 0;
+      results.forEach((result, index) => {
+        if (result.status === "fulfilled") {
+          succeeded++;
+          return;
+        }
+        const card = targets[index].data as Card;
+        failures.push({
+          rowId: targets[index].rowId,
+          label: card.name || card.id,
+          href: `/cards/${card.id}`,
+          message:
+            result.reason instanceof Error ? result.reason.message : cellEditFallback(field),
+        });
+      });
+
+      loadData();
+      return { succeeded, failures };
+    },
+    [persistCellValue, cellEditFallback, loadData],
+  );
+
+  // Excel-style drag-fill, live only in grid-edit mode. Borrows the freeze
+  // hook's wrapper ref and adds no wrapper handlers of its own, so it cannot
+  // contend with the cell menu's long-press (which is disabled here anyway).
+  const dragFill = useDragFill<InventoryRow>(gridRef, {
+    containerRef: columnFreeze.containerRef,
+    enabled: () => gridEditMode,
+    suppressForRow: (data) => !!data?.__group,
+    isFillable: isInventoryFillable,
+    onFill: handleGridFill,
+  });
 
   const handleCreate = async (createData: {
     type: string;
@@ -844,8 +2203,10 @@ export default function InventoryPage() {
   };
 
   const handleSelectionChanged = useCallback((event: SelectionChangedEvent) => {
-    const rows = event.api.getSelectedRows() as Card[];
-    setSelectedIds(rows.map((r) => r.id));
+    const rows = event.api.getSelectedRows() as InventoryRow[];
+    // Group header rows are unselectable (isRowSelectable), the filter is
+    // belt-and-braces so a header id can never reach the mass-edit endpoints.
+    setSelectedIds(rows.filter((r) => !r.__group).map((r) => r.id));
   }, []);
 
   const handleResetColumns = useCallback(() => {
@@ -876,7 +2237,11 @@ export default function InventoryPage() {
     if (!api) return;
     restorePendingRef.current = false;
     setColumnState(api.getColumnState() as unknown as ColumnLayoutItem[]);
-  }, []);
+    // The same drag can have moved the column or pinned it; both own their
+    // own pref now, so read them back rather than leaving them to the layout.
+    gridColumnOrder.syncFromGrid();
+    columnFreeze.syncFrozenFromGrid();
+  }, [gridColumnOrder, columnFreeze]);
 
   const handleGridReady = useCallback((_event: GridReadyEvent) => {
     setGridReady(true);
@@ -892,9 +2257,12 @@ export default function InventoryPage() {
     if (!api) return;
     const model = api.getFilterModel() ?? {};
     setHasColumnFilters(Object.keys(model).length > 0);
+    // Keep the group headers' representative members in sync with the active
+    // column filters (see useRowGrouping).
+    grouping.handleFilterChanged();
     if (applyingFilterRef.current) return;
     setColumnFilterModel(model);
-  }, []);
+  }, [grouping.handleFilterChanged]);
 
   // Keep the item-count pill in sync with the rows AG Grid actually shows.
   // onModelUpdated fires after row data is set and after every filter/sort, so
@@ -902,23 +2270,52 @@ export default function InventoryPage() {
   const handleModelUpdated = useCallback(() => {
     const api = gridRef.current?.api;
     if (!api) return;
-    setDisplayedRowCount(api.getDisplayedRowCount());
-  }, []);
+    // Count cards, not group header rows. A collapsed group's members are not
+    // in the row model, so its header contributes its member count instead
+    // (collapse and column filters never overlap — see handleFilterChanged).
+    let count = 0;
+    api.forEachNodeAfterFilter((n) => {
+      const d = n.data as InventoryRow | undefined;
+      if (!d) return;
+      if (d.__group) {
+        if (d.__group.collapsed) count += d.__group.count;
+      } else {
+        count++;
+      }
+    });
+    setDisplayedRowCount(count);
+    // Finish an expand-then-select started by a collapsed group's checkbox.
+    grouping.handleModelUpdated();
+  }, [grouping.handleModelUpdated]);
 
   // Export only what's on screen: the displayed columns, in their current
   // left-to-right order, with their displayed headers, and only the rows left
   // after filtering — in sort order. WYSIWYG, not importable. Values are read
   // straight from the grid (via valueGetters/valueFormatters) so relation,
   // lifecycle, path and date columns come out exactly as displayed.
-  const handleExportCurrentView = useCallback(() => {
+  const handleExportCurrentView = useCallback(async () => {
+    // Relation columns read from `relationsMap`, which is populated
+    // asynchronously. Exporting mid-fetch used to emit blank relation cells
+    // that looked like real "no relations" data, so wait for the in-flight
+    // request first. Grid values are read after the await, never before.
+    if (relationsInflightRef.current) {
+      try {
+        await relationsInflightRef.current;
+      } catch {
+        // A failed relation fetch already degrades to an empty map; export
+        // what we have rather than blocking the download.
+      }
+    }
     const api = gridRef.current?.api;
     if (!api) return;
     // Exclude AG Grid's auto-generated columns (the row-selection / controls
     // column, colId `ag-Grid-ControlsColumn` / `ag-Grid-SelectionColumn`) — they
     // carry no data and would otherwise surface as an empty leading column.
+    // The Logo column is excluded too: a workbook cell cannot hold the image,
+    // so it would export as a column of blanks under a "Logo" header.
     const displayed = api
       .getAllDisplayedColumns()
-      .filter((c) => !c.getColId().startsWith("ag-Grid-"));
+      .filter((c) => !c.getColId().startsWith("ag-Grid-") && c.getColId() !== LOGO_COLUMN_KEY);
     const columns = displayed.map((c) => ({
       colId: c.getColId(),
       headerName: api.getDisplayNameForColumn(c, null) || c.getColId(),
@@ -930,7 +2327,7 @@ export default function InventoryPage() {
     // not just the rows currently scrolled/paged into view. (Do not switch to
     // getRenderedNodes(), which is viewport-bound.)
     api.forEachNodeAfterFilterAndSort((node) => {
-      if (!node.data) return;
+      if (!node.data || (node.data as InventoryRow).__group) return;
       const row: Record<string, unknown> = {};
       for (const col of displayed) {
         row[col.getColId()] = api.getCellValue({
@@ -947,13 +2344,43 @@ export default function InventoryPage() {
     exportCurrentViewToExcel(rows, columns, { sheetLabel });
   }, [typeConfig, typeLabel, t]);
 
-  // Stable AG Grid config objects — prevents unnecessary grid re-renders
-  const defaultColDef = useMemo(() => ({ sortable: true, filter: true, resizable: true, filterParams: { buttons: ["reset"] } }), []);
+  // Stable AG Grid config objects — prevents unnecessary grid re-renders.
+  // `columnFreeze.headerComponentParams` adds the freeze pin to every column
+  // header; the resulting pinned state rides along in the column layout that
+  // `captureColumnState` already persists (localStorage + saved views).
+  const defaultColDef = useMemo(
+    () => ({
+      sortable: true,
+      filter: true,
+      resizable: true,
+      filterParams: { buttons: ["reset"] },
+      headerComponentParams: columnFreeze.headerComponentParams,
+    }),
+    [columnFreeze.headerComponentParams],
+  );
   const rowSelection = useMemo(() => ({ mode: "multiRow" as const, enableClickSelection: false, headerCheckbox: true, selectAll: "filtered" as const }), []);
-  const getRowId = useCallback((p: { data: Card }) => p.data.id, []);
-  const getRowStyle = useCallback((p: { data?: Card }) => p.data?.status === "ARCHIVED" ? { opacity: 0.6 } : undefined, []);
+  // Header row ids are namespaced by the grouping hook so switching the
+  // group-by can never hand AG Grid a stale row under a reused id.
+  const getRowId = useCallback(
+    (p: { data: InventoryRow }) => grouping.groupRowId(p.data),
+    [grouping.groupRowId],
+  );
+  // Headers are member clones — without the guard an ARCHIVED representative
+  // would dim the whole header row.
+  const getRowStyle = useCallback((p: { data?: InventoryRow }) => {
+    if (p.data?.__group) return undefined;
+    return p.data?.status === "ARCHIVED" ? { opacity: 0.6 } : undefined;
+  }, []);
   const onRowClicked = useCallback((e: RowClickedEvent<Card>) => {
+    // Collapse/expand is handled by the header renderer's own click handler.
+    if ((e.data as InventoryRow | undefined)?.__group) return;
     if (gridEditMode || !e.data || e.event?.defaultPrevented) return;
+    // A click that landed on a link inside a cell (a URL in the description)
+    // is the link's. This is AG Grid's own row listener, native and fired
+    // before React's, so a `stopPropagation` in the cell renderer never
+    // reaches it — and `preventDefault` is not an option, it would cancel the
+    // navigation the link exists for.
+    if ((e.event?.target as Element | null)?.closest?.("a")) return;
     // Let the browser handle Ctrl/Cmd/Shift+Click and middle-click — they're
     // intended for "open in new tab/window" via the real anchor in the Name
     // cell. Re-firing programmatic navigation here would also navigate the
@@ -966,7 +2393,14 @@ export default function InventoryPage() {
     navigate(`/cards/${e.data.id}`);
   }, [gridEditMode, navigate]);
 
-  // Mass-editable fields for current type
+  // Mass-editable fields for current type.
+  //
+  // The Logo column is deliberately absent, and must stay absent: applying one
+  // mark to every selected card is never what someone means, and there is no
+  // undo for it. A logo is set one card at a time from its cell (or the card
+  // page), or in bulk by an agent over MCP — `set_card_logos`, which previews
+  // under a dry run first and lands in a revertible mutation batch. Drag-fill
+  // is excluded on the same reasoning, in `isInventoryFillable` above.
   type MassEditField = {
     key: string;
     label: string;
@@ -982,10 +2416,20 @@ export default function InventoryPage() {
       fields.push({ key: "subtype", label: t("common:labels.subtype"), group: "core" });
     }
     fields.push({ key: "tags", label: t("columns.tags"), group: "core" });
+    // Parent needs one concrete type to pick from (parent is same-type by
+    // convention everywhere else), so it follows the same single-type rule as
+    // the relation fields below. A card has exactly one parent, so setting the
+    // parent of the selection is also how you make N cards children of X.
+    if (selectedType && typeConfig?.has_hierarchy) {
+      fields.push({ key: "parent", label: t("massEdit.parent.label"), group: "core" });
+    }
     if (typeConfig) {
       for (const section of typeConfig.fields_schema) {
         for (const field of section.fields) {
-          if (field.readonly) continue;
+          if (field.readonly || calculatedKeys.has(field.key)) continue;
+          // Same gate the grid columns and the export use: a user without
+          // costs.view must not be able to overwrite figures they cannot see.
+          if (field.type === "cost" && !canViewCostsGlobally) continue;
           fields.push({
             key: `attr_${field.key}`,
             label: fieldLabel(field),
@@ -1038,32 +2482,42 @@ export default function InventoryPage() {
       }
     }
     return fields;
-  }, [typeConfig, selectedType, relationTypes, visibleTypeKeys, types, t, fieldLabel, relLabel, typeLabel]);
+  }, [typeConfig, selectedType, relationTypes, visibleTypeKeys, types, t, fieldLabel, relLabel, typeLabel, canViewCostsGlobally, calculatedKeys]);
 
   const currentMassField = massEditableFields.find((f) => f.key === massEditField);
 
-  // Search for relation targets when the user is in relation mass-edit mode.
-  // Excludes the cards being mass-edited so users can't accidentally link a card to itself.
+  // Relation-target search runs on the shared `useCardSearch` engine, same as
+  // CardPicker and the diagram Insert-Cards dialog. It browses on open (no
+  // "type to search" gate), pages in more results as the listbox scrolls, and
+  // drops stale responses via the hook's request token.
   useEffect(() => {
-    if (!massEditOpen || !currentMassField?.relInfo) return;
-    if (massEditRelSearch.length < 1) {
-      setMassEditRelOptions([]);
-      return;
-    }
-    const otherTypeKey = currentMassField.relInfo.otherTypeKey;
-    const selectedSet = new Set(selectedIds);
-    const timer = setTimeout(() => {
-      api
-        .get<{ items: { id: string; name: string; type: string }[] }>(
-          `/cards?type=${otherTypeKey}&search=${encodeURIComponent(massEditRelSearch)}&page_size=20`,
-        )
-        .then((res) => {
-          setMassEditRelOptions(res.items.filter((item) => !selectedSet.has(item.id)));
-        })
-        .catch(() => setMassEditRelOptions([]));
-    }, 250);
+    const timer = setTimeout(() => setMassEditRelSearchDebounced(massEditRelSearch), 250);
     return () => clearTimeout(timer);
-  }, [massEditRelSearch, massEditOpen, currentMassField, selectedIds]);
+  }, [massEditRelSearch]);
+
+  const relSearchTypes = useMemo(
+    () => (currentMassField?.relInfo ? [currentMassField.relInfo.otherTypeKey] : []),
+    [currentMassField],
+  );
+  const {
+    items: massEditRelItems,
+    loading: massEditRelLoading,
+    hasMore: massEditRelHasMore,
+    loadMore: massEditRelLoadMore,
+  } = useCardSearch({
+    types: relSearchTypes,
+    search: massEditRelSearchDebounced,
+    enabled: massEditOpen && !!currentMassField?.relInfo,
+    pageSize: 50,
+  });
+
+  // Exclude the cards being mass-edited so a card can't be linked to itself.
+  const massEditRelOptions = useMemo(() => {
+    const selectedSet = new Set(selectedIds);
+    return massEditRelItems
+      .filter((item) => !selectedSet.has(item.id))
+      .map((item) => ({ id: item.id, name: item.name, type: item.type }));
+  }, [massEditRelItems, selectedIds]);
 
   const handleMassEdit = async () => {
     if (selectedIds.length === 0 || !massEditField) return;
@@ -1145,6 +2599,14 @@ export default function InventoryPage() {
           return;
         }
         const { relType, isSource } = currentMassField.relInfo;
+        // Attributes ride on Add only, and only for a type that has editable
+        // ones; an empty set keeps the historic "skip what is already linked".
+        const relAttrs =
+          massEditRelMode === "add" &&
+          hasEditableRelationAttributes(relType) &&
+          Object.keys(massEditRelAttrs).length > 0
+            ? massEditRelAttrs
+            : null;
         // Pre-fetch all relations of this type to determine what already exists,
         // so "add" is idempotent and "remove" can locate the relation IDs to delete.
         const allRels = await api
@@ -1158,23 +2620,36 @@ export default function InventoryPage() {
         if (massEditRelMode === "add") {
           // For each selected card × each target, create a relation if not already present.
           // We treat already-existing relations as a no-op success (idempotent).
+          //
+          // With attributes set, an existing link is NOT skipped: `POST
+          // /relations` is idempotent on (type, source, target) and writes the
+          // supplied attributes onto the row it finds — so re-running Add is how
+          // the details of links that already exist get updated. It replaces
+          // the row's whole attribute dict, so an existing link is sent its own
+          // attributes with the chosen ones laid over them: a detail the user
+          // left empty here is kept, never wiped.
           for (const sourceId of selectedIds) {
-            const existingPairs = new Set<string>();
+            const existingByOther = new Map<string, Relation>();
             for (const r of allRels) {
               const a = isSource ? r.source_id : r.target_id;
               const b = isSource ? r.target_id : r.source_id;
-              if (a === sourceId) existingPairs.add(b);
+              if (a === sourceId) existingByOther.set(b, r);
             }
             for (const tg of massEditRelTargets) {
-              if (existingPairs.has(tg.id)) continue;
+              const existing = existingByOther.get(tg.id);
+              if (existing && !relAttrs) continue;
               if (tg.id === sourceId) continue; // can't link to self
-              ops.push(
-                api.post("/relations", {
-                  type: relType.key,
-                  source_id: isSource ? sourceId : tg.id,
-                  target_id: isSource ? tg.id : sourceId,
-                }),
-              );
+              const body: Record<string, unknown> = {
+                type: relType.key,
+                source_id: isSource ? sourceId : tg.id,
+                target_id: isSource ? tg.id : sourceId,
+              };
+              if (relAttrs) {
+                body.attributes = existing
+                  ? { ...((existing.attributes as RelationAttributes | undefined) ?? {}), ...relAttrs }
+                  : relAttrs;
+              }
+              ops.push(api.post("/relations", body));
               opSourceIds.push(sourceId);
             }
           }
@@ -1244,6 +2719,51 @@ export default function InventoryPage() {
           setMassEditValue("");
           setMassEditRelTargets([]);
           setMassEditRelSearch("");
+          setMassEditRelAttrs({});
+          return;
+        }
+        setMassEditSucceeded(succeeded);
+        setMassEditBlockers(blockers);
+        return;
+      }
+
+      if (massEditField === "parent") {
+        const newParentId = massEditRelMode === "add" ? massEditParent?.id ?? null : null;
+        if (massEditRelMode === "add" && !newParentId) {
+          setMassEditError(t("massEdit.parent.pickOne"));
+          return;
+        }
+        // Per-card PATCH rather than /cards/bulk: re-parenting fails per card
+        // (a name collision under the new parent, a capability depth limit),
+        // and the blocker list below reports exactly which ones. One bulk
+        // transaction would abort every move because of a single collision.
+        const targets = selectedIds.filter((id) => id !== newParentId);
+        const results = await Promise.allSettled(
+          targets.map((id) => api.patch(`/cards/${id}`, { parent_id: newParentId })),
+        );
+        const blockers: typeof massEditBlockers = [];
+        let succeeded = 0;
+        results.forEach((r, i) => {
+          if (r.status === "fulfilled") {
+            succeeded += 1;
+            return;
+          }
+          const id = targets[i];
+          const card = data.find((d) => d.id === id);
+          blockers.push({
+            id,
+            name: card?.name ?? id,
+            missingRelations: [],
+            missingTagGroups: [],
+            message: r.reason instanceof Error ? r.reason.message : t("massEdit.failed"),
+          });
+        });
+        await loadData();
+        if (blockers.length === 0) {
+          setMassEditOpen(false);
+          setMassEditField("");
+          setMassEditValue("");
+          setMassEditParent(null);
           return;
         }
         setMassEditSucceeded(succeeded);
@@ -1307,7 +2827,7 @@ export default function InventoryPage() {
             const existing = data.find((d) => d.id === id);
             const attrs = {
               ...(existing?.attributes || {}),
-              [attrKey]: massEditValue || null,
+              [attrKey]: normalizeAttrValue(massEditValue),
             };
             return api.patch(`/cards/${id}`, { attributes: attrs });
           }),
@@ -1375,6 +2895,52 @@ export default function InventoryPage() {
   };
 
   const columnDefs = useMemo<ColDef[]>(() => {
+    // ── Display text for "Export current view" ──────────────────────────────
+    // That export reads every cell with `getCellValue({ useFormatter: true })`,
+    // which returns the `valueFormatter` output or, failing that, the RAW cell
+    // value — it never consults `cellRenderer`. So every column whose renderer
+    // maps a key to a label needs a matching `valueFormatter`, or the workbook
+    // gets internal keys and record ids instead of what's on screen (#887).
+    //
+    // Two rules for these formatters:
+    //   1. Read `p.value` ONLY, never `p.data`/`p.node`. `agSelectCellEditor`
+    //      formats its dropdown options via `formatValue(column, null, value)`,
+    //      i.e. with no row — a data-aware formatter throws and breaks inline
+    //      editing.
+    //   2. Always return a string. A nullish return falls back to the raw
+    //      value, which is exactly the bug.
+    const optionText = (options: FieldDef["options"], v: unknown): string => {
+      const opt = options?.find((o) => o.key === v);
+      if (opt) return optLabel(opt);
+      return v === null || v === undefined ? "" : String(v);
+    };
+    const optionsText = (options: FieldDef["options"], v: unknown): string =>
+      (Array.isArray(v) ? v : []).map((x) => optionText(options, x)).join(", ");
+    // Shared by the approval chip and its formatter so the two can't drift.
+    // An unrecognised status renders as an empty cell, so it exports as one.
+    const approvalText = (v?: string): string => {
+      if (!v || !(v in APPROVAL_STATUS_COLORS)) return "";
+      const labels: Record<string, string> = {
+        DRAFT: t("common:status.draft"),
+        APPROVED: t("common:status.approved"),
+        BROKEN: t("common:status.broken"),
+        REJECTED: t("common:status.rejected"),
+      };
+      return labels[v] || v;
+    };
+    // A boolean column reads and edits like a single-select one (#1266): the
+    // green Yes / blue No pill, blank when unset. Its formatter only compares
+    // `p.node` to null — the editor-dropdown case of rule 1 above — and never
+    // dereferences it.
+    const boolLabels = { yes: t("common:labels.yes"), no: t("common:labels.no") };
+    const boolColumn = {
+      ...booleanColumnDef({ ...boolLabels, none: t("common:labels.none") }),
+      cellRenderer: (p: { value?: unknown }) => {
+        const opt = booleanOption(p.value, boolLabels);
+        return opt ? <OptionChip option={opt} value={opt.key} label={opt.label} /> : null;
+      },
+    };
+
     const cols: ColDef[] = [
       {
         colId: "core_type",
@@ -1382,13 +2948,17 @@ export default function InventoryPage() {
         headerName: t("common:labels.type"),
         width: 140,
         hide: !selectedColumns.has("core_type"),
+        valueFormatter: (p: { value?: string }) => {
+          const tp = types.find((x) => x.key === p.value);
+          return tp ? typeLabel(tp) : p.value ?? "";
+        },
         cellRenderer: (p: { value: string }) => {
           const tp = types.find((x) => x.key === p.value);
           return tp ? (
             <Chip
               size="small"
               label={typeLabel(tp)}
-              sx={{ bgcolor: tp.color, color: "#fff", fontWeight: 500 }}
+              sx={{ bgcolor: tp.color, color: readableTextColor(tp.color), fontWeight: 500 }}
             />
           ) : (
             p.value
@@ -1471,6 +3041,58 @@ export default function InventoryPage() {
             },
       },
       {
+        // The card's own mark. Only built when a type in view can carry one —
+        // on a grid of types that cannot, the column would be a stripe of
+        // empty cells whose only effect was taller rows.
+        colId: LOGO_COLUMN_KEY,
+        headerName: t("columns.logo"),
+        width: 80,
+        minWidth: 60,
+        hide: !selectedColumns.has(LOGO_COLUMN_KEY),
+        // An image is neither sortable nor filterable, and it exports as
+        // nothing — the Excel writer is handed cells, not pictures.
+        sortable: false,
+        filter: false,
+        // Centres the tile in the cell; the renderer fills the cell so the
+        // type-icon placeholder lands in exactly the same place.
+        cellStyle: {
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          padding: 0,
+        },
+        cellRenderer: (p: { data?: Card }) =>
+          p.data ? (
+            <LogoCell
+              card={p.data}
+              type={types.find((x) => x.key === p.data!.type)}
+              editable={canEditLogos && p.data.status !== "ARCHIVED"}
+              onEdit={openLogoMenu}
+            />
+          ) : null,
+      },
+      {
+        colId: "core_reference",
+        field: "reference",
+        headerName: t("columns.id"),
+        width: 130,
+        sortable: true,
+        hide: !selectedColumns.has("core_reference"),
+        cellStyle: { fontFamily: "monospace", color: "var(--mui-palette-text-secondary)" },
+      },
+      {
+        // The card's other name (#1108). Editable and fill-downable like the
+        // Description column — `isInventoryFillable` needs no special case,
+        // since the column has a `field` to persist through.
+        colId: "core_alias",
+        field: "alias",
+        headerName: t("common:labels.alias"),
+        width: 160,
+        sortable: true,
+        editable: gridEditMode,
+        hide: !selectedColumns.has("core_alias"),
+      },
+      {
         colId: "core_path",
         headerName: t("columns.path"),
         flex: 1,
@@ -1482,6 +3104,92 @@ export default function InventoryPage() {
         cellStyle: { color: "var(--mui-palette-text-secondary)" },
       },
       {
+        // The immediate parent, as opposed to core_path's full ancestor chain.
+        // Editable in Grid Edit mode so a one-off move needs neither Mass Edit
+        // nor a trip to the card detail page. Only offered for a single
+        // hierarchical type, matching the Mass Edit Parent field: the picker
+        // needs one concrete type to browse.
+        colId: "core_parent",
+        field: "parent_id",
+        headerName: t("columns.parent"),
+        flex: 1,
+        minWidth: 160,
+        sortable: true,
+        hide: !selectedColumns.has("core_parent"),
+        editable: gridEditMode && !!selectedType && !!typeConfig?.has_hierarchy,
+        cellEditor: ParentCellEditor,
+        cellEditorPopup: true,
+        cellEditorParams: (p: { data: Card }) => ({
+          typeKey: p.data.type,
+          excludeIds: descendantIndex.get(p.data.id) ?? [p.data.id],
+          currentParent: p.data.parent_id
+            ? cardsById.get(p.data.parent_id) ?? null
+            : null,
+        }),
+        // The cell value is the raw parent id — see buildCardIndex for why it
+        // must not be an object resolved out of a memo.
+        valueGetter: (p: { data?: Card }) => p.data?.parent_id ?? null,
+        valueSetter: (p: { data: Card; newValue: string | null }) => {
+          p.data.parent_id = p.newValue ?? undefined;
+          return true;
+        },
+        // The value is an opaque id, so the header text filter and the sort
+        // comparator both have to work off the resolved name instead.
+        filterValueGetter: (p: { data?: Card }) => parentNameOf(p.data?.parent_id),
+        comparator: (a: string | null, b: string | null) =>
+          parentNameOf(a).localeCompare(parentNameOf(b)),
+        // …and so does the export, which would otherwise write the raw id (#887).
+        valueFormatter: (p: { value?: string | null }) => parentNameOf(p.value),
+        cellRenderer: (p: { value: string | null }) => parentNameOf(p.value),
+      },
+      ...(hierarchyLabelColumnAvailable
+        ? [
+            {
+              // The label on each row's link to ITS parent (#1100) — its own
+              // column rather than a widening of core_parent, whose cell value
+              // is documented as the raw parent id and whose editor is a card
+              // picker. Keeping them apart also lets a user show one without
+              // the other.
+              colId: "core_parent_label",
+              field: "parent_label",
+              headerName: t("columns.parentLabel"),
+              width: 170,
+              sortable: true,
+              hide: !selectedColumns.has("core_parent_label"),
+              editable: gridEditMode && !!selectedType,
+              cellEditor: "agSelectCellEditor",
+              cellEditorParams: {
+                // The same filter the card-detail popover applies, so one
+                // vocabulary never offers two different choice sets.
+                values: ["", ...hierarchyLabelOptions.filter((o) => !o.hidden).map((o) => o.key)],
+                // The dropdown stores the key but must read as the label.
+                formatValue: (v: string) =>
+                  v ? optLabel(hierarchyLabelOptions.find((o) => o.key === v)) || v : "",
+              },
+              // The stored value is an option key, so the header text filter,
+              // the sort and the export all resolve it to the localized label
+              // first — otherwise each writes a raw slug (#887).
+              filterValueGetter: (p: { data?: Card }) =>
+                hierarchyLabelText(p.data?.parent_label),
+              comparator: (a: string | null, b: string | null) =>
+                hierarchyLabelText(a).localeCompare(hierarchyLabelText(b)),
+              valueFormatter: (p: { value?: string | null }) =>
+                hierarchyLabelText(p.value),
+              cellRenderer: (p: { value?: string | null }) => {
+                if (!p.value) return null;
+                const option = hierarchyLabelOptions.find((o) => o.key === p.value);
+                return (
+                  <OptionChip
+                    option={option}
+                    value={p.value}
+                    label={option ? optLabel(option) : undefined}
+                  />
+                );
+              },
+            },
+          ]
+        : []),
+      {
         colId: "core_description",
         field: "description",
         headerName: t("common:labels.description"),
@@ -1489,6 +3197,7 @@ export default function InventoryPage() {
         minWidth: 200,
         editable: gridEditMode,
         hide: !selectedColumns.has("core_description"),
+        ...linkifiedCell,
       },
     ];
 
@@ -1509,6 +3218,13 @@ export default function InventoryPage() {
               },
             }
           : {}),
+        // Also formats the agSelectCellEditor dropdown, so Grid Edit mode now
+        // offers subtype names rather than their internal keys.
+        valueFormatter: (p: { value?: string }) => {
+          if (!p.value) return "";
+          const st = typeConfig.subtypes?.find((s) => s.key === p.value);
+          return st ? stLabel(st) : p.value;
+        },
         cellRenderer: (p: { value: string }) => {
           if (!p.value) return "";
           const st = typeConfig.subtypes?.find((s) => s.key === p.value);
@@ -1529,20 +3245,11 @@ export default function InventoryPage() {
         headerName: t("columns.lifecycle"),
         width: 150,
         hide: !selectedColumns.has("core_lifecycle"),
-        valueGetter: (p: { data: Card }) => {
-          const lc = p.data?.lifecycle || {};
-          const now = new Date().toISOString().slice(0, 10);
-          for (const phase of [
-            "endOfLife",
-            "phaseOut",
-            "active",
-            "phaseIn",
-            "plan",
-          ]) {
-            if (lc[phase] && lc[phase] <= now) return phase;
-          }
-          return "";
-        },
+        // Same resolver the badge below renders from — the cell value, the sort
+        // key and the exported text must agree with the chip the user sees.
+        valueGetter: (p: { data?: Card }) => (p.data ? getLifecyclePhase(p.data) : ""),
+        valueFormatter: (p: { value?: string }) =>
+          p.value ? t(`common:lifecycle.${p.value}`) : "",
         cellRenderer: (p: { data: Card }) => {
           const lifecycle = p.data?.lifecycle as
             | Record<string, string>
@@ -1551,27 +3258,74 @@ export default function InventoryPage() {
           return <LifecycleBadge lifecycle={lifecycle} />;
         },
       },
+      // End of life. The value is the resolved date, so sorting and the
+      // Excel export both work on a date rather than on a status word; the
+      // renderer adds the status colour, and the tooltip the provenance
+      // (product cycle, or a manually entered date).
+      ...(eolColumnAvailable
+        ? [
+            {
+              colId: EOL_COLUMN_KEY,
+              headerName: t("columns.eol"),
+              width: 160,
+              hide: !selectedColumns.has(EOL_COLUMN_KEY),
+              ...dateColumnFilterDef,
+              valueGetter: (p: { data?: Card }) =>
+                (p.data ? eolOf(p.data)?.eol_date : null) ?? "",
+              valueFormatter: (p: { value?: string }) => (p.value ? formatDate(p.value) : ""),
+              cellRenderer: (p: { data?: Card; value?: string }) => {
+                if (!p.data) return "";
+                const entry = eolOf(p.data);
+                // Absent while the statuses are still resolving means "not
+                // known yet", not "nothing recorded" — a dash either way, but
+                // the column must not claim a gap it has not confirmed.
+                if (!entry) return eolLoading ? "—" : "";
+                const color = EOL_STATUS_COLORS[entry.status];
+                const label = tReports(EOL_STATUS_LABEL_KEYS[entry.status]);
+                const title = [
+                  entry.source === "api"
+                    ? `${entry.eol_product} ${entry.eol_cycle}`
+                    : t("filter.eolManual"),
+                  entry.support_date ? `${t("columns.eolSupport")}: ${formatDate(entry.support_date)}` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+                return (
+                  <Tooltip title={title}>
+                    <Box sx={{ display: "flex", alignItems: "center", gap: 0.75 }}>
+                      <Box
+                        sx={{
+                          width: 8,
+                          height: 8,
+                          borderRadius: "50%",
+                          bgcolor: color,
+                          flexShrink: 0,
+                        }}
+                      />
+                      <span>{p.value ? formatDate(p.value) : label}</span>
+                    </Box>
+                  </Tooltip>
+                );
+              },
+            },
+          ]
+        : []),
       {
         colId: "core_approval_status",
         field: "approval_status",
         headerName: t("columns.approvalStatus"),
         width: 110,
         hide: !selectedColumns.has("core_approval_status"),
+        valueFormatter: (p: { value?: string }) => approvalText(p.value),
         cellRenderer: (p: { value: string }) => {
           const color =
             APPROVAL_STATUS_COLORS[p.value as keyof typeof APPROVAL_STATUS_COLORS];
           if (!color) return "";
-          const labels: Record<string, string> = {
-            DRAFT: t("common:status.draft"),
-            APPROVED: t("common:status.approved"),
-            BROKEN: t("common:status.broken"),
-            REJECTED: t("common:status.rejected"),
-          };
           return (
             <Chip
               size="small"
-              label={labels[p.value] || p.value}
-              sx={{ bgcolor: color, color: "#fff", fontWeight: 500 }}
+              label={approvalText(p.value)}
+              sx={{ bgcolor: color, color: "common.white", fontWeight: 500 }}
             />
           );
         },
@@ -1582,37 +3336,14 @@ export default function InventoryPage() {
         headerName: t("columns.dataQuality"),
         width: 130,
         hide: !selectedColumns.has("core_data_quality"),
-        cellRenderer: (p: { value: number }) => {
-          const v = Math.round(p.value || 0);
-          const color =
-            v >= 80 ? "#4caf50" : v >= 50 ? "#ff9800" : "#f44336";
-          return (
-            <Box
-              sx={{
-                display: "flex",
-                alignItems: "center",
-                gap: 1,
-                width: "100%",
-                pr: 1,
-              }}
-            >
-              <LinearProgress
-                variant="determinate"
-                value={v}
-                sx={{
-                  flex: 1,
-                  height: 6,
-                  borderRadius: 3,
-                  bgcolor: "action.selected",
-                  "& .MuiLinearProgress-bar": { bgcolor: color, borderRadius: 3 },
-                }}
-              />
-              <Typography variant="caption" sx={{ minWidth: 32, textAlign: "right" }}>
-                {v}%
-              </Typography>
-            </Box>
-          );
-        },
+        // The export carries the caption the bar is labelled with, not the raw
+        // float — same rounding, same "missing reads as 0%".
+        valueFormatter: (p: { value?: number }) => `${Math.round(p.value || 0)}%`,
+        cellRenderer: (p: { value: number }) => (
+          // Band colour, so the bar agrees with the sidebar chip that filters
+          // it and with the Data Quality report's segments.
+          <PercentBar value={p.value} color={bandColor(Math.round(p.value || 0))} width={72} height={6} />
+        ),
       },
       {
         colId: "core_tags",
@@ -1633,46 +3364,17 @@ export default function InventoryPage() {
         // text filter stringifies it to "[object Object]" and never matches a
         // typed tag name (issue #728). Filter on the joined tag names instead.
         filterValueGetter: (p: { data?: Card }) => tagsToFilterText(p.data?.tags),
-        cellRenderer: (p: { value: TagRef[] }) => {
-          const tags = p.value || [];
-          if (tags.length === 0) return "";
-          const visible = tags.slice(0, 3);
-          const overflow = tags.length - visible.length;
-          return (
-            <Box
-              sx={{
-                display: "flex",
-                flexWrap: "wrap",
-                gap: 0.25,
-                rowGap: "2px",
-                alignItems: "center",
-                lineHeight: 1,
-              }}
-            >
-              {visible.map((tag) => (
-                <Chip
-                  key={tag.id}
-                  label={tag.name}
-                  size="small"
-                  sx={{
-                    height: 16,
-                    fontSize: 11,
-                    "& .MuiChip-label": { px: 0.75 },
-                    ...(tag.color ? { bgcolor: tag.color, color: "#fff" } : {}),
-                  }}
-                />
-              ))}
-              {overflow > 0 && (
-                <Chip
-                  label={`+${overflow}`}
-                  size="small"
-                  variant="outlined"
-                  sx={{ height: 16, fontSize: 11, "& .MuiChip-label": { px: 0.75 } }}
-                />
-              )}
-            </Box>
-          );
-        },
+        // Ditto for the export, which stringified the refs to "[object Object]".
+        valueFormatter: (p: { value?: TagRef[] }) => tagsToFilterText(p.value),
+        cellRenderer: (p: { value: TagRef[] }) => (
+          <ChipListCell
+            items={(p.value || []).map((tag) => ({
+              key: tag.id,
+              label: tag.name,
+              color: tag.color,
+            }))}
+          />
+        ),
       }
     );
 
@@ -1683,10 +3385,14 @@ export default function InventoryPage() {
         field: "status",
         headerName: t("common:labels.status"),
         width: 110,
+        valueFormatter: (p: { value?: string }) =>
+          p.value === "ARCHIVED"
+            ? t("common:status.archived")
+            : t("common:status.active"),
         cellRenderer: (p: { value: string }) => {
           if (p.value === "ARCHIVED") {
             return (
-              <Chip size="small" label={t("common:status.archived")} sx={{ bgcolor: "#9e9e9e", color: "#fff", fontWeight: 500 }} />
+              <Chip size="small" label={t("common:status.archived")} sx={{ bgcolor: STATUS_COLORS.neutral, color: "common.white", fontWeight: 500 }} />
             );
           }
           return <Chip size="small" label={t("common:status.active")} variant="outlined" sx={{ fontWeight: 500 }} />;
@@ -1709,7 +3415,7 @@ export default function InventoryPage() {
             headerName: fieldLabel(field),
             width: 150,
             hide: !selectedColumns.has(colKey),
-            editable: gridEditMode && !field.readonly,
+            editable: gridEditMode && !field.readonly && !calculatedKeys.has(field.key),
             valueGetter: (p: { data: Card }) =>
               (p.data?.attributes || {})[field.key] ?? "",
             valueSetter: (p) => {
@@ -1724,6 +3430,10 @@ export default function InventoryPage() {
                   cellEditorParams: {
                     values: ["", ...field.options.map((o) => o.key)],
                   },
+                  // Feeds the export AND the dropdown above, which used to list
+                  // raw option keys.
+                  valueFormatter: (p: { value?: unknown }) =>
+                    optionText(field.options, p.value),
                   cellRenderer: (p: { value: string }) => {
                     const opt = field.options?.find((o) => o.key === p.value);
                     return opt ? (
@@ -1732,7 +3442,7 @@ export default function InventoryPage() {
                         label={optLabel(opt)}
                         sx={
                           opt.color
-                            ? { bgcolor: opt.color, color: "#fff" }
+                            ? { bgcolor: opt.color, color: "common.white" }
                             : {}
                         }
                       />
@@ -1744,26 +3454,21 @@ export default function InventoryPage() {
               : {}),
             ...(field.type === "multiple_select" && field.options
               ? {
-                  cellRenderer: (p: { value: unknown }) => {
-                    const arr = Array.isArray(p.value) ? p.value : [];
-                    return (
-                      <Box sx={{ display: "flex", gap: 0.5, flexWrap: "wrap" }}>
-                        {arr.map((v) => {
-                          const opt = field.options?.find((o) => o.key === v);
-                          return (
-                            <Chip
-                              key={String(v)}
-                              size="small"
-                              label={opt ? optLabel(opt) : String(v)}
-                              sx={opt?.color ? { bgcolor: opt.color, color: "#fff" } : {}}
-                            />
-                          );
-                        })}
-                      </Box>
-                    );
-                  },
+                  // Without an editor, inline editing a multi-select cell fell
+                  // back to AG Grid's text input and wrote a raw string into a
+                  // field that holds option keys (#940).
+                  cellEditor: MultiSelectCellEditor,
+                  cellEditorPopup: true,
+                  cellEditorParams: { options: field.options },
+                  valueFormatter: (p: { value?: unknown }) =>
+                    optionsText(field.options, p.value),
+                  cellRenderer: (p: { value: unknown }) => (
+                    <ChipListCell items={optionChipItems(field.options, p.value, optLabel)} />
+                  ),
                 }
               : {}),
+            ...(isFreeTextField(field.type) ? linkifiedCell : {}),
+            ...(field.type === "url" ? urlCell : {}),
             ...(field.type === "multiline_text"
               ? {
                   cellEditor: "agLargeTextCellEditor",
@@ -1771,7 +3476,27 @@ export default function InventoryPage() {
                   cellEditorParams: { rows: 8, cols: 60, maxLength: 100000 },
                 }
               : {}),
+            ...(field.type === "percentage"
+              ? {
+                  ...percentageColumnDef,
+                  cellEditor: "agNumberCellEditor",
+                  cellEditorParams: { min: 0, max: 100, precision: 2 },
+                }
+              : {}),
             ...(field.type === "date" ? dateColumnFilterDef : {}),
+            ...(field.type === "boolean" ? boolColumn : {}),
+            // Extension-typed columns render through the fieldTypes registry
+            // (same display component as card detail) and are never
+            // grid-editable — the spread order deliberately overrides the
+            // `editable` set above.
+            ...(field.type.startsWith("ext.")
+              ? {
+                  editable: false,
+                  cellRenderer: (p: { value: unknown }) => (
+                    <ExtFieldCell field={field} value={p.value} />
+                  ),
+                }
+              : {}),
           });
         }
       }
@@ -1789,13 +3514,15 @@ export default function InventoryPage() {
             (p.data?.attributes || {})[field.key] ?? "",
           ...(field.type === "single_select" && field.options
             ? {
+                valueFormatter: (p: { value?: unknown }) =>
+                  optionText(field.options, p.value),
                 cellRenderer: (p: { value: string }) => {
                   const opt = field.options?.find((o) => o.key === p.value);
                   return opt ? (
                     <Chip
                       size="small"
                       label={optLabel(opt)}
-                      sx={opt.color ? { bgcolor: opt.color, color: "#fff" } : {}}
+                      sx={opt.color ? { bgcolor: opt.color, color: "common.white" } : {}}
                     />
                   ) : (
                     p.value || ""
@@ -1805,27 +3532,25 @@ export default function InventoryPage() {
             : {}),
           ...(field.type === "multiple_select" && field.options
             ? {
-                cellRenderer: (p: { value: unknown }) => {
-                  const arr = Array.isArray(p.value) ? p.value : [];
-                  return (
-                    <Box sx={{ display: "flex", gap: 0.5, flexWrap: "wrap" }}>
-                      {arr.map((v) => {
-                        const opt = field.options?.find((o) => o.key === v);
-                        return (
-                          <Chip
-                            key={String(v)}
-                            size="small"
-                            label={opt ? optLabel(opt) : String(v)}
-                            sx={opt?.color ? { bgcolor: opt.color, color: "#fff" } : {}}
-                          />
-                        );
-                      })}
-                    </Box>
-                  );
-                },
+                valueFormatter: (p: { value?: unknown }) =>
+                  optionsText(field.options, p.value),
+                cellRenderer: (p: { value: unknown }) => (
+                  <ChipListCell items={optionChipItems(field.options, p.value, optLabel)} />
+                ),
               }
             : {}),
+          ...(isFreeTextField(field.type) ? linkifiedCell : {}),
+          ...(field.type === "url" ? urlCell : {}),
+          ...(field.type === "percentage" ? percentageColumnDef : {}),
           ...(field.type === "date" ? dateColumnFilterDef : {}),
+          ...(field.type === "boolean" ? boolColumn : {}),
+          ...(field.type.startsWith("ext.")
+            ? {
+                cellRenderer: (p: { value: unknown }) => (
+                  <ExtFieldCell field={field} value={p.value} />
+                ),
+              }
+            : {}),
         });
       }
     }
@@ -1836,29 +3561,24 @@ export default function InventoryPage() {
       const otherTypeKey = isSource ? rt.target_type_key : rt.source_type_key;
       const otherType = types.find((t) => t.key === otherTypeKey);
       const headerName = otherType ? typeLabel(otherType) : otherTypeKey;
-      const relTypeRef = rt;
+      // Edit every relation type behind this column, not just the one that
+      // survived the dedup above.
+      const relTypesRef = relTypeObjGroupMap.get(otherTypeKey) ?? [rt];
       const colKey = `rel_${otherTypeKey}`;
-      // All relation type keys that connect selectedType ↔ otherTypeKey
-      const groupKeys = relTypeGroupMap.get(otherTypeKey) || [rt.key];
 
       cols.push({
         field: colKey,
         headerName,
         width: 180,
         hide: !selectedColumns.has(colKey),
-        valueGetter: (p: { data: Card }) => {
-          // Merge names from all relation types in the group
-          const allNames: string[] = [];
-          for (const rk of groupKeys) {
-            const index = relationsMap.get(rk);
-            if (index) {
-              const names = index.get(p.data?.id);
-              if (names) allNames.push(...names);
-            }
-          }
-          // Deduplicate
-          return [...new Set(allNames)].join("; ");
-        },
+        valueGetter: (p: { data: Card }) =>
+          // Deduplicate, then sort alphabetically (#918) so the cell reads
+          // consistently and AG Grid's own sort on this column is sane. Names,
+          // not ids: two related cards sharing a name read as one value here,
+          // exactly as they always have.
+          [...new Set(relatedRefsOf(p.data?.id, otherTypeKey).map((r) => r.name))]
+            .sort((a, b) => a.localeCompare(b, i18n.language, { sensitivity: "base" }))
+            .join("; "),
         cellRenderer: (p: { value: string; data: Card }) => {
           if (gridEditMode) {
             return (
@@ -1869,7 +3589,7 @@ export default function InventoryPage() {
                   setRelEditOpen(true);
                   setRelEditFsId(p.data.id);
                   setRelEditFsName(p.data.name);
-                  setRelEditRelType(relTypeRef);
+                  setRelEditRelTypes(relTypesRef);
                 }}
                 sx={{
                   display: "flex",
@@ -1890,15 +3610,29 @@ export default function InventoryPage() {
                 <Typography
                   variant="body2"
                   sx={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}
-                  title={p.value}
+                  title={relationsLoading && !p.value ? t("columns.relationsLoading") : p.value}
                 >
-                  {p.value || <span style={{ opacity: 0.5 }}>{t("columns.clickToEdit")}</span>}
+                  {p.value ||
+                    (relationsLoading ? (
+                      <span style={{ opacity: 0.5 }}>…</span>
+                    ) : (
+                      <span style={{ opacity: 0.5 }}>{t("columns.clickToEdit")}</span>
+                    ))}
                 </Typography>
                 <MaterialSymbol icon="edit" size={14} />
               </Box>
             );
           }
-          if (!p.value) return "";
+          if (!p.value) {
+            // Distinguish "still loading" from "no relations" — an empty cell
+            // during the fetch window reads as missing data.
+            if (!relationsLoading) return "";
+            return (
+              <span style={{ opacity: 0.5 }} title={t("columns.relationsLoading")}>
+                …
+              </span>
+            );
+          }
           return (
             <Box
               sx={{
@@ -1918,6 +3652,81 @@ export default function InventoryPage() {
               >
                 {p.value}
               </Typography>
+            </Box>
+          );
+        },
+      });
+    }
+
+    // Stakeholder columns — one per stakeholder role of the selected type.
+    // The cell value is the card's StakeholderRef[] filtered to that role
+    // (already part of the /cards list payload — no extra fetch), rendered as
+    // person chips and edited via StakeholdersCellEditor in grid-edit mode.
+    for (const role of stakeholderRoles) {
+      const roleKey = role.key;
+      const roleLabel = typeLabel(role);
+      const colKey = `stakeholder_${roleKey}`;
+      cols.push({
+        colId: colKey,
+        field: colKey,
+        headerName: t("columns.stakeholderRole", { role: roleLabel }),
+        width: 180,
+        hide: !selectedColumns.has(colKey),
+        editable: gridEditMode && canManageStakeholders,
+        cellEditor: StakeholdersCellEditor,
+        cellEditorPopup: true,
+        cellEditorParams: { roleKey, roleLabel },
+        valueGetter: (p: { data?: Card }) =>
+          (p.data?.stakeholders || []).filter((s) => s.role === roleKey),
+        valueSetter: (p: { data: Card; newValue: StakeholderRef[] }) => {
+          const others = (p.data.stakeholders || []).filter((s) => s.role !== roleKey);
+          p.data.stakeholders = [...others, ...(p.newValue || [])];
+          return true;
+        },
+        // The raw value is a StakeholderRef[]. Filter on names AND emails
+        // (either should match what the user types); sort on the visible
+        // names; export/copy (valueFormatter) carries emails only.
+        filterValueGetter: (p: { data?: Card }) => {
+          const refs = (p.data?.stakeholders || []).filter((s) => s.role === roleKey);
+          return `${stakeholdersToText(refs)}; ${stakeholdersToEmails(refs)}`;
+        },
+        valueFormatter: (p: { value?: StakeholderRef[] }) => stakeholdersToEmails(p.value),
+        comparator: (a: StakeholderRef[], b: StakeholderRef[]) =>
+          stakeholdersToText(a).localeCompare(stakeholdersToText(b)),
+        cellRenderer: (p: { value: StakeholderRef[] }) => {
+          const refs = p.value || [];
+          if (refs.length === 0) return "";
+          const visible = refs.slice(0, 3);
+          const overflow = refs.length - visible.length;
+          return (
+            <Box
+              sx={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: 0.25,
+                rowGap: "2px",
+                alignItems: "center",
+                lineHeight: 1,
+              }}
+            >
+              {visible.map((s) => (
+                <Chip
+                  key={s.user_id}
+                  icon={<MaterialSymbol icon="person" size={12} />}
+                  label={s.user_display_name || s.user_email || s.user_id}
+                  size="small"
+                  variant="outlined"
+                  sx={{ height: 16, fontSize: 11, "& .MuiChip-label": { px: 0.75 } }}
+                />
+              ))}
+              {overflow > 0 && (
+                <Chip
+                  label={`+${overflow}`}
+                  size="small"
+                  variant="outlined"
+                  sx={{ height: 16, fontSize: 11, "& .MuiChip-label": { px: 0.75 } }}
+                />
+              )}
             </Box>
           );
         },
@@ -1961,17 +3770,56 @@ export default function InventoryPage() {
         hide: !selectedColumns.has("meta_updated_by"),
         valueFormatter: (p: { value?: string }) =>
           p.value ? userNameMap[p.value] ?? p.value : "",
+      },
+      {
+        colId: "meta_created_via",
+        field: "created_via",
+        headerName: t("columns.createdVia"),
+        width: 130,
+        hide: !selectedColumns.has("meta_created_via"),
+        valueFormatter: (p: { value?: string | null }) => originLabel(p.value),
+        cellRenderer: (p: { value?: string | null }) => <OriginChip origin={p.value} />,
+      },
+      {
+        colId: "meta_updated_via",
+        field: "updated_via",
+        headerName: t("columns.updatedVia"),
+        width: 130,
+        hide: !selectedColumns.has("meta_updated_via"),
+        valueFormatter: (p: { value?: string | null }) => originLabel(p.value),
+        cellRenderer: (p: { value?: string | null }) => <OriginChip origin={p.value} />,
       }
     );
 
-    return cols;
-  }, [types, typeConfig, commonFields, gridEditMode, relevantRelTypes, relTypeGroupMap, relationsMap, selectedType, parentPaths, filters.showArchived, selectedColumns, userNameMap, t, formatDate, formatDateTime, canViewCostsGlobally, tagGroups]);
+    // Dropped rather than never built, so the Logo column keeps its place next
+    // to Name for the types that do carry logos.
+    const applicable = logoColumnAvailable
+      ? cols
+      : cols.filter((c) => c.colId !== LOGO_COLUMN_KEY);
+
+    return gridColumnOrder.applyOrder(columnFreeze.applyFrozen(applicable));
+  }, [columnFreeze, gridColumnOrder, types, typeConfig, commonFields, gridEditMode, relevantRelTypes, relTypeObjGroupMap, relatedRefsOf, relationsLoading, selectedType, parentPaths, cardsById, parentNameOf, descendantIndex, filters.showArchived, selectedColumns, userNameMap, t, i18n.language, formatDate, formatDateTime, originLabel, canViewCostsGlobally, canManageStakeholders, canEditLogos, logoColumnAvailable, openLogoMenu, tagGroups, stakeholderRoles, typeLabel, eolColumnAvailable, eolOf, eolLoading, tReports, calculatedKeys]);
+
+  // Feeds the Columns tab's "Column order" section: only the columns actually
+  // on screen, built from the grid's own defs. On this page that matters twice
+  // over — the attribute, relation and stakeholder columns are metamodel-driven
+  // and `core_status` only exists while archived cards are shown, so no static
+  // catalogue could describe the live set.
+  const columnOrderItems = useMemo<ColumnOrderItem[]>(
+    () =>
+      columnDefs
+        .filter((c) => !c.hide && isOrderableColumn(c))
+        .map((c) => ({
+          colId: colIdOf(c),
+          label: c.headerName ?? colIdOf(c),
+        })),
+    [columnDefs],
+  );
 
   // Restore the saved column layout (order/width/pinning/sort) onto the grid.
   // Keyed on `columnDefs` so it re-applies each time the column *set* changes —
   // crucially when attribute/relation columns arrive after the metamodel loads,
-  // which happens *after* the grid is ready. We strip `hide` so visibility keeps
-  // flowing from `selectedColumns`. `restorePendingRef` stops the restore once
+  // which happens *after* the grid is ready. `restorePendingRef` stops the restore once
   // the user manually rearranges; `applyingLayoutRef` guards against capturing
   // the events this apply fires. Without re-applying on columnDefs changes, a
   // one-shot restore at grid-ready loses the late-arriving columns' positions.
@@ -1981,9 +3829,15 @@ export default function InventoryPage() {
     if (!layout || layout.length === 0) return;
     const api = gridRef.current?.api;
     if (!api) return;
-    const state: ColumnState[] = layout.map(({ hide: _hide, ...rest }) => rest);
+    // `hide` and `pinned` are stripped, and `applyOrder` is off: visibility
+    // flows from `selectedColumns`, freezing from `frozenColumns` and order
+    // from `columnOrder`, all via colDefs. What is left for the snapshot to
+    // own is width and sort.
+    const state: ColumnState[] = layout.map(
+      ({ hide: _hide, pinned: _pinned, ...rest }) => rest,
+    );
     applyingLayoutRef.current = true;
-    api.applyColumnState({ state, applyOrder: true });
+    api.applyColumnState({ state, applyOrder: false });
     applyingLayoutRef.current = false;
   }, [gridReady, columnDefs, layoutNonce]);
 
@@ -2072,6 +3926,46 @@ export default function InventoryPage() {
       );
     }
 
+    if (massEditField === "parent") {
+      const ownLabel = typeConfig ? typeLabel(typeConfig) : selectedType;
+      return (
+        <Box>
+          <ToggleButtonGroup
+            value={massEditRelMode}
+            exclusive
+            size="small"
+            onChange={(_, val) => { if (val) setMassEditRelMode(val); }}
+            sx={{ mb: 2 }}
+          >
+            <ToggleButton value="add" sx={{ textTransform: "none", px: 2 }}>
+              <MaterialSymbol icon="account_tree" size={16} style={{ marginRight: 6 }} />
+              {t("massEdit.parent.set")}
+            </ToggleButton>
+            <ToggleButton value="remove" sx={{ textTransform: "none", px: 2 }}>
+              <MaterialSymbol icon="link_off" size={16} style={{ marginRight: 6 }} />
+              {t("massEdit.parent.clear")}
+            </ToggleButton>
+          </ToggleButtonGroup>
+          {massEditRelMode === "add" && (
+            <CardPicker
+              types={selectedType}
+              value={massEditParent}
+              onChange={setMassEditParent}
+              excludeIds={selectedIds}
+              enabled={massEditOpen}
+              fullWidth
+              label={t("massEdit.parent.pick", { type: ownLabel })}
+            />
+          )}
+          <Typography variant="caption" color="text.secondary" sx={{ mt: 1.5, display: "block" }}>
+            {massEditRelMode === "add"
+              ? t("massEdit.parent.setHint", { count: selectedIds.length })
+              : t("massEdit.parent.clearHint", { count: selectedIds.length })}
+          </Typography>
+        </Box>
+      );
+    }
+
     if (currentMassField.relInfo) {
       const otherType = types.find((tp) => tp.key === currentMassField.relInfo!.otherTypeKey);
       const otherLabel = otherType
@@ -2107,6 +4001,18 @@ export default function InventoryPage() {
             inputValue={massEditRelSearch}
             onInputChange={(_, val) => setMassEditRelSearch(val)}
             filterOptions={(x) => x}
+            loading={massEditRelLoading}
+            openOnFocus
+            slotProps={{
+              listbox: {
+                onScroll: (event) => {
+                  const el = event.currentTarget;
+                  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 80) {
+                    if (massEditRelHasMore && !massEditRelLoading) massEditRelLoadMore();
+                  }
+                },
+              },
+            }}
             renderOption={(props, opt) => {
               const tConf = types.find((tp) => tp.key === opt.type);
               return (
@@ -2137,11 +4043,28 @@ export default function InventoryPage() {
               />
             )}
             noOptionsText={
-              massEditRelSearch
-                ? t("common:labels.noResults")
-                : t("massEdit.rel.typeToSearch", { type: otherLabel })
+              massEditRelLoading ? t("common:labels.loading") : t("common:labels.noResults")
             }
           />
+          {massEditRelMode === "add" &&
+            hasEditableRelationAttributes(currentMassField.relInfo.relType) && (
+              <Box data-testid="mass-edit-rel-attributes" sx={{ mt: 2 }}>
+                <RelationAttributesEditor
+                  relationType={currentMassField.relInfo.relType}
+                  value={massEditRelAttrs}
+                  onChange={setMassEditRelAttrs}
+                  compact
+                  disabled={massEditLoading}
+                />
+                <Typography
+                  variant="caption"
+                  color="text.secondary"
+                  sx={{ mt: 1, display: "block" }}
+                >
+                  {t("massEdit.rel.attributesHint")}
+                </Typography>
+              </Box>
+            )}
           <Typography variant="caption" color="text.secondary" sx={{ mt: 1.5, display: "block" }}>
             {massEditRelMode === "add"
               ? t("massEdit.rel.addHint", { count: selectedIds.length, type: otherLabel })
@@ -2154,46 +4077,32 @@ export default function InventoryPage() {
     const fd = currentMassField.fieldDef;
     if (!fd) return null;
 
-    if (fd.type === "single_select" && fd.options) {
-      return (
-        <FormControl fullWidth size="small">
-          <InputLabel>{t("massEdit.value")}</InputLabel>
-          <Select value={(massEditValue as string) || ""} label={t("massEdit.value")} onChange={(e) => setMassEditValue(e.target.value)}>
-            <MenuItem value=""><em>{t("massEdit.clear")}</em></MenuItem>
-            {fd.options.map((opt) => (
-              <MenuItem key={opt.key} value={opt.key}>
-                <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-                  {opt.color && <Box sx={{ width: 10, height: 10, borderRadius: "50%", bgcolor: opt.color }} />}
-                  {optLabel(opt)}
-                </Box>
-              </MenuItem>
-            ))}
-          </Select>
-        </FormControl>
-      );
-    }
-
-    if (fd.type === "number" || fd.type === "cost") {
-      return (
-        <TextField
-          fullWidth
-          size="small"
-          label={t("massEdit.value")}
-          type="number"
-          value={massEditValue ?? ""}
-          onChange={(e) => setMassEditValue(e.target.value ? Number(e.target.value) : "")}
-        />
-      );
-    }
-
+    // One editor for every field type — the same component Card Detail uses,
+    // so a multi-select gets its checkbox list, a boolean its switch, a date
+    // its picker, and an extension-contributed type its own editor. The dialog
+    // used to hand-roll this and covered only single_select/number/cost, so
+    // everything else fell through to a free-text box that wrote a raw string
+    // into a field that expects an array or a typed value (#940).
     return (
-      <TextField
-        fullWidth
-        size="small"
-        label={t("massEdit.value")}
-        value={(massEditValue as string) ?? ""}
-        onChange={(e) => setMassEditValue(e.target.value)}
-      />
+      <Box
+        // FieldEditor sizes its controls for the card-detail column layout
+        // (minWidth 200/300, never fullWidth). This descendant rule has higher
+        // specificity than its single-class sx, so the very same control fills
+        // the dialog without FieldEditor growing a layout prop. `> div >`
+        // targets FieldEditor's own root Box → its top-level control.
+        sx={{ "& > div > .MuiFormControl-root": { width: "100%", minWidth: 0 } }}
+      >
+        <FieldEditor
+          field={fd}
+          value={massEditValue}
+          onChange={setMassEditValue}
+          currencySymbol={currencySymbol}
+          canViewCosts={canViewCostsGlobally}
+        />
+        <Typography variant="caption" color="text.secondary" sx={{ mt: 1.5, display: "block" }}>
+          {t("massEdit.attr.hint", { count: selectedIds.length })}
+        </Typography>
+      </Box>
     );
   };
 
@@ -2207,7 +4116,7 @@ export default function InventoryPage() {
           PaperProps={{ sx: { width: 300 } }}
         >
           <InventoryFilterSidebar
-            types={types}
+            types={readableTypes}
             filters={filters}
             onFiltersChange={setFilters}
             collapsed={false}
@@ -2215,9 +4124,13 @@ export default function InventoryPage() {
             width={300}
             onWidthChange={() => {}}
             relevantRelTypes={relevantRelTypes}
+            allRelevantRelTypes={allRelevantRelTypes}
+            stakeholderRoles={stakeholderRoles}
             relationsMap={relationsMap}
             tagGroups={tagGroups}
             canArchive={canArchive}
+            showEolFacet={eolColumnAvailable}
+            showLinkTypeFacet={hierarchyLabelColumnAvailable}
             canShareBookmarks={canShareBookmarks}
             canOdataBookmarks={canOdataBookmarks}
             currentUserId={user?.id}
@@ -2225,15 +4138,23 @@ export default function InventoryPage() {
             onSelectedColumnsChange={setSelectedColumns}
             defaultColumns={defaultColumns}
             onResetColumns={handleResetColumns}
+            frozenColumns={columnFreeze.frozenColumns}
+            onToggleFrozen={columnFreeze.toggleFrozen}
+            columnOrderItems={columnOrderItems}
+            columnOrder={gridColumnOrder.orderedIds}
+            onColumnOrderChange={setColumnOrder}
+            onResetColumnOrder={gridColumnOrder.resetOrder}
             columnState={columnState}
             onApplyColumnState={applyColumnLayout}
             onApplyColumnFilters={applyColumnFilters}
             columnFilterModel={columnFilterModel}
+            groupBy={groupBy}
+            onGroupByChange={setGroupBy}
           />
         </Drawer>
       ) : (
         <InventoryFilterSidebar
-          types={types}
+          types={readableTypes}
           filters={filters}
           onFiltersChange={setFilters}
           collapsed={sidebarCollapsed}
@@ -2241,9 +4162,13 @@ export default function InventoryPage() {
           width={sidebarWidth}
           onWidthChange={setSidebarWidth}
           relevantRelTypes={relevantRelTypes}
+          allRelevantRelTypes={allRelevantRelTypes}
+          stakeholderRoles={stakeholderRoles}
           relationsMap={relationsMap}
           tagGroups={tagGroups}
           canArchive={canArchive}
+          showEolFacet={eolColumnAvailable}
+          showLinkTypeFacet={hierarchyLabelColumnAvailable}
           canShareBookmarks={canShareBookmarks}
           canOdataBookmarks={canOdataBookmarks}
           currentUserId={user?.id}
@@ -2251,10 +4176,18 @@ export default function InventoryPage() {
           onSelectedColumnsChange={setSelectedColumns}
           defaultColumns={defaultColumns}
           onResetColumns={handleResetColumns}
+          frozenColumns={columnFreeze.frozenColumns}
+          onToggleFrozen={columnFreeze.toggleFrozen}
+          columnOrderItems={columnOrderItems}
+          columnOrder={gridColumnOrder.orderedIds}
+          onColumnOrderChange={setColumnOrder}
+          onResetColumnOrder={gridColumnOrder.resetOrder}
           columnState={columnState}
           onApplyColumnState={applyColumnLayout}
           onApplyColumnFilters={applyColumnFilters}
           columnFilterModel={columnFilterModel}
+          groupBy={groupBy}
+          onGroupByChange={setGroupBy}
         />
       )}
 
@@ -2273,6 +4206,12 @@ export default function InventoryPage() {
             {t("page.title")}
           </Typography>
           <Chip label={t("common:items", { count: displayedRowCount ?? filteredData.length })} size="small" />
+          <GroupByMenuButton
+            axes={groupAxes}
+            groupBy={groupBy}
+            onChange={setGroupBy}
+            compact={isMobile}
+          />
           <Box sx={{ flex: 1 }} />
           {isMobile ? (
             <>
@@ -2308,11 +4247,13 @@ export default function InventoryPage() {
                   <MaterialSymbol icon="upload" size={20} />
                 </IconButton>
               </Tooltip>
-              <Tooltip title={t("common:actions.create")}>
-                <IconButton color="primary" onClick={() => setCreateOpen(true)} size="small">
-                  <MaterialSymbol icon="add" size={20} />
-                </IconButton>
-              </Tooltip>
+              {canCreateSelectedType && (
+                <Tooltip title={t("common:actions.create")}>
+                  <IconButton color="primary" onClick={() => setCreateOpen(true)} size="small">
+                    <MaterialSymbol icon="add" size={20} />
+                  </IconButton>
+                </Tooltip>
+              )}
             </>
           ) : (
             <>
@@ -2327,15 +4268,17 @@ export default function InventoryPage() {
                   {t("filter.clearColumnFilters")}
                 </Button>
               )}
-              <Button
-                variant={gridEditMode ? "contained" : "outlined"}
-                color={gridEditMode ? "primary" : "inherit"}
-                startIcon={<MaterialSymbol icon={gridEditMode ? "edit" : "edit_off"} size={18} />}
-                onClick={() => setGridEditMode((v) => !v)}
-                sx={{ textTransform: "none" }}
-              >
-                {gridEditMode ? t("toolbar.editing") : t("toolbar.gridEdit")}
-              </Button>
+              {canGridEditSelectedType && (
+                <Button
+                  variant={gridEditMode ? "contained" : "outlined"}
+                  color={gridEditMode ? "primary" : "inherit"}
+                  startIcon={<MaterialSymbol icon={gridEditMode ? "edit" : "edit_off"} size={18} />}
+                  onClick={() => setGridEditMode((v) => !v)}
+                  sx={{ textTransform: "none" }}
+                >
+                  {gridEditMode ? t("toolbar.editing") : t("toolbar.gridEdit")}
+                </Button>
+              )}
               <Button
                 variant="outlined"
                 color="inherit"
@@ -2356,14 +4299,16 @@ export default function InventoryPage() {
               >
                 {t("common:actions.import")}
               </Button>
-              <Button
-                variant="contained"
-                startIcon={<MaterialSymbol icon="add" size={18} />}
-                onClick={() => setCreateOpen(true)}
-                sx={{ textTransform: "none" }}
-              >
-                {t("common:actions.create")}
-              </Button>
+              {canCreateSelectedType && (
+                <Button
+                  variant="contained"
+                  startIcon={<MaterialSymbol icon="add" size={18} />}
+                  onClick={() => setCreateOpen(true)}
+                  sx={{ textTransform: "none" }}
+                >
+                  {t("common:actions.create")}
+                </Button>
+              )}
             </>
           )}
         </Box>
@@ -2376,9 +4321,19 @@ export default function InventoryPage() {
         >
           <MenuItem
             onClick={() => {
-              exportToExcel(filteredData, typeConfig, types, relationTypes, {
-                canViewCosts: canViewCostsGlobally,
-              });
+              // No `rel:` column for a relation whose other end the user may
+              // not see — it could only ever be empty for them.
+              exportToExcel(
+                filteredData,
+                typeConfig,
+                types,
+                relationTypes.filter(
+                  (rt) =>
+                    visibleTypeKeys.has(rt.source_type_key) &&
+                    visibleTypeKeys.has(rt.target_type_key),
+                ),
+                { canViewCosts: canViewCostsGlobally },
+              );
               setExportMenuAnchor(null);
             }}
           >
@@ -2396,8 +4351,13 @@ export default function InventoryPage() {
           >
             <ListItemText
               primary={t("export.currentView")}
-              secondary={t("export.currentViewHint")}
+              secondary={
+                relationsLoading
+                  ? t("export.waitingForRelations")
+                  : t("export.currentViewHint")
+              }
             />
+            {relationsLoading && <CircularProgress size={14} sx={{ ml: 1 }} />}
           </MenuItem>
         </Menu>
 
@@ -2431,13 +4391,7 @@ export default function InventoryPage() {
               size="small"
               variant="contained"
               color="inherit"
-              sx={{
-                color: "primary.main",
-                bgcolor: "background.paper",
-                textTransform: "none",
-                whiteSpace: "nowrap",
-                "&:hover": { bgcolor: "action.selected" },
-              }}
+              sx={{ color: "primary.main", ...SELECTION_BAR_BUTTON_SX }}
               startIcon={<MaterialSymbol icon="edit" size={16} />}
               onClick={() => {
                 setMassEditOpen(true);
@@ -2449,6 +4403,7 @@ export default function InventoryPage() {
                 setMassEditRelTargets([]);
                 setMassEditRelSearch("");
                 setMassEditRelMode("add");
+                setMassEditRelAttrs({});
               }}
             >
               {t("massEdit.title")}
@@ -2458,13 +4413,7 @@ export default function InventoryPage() {
                 size="small"
                 variant="contained"
                 color="inherit"
-                sx={{
-                  color: "#e65100",
-                  bgcolor: "background.paper",
-                  textTransform: "none",
-                  whiteSpace: "nowrap",
-                  "&:hover": { bgcolor: "action.selected" },
-                }}
+                sx={{ color: STATUS_CHIP_COLORS.warning.text, ...SELECTION_BAR_BUTTON_SX }}
                 startIcon={<MaterialSymbol icon="archive" size={16} />}
                 onClick={() => setMassArchiveOpen(true)}
               >
@@ -2476,13 +4425,7 @@ export default function InventoryPage() {
                 size="small"
                 variant="contained"
                 color="inherit"
-                sx={{
-                  color: "#2e7d32",
-                  bgcolor: "background.paper",
-                  textTransform: "none",
-                  whiteSpace: "nowrap",
-                  "&:hover": { bgcolor: "action.selected" },
-                }}
+                sx={{ color: STATUS_CHIP_COLORS.success.text, ...SELECTION_BAR_BUTTON_SX }}
                 startIcon={<MaterialSymbol icon="restore" size={16} />}
                 onClick={() => setMassRestoreOpen(true)}
               >
@@ -2494,13 +4437,7 @@ export default function InventoryPage() {
                 size="small"
                 variant="contained"
                 color="inherit"
-                sx={{
-                  color: "#c62828",
-                  bgcolor: "background.paper",
-                  textTransform: "none",
-                  whiteSpace: "nowrap",
-                  "&:hover": { bgcolor: "action.selected" },
-                }}
+                sx={{ color: STATUS_CHIP_COLORS.error.text, ...SELECTION_BAR_BUTTON_SX }}
                 startIcon={<MaterialSymbol icon="delete_forever" size={16} />}
                 onClick={() => setMassDeleteOpen(true)}
               >
@@ -2512,7 +4449,7 @@ export default function InventoryPage() {
               variant="outlined"
               color="inherit"
               sx={{
-                borderColor: "rgba(255,255,255,0.5)",
+                borderColor: alpha(theme.palette.common.white, 0.5),
                 textTransform: "none",
                 whiteSpace: "nowrap",
               }}
@@ -2523,19 +4460,52 @@ export default function InventoryPage() {
           </Box>
         )}
 
+        {/* A failed load leaves the previous rows on screen behind the alert —
+            blanking the grid would lose the user's context for no benefit. */}
+        {loadError && (
+          <Alert
+            severity="error"
+            sx={{ mb: 1 }}
+            action={
+              <Button color="inherit" size="small" onClick={() => loadData()}>
+                {t("common:actions.retry")}
+              </Button>
+            }
+          >
+            {t("common:errors.occurred")}
+          </Alert>
+        )}
+
         {/* AG Grid */}
         <Box
-          className={mode === "dark" ? "ag-theme-quartz-dark" : "ag-theme-quartz"}
-          sx={{ flex: 1, width: "100%", minHeight: 0 }}
+          ref={columnFreeze.containerRef}
+          {...cellMenu.containerProps}
+          sx={{
+            flex: 1,
+            width: "100%",
+            minHeight: 0,
+            ...columnFreeze.sx,
+            ...cellMenu.sx,
+            ...grouping.sx,
+            ...dragFill.sx,
+          }}
         >
           <AgGridReact
+            theme={mode === "dark" ? gridThemeDark : gridThemeLight}
             key={isRtl ? "rtl" : "ltr"}
             enableRtl={isRtl}
             ref={gridRef}
-            rowData={filteredData}
+            rowData={grouping.rowData}
             columnDefs={columnDefs}
-            loading={loading}
+            // Tall enough for a legible logo tile, and only while that column
+            // is on screen — every other configuration keeps the dense default.
+            rowHeight={logoColumnShown ? INVENTORY_LOGO_ROW_HEIGHT : undefined}
+            // `searchPending` covers the debounce window too, so the grid never
+            // looks settled while it is still showing the previous query's rows.
+            loading={loading || searchPending}
             rowSelection={rowSelection}
+            // Keeps the checkbox column left of every frozen column.
+            selectionColumnDef={columnFreeze.selectionColumnDef}
             onSelectionChanged={handleSelectionChanged}
             onCellValueChanged={handleCellEdit}
             onRowClicked={onRowClicked}
@@ -2545,9 +4515,11 @@ export default function InventoryPage() {
             onModelUpdated={handleModelUpdated}
             onDragStopped={captureColumnState}
             onColumnPinned={captureColumnState}
-            maintainColumnOrder
             getRowId={getRowId}
             getRowStyle={getRowStyle}
+            {...grouping.gridProps}
+            {...cellMenu.gridProps}
+            {...dragFill.gridProps}
             animateRows
             defaultColDef={defaultColDef}
             initialState={
@@ -2563,8 +4535,43 @@ export default function InventoryPage() {
                 : undefined
             }
           />
+          {grouping.stickyHeader}
+          {dragFill.overlay}
         </Box>
       </Box>
+
+      {cellMenu.menu}
+      {dragFill.dialog}
+
+      {/* Change-logo menu for the Logo column — the same one the card page uses */}
+      <CardLogoMenu
+        cardId={logoTarget?.id ?? null}
+        hasLogo={!!logoTarget?.logo_updated_at}
+        anchorEl={logoMenuAnchor}
+        onClose={() => setLogoMenuAnchor(null)}
+        onChanged={applyLogoUpdate}
+        onNotify={setLogoSnack}
+        onError={setCellEditError}
+      />
+      <Snackbar
+        open={!!logoSnack}
+        autoHideDuration={3000}
+        onClose={() => setLogoSnack("")}
+        message={logoSnack}
+        anchorOrigin={{ vertical: "bottom", horizontal: "center" }}
+      />
+
+      {/* Inline-edit failures (rejected re-parent, refused logo upload, …) */}
+      <Snackbar
+        open={!!cellEditError}
+        autoHideDuration={8000}
+        onClose={() => setCellEditError("")}
+        anchorOrigin={{ vertical: "bottom", horizontal: "center" }}
+      >
+        <Alert severity="error" variant="filled" onClose={() => setCellEditError("")}>
+          {cellEditError}
+        </Alert>
+      </Snackbar>
 
       {/* Mass Edit Dialog */}
       <Dialog open={massEditOpen} onClose={() => setMassEditOpen(false)} maxWidth="sm" fullWidth>
@@ -2646,7 +4653,10 @@ export default function InventoryPage() {
                 setMassEditValue("");
                 setMassEditRelTargets([]);
                 setMassEditRelSearch("");
+                setMassEditRelSearchDebounced("");
                 setMassEditRelMode("add");
+                setMassEditRelAttrs({});
+                setMassEditParent(null);
                 setMassEditError("");
               }}
             >
@@ -2793,15 +4803,16 @@ export default function InventoryPage() {
         cardId={previewCardId}
         open={!!previewCardId}
         onClose={() => setPreviewCardId(null)}
+        nonModal
       />
 
-      {relEditRelType && (
+      {relEditRelTypes.length > 0 && (
         <RelationCellPopover
           open={relEditOpen}
-          onClose={() => { setRelEditOpen(false); setRelEditFsId(""); setRelEditFsName(""); setRelEditRelType(null); }}
+          onClose={() => { setRelEditOpen(false); setRelEditFsId(""); setRelEditFsName(""); setRelEditRelTypes([]); }}
           cardId={relEditFsId}
           cardName={relEditFsName}
-          relationType={relEditRelType}
+          relationTypes={relEditRelTypes}
           selectedType={selectedType}
           onRelationsChanged={fetchRelations}
         />

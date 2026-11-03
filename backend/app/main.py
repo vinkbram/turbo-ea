@@ -15,6 +15,7 @@ from app.core.logging_config import configure_logging
 from app.core.rate_limit import limiter
 from app.database import engine
 from app.models import Base
+from app.services.startup_lock import startup_lock
 
 configure_logging(environment=settings.ENVIRONMENT)
 logger = logging.getLogger(__name__)
@@ -57,6 +58,34 @@ def _archive_purge_cutoff(retention_days, now):
 _OLLAMA_PULL_TIMEOUT = 600  # 10 minutes max for model pull
 _KPI_SNAPSHOT_HOUR_UTC = 2  # Capture daily snapshot at 02:00 UTC
 _TASK_PROMOTION_HOUR_UTC = 3  # Promote scheduled task occurrences at 03:00 UTC
+_AUDIT_PURGE_HOUR_UTC = 4  # Purge security audit log rows past retention at 04:00 UTC
+
+
+async def _purge_mutation_batches_once(db, *, now=None) -> int:
+    """Delete the ``mutation_batches`` rows older than the retention window.
+
+    Returns the number of rows deleted; commits only when there were any.
+    ``now`` defaults to the current time (a test pins it).
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import delete
+
+    from app.models.mutation_batch import MutationBatch
+
+    retention_days = max(1, settings.MUTATION_BATCH_RETENTION_DAYS)
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=retention_days)
+    result = await db.execute(delete(MutationBatch).where(MutationBatch.created_at <= cutoff))
+    deleted = result.rowcount or 0
+    if deleted:
+        await db.commit()
+        logger.info(
+            "Auto-purged %d mutation batch(es) older than %s (%d-day retention).",
+            deleted,
+            cutoff.isoformat(),
+            retention_days,
+        )
+    return deleted
 
 
 async def _purge_mutation_batches_loop() -> None:
@@ -69,35 +98,120 @@ async def _purge_mutation_batches_loop() -> None:
     audit log just loses the handle to roll those old batches back,
     which is the point of retention.
     """
-    from datetime import datetime, timedelta, timezone
-
-    from sqlalchemy import delete
-
     from app.database import async_session
-    from app.models.mutation_batch import MutationBatch
 
     while True:
         try:
             await asyncio.sleep(_PURGE_INTERVAL_SECONDS)
-            retention_days = max(1, settings.MUTATION_BATCH_RETENTION_DAYS)
-            cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
             async with async_session() as db:
-                result = await db.execute(
-                    delete(MutationBatch).where(MutationBatch.created_at <= cutoff)
-                )
-                deleted = result.rowcount or 0
-                if deleted:
-                    await db.commit()
-                    logger.info(
-                        "Auto-purged %d mutation batch(es) older than %s (%d-day retention).",
-                        deleted,
-                        cutoff.isoformat(),
-                        retention_days,
-                    )
+                await _purge_mutation_batches_once(db)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Error in mutation-batch purge loop")
+
+
+async def _purge_audit_log_once(db, *, now=None) -> int:
+    """Delete the security & admin audit log rows past the retention window.
+
+    The window is read from the singleton ``app_settings`` row
+    (``general_settings.auditLogRetentionDays``, default 365); ``0`` keeps
+    every row and returns ``0`` without touching the table. Returns the number
+    of rows deleted and commits only when there were any. ``now`` defaults to
+    the current time (a test pins it).
+    """
+    from datetime import datetime, timezone
+
+    from sqlalchemy import delete, select
+
+    from app.models.app_settings import AppSettings
+    from app.models.audit_log import AuditLogEntry
+    from app.services import audit_log
+
+    settings_row = (
+        await db.execute(select(AppSettings).where(AppSettings.id == "default"))
+    ).scalar_one_or_none()
+    general = (settings_row.general_settings if settings_row else None) or {}
+    retention_days = audit_log.retention_days(general)
+    cutoff = audit_log.retention_cutoff(retention_days, now or datetime.now(timezone.utc))
+    if cutoff is None:
+        return 0
+    result = await db.execute(delete(AuditLogEntry).where(AuditLogEntry.created_at <= cutoff))
+    deleted = result.rowcount or 0
+    if deleted:
+        await db.commit()
+        logger.info(
+            "Auto-purged %d audit log row(s) older than %s (%d-day retention).",
+            deleted,
+            cutoff.isoformat(),
+            retention_days,
+        )
+    return deleted
+
+
+async def _purge_audit_log_loop() -> None:
+    """Daily loop (04:00 UTC) that deletes security & admin audit log rows past
+    the admin-configured retention window. The window is re-read on every run,
+    so a changed setting takes effect without a restart; ``0`` keeps rows
+    forever. Deleting is idempotent, so a restart that doubles a run is safe."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.database import async_session
+
+    while True:
+        try:
+            now = datetime.now(timezone.utc)
+            next_run = now.replace(hour=_AUDIT_PURGE_HOUR_UTC, minute=0, second=0, microsecond=0)
+            if next_run <= now:
+                next_run += timedelta(days=1)
+            await asyncio.sleep((next_run - now).total_seconds())
+
+            async with async_session() as db:
+                await _purge_audit_log_once(db)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error in audit log purge loop")
+            # Same back-off as the other daily loops — no tight retry spiral
+            # while the database is unavailable.
+            await asyncio.sleep(3600)
+
+
+async def _ops_access_maintenance_once(db, *, now=None) -> tuple[int, int]:
+    """Deactivate rescue accounts past ``access_expires_at`` and purge the
+    signed-request nonces older than an hour. Returns ``(accounts, nonces)``
+    and commits. ``now`` defaults to the current time (a test pins it).
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import delete, select
+
+    from app.models.ops_nonce import OpsRequestNonce
+    from app.models.user import User
+
+    now = now or datetime.now(timezone.utc)
+    expired = (
+        (
+            await db.execute(
+                select(User).where(
+                    User.access_expires_at.isnot(None),
+                    User.access_expires_at < now,
+                    User.is_active == True,  # noqa: E712
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for user in expired:
+        user.is_active = False
+        user.password_setup_token = None
+        logger.info("Deactivated expired rescue account %s", user.id)
+    result = await db.execute(
+        delete(OpsRequestNonce).where(OpsRequestNonce.created_at < now - timedelta(hours=1))
+    )
+    await db.commit()
+    return len(expired), result.rowcount or 0
 
 
 async def _ops_access_maintenance_loop() -> None:
@@ -105,60 +219,47 @@ async def _ops_access_maintenance_loop() -> None:
     rescue accounts past ``access_expires_at`` (defense in depth on top of the
     ``get_current_user`` check) and purge old signed-request nonces. A no-op on
     self-hosted installs — no rescue accounts, no nonces ever exist."""
-    from datetime import datetime, timedelta, timezone
-
-    from sqlalchemy import delete, select
-
     from app.database import async_session
-    from app.models.ops_nonce import OpsRequestNonce
-    from app.models.user import User
 
     while True:
         try:
             await asyncio.sleep(3600)
             async with async_session() as db:
-                now = datetime.now(timezone.utc)
-                expired = (
-                    (
-                        await db.execute(
-                            select(User).where(
-                                User.access_expires_at.isnot(None),
-                                User.access_expires_at < now,
-                                User.is_active == True,  # noqa: E712
-                            )
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                for user in expired:
-                    user.is_active = False
-                    user.password_setup_token = None
-                    logger.info("Deactivated expired rescue account %s", user.id)
-                await db.execute(
-                    delete(OpsRequestNonce).where(
-                        OpsRequestNonce.created_at < now - timedelta(hours=1)
-                    )
-                )
-                await db.commit()
+                await _ops_access_maintenance_once(db)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Error in ops access maintenance loop")
 
 
-async def _purge_archived_cards_once(db, cutoff) -> tuple[int, int]:
-    """Permanently delete every card archived on or before ``cutoff``.
+async def _purge_archived_cards_once(db, *, now=None) -> int | None:
+    """Permanently delete the cards archived past the retention window.
 
-    Returns ``(purged_count, stranded_count)``, where ``stranded_count`` counts
-    surviving children detached from a purged parent. Split out of the loop so
-    the tests drive this implementation instead of a copy of it.
+    The window is read from the singleton ``app_settings`` row
+    (``general_settings.archiveRetentionDays``, default 30); ``0`` disables
+    the purge, in which case ``None`` is returned and nothing is touched.
+    Otherwise returns the number of cards purged (their relations go with
+    them, and a live child still pointing at a purged parent is disconnected
+    first) and commits when there were any. ``now`` defaults to the current
+    time (a test pins it).
     """
+    from datetime import datetime, timezone
+
     from sqlalchemy import or_, select
 
+    from app.models.app_settings import AppSettings
     from app.models.card import Card
     from app.models.relation import Relation
 
+    settings_row = (
+        await db.execute(select(AppSettings).where(AppSettings.id == "default"))
+    ).scalar_one_or_none()
+    general = (settings_row.general_settings if settings_row else None) or {}
+    retention_days = general.get("archiveRetentionDays", _PURGE_RETENTION_DAYS)
+    cutoff = _archive_purge_cutoff(retention_days, now or datetime.now(timezone.utc))
+    if cutoff is None:
+        # Retention disabled (0) — keep archived cards indefinitely.
+        return None
     result = await db.execute(
         select(Card).where(
             Card.status == "ARCHIVED",
@@ -168,10 +269,9 @@ async def _purge_archived_cards_once(db, cutoff) -> tuple[int, int]:
     )
     cards_to_purge = result.scalars().all()
     if not cards_to_purge:
-        return 0, 0
+        return 0
 
     purged_ids = [c.id for c in cards_to_purge]
-
     # Delete relations referencing these cards
     rels = await db.execute(
         select(Relation).where(
@@ -190,8 +290,8 @@ async def _purge_archived_cards_once(db, cutoff) -> tuple[int, int]:
     # does not order child deletes ahead of parent deletes: it batches them into a
     # single executemany, and Postgres rejects a parent row while a child still
     # references it. Detaching first makes delete order irrelevant. Restricting
-    # this to cards *outside* the purge set (as an earlier version did) meant any
-    # parent and child that aged out in the same cycle wedged the loop forever.
+    # this to cards *outside* the purge set meant any parent and child that aged
+    # out in the same cycle wedged the loop forever.
     children_res = await db.execute(select(Card).where(Card.parent_id.in_(purged_ids)))
     purged_id_set = set(purged_ids)
     stranded_count = 0
@@ -209,7 +309,13 @@ async def _purge_archived_cards_once(db, cutoff) -> tuple[int, int]:
         await db.delete(card)
 
     await db.commit()
-    return len(purged_ids), stranded_count
+    logger.info(
+        "Auto-purged %d archived cards (archived before %s); disconnected %d stranded child(ren).",
+        len(purged_ids),
+        cutoff.isoformat(),
+        stranded_count,
+    )
+    return len(purged_ids)
 
 
 async def _purge_archived_cards_loop() -> None:
@@ -222,36 +328,13 @@ async def _purge_archived_cards_loop() -> None:
     their history — are kept indefinitely. Because it is re-read every cycle,
     changing the setting takes effect without a restart.
     """
-    from datetime import datetime, timezone
-
-    from sqlalchemy import select
-
     from app.database import async_session
-    from app.models.app_settings import AppSettings
 
     while True:
         try:
             await asyncio.sleep(_PURGE_INTERVAL_SECONDS)
             async with async_session() as db:
-                settings_row = (
-                    await db.execute(select(AppSettings).where(AppSettings.id == "default"))
-                ).scalar_one_or_none()
-                general = (settings_row.general_settings if settings_row else None) or {}
-                retention_days = general.get("archiveRetentionDays", _PURGE_RETENTION_DAYS)
-                cutoff = _archive_purge_cutoff(retention_days, datetime.now(timezone.utc))
-                if cutoff is None:
-                    # Retention disabled (0) — keep archived cards indefinitely.
-                    continue
-                purged_count, stranded_count = await _purge_archived_cards_once(db, cutoff)
-                if not purged_count:
-                    continue
-                logger.info(
-                    "Auto-purged %d archived cards (archived before %s); "
-                    "disconnected %d stranded child(ren).",
-                    purged_count,
-                    cutoff.isoformat(),
-                    stranded_count,
-                )
+                await _purge_archived_cards_once(db)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -268,6 +351,7 @@ async def _kpi_snapshot_loop() -> None:
     from datetime import datetime, timedelta, timezone
 
     from app.database import async_session
+    from app.services.dashboard_kpi_service import capture_dashboard_kpis
     from app.services.kpi_snapshot_service import capture_snapshot
 
     while True:
@@ -289,12 +373,101 @@ async def _kpi_snapshot_loop() -> None:
                     snap.approved_count,
                     snap.broken_count,
                 )
+            # The admins' own KPI widgets, in a session of their own: a stale
+            # widget query must not cost the built-in KPIs their day.
+            try:
+                async with async_session() as db:
+                    captured = await capture_dashboard_kpis(db)
+                    await db.commit()
+                    logger.info("Captured %d dashboard KPI snapshot(s)", len(captured))
+            except Exception:
+                logger.exception("Error capturing dashboard KPI snapshots")
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Error in KPI snapshot loop")
             # Avoid tight retry loop if something is broken.
             await asyncio.sleep(3600)
+
+
+async def _license_refresh_loop() -> None:
+    """Daily loop that auto-renews the extension license from the store.
+
+    Only acts when the active license carries a store-issued renewal
+    credential; a renewing Stripe subscription then extends the license with
+    no customer action, and an auto-renew change made in the billing portal
+    (cancellation/reactivation) reaches the instance within a day. Silent on
+    air-gapped / offline installs (the fetch just fails debug-quietly), and
+    manually issued licenses are never touched. Runs shortly after boot
+    (catch-up after downtime) and then every 24h.
+
+    ``force=True`` deliberately skips the expiry-window gate: renewal
+    *metadata* (the auto_renew flags) can change months before expiry, and
+    one small daily request against the stateless store keeps the display
+    truthful. The store still only returns what live Stripe state supports,
+    and the instance still applies only verified, non-shrinking licenses.
+    """
+    from app.database import async_session
+    from app.services.extensions.license_refresh import refresh_license_if_due
+
+    delay = 120  # first attempt shortly after boot, then daily
+    while True:
+        try:
+            await asyncio.sleep(delay)
+            delay = 24 * 3600
+            async with async_session() as db:
+                await refresh_license_if_due(db, force=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error in extension license refresh loop")
+
+
+async def _update_check_loop() -> None:
+    """Daily loop that notifies administrators when a newer release exists.
+
+    Awareness only — nothing is downloaded, installed or restarted. Runs
+    shortly after boot (so an instance that has been off for a while catches up
+    without waiting a day) and then every 24h. Silent on air-gapped installs,
+    and skipped entirely when an admin turns the check off.
+    """
+    from app.services.update_check import run_update_check
+
+    delay = 180  # first attempt shortly after boot, then daily
+    while True:
+        try:
+            await asyncio.sleep(delay)
+            delay = 24 * 3600
+            await run_update_check()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error in update check loop")
+
+
+async def _extension_store_check_loop() -> None:
+    """Daily loop that notifies administrators about new and updated extensions.
+
+    Awareness only — nothing is downloaded, installed or restarted. Runs shortly
+    after boot (so an instance that has been off for a while catches up without
+    waiting a day) and then every 24h. Silent on air-gapped installs, and
+    skipped entirely when an admin turns the notices off.
+
+    Staggered behind the license refresh (120s) and the app-update check (180s):
+    firing three outbound probes within a second of boot is a needless burst.
+    """
+    from app.services.extension_store_check import run_extension_store_check
+
+    delay = 240  # first attempt shortly after boot, then daily
+    while True:
+        try:
+            await asyncio.sleep(delay)
+            delay = 24 * 3600
+            await run_extension_store_check()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error in extension store check loop")
 
 
 async def _promote_recurring_tasks_loop() -> None:
@@ -347,8 +520,39 @@ async def _promote_recurring_tasks_loop() -> None:
 
 
 # Marker in app_settings.general_settings recording that the one-shot
-# canonical data-quality rescore has run on this install.
-_DQ_RESCORE_FLAG = "dataQualityCanonicalRescoreDone"
+# canonical data-quality rescore has run on this install. The key is
+# VERSIONED: whenever the scoring rules change, bump the suffix so the next
+# boot re-scores the whole inventory once — stored scores otherwise stay
+# stale until each card is individually edited. Old markers remain in
+# app_settings harmlessly.
+#   V2 (2.52.0) — the mandatory-field gate that pins incomplete cards to 0.
+#   V3 (2.59.0) — the stakeholders bucket became a single yes/no slot instead
+#                 of one slot per role defined on the card type.
+_DQ_RESCORE_FLAG = "dataQualityCanonicalRescoreDoneV3"
+
+
+async def _one_shot_upgrade_announcement() -> None:
+    """Tell every user what changed, once, on the first boot of a new version.
+
+    Runs once per boot, not on a loop: a marker in ``app_settings`` makes every
+    restart on the same version a no-op. A fresh install, a rollback, and an
+    instance with announcements switched off all record the version and stay
+    quiet — see ``announce_upgrade_if_needed``.
+    """
+    from app.database import async_session
+    from app.services.upgrade_announce import announce_upgrade_if_needed
+
+    try:
+        async with async_session() as db:
+            notified = await announce_upgrade_if_needed(db)
+            await db.commit()
+            if notified:
+                logger.info("Announced the upgrade to %s to %d user(s)", APP_VERSION, notified)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # Marker not written — the announcement retries on the next startup.
+        logger.exception("Upgrade announcement failed")
 
 
 async def _one_shot_data_quality_rescore() -> None:
@@ -430,6 +634,33 @@ async def _ensure_initial_kpi_snapshot() -> None:
         logger.exception("Failed to capture initial KPI snapshot")
 
 
+async def _ensure_initial_dashboard_kpi_snapshot() -> None:
+    """Capture the dashboard KPI widgets once on startup if their table is empty.
+
+    Separate from ``_ensure_initial_kpi_snapshot``, which returns early on
+    every install that already has a built-in snapshot — i.e. every upgrade —
+    so it would never record a baseline for the KPI widgets an upgraded
+    install's admins add before the first 02:00 UTC tick.
+    """
+    from sqlalchemy import select as _sel
+
+    from app.database import async_session
+    from app.models.dashboard import DashboardKpiSnapshot
+    from app.services.dashboard_kpi_service import capture_dashboard_kpis
+
+    try:
+        async with async_session() as db:
+            existing = await db.execute(_sel(DashboardKpiSnapshot.id).limit(1))
+            if existing.scalar_one_or_none() is not None:
+                return
+            captured = await capture_dashboard_kpis(db)
+            await db.commit()
+            if captured:
+                logger.info("Captured initial dashboard KPI baseline (%d)", len(captured))
+    except Exception:
+        logger.exception("Failed to capture initial dashboard KPI snapshot")
+
+
 async def _auto_configure_ai() -> None:
     """Write AI config into app_settings when AI_AUTO_CONFIGURE is enabled.
 
@@ -476,6 +707,16 @@ async def _auto_configure_ai() -> None:
         logger.info("[ai] Auto-configured AI: provider=%s  model=%s", provider_url, model)
 
 
+def _ollama_has_model(available: list[str], model: str) -> bool:
+    """Whether Ollama's ``/api/tags`` list holds exactly ``model``.
+
+    Ollama lists every model with its tag, and a name given without one
+    means ``:latest``. Another size of the same family (``gemma3:27b`` for
+    ``gemma3:4b``) is a different model and does not count.
+    """
+    return (model if ":" in model else f"{model}:latest") in available
+
+
 async def _ensure_ollama_model() -> None:
     """Background task: pull the configured model if Ollama doesn't have it yet.
 
@@ -516,8 +757,7 @@ async def _ensure_ollama_model() -> None:
             resp = await client.get(tags_url)
             resp.raise_for_status()
             available = [m.get("name", "") for m in resp.json().get("models", [])]
-            # Check both exact match and name without tag (e.g. "gemma3:4b" or "gemma3")
-            if any(model in m or m.startswith(model.split(":")[0]) for m in available):
+            if _ollama_has_model(available, model):
                 logger.info("[ai] Model '%s' already available in Ollama", model)
                 return
     except httpx.HTTPError as exc:
@@ -536,22 +776,17 @@ async def _ensure_ollama_model() -> None:
         logger.exception("[ai] Unexpected error pulling model '%s'", model)
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    # ── C2: Refuse startup with default secret key in non-development envs ──
-    if settings.SECRET_KEY in _DEFAULT_SECRET_KEYS:
-        env = settings.ENVIRONMENT
-        if env != "development":
-            raise RuntimeError(
-                "SECRET_KEY must be set to a strong random value in production. "
-                'Generate one with: python -c "import secrets; print(secrets.token_urlsafe(64))"'
-            )
-        else:
-            logger.warning(
-                "Using default SECRET_KEY — acceptable for development only. "
-                "Set a strong SECRET_KEY before deploying to production."
-            )
+async def _migrate_and_seed(extension_load_report) -> list[asyncio.Task]:
+    """Bring the database to the current schema and seed it.
 
+    Runs the Alembic upgrade (or ``create_all`` on a fresh database), loads
+    the persisted settings, seeds the metamodel and the optional demo data,
+    mints the instance ID and initialises the extensions — everything that
+    writes to the database before the app serves its first request. Called
+    under :func:`startup_lock` so two overlapping instances never do this at
+    once; returns the extension job tasks so the caller can cancel them on
+    shutdown.
+    """
     from alembic.config import Config
     from sqlalchemy import inspect as sa_inspect
     from sqlalchemy import text
@@ -769,6 +1004,71 @@ async def lifespan(app: FastAPI):
             else:
                 print(f"[seed_security] Skipped: {result.get('reason', 'unknown')}")
 
+    # Seed card logos (brand marks from the bundled packs + NexaTech house
+    # marks). After the base cards and the admin user, both of which it needs.
+    if settings.SEED_DEMO:
+        from app.services.seed_demo_logos import seed_logo_demo_data
+
+        async with async_session() as db:
+            result = await seed_logo_demo_data(db)
+            if not result.get("skipped"):
+                print(
+                    f"[seed_logos] Seeded {result['brand_logos']} brand logos, "
+                    f"{result['house_logos']} house logos"
+                )
+            else:
+                print(f"[seed_logos] Skipped: {result.get('reason', 'unknown')}")
+
+    # Seed workspace organisation: web portals, diagram groups, one published
+    # diagram and favourites. Last, because it attaches to the diagrams the
+    # extras seeder creates and needs the ppmEnabled flag the PPM seeder sets.
+    if settings.SEED_DEMO:
+        from app.services.seed_demo_workspace import seed_workspace_demo_data
+
+        async with async_session() as db:
+            result = await seed_workspace_demo_data(db)
+            if not result.get("skipped"):
+                print(
+                    f"[seed_workspace] Seeded {result['portals']} web portals, "
+                    f"{result['diagram_groups']} diagram groups, "
+                    f"{result['published_diagrams']} published diagrams, "
+                    f"{result['card_favorites']} card favourites, "
+                    f"{result['diagram_favorites']} diagram favourites"
+                )
+            else:
+                print(f"[seed_workspace] Skipped: {result.get('reason', 'unknown')}")
+
+    # ── Extension Store: mint/load the instance ID (licensing identity —
+    # must exist before the registry evaluates license binding), then
+    # reconcile statuses, load license/registry, run per-extension
+    # migrations, fire on_startup hooks, spawn job loops.
+    from app.services.extensions.instance_id import ensure_instance_id
+    from app.services.extensions.startup import initialize_extensions
+
+    async with async_session() as db:
+        await ensure_instance_id(db)
+    return await initialize_extensions(extension_load_report)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # ── C2: Refuse startup with default secret key in non-development envs ──
+    if settings.SECRET_KEY in _DEFAULT_SECRET_KEYS:
+        env = settings.ENVIRONMENT
+        if env != "development":
+            raise RuntimeError(
+                "SECRET_KEY must be set to a strong random value in production. "
+                'Generate one with: python -c "import secrets; print(secrets.token_urlsafe(64))"'
+            )
+        else:
+            logger.warning(
+                "Using default SECRET_KEY — acceptable for development only. "
+                "Set a strong SECRET_KEY before deploying to production."
+            )
+
+    async with startup_lock(engine):
+        extension_job_tasks = await _migrate_and_seed(extension_load_report)
+
     # Auto-configure bundled Ollama AI when AI_AUTO_CONFIGURE=true
     ollama_task = None
     if settings.AI_AUTO_CONFIGURE:
@@ -784,18 +1084,39 @@ async def lifespan(app: FastAPI):
     # have their batch_id NULLed (FK is ON DELETE SET NULL).
     batch_purge_task = asyncio.create_task(_purge_mutation_batches_loop())
 
+    # Daily security & admin audit log retention purge (04:00 UTC; the window
+    # is ``general_settings.auditLogRetentionDays``, default 365, 0 = forever).
+    audit_purge_task = asyncio.create_task(_purge_audit_log_loop())
+
     # Capture an initial KPI baseline (no-op if table already has rows) and
     # start the daily snapshot loop that powers dashboard trend indicators.
     await _ensure_initial_kpi_snapshot()
+    await _ensure_initial_dashboard_kpi_snapshot()
     kpi_task = asyncio.create_task(_kpi_snapshot_loop())
 
     # Start the daily mitigation-task promotion loop that lifts
     # scheduled cycles to open once their lead window opens.
     promote_task = asyncio.create_task(_promote_recurring_tasks_loop())
 
+    # Daily extension-license auto-renewal from the store (no-op for
+    # manually issued licenses and on air-gapped installs).
+    license_refresh_task = asyncio.create_task(_license_refresh_loop())
+
+    # Daily "a newer release exists" check that notifies administrators via the
+    # bell. Notification only — never downloads or installs anything.
+    update_check_task = asyncio.create_task(_update_check_loop())
+
+    # Daily "new / updated extensions in the store" check that notifies
+    # administrators via the bell. Notification only — never installs anything.
+    extension_store_task = asyncio.create_task(_extension_store_check_loop())
+
     # One-shot canonical data-quality rescore (guarded by a settings marker;
     # a no-op on every boot after the first successful run).
     dq_rescore_task = asyncio.create_task(_one_shot_data_quality_rescore())
+
+    # One-shot "the app was updated" announcement to every user (guarded by a
+    # settings marker; a no-op on every boot that is not a version change).
+    upgrade_announce_task = asyncio.create_task(_one_shot_upgrade_announcement())
 
     # Hourly ops-access maintenance: expire rescue accounts + purge ops nonces.
     ops_access_task = asyncio.create_task(_ops_access_maintenance_loop())
@@ -803,6 +1124,13 @@ async def lifespan(app: FastAPI):
     yield
 
     # Cancel background tasks on shutdown
+    for ext_task in extension_job_tasks:
+        ext_task.cancel()
+    for ext_task in extension_job_tasks:
+        try:
+            await ext_task
+        except asyncio.CancelledError:
+            pass
     purge_task.cancel()
     try:
         await purge_task
@@ -811,6 +1139,11 @@ async def lifespan(app: FastAPI):
     batch_purge_task.cancel()
     try:
         await batch_purge_task
+    except asyncio.CancelledError:
+        pass
+    audit_purge_task.cancel()
+    try:
+        await audit_purge_task
     except asyncio.CancelledError:
         pass
     kpi_task.cancel()
@@ -823,6 +1156,21 @@ async def lifespan(app: FastAPI):
         await promote_task
     except asyncio.CancelledError:
         pass
+    license_refresh_task.cancel()
+    try:
+        await license_refresh_task
+    except asyncio.CancelledError:
+        pass
+    update_check_task.cancel()
+    try:
+        await update_check_task
+    except asyncio.CancelledError:
+        pass
+    extension_store_task.cancel()
+    try:
+        await extension_store_task
+    except asyncio.CancelledError:
+        pass
     ops_access_task.cancel()
     try:
         await ops_access_task
@@ -832,6 +1180,12 @@ async def lifespan(app: FastAPI):
         dq_rescore_task.cancel()
         try:
             await dq_rescore_task
+        except asyncio.CancelledError:
+            pass
+    if not upgrade_announce_task.done():
+        upgrade_announce_task.cancel()
+        try:
+            await upgrade_announce_task
         except asyncio.CancelledError:
             pass
     if ollama_task and not ollama_task.done():
@@ -873,6 +1227,9 @@ app.add_middleware(
 # payload. Unknown / absent header => no tag (keeps existing UI events clean).
 import uuid as _uuid_for_batch  # noqa: E402
 
+from app.core.request_context import client_ip as _client_ip  # noqa: E402
+from app.core.request_context import request_client as _request_client  # noqa: E402
+from app.core.request_context import user_agent as _user_agent  # noqa: E402
 from app.core.security import decode_access_token as _decode_token_for_impersonation  # noqa: E402
 from app.services.event_bus import (  # noqa: E402
     request_batch_id as _request_batch_id,
@@ -945,6 +1302,11 @@ async def capture_request_origin(request, call_next):
                 impersonation_pair = (str(sub), str(impersonated_role))
     impersonation_token = _request_impersonation.set(impersonation_pair)
 
+    # Client address + user agent for the security audit log
+    # (``services/audit_log.record``). ``X-Real-IP`` is honoured only when
+    # ``TRUST_PROXY_HEADERS`` is on — see ``core/request_context.py``.
+    client_token = _request_client.set((_client_ip(request), _user_agent(request)))
+
     try:
         return await call_next(request)
     finally:
@@ -952,9 +1314,25 @@ async def capture_request_origin(request, call_next):
         _request_batch_id.reset(batch_token)
         _request_endpoint.reset(endpoint_token)
         _request_impersonation.reset(impersonation_token)
+        _request_client.reset(client_token)
 
 
 app.middleware("http")(capture_request_origin)
+
+# ── Extension Store: load vendor-signed extensions BEFORE mounting the API ──
+# Routes are static once the app serves, so extension routers must be mounted
+# here; activation (enabled + license entitlement) is enforced per-request by
+# require_extension. Every installed bundle's signature is re-verified on each
+# boot; a broken extension is quarantined and can never block core startup.
+from app.services.extensions.loader import (  # noqa: E402
+    load_extensions,
+    merge_extension_permissions,
+    mount_extension_routers,
+)
+
+extension_load_report = load_extensions()
+mount_extension_routers(api_router, extension_load_report)
+merge_extension_permissions(extension_load_report)
 
 app.include_router(api_router, prefix=settings.API_V1_PREFIX)
 

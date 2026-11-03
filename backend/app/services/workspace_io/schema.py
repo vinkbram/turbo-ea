@@ -20,17 +20,28 @@ The workbook is the source of truth for references; asset-owning sheets carry an
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from app.models.calculation import Calculation
+from app.models.card_type_category import CardTypeCategory
 from app.models.compliance_regulation import ComplianceRegulation
+from app.models.dashboard import Dashboard
 from app.models.ea_principle import EAPrinciple
 from app.models.resource_type import ResourceType
 from app.models.role import Role
 from app.models.stakeholder_role_definition import StakeholderRoleDefinition
 
 # Bump when the on-disk shape changes incompatibly. The importer refuses a
-# bundle whose major version it does not understand.
+# bundle whose major version it does not understand. An *added* column is not
+# incompatible — every reader ignores a column it does not know and treats one
+# a bundle lacks as "nothing to say" — so ``source_id`` (#1246) did not bump it:
+# a bump would refuse every bundle exported before it.
 FORMAT_VERSION = "1"
+
+# The id a card, relation or tag row had on the exporting instance. Never
+# written to a row (those land under new primary keys); the importer maps it to
+# the target's id to translate the ids other rows hold inside their blobs.
+SOURCE_ID_COLUMN = "source_id"
 
 WORKBOOK_NAME = "workspace.xlsx"
 MANIFEST_NAME = "manifest.json"
@@ -47,6 +58,8 @@ SHEET_CALCULATIONS = "Calculations"
 SHEET_PRINCIPLES = "Principles"
 SHEET_COMPLIANCE_REGS = "ComplianceRegs"
 SHEET_RESOURCE_TYPES = "ResourceTypes"
+SHEET_CARD_TYPE_CATEGORIES = "CardTypeCategories"
+SHEET_DASHBOARDS = "Dashboards"
 SHEET_SETTINGS = "Settings"
 SHEET_USERS = "Users"
 SHEET_CARDS = "Cards"
@@ -128,6 +141,23 @@ def build_ref_string(parent_segments: list[str], name: str) -> str:
     return PATH_SEP.join(encode_path_segment(s) for s in [*parent_segments, name])
 
 
+def ancestor_names(card: Any, card_map: dict[Any, Any]) -> list[str]:
+    """Names of ``card``'s ancestors in ``card_map``, root first.
+
+    The one parent walk behind every exported ``parent_path`` cell and card
+    ref. It stops at an ancestor missing from ``card_map`` (archived and not
+    exported), at a cycle, and at ``MAX_PATH_DEPTH``.
+    """
+    segments: list[str] = []
+    seen: set[Any] = set()
+    current = card_map.get(card.parent_id)
+    while current is not None and current.id not in seen and len(segments) < MAX_PATH_DEPTH:
+        seen.add(current.id)
+        segments.insert(0, current.name)
+        current = card_map.get(current.parent_id)
+    return segments
+
+
 # ---------------------------------------------------------------------------
 # Declarative registry for the "simple" config tables — a flat list of scalar
 # and JSON columns upserted by a natural key. The metamodel, settings, users,
@@ -180,6 +210,7 @@ CONFIG_SECTIONS: tuple[ConfigSection, ...] = (
             "color",
             "permissions",
             "is_archived",
+            "counts_for_quality",
             "sort_order",
             "translations",
         ),
@@ -246,5 +277,47 @@ CONFIG_SECTIONS: tuple[ConfigSection, ...] = (
             "translations",
         ),
         json_columns=frozenset({"translations"}),
+    ),
+    # The EA layers card types sit in. Exported generically like the rest, but
+    # APPLIED by a bespoke ``_apply_card_type_categories`` that runs before the
+    # card types and never edits a built-in row on the target (the generic
+    # applier would overwrite every column, ``built_in`` included).
+    ConfigSection(
+        sheet=SHEET_CARD_TYPE_CATEGORIES,
+        model=CardTypeCategory,
+        natural_key=("key",),
+        columns=(
+            "key",
+            "label",
+            "color",
+            "sort_order",
+            "built_in",
+            "translations",
+        ),
+        json_columns=frozenset({"translations"}),
+    ),
+    # Homepage dashboards. ``widgets`` names card-type, field and status keys
+    # only — never a card, relation or tag id (the widget schema refuses one) —
+    # so it transfers verbatim with no remap. The generic applier overwrites
+    # ``built_in`` and ``is_hidden`` too, which is safe: the built-in keys are
+    # the same on every instance. ``dashboard_kpi_snapshots`` is instance-local
+    # history and is not transferred, like ``kpi_snapshots``.
+    ConfigSection(
+        sheet=SHEET_DASHBOARDS,
+        model=Dashboard,
+        natural_key=("key",),
+        columns=(
+            "key",
+            "name",
+            "translations",
+            "description",
+            "icon",
+            "built_in",
+            "is_hidden",
+            "sort_order",
+            "allowed_roles",
+            "widgets",
+        ),
+        json_columns=frozenset({"translations", "allowed_roles", "widgets"}),
     ),
 )

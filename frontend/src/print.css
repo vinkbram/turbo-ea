@@ -60,20 +60,25 @@
     max-width: none !important;
   }
 
-  /* ---- Force grid columns to match desktop layout ---- */
+  /* ---- Force grid columns to match the chosen column count ---- */
   /* MUI responsive breakpoints collapse during print because the print
-     viewport is narrower than the lg breakpoint (1200px). Override with
-     the intended column counts so print matches screen. */
-  .report-print-grid-4 {
-    grid-template-columns: repeat(4, 1fr) !important;
+     viewport is narrower than the lg breakpoint (1200px), so the grid would
+     drop to a single column. Re-assert the count the user picked in the
+     report's column picker (see components/cardColumns.ts). */
+  .report-print-grid-1 {
+    grid-template-columns: 1fr !important;
+  }
+  .report-print-grid-2 {
+    grid-template-columns: repeat(2, 1fr) !important;
   }
   .report-print-grid-3 {
     grid-template-columns: repeat(3, 1fr) !important;
   }
 
   /* Tighten grid gap for print compactness */
-  .report-print-grid-3,
-  .report-print-grid-4 {
+  .report-print-grid-1,
+  .report-print-grid-2,
+  .report-print-grid-3 {
     gap: 8px !important;
   }
 
@@ -110,8 +115,8 @@
     gap: 8px !important;
   }
 
-  /* Make Recharts charts more compact */
-  .report-chart-area .recharts-responsive-container {
+  /* Make ECharts charts more compact */
+  .report-chart-area .echart-container {
     max-height: 350px !important;
   }
 
@@ -122,9 +127,44 @@
 
   /* Prevent page breaks inside individual visual blocks */
   .report-chart-area .MuiPaper-root,
-  .report-chart-area .recharts-wrapper,
+  .report-chart-area .echart-container,
   .report-chart-area > .MuiBox-root > .MuiBox-root {
     break-inside: avoid;
+  }
+
+  /* ---- PPM Portfolio (Gantt grid) ---- */
+
+  /* The tab strip is navigation, not content */
+  .ppm-home-tabs {
+    display: none !important;
+  }
+
+  /* On screen the grid scrolls horizontally inside a 1100px floor. Printing
+     that clips every column past the page edge, so release both and let the
+     columns compress into the printable width. */
+  .ppm-portfolio-scroll {
+    overflow: visible !important;
+  }
+  .ppm-portfolio-grid {
+    min-width: 0 !important;
+  }
+
+  /* A sticky header prints only on the first page and can overlap rows —
+     put it back in flow. */
+  .ppm-portfolio-head {
+    position: static !important;
+  }
+
+  /* The rows live in one tall Paper; the generic report rule above would
+     keep it on a single page and clip the overflow. Let it break, but never
+     through an initiative row, a group header or a totals row. */
+  .ppm-portfolio .MuiPaper-root,
+  .ppm-portfolio > .MuiBox-root,
+  .ppm-portfolio .MuiBox-root > .MuiBox-root {
+    break-inside: auto !important;
+  }
+  .ppm-portfolio [data-export-row] {
+    break-inside: avoid !important;
   }
 
   /* Remove box shadows and unnecessary borders */

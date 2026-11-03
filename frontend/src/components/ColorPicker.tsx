@@ -6,12 +6,13 @@ import Popover from "@mui/material/Popover";
 import Typography from "@mui/material/Typography";
 import Tooltip from "@mui/material/Tooltip";
 import Sketch from "@uiw/react-color-sketch";
+import { contrastRatio, isHexColor } from "@/lib/color";
 
 /**
  * Curated preset colors for the Sketch picker bottom row.
  * 12 hues x 5 shades — gives a wide range of modern colors.
  */
-const PRESET_COLORS = [
+export const PRESET_COLORS = [
   // row 1: vivid primaries + accents
   "#f87171", "#fb923c", "#fbbf24", "#4ade80", "#2dd4bf",
   "#22d3ee", "#60a5fa", "#818cf8", "#a78bfa", "#f472b6",
@@ -55,6 +56,19 @@ interface ColorPickerProps {
   /** Compact mode — smaller swatch trigger, no label. For inline option rows. */
   compact?: boolean;
   label?: string;
+  /**
+   * Show an advisory (never blocking) caption when the draft color is nearly
+   * invisible against the light or dark theme paper — mirrors the navbar
+   * style card's contrast hint. Opt-in for admin-facing pickers whose colors
+   * paint large surfaces (card types, tags).
+   */
+  warnLowContrast?: boolean;
+  /**
+   * Live sample panel rendered beside the picker inside the popover, called
+   * with the current draft color on every change — e.g. the card-type
+   * light/dark preview (`TypeColorPreview`). Omit for the plain picker.
+   */
+  renderPreview?: (draft: string) => React.ReactNode;
 }
 
 export default function ColorPicker({
@@ -63,6 +77,8 @@ export default function ColorPicker({
   disabled,
   compact,
   label,
+  warnLowContrast,
+  renderPreview,
 }: ColorPickerProps) {
   const { t } = useTranslation("common");
   const [anchorEl, setAnchorEl] = useState<HTMLElement | null>(null);
@@ -106,6 +122,13 @@ export default function ColorPicker({
     event.stopPropagation();
     setDraft(color);
   };
+
+  // Advisory only — a color this close to pure white or the dark-theme paper
+  // renders near-invisible accents (borders, chips) in that theme.
+  const lowContrast =
+    !!warnLowContrast &&
+    isHexColor(draft) &&
+    (contrastRatio(draft, "#ffffff") < 1.6 || contrastRatio(draft, "#121212") < 1.6);
 
   return (
     <>
@@ -168,6 +191,7 @@ export default function ColorPicker({
         transformOrigin={{ vertical: "top", horizontal: "left" }}
         slotProps={{ paper: { sx: { p: 0, overflow: "visible" } } }}
       >
+        <Box sx={{ display: "flex", flexDirection: "row", alignItems: "stretch" }}>
         <Box sx={{ display: "flex", flexDirection: "column" }}>
           {/* Recent colors row */}
           {recent.length > 0 && (
@@ -210,6 +234,17 @@ export default function ColorPicker({
             onChange={(color) => setDraft(color.hex)}
           />
 
+          {/* Advisory contrast hint (never blocks saving) */}
+          {lowContrast && (
+            <Typography
+              variant="caption"
+              color="warning.main"
+              sx={{ px: 1.5, pt: 0.75, maxWidth: 220 }}
+            >
+              {t("colorPicker.contrastWarning")}
+            </Typography>
+          )}
+
           {/* Save / Cancel buttons */}
           <Box
             sx={{
@@ -228,6 +263,22 @@ export default function ColorPicker({
               {t("actions.save")}
             </Button>
           </Box>
+        </Box>
+
+        {/* Live sample panel (e.g. card-type light/dark preview) */}
+        {renderPreview && (
+          <Box
+            sx={{
+              borderLeft: "1px solid",
+              borderColor: "divider",
+              p: 1.5,
+              display: "flex",
+              flexDirection: "column",
+            }}
+          >
+            {renderPreview(draft)}
+          </Box>
+        )}
         </Box>
       </Popover>
     </>

@@ -1,6 +1,6 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactElement } from "react";
 import { useTranslation } from "react-i18next";
-import { Link as RouterLink } from "react-router-dom";
+import { Link as RouterLink } from "react-router";
 import Box from "@mui/material/Box";
 import Stack from "@mui/material/Stack";
 import Typography from "@mui/material/Typography";
@@ -25,13 +25,17 @@ interface Props {
   events: EventEntry[];
   /** Max rows after filtering / grouping. Defaults to 12. */
   maxRows?: number;
+  /** The filter tab selected on mount. Defaults to "all". */
+  defaultFilter?: ActivityFilter;
 }
 
 const FILTER_TABS: ActivityFilter[] = ["all", "cards", "approvals", "relations", "comments"];
 
-export default function RecentActivity({ events, maxRows = 12 }: Props) {
+export default function RecentActivity({ events, maxRows = 12, defaultFilter = "all" }: Props) {
   const { t } = useTranslation("common");
-  const [filter, setFilter] = useState<ActivityFilter>("all");
+  const [filter, setFilter] = useState<ActivityFilter>(
+    FILTER_TABS.includes(defaultFilter) ? defaultFilter : "all",
+  );
 
   const filteredGroups = useMemo<ActivityGroup[]>(() => {
     const filtered = events.filter((e) => {
@@ -82,8 +86,8 @@ export default function RecentActivity({ events, maxRows = 12 }: Props) {
 /*  Rendering                                                          */
 /* ------------------------------------------------------------------ */
 
-function renderRows(groups: ActivityGroup[], t: ReturnType<typeof useTranslation>["t"]): JSX.Element[] {
-  const rows: JSX.Element[] = [];
+function renderRows(groups: ActivityGroup[], t: ReturnType<typeof useTranslation>["t"]): ReactElement[] {
+  const rows: ReactElement[] = [];
   let lastBucketKey: string | null = null;
 
   groups.forEach((group, idx) => {

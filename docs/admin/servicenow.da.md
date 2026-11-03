@@ -1,8 +1,8 @@
 # ServiceNow-integration
 
-ServiceNow-integrationen (**Admin > Indstillinger > ServiceNow**) muliggør tovejssynkronisering mellem Turbo EA og din ServiceNow CMDB. Denne vejledning dækker alt fra indledende opsætning til avancerede opskrifter og operationelle bedste praksisser.
+ServiceNow-integrationen (**Admin > Indstillinger > Integrationer > ServiceNow**) muliggør tovejssynkronisering mellem Turbo EA og din ServiceNow CMDB. Denne vejledning dækker alt fra indledende opsætning til avancerede opskrifter og operationelle bedste praksisser.
 
-![ServiceNow-integrationsindstillinger](../assets/img/en/31_admin_settings_servicenow.png)
+![ServiceNow-integrationsindstillinger](../assets/img/da/31_admin_settings_servicenow.png)
 
 ## Hvorfor integrere ServiceNow med Turbo EA?
 
@@ -326,7 +326,7 @@ Tabellen **Synkroniseringshistorik** vises efter hvert kørsel:
 | Hentet | Total poster hentet fra ServiceNow |
 | Oprettet | Nye kort oprettet i Turbo EA |
 | Opdateret | Eksisterende kort opdateret |
-| Slettet | Kort arkiveret (soft-deleted) |
+| Slettet | Kort arkiveret (soft-deleted). De følger den normale opbevaringsperiode for arkivet — kan gendannes indtil den udløber, hvorefter de slettes permanent. |
 | Fejl | Poster, der mislykkedes at behandle |
 | Varighed | Vægur-tid |
 

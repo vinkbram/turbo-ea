@@ -25,9 +25,10 @@
 
 -
 
-- [ ] All CI checks pass (backend lint, backend tests, frontend lint, frontend build, frontend tests)
+- [ ] All CI checks pass (backend lint, backend tests, frontend lint, frontend build, frontend tests, mutation tests)
 - [ ] Manually tested the affected feature
 - [ ] Added/updated tests for new or changed behavior
+- [ ] Mutation gate: my tests kill the mutants on the lines I changed (`make mutation-diff`). Score: ___ %. Every surviving mutant I kept and every `no mutate` / `Stryker disable` pragma I added is listed below with its reason
 
 ## Checklist
 
@@ -38,6 +39,6 @@
 - [ ] I used `async def` for all new route handlers and DB operations
 - [ ] I did not expose sensitive fields (password hashes, encrypted secrets) in API responses
 - [ ] I bumped `/VERSION` and added a `CHANGELOG.md` entry (if user-facing change)
-- [ ] I added translations for new UI strings in all 8 locales (if applicable)
+- [ ] I added translations for new UI strings in all 10 locales (if applicable)
 - [ ] I updated user documentation in `docs/` (if UI or feature change)
 - [ ] Screenshots attached for UI changes (if applicable)

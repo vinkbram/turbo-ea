@@ -4,13 +4,16 @@ La página de **Configuración** en **Administrador → Configuración** (`/admi
 
 | Pestaña | URL | Qué controla | Guía completa |
 |---------|-----|--------------|---------------|
-| **General** | `/admin/settings?tab=general` | Apariencia (logo, favicon, moneda, formato de fecha, idiomas habilitados, año fiscal), envío de correo, **interruptores de módulos** (BPM, PPM, GRC, TurboLens, Sponsor button) | Esta página |
+| **General** | `/admin/settings?tab=general` | Apariencia (logo, favicon, moneda, formato de fecha, idiomas habilitados, año fiscal), envío de correo, **interruptores de módulos** (BPM, PPM, GRC, TurboLens, Sponsor button, Modo TurboRPG) | Esta página |
 | **Autenticación** | `/admin/settings?tab=authentication` | Proveedores SSO, registro, política de contraseñas | [Autenticación y SSO](sso.md) |
 | **IA** | `/admin/settings?tab=ai` | Proveedor LLM, modelo, backend de búsqueda web, interruptores de sugerencia IA por tipo de tarjeta | [Capacidades de IA](ai.md) |
 | **EOL** | `/admin/settings?tab=eol` | Vinculación masiva de productos a entradas de endoflife.date | [Fin de vida (EOL)](eol.md) |
 | **Portales web** | `/admin/settings?tab=web-portals` | Slugs de portal público de solo lectura, filtros de visibilidad | [Portales web](web-portals.md) |
-| **ServiceNow** | `/admin/settings?tab=servicenow` | Conexión ServiceNow, configuración de sincronización, mapeo de identidad | [Integración con ServiceNow](servicenow.md) |
+| **Integraciones** | `/admin/settings?tab=integrations` | Sincronización ServiceNow e integraciones añadidas por extensiones | [Integración con ServiceNow](servicenow.md) |
 | **TurboLens** | `/admin/settings?tab=turbolens` | Interruptores específicos de TurboLens, regulaciones habilitadas, sondeo de análisis | Ver la sección [Configuración de TurboLens](#configuracion-de-turbolens) más abajo |
+| **Migración** | `/admin/settings?tab=migration` | Importaciones desde otras plataformas EA y transferencia completa del espacio de trabajo entre instancias de Turbo EA | [Migración de plataforma](migration.md) |
+| **Registro de auditoría** | `/admin/settings?tab=audit-log` | **Cambios**: el registro de lotes de mutación — quién cambió qué y si provino de la interfaz web, la API, una herramienta de IA o una extensión. **Seguridad y administración**: inicios de sesión, intentos fallidos, bloqueos y otros eventos de seguridad | [Registro de auditoría](audit-log.md) |
+| **Recursos** | `/admin/settings?tab=resources` | Todos los archivos y enlaces adjuntos a una tarjeta, con estadísticas de almacenamiento y limpieza masiva | [Recursos](resources.md) |
 
 El resto de esta página cubre la pestaña **General**.
 
@@ -21,6 +24,16 @@ El resto de esta página cubre la pestaña **General**.
 ### Logotipo
 
 Cargue un logotipo personalizado que aparecerá en la barra de navegación superior. Formatos compatibles: PNG, JPEG, SVG, WebP, GIF. Haga clic en **Restablecer** para volver al logotipo predeterminado de Turbo EA.
+
+### Estilo de la barra de navegación
+
+Elija los colores de fondo y de texto de la barra de navegación superior. El estilo elegido se aplica a **todos los usuarios** de la instancia, en escritorio y móvil (incluido el menú lateral móvil). Seleccione uno de los siete estilos predefinidos — Azul marino (predeterminado), Claro, Carbón, Pizarra, Azul, Verde bosque o Ciruela — o elija **Personalizado** para definir libremente los colores de fondo y de texto con los selectores de color. Una vista previa en vivo muestra cómo se verá la barra de navegación antes de guardar, y aparece una advertencia cuando el contraste entre el texto y el fondo es demasiado bajo (por debajo de WCAG AA). Haga clic en **Restablecer valores predeterminados** para volver al estilo predeterminado.
+
+### Título de la aplicación
+
+Defina el nombre con el que se conoce esta instancia. Sustituye a «Turbo EA» en la pestaña del navegador, en la página de inicio de sesión y en los correos que envía la instancia.
+
+La pestaña del navegador muestra delante la página en la que se encuentra — `Inventario | Turbo EA` en el inventario, `SAP S/4HANA | Turbo EA` en una ficha, `GRC · Riesgo | Turbo EA` en una página abierta en una pestaña concreta — de modo que una fila de pestañas abiertas sigue siendo legible. La página de inicio y la de acceso muestran solo el título.
 
 ### Favicon
 
@@ -52,7 +65,7 @@ Al menos un idioma debe permanecer habilitado en todo momento.
 
 ### Inicio del Año Fiscal
 
-Seleccione el mes en que comienza el año fiscal de su organización (enero a diciembre). Esta configuración afecta cómo se agrupan las **líneas de presupuesto** en el módulo PPM por año fiscal. Por ejemplo, si el año fiscal comienza en abril, una línea de presupuesto de junio de 2026 pertenece al AF 2026–2027.
+Seleccione el mes en que comienza el año fiscal de su organización (enero a diciembre). Esta configuración afecta cómo se agrupan las **líneas de presupuesto** en el módulo PPM por año fiscal. Por ejemplo, si el año fiscal comienza en abril, una línea de presupuesto de junio de 2026 pertenece al AF 2026–2027. También determina qué año fiscal muestra el [Informe de Costos](../guide/reports.md).
 
 El valor predeterminado es **enero** (año calendario = año fiscal).
 
@@ -69,6 +82,10 @@ Cuando una ficha se archiva, queda oculta en el inventario, los informes y las r
 
 La purga se ejecuta cada hora y vuelve a leer este ajuste en cada ejecución, por lo que los cambios surten efecto sin reiniciar la aplicación. Los avisos de archivado y los cuadros de diálogo de confirmación reflejan automáticamente el período configurado.
 
+### Retención del registro de seguridad
+
+El campo **Retención del registro de seguridad** fija cuántos días se conservan las entradas de la subpestaña **Seguridad y administración** del [Registro de auditoría](audit-log.md): **365** por defecto, hasta **3650**, o **0** para conservarlas indefinidamente. Las entradas más antiguas se eliminan cada noche; nada más elimina nunca una entrada.
+
 ## Correo Electrónico
 
 Turbo EA envía correos de invitación, notificaciones de encuestas, restablecimientos de contraseña y otros mensajes del sistema. Elija un **método de envío** que se ajuste a su plataforma de correo.
@@ -77,6 +94,8 @@ Turbo EA envía correos de invitación, notificaciones de encuestas, restablecim
     Microsoft 365 está deshabilitando la autenticación SMTP básica (no disponible para inquilinos nuevos, eliminada para los existentes durante 2026–2027) y Google Workspace la deshabilitó en marzo de 2025. Para esas plataformas, use uno de los métodos OAuth a continuación en lugar de una contraseña de buzón.
 
 ### Métodos de envío
+
+![Envío de correo electrónico con la lista de métodos de envío](../assets/img/es/95a_admin_config_correo.png)
 
 | Método | Cuándo usarlo |
 |--------|---------------|
@@ -96,10 +115,10 @@ Turbo EA envía correos de invitación, notificaciones de encuestas, restablecim
 | Campo | Descripción |
 |-------|-------------|
 | **Host SMTP** | El nombre de host de su servidor de correo (p. ej., `smtp.gmail.com`) |
-| **Puerto SMTP** | El puerto del servidor (normalmente 587 para TLS) |
+| **Puerto SMTP** | El puerto del servidor (587 para STARTTLS, 465 para TLS/SSL implícito) |
 | **Usuario SMTP** | El nombre de usuario de autenticación |
 | **Contraseña SMTP** | La contraseña de autenticación (almacenada cifrada) |
-| **Usar TLS** | Habilitar el cifrado STARTTLS (recomendado) |
+| **Usar TLS** | Habilitar el cifrado STARTTLS (recomendado). Se ignora en el puerto 465, que siempre usa TLS/SSL implícito |
 
 ### API de Microsoft Graph (recomendada para Microsoft 365)
 
@@ -126,12 +145,20 @@ Después de configurar cualquier método, haga clic en **Enviar correo de prueba
 
 ## Módulo BPM
 
+![Interruptores de módulos en Configuración → General](../assets/img/es/95_admin_config_modulos.png)
+
 Active o desactive el módulo de **Gestión de Procesos de Negocio** (BPM). Cuando está desactivado:
 
 - El elemento de navegación **BPM** se oculta para todos los usuarios
 - Las fichas de Proceso de Negocio permanecen en la base de datos, pero las funciones específicas de BPM (editor de flujos de proceso, panel de control BPM, informes BPM) no están accesibles
 
 Esto es útil para organizaciones que no utilizan BPM y desean una experiencia de navegación más limpia.
+
+### Exigir un aprobador distinto
+
+Desactivado de forma predeterminada. Cuando se activa, quien envía una revisión de un flujo de proceso no puede ser quien la aprueba: segregación de funciones, tal como esperan sistemas de calidad como GxP e ISO 9001.
+
+Déjelo desactivado en equipos pequeños donde la misma persona redacta y aprueba. Activarlo no cambia lo que se registra: los envíos, las aprobaciones, los rechazos y los retiros quedan en la pestaña **Historial** de la tarjeta en cualquier caso.
 
 ## Módulo PPM
 
@@ -153,11 +180,59 @@ Active o desactive el módulo de **Gobernanza, Riesgo y Cumplimiento** (GRC). Cu
 
 Consulte la [guía de GRC](../guide/grc.md) para la referencia completa de funciones.
 
+## Notificaciones de actualización
+
+Turbo EA comprueba una vez al día si se ha publicado una versión más reciente y, cuando la hay, deja una notificación en la campana de cada usuario cuyo rol conceda `admin.settings`. Al hacer clic se abren las notas de la versión —el changelog de esa versión— en un diálogo dentro de Turbo EA. Cada notificación sigue mostrando la versión que anunció, por mucho tiempo que lleve en la campana: las notas se leen del changelog incluido en la imagen, así que no suponen ninguna petición saliente y funcionan igual en una instalación aislada. Solo una versión que aún no hayas instalado procede de la caché de la comprobación diaria, porque un changelog escrito en tiempo de compilación no puede describirla; para esas, un botón **Ver en GitHub** abre la página de la versión en una pestaña nueva.
+
+Las notificaciones llevan el nombre configurado para esta instancia, de modo que un despliegue renombrado no se anuncia con otro nombre de producto.
+
+La comprobación **solo notifica**: no se descarga nada ni se modifica nada en el host. La actualización sigue siendo el procedimiento deliberado y respaldado por copia de seguridad que se describe en [Operaciones](operations.md#the-upgrade-procedure). Un administrador que prefiera no recibir avisos puede silenciar la fila **Actualización disponible** en sus propias preferencias de notificación.
+
+Desactivar el interruptor elimina por completo la petición diaria a github.com, que es lo que necesita una instalación aislada o con salida restringida. En cualquier caso la instancia funciona con normalidad: si no se puede acceder al feed de versiones, el fallo se registra discretamente y no se muestra nada.
+
+### Cuando la actualización se completa
+
+Un segundo interruptor, **Anunciar las actualizaciones a los usuarios**, cubre la otra mitad. Cuando la instancia se reinicia con una versión más reciente, **todos** los usuarios —no solo los administradores— reciben una notificación que indica que la aplicación se ha actualizado, y al hacer clic se muestra el changelog de todas las versiones que se saltaron. Una instancia que pasa de 2.57.0 a 2.60.0 muestra las cuatro versiones, no solo la última. Cada uno de estos avisos permanece ligado a su propia actualización: abrir uno de hace un año sigue mostrando las versiones que recorrió *esa* actualización.
+
+El anuncio se envía **una vez por versión**: reiniciar diez veces con la misma versión produce una sola notificación, y una reversión no produce ninguna. Una instalación recién creada no anuncia nada, porque no hay ninguna actualización que describir. Estas notas proceden del changelog incluido en la imagen, así que esta mitad no necesita red en absoluto.
+
+Esta notificación es **solo en la aplicación** y nunca se envía por correo: llega a todos los usuarios activos en cada actualización, y un canal de correo convertiría cada versión de parche en un envío masivo. Cada usuario puede silenciarla en **Notificaciones de actualización** dentro de sus propias preferencias, donde el interruptor de correo aparece desactivado.
+
+### Notificaciones de la tienda de extensiones
+
+Un tercer interruptor, **Notificaciones de la tienda de extensiones**, hace lo mismo para la [tienda de extensiones](extensions.md). Una vez al día la instancia lee el catálogo público de la tienda y, cuando algo ha cambiado, avisa a todos los usuarios cuyo rol conceda `admin.manage_extensions`, el mismo permiso que abre la página Extensiones. Se anuncian dos cosas: una extensión publicada en la tienda que no tenga instalada, y una versión más reciente de alguna que sí tenga.
+
+Los días de lanzamiento intensos siguen siendo legibles: por muchas extensiones que cambien, cada administrador recibe **una** notificación por tipo («3 actualizaciones de extensiones disponibles»), no una por extensión. Cada cambio se anuncia **una sola vez** —un catálogo que no cambia en un mes produce una notificación, no treinta— y al hacer clic se abre la pestaña Tienda dentro de Turbo EA.
+
+La primera lectura correcta del catálogo no anuncia **ninguna** extensión nueva: una instancia que ve la tienda por primera vez informaría de todo su contenido. Las actualizaciones de extensiones ya instaladas sí se informan de inmediato, porque siempre son unas pocas y se pueden aplicar directamente.
+
+Igual que la comprobación de versiones, esto es **solo informativo**: no se descarga ni se instala nada, e instalar sigue siendo una acción deliberada en la página Extensiones. Desactivar el interruptor elimina por completo la petición diaria a la tienda. Cada administrador puede silenciar por separado las filas **Nueva extensión disponible** y **Actualización de extensión disponible** en sus propias preferencias de notificación.
+
 ## Botón Patrocinar
 
 Muestra u oculta el botón **Patrocinar** en el menú de usuario (avatar). Cuando está oculto, los usuarios ya no ven el botón Patrocinar en su menú de perfil. El botón Patrocinar — y el cuadro de diálogo que explica cómo apoyar Turbo EA — siempre permanece disponible desde este panel de configuración, por lo que los administradores aún pueden acceder a él incluso cuando está oculto en el menú.
 
 Si tu empresa patrocina Turbo EA y desea que su logotipo aparezca en turbo-ea.org, escribe a [sponsorship@turbo-ea.org](mailto:sponsorship@turbo-ea.org).
+
+## TurboRPG (calidad de datos gamificada)
+
+![Interruptor del modo TurboRPG](../assets/img/es/95c_admin_config_gamificacion.png)
+
+El **modo TurboRPG** convierte la calidad de datos en un juego. Actívela para celebrar cada guardado que mejore la calidad de datos de una ficha. Está **desactivada** de forma predeterminada y se aplica a todos; no existe un ajuste por usuario.
+
+Mientras está activa, guardar un cambio que aumenta la puntuación de una ficha reproduce una breve recompensa en la página de la ficha y en el panel de vista previa de la ficha, como al ganar vida en un videojuego:
+
+- un **+X%** verde brillante (los puntos que ha añadido el guardado) sale de la sección que ha guardado —su cabecera, donde está el botón Guardar— y vuela en arco hasta el **anillo de calidad de datos**;
+- en el **impacto**, el anillo destella, un halo y un resplandor del color de la puntuación se extienden desde él, un brillo lo barre, se agranda, su relleno crece hasta la nueva puntuación como una barra de vida, y la cifra va contando hacia arriba;
+- en la página de la ficha, una vez que se desplaza más allá de la cabecera de la ficha, una fina **barra de puntuación** permanece anclada bajo la barra superior con el nombre y la puntuación de la ficha; mientras se muestra, la mejora vuela hacia ella en su lugar. Haga clic en la puntuación de la barra —el chip con el chevrón— para abrir el mismo desglose de calidad de datos que el anillo.
+
+Un guardado hecho desde la cabecera (el nombre o el subtipo) o desde la sección End of Life no tiene ninguna sección de la que partir, así que el **+X%** simplemente sube sobre el anillo.
+
+Dos momentos cuentan como **hitos** y reciben una breve lluvia de confeti con un rótulo: alcanzar la franja verde (**80%** o más, *¡Completo!*) y alcanzar el **100%** (*¡Puntuación perfecta!*).
+
+Un guardado que **borra o elimina datos** y baja la puntuación reproduce el inverso atenuado, de modo que se lee como puntos que se van y no como una penalización: un **−X%** rojo sale del anillo de vuelta a la sección, la barra se vacía —el ancho perdido se muestra en rojo un instante— y la cifra cuenta hacia atrás y se atenúa brevemente. No hay destello, halo ni confeti.
+
+Los usuarios que han activado la **reducción de movimiento** en su sistema operativo no ven ningún movimiento: nada vuela, la puntuación se actualiza al instante y aparece una etiqueta **+X%** (o **−X%** rojo) estática durante dos segundos. Los lectores de pantalla anuncian cada cambio una sola vez (por ejemplo, *+6,7% de calidad de datos* o *−6,7% de calidad de datos*).
 
 ## Configuración de TurboLens
 

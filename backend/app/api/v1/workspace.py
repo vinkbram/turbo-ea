@@ -17,8 +17,10 @@ import logging
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import BinaryIO, NamedTuple
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -28,8 +30,10 @@ from app.api.deps import get_current_user
 from app.database import async_session, get_db
 from app.models.user import User
 from app.models.workspace_transfer import WorkspaceTransfer
+from app.services import audit_log
 from app.services.permission_service import PermissionService
 from app.services.workspace_io import (
+    WorkspaceBundle,
     apply_bundle,
     build_bundle,
     diff_bundle,
@@ -43,6 +47,51 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/admin/workspace", tags=["Workspace Transfer"])
 
 _BUNDLE_DIR = Path("data/workspace_transfers")
+
+# Matches `client_max_body_size 2g` on the import location in the edge nginx
+# (see /Dockerfile); the guard test in tests/services/test_upload_limits.py
+# fails if the two drift. nginx streams the body through unbuffered, so this
+# is the only place the size is enforced for a client that bypasses it.
+MAX_BUNDLE_BYTES = 2 * 1024**3
+_COPY_CHUNK = 4 * 1024 * 1024
+
+
+class _BundleTooLargeError(Exception):
+    """The upload ran past MAX_BUNDLE_BYTES while being written to disk."""
+
+
+def _spool_upload_to_disk(src: BinaryIO, dest: Path, limit: int) -> int:
+    """Copy ``src`` to ``dest`` in chunks; return the bytes written.
+
+    Starlette has already spooled the multipart body to a temporary file, so
+    this is a disk-to-disk copy — never ``await file.read()``, which would put
+    the whole bundle (up to 2 GB) on the heap twice over.
+    """
+    written = 0
+    try:
+        with dest.open("wb") as out:
+            while True:
+                chunk = src.read(_COPY_CHUNK)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > limit:
+                    raise _BundleTooLargeError
+                out.write(chunk)
+    except BaseException:
+        dest.unlink(missing_ok=True)
+        raise
+    return written
+
+
+async def _parse_bundle_file(storage_path: str) -> WorkspaceBundle:
+    """Parse an uploaded bundle off disk, in a worker thread.
+
+    ``parse_bundle`` unzips and walks the whole workbook, which on a large
+    workspace is minutes of pure CPU — on the event loop of a single-worker
+    uvicorn that stalls every other request for the duration.
+    """
+    return await run_in_threadpool(parse_bundle, Path(storage_path))
 
 
 class WorkspaceTransferOut(BaseModel):
@@ -90,6 +139,16 @@ async def export_workspace(
 ):
     await PermissionService.require_permission(db, user, "admin.export_workspace")
     data = await build_bundle(db, include_archived=include_archived)
+    await audit_log.record(
+        db,
+        action="access.export.workspace",
+        category="access",
+        actor=user,
+        context={"include_archived": include_archived, "size_bytes": len(data)},
+    )
+    # Persist the record and hand the connection back before the response:
+    # nothing below touches the database.
+    await db.commit()
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M")
     filename = f"workspace_export_{ts}.zip"
     return StreamingResponse(
@@ -112,25 +171,46 @@ async def upload_workspace(
     user: User = Depends(get_current_user),
 ) -> WorkspaceTransferOut:
     await PermissionService.require_permission(db, user, "admin.import_workspace")
-
-    raw = await file.read()
-    if not raw:
-        raise HTTPException(status_code=400, detail="Empty bundle file")
+    # Hand the pooled connection back before the copy: get_db is a
+    # yield-dependency, so it would otherwise stay checked out for however
+    # long writing up to 2 GB to disk takes.
+    await db.commit()
 
     _BUNDLE_DIR.mkdir(parents=True, exist_ok=True)
     transfer_id = uuid.uuid4()
     storage_path = _BUNDLE_DIR / f"{transfer_id}.bin"
-    storage_path.write_bytes(raw)
+
+    await file.seek(0)
+    try:
+        size = await run_in_threadpool(
+            _spool_upload_to_disk, file.file, storage_path, MAX_BUNDLE_BYTES
+        )
+    except _BundleTooLargeError:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Bundle exceeds the {MAX_BUNDLE_BYTES // 1024**3} GB import limit",
+        ) from None
+    if not size:
+        storage_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Empty bundle file")
 
     transfer = WorkspaceTransfer(
         id=transfer_id,
         filename=file.filename or "workspace.zip",
-        file_size=len(raw),
+        file_size=size,
         storage_path=str(storage_path),
         status="parsing",
         created_by=user.id,
     )
     db.add(transfer)
+    await audit_log.record(
+        db,
+        action="admin.workspace.import.uploaded",
+        category="admin",
+        actor=user,
+        target=("workspace_transfer", str(transfer.id), transfer.filename),
+        context={"file_name": transfer.filename, "file_size": size},
+    )
     await db.commit()
     await db.refresh(transfer)
 
@@ -163,6 +243,13 @@ async def apply_workspace_transfer(
             status_code=400, detail=f"Cannot apply transfer in status {transfer.status!r}"
         )
     transfer.status = "applying"
+    await audit_log.record(
+        db,
+        action="admin.workspace.import.applied",
+        category="admin",
+        actor=user,
+        target=("workspace_transfer", str(transfer.id), transfer.filename),
+    )
     await db.commit()
     await db.refresh(transfer)
     background_tasks.add_task(_apply_job, str(transfer.id), str(user.id))
@@ -182,6 +269,14 @@ async def delete_workspace_transfer(
             Path(transfer.storage_path).unlink(missing_ok=True)
         except OSError:
             logger.warning("Could not delete bundle file %s", transfer.storage_path)
+    await audit_log.record(
+        db,
+        action="admin.workspace.import.discarded",
+        category="admin",
+        actor=user,
+        target=("workspace_transfer", str(transfer.id), transfer.filename),
+        context={"status": transfer.status},
+    )
     await db.delete(transfer)
     await db.commit()
 
@@ -200,7 +295,30 @@ async def _load(db: AsyncSession, transfer_id: uuid.UUID) -> WorkspaceTransfer:
 # ---------------------------------------------------------------------------
 
 
-async def _preview_job(transfer_id_str: str, user_id_str: str) -> None:
+class _Claim(NamedTuple):
+    """What ``_claim_bundle_path`` found.
+
+    ``path`` is the bundle to parse, ``None`` when the job cannot run;
+    ``transfer_exists`` tells the two reasons apart — a transfer that was
+    discarded while its job was queued (nothing left to report on) from one
+    whose bundle file or user is missing (marked failed, and worth a row)."""
+
+    path: str | None
+    transfer_exists: bool
+
+
+async def _claim_bundle_path(transfer_id_str: str, user_id_str: str, label: str) -> _Claim:
+    """Validate the transfer + user and return the uploaded bundle's path.
+
+    Its session closes before the caller parses the bundle: ``parse_bundle``
+    opens the zip and reads the whole workbook, which on a large workspace is a
+    long stretch of pure CPU work (the assets it leaves for the applier to read
+    one at a time). Holding the job's session across it kept a pooled
+    connection checked out — in an open transaction — for the entire parse.
+
+    ``path`` is ``None`` when the job cannot run: the transfer is gone
+    (``transfer_exists=False``), or it has just been marked failed here.
+    """
     async with async_session() as db:
         transfer = (
             await db.execute(
@@ -208,74 +326,185 @@ async def _preview_job(transfer_id_str: str, user_id_str: str) -> None:
             )
         ).scalar_one_or_none()
         if transfer is None:
-            return
+            return _Claim(None, transfer_exists=False)
         user = (
             await db.execute(select(User).where(User.id == uuid.UUID(user_id_str)))
         ).scalar_one_or_none()
         if user is None or not transfer.storage_path:
             transfer.status = "failed"
-            transfer.error_message = "Preview user or uploaded bundle no longer exists"
+            transfer.error_message = f"{label} user or uploaded bundle no longer exists"
             await db.commit()
-            return
-        try:
-            raw = Path(transfer.storage_path).read_bytes()
-            bundle = parse_bundle(raw)
-            transfer.format_version = bundle.format_version
-            transfer.source_app_version = bundle.manifest.get("app_version")
-            transfer.source_url = bundle.manifest.get("source_url")
-            if bundle.format_version != FORMAT_VERSION:
-                transfer.status = "failed"
-                transfer.error_message = (
-                    f"Unsupported bundle format {bundle.format_version!r} "
-                    f"(expected {FORMAT_VERSION!r})"
-                )
+            return _Claim(None, transfer_exists=True)
+        return _Claim(transfer.storage_path, transfer_exists=True)
+
+
+async def _preview_job(transfer_id_str: str, user_id_str: str) -> None:
+    storage_path = (await _claim_bundle_path(transfer_id_str, user_id_str, "Preview")).path
+    if storage_path is None:
+        return
+
+    # Parsed with no database connection held.
+    try:
+        bundle = await _parse_bundle_file(storage_path)
+    except BundleFormatError as exc:
+        await _fail(transfer_id_str, str(exc))
+        return
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("workspace preview job failed")
+        await _fail(transfer_id_str, str(exc)[:1000])
+        return
+
+    # The bundle holds the zip open so its assets stay readable; the finally
+    # closes it however this returns.
+    try:
+        async with async_session() as db:
+            try:
+                transfer = (
+                    await db.execute(
+                        select(WorkspaceTransfer).where(
+                            WorkspaceTransfer.id == uuid.UUID(transfer_id_str)
+                        )
+                    )
+                ).scalar_one_or_none()
+                user = (
+                    await db.execute(select(User).where(User.id == uuid.UUID(user_id_str)))
+                ).scalar_one_or_none()
+                if transfer is None or user is None:
+                    return
+                transfer.format_version = bundle.format_version
+                transfer.source_app_version = bundle.manifest.get("app_version")
+                transfer.source_url = bundle.manifest.get("source_url")
+                if bundle.format_version != FORMAT_VERSION:
+                    transfer.status = "failed"
+                    transfer.error_message = (
+                        f"Unsupported bundle format {bundle.format_version!r} "
+                        f"(expected {FORMAT_VERSION!r})"
+                    )
+                    await db.commit()
+                    return
+                result = await diff_bundle(db, bundle, user)
+                transfer.diff = result.as_dict()
+                transfer.status = "previewed"
+                transfer.previewed_at = datetime.now(timezone.utc)
                 await db.commit()
-                return
-            result = await diff_bundle(db, bundle, user)
-            transfer.diff = result.as_dict()
-            transfer.status = "previewed"
-            transfer.previewed_at = datetime.now(timezone.utc)
-            await db.commit()
-        except BundleFormatError as exc:
-            await db.rollback()
-            await _fail(transfer_id_str, str(exc))
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("workspace preview job failed")
-            await db.rollback()
-            await _fail(transfer_id_str, str(exc)[:1000])
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("workspace preview job failed")
+                await db.rollback()
+                await _fail(transfer_id_str, str(exc)[:1000])
+    finally:
+        bundle.close()
 
 
 async def _apply_job(transfer_id_str: str, user_id_str: str) -> None:
+    claim = await _claim_bundle_path(transfer_id_str, user_id_str, "Apply")
+    storage_path = claim.path
+    if storage_path is None:
+        # A transfer discarded while its apply was queued has its own
+        # ``admin.workspace.import.discarded`` row and nothing left to complete;
+        # only one that still exists, without its bundle or user, failed.
+        if claim.transfer_exists:
+            await _record_import_completed(
+                transfer_id_str,
+                user_id_str,
+                "failure",
+                {"error": "The bundle file or the requesting user no longer exists"},
+            )
+        return
+
+    # Parsed with no database connection held.
+    try:
+        bundle = await _parse_bundle_file(storage_path)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("workspace apply job failed")
+        await _fail(transfer_id_str, str(exc)[:1000])
+        await _record_import_completed(
+            transfer_id_str, user_id_str, "failure", {"error": str(exc)[:500]}
+        )
+        return
+
+    # What the audit row says about the run, recorded once the apply session
+    # has closed (``None`` when there is nothing to record).
+    completion: tuple[str, dict] | None = None
+
+    # ``apply_bundle`` stays one atomic transaction — it must remain
+    # all-or-nothing, so nothing inside it is committed early. The bundle stays
+    # open around it: the applier reads each asset as it reaches its row.
+    try:
+        async with async_session() as db:
+            try:
+                transfer = (
+                    await db.execute(
+                        select(WorkspaceTransfer).where(
+                            WorkspaceTransfer.id == uuid.UUID(transfer_id_str)
+                        )
+                    )
+                ).scalar_one_or_none()
+                user = (
+                    await db.execute(select(User).where(User.id == uuid.UUID(user_id_str)))
+                ).scalar_one_or_none()
+                if transfer is None or user is None:
+                    return
+                result = await apply_bundle(db, bundle, user)
+                transfer.result = result.as_dict()
+                transfer.status = "applied" if result.total_failed == 0 else "failed"
+                transfer.applied_at = datetime.now(timezone.utc)
+                if result.total_failed:
+                    transfer.error_message = f"{result.total_failed} section error(s) — see result"
+                await db.commit()
+                completion = (
+                    "success" if result.total_failed == 0 else "failure",
+                    dict(result.as_dict()["totals"]),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("workspace apply job failed")
+                await db.rollback()
+                await _fail(transfer_id_str, str(exc)[:1000])
+                completion = ("failure", {"error": str(exc)[:500]})
+    finally:
+        bundle.close()
+    if completion is not None:
+        await _record_import_completed(transfer_id_str, user_id_str, *completion)
+
+
+async def _record_import_completed(
+    transfer_id_str: str, user_id_str: str, outcome: str, context: dict
+) -> None:
+    """Record ``admin.workspace.import.completed`` in a short session of its own.
+
+    ``context`` is the run's totals (``created`` / ``updated`` / ``skipped`` /
+    ``conflict`` / ``failed``) or an ``error`` — never the transfer's id, which
+    the row's target already carries.
+
+    The job runs after its request has returned, so there is no request
+    context: the actor is the user who asked for the apply (``None`` when that
+    account no longer exists) and the origin stamps ``system``. Opened only
+    after the apply session has closed, so the job never holds two pooled
+    connections, and committed on its own so a failed apply — whose own
+    transaction was rolled back — still leaves its row.
+    """
     async with async_session() as db:
         transfer = (
             await db.execute(
                 select(WorkspaceTransfer).where(WorkspaceTransfer.id == uuid.UUID(transfer_id_str))
             )
         ).scalar_one_or_none()
-        if transfer is None:
-            return
-        user = (
+        actor = (
             await db.execute(select(User).where(User.id == uuid.UUID(user_id_str)))
         ).scalar_one_or_none()
-        if user is None or not transfer.storage_path:
-            transfer.status = "failed"
-            transfer.error_message = "Apply user or uploaded bundle no longer exists"
-            await db.commit()
-            return
-        try:
-            raw = Path(transfer.storage_path).read_bytes()
-            bundle = parse_bundle(raw)
-            result = await apply_bundle(db, bundle, user)
-            transfer.result = result.as_dict()
-            transfer.status = "applied" if result.total_failed == 0 else "failed"
-            transfer.applied_at = datetime.now(timezone.utc)
-            if result.total_failed:
-                transfer.error_message = f"{result.total_failed} section error(s) — see result"
-            await db.commit()
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("workspace apply job failed")
-            await db.rollback()
-            await _fail(transfer_id_str, str(exc)[:1000])
+        await audit_log.record(
+            db,
+            action="admin.workspace.import.completed",
+            category="admin",
+            outcome=outcome,
+            actor=actor,
+            target=(
+                "workspace_transfer",
+                transfer_id_str,
+                transfer.filename if transfer is not None else None,
+            ),
+            context=context,
+        )
+        await db.commit()
 
 
 async def _fail(transfer_id_str: str, message: str) -> None:

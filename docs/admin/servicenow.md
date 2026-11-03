@@ -1,6 +1,6 @@
 # ServiceNow Integration
 
-The ServiceNow integration (**Admin > Settings > ServiceNow**) enables bi-directional synchronization between Turbo EA and your ServiceNow CMDB. This guide covers everything from initial setup to advanced recipes and operational best practices.
+The ServiceNow integration (**Admin > Settings > Integrations > ServiceNow**) enables bi-directional synchronization between Turbo EA and your ServiceNow CMDB. This guide covers everything from initial setup to advanced recipes and operational best practices.
 
 ![ServiceNow Integration Settings](../assets/img/en/31_admin_settings_servicenow.png)
 
@@ -326,7 +326,7 @@ The **Sync History** table shows after each run:
 | Fetched | Total records retrieved from ServiceNow |
 | Created | New cards created in Turbo EA |
 | Updated | Existing cards updated |
-| Deleted | Cards archived (soft-deleted) |
+| Deleted | Cards archived (soft-deleted). They follow the normal archive retention window — restorable until it expires, then permanently deleted. |
 | Errors | Records that failed to process |
 | Duration | Wall-clock time |
 

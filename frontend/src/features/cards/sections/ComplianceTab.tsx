@@ -9,7 +9,7 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
@@ -26,6 +26,7 @@ import TableHead from "@mui/material/TableHead";
 import TableRow from "@mui/material/TableRow";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
+import LinkifiedText from "@/components/LinkifiedText";
 import useMediaQuery from "@mui/material/useMediaQuery";
 import { useTheme } from "@mui/material/styles";
 import MaterialSymbol from "@/components/MaterialSymbol";
@@ -218,13 +219,13 @@ export default function ComplianceTab({ cardId }: Props) {
                       COMPLIANCE_LIFECYCLE_COLORS[
                         f.decision as ComplianceDecision
                       ] || undefined,
-                    color: "#fff",
+                    color: "common.white",
                     fontWeight: 600,
                   }}
                 />
               </Stack>
               <Typography variant="body2" sx={{ wordBreak: "break-word" }}>
-                {f.requirement}
+                <LinkifiedText text={f.requirement} />
               </Typography>
             </Box>
           ))}
@@ -309,7 +310,7 @@ export default function ComplianceTab({ cardId }: Props) {
                           COMPLIANCE_LIFECYCLE_COLORS[
                             f.decision as ComplianceDecision
                           ] || undefined,
-                        color: "#fff",
+                        color: "common.white",
                         fontWeight: 600,
                       }}
                     />

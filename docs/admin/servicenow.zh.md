@@ -1,6 +1,6 @@
 # ServiceNow 集成
 
-ServiceNow 集成（**管理 > 设置 > ServiceNow**）实现 Turbo EA 与 ServiceNow CMDB 之间的双向同步。本指南涵盖从初始设置到高级方案和运维最佳实践的所有内容。
+ServiceNow 集成（**管理 > 设置 > 集成 > ServiceNow**）实现 Turbo EA 与 ServiceNow CMDB 之间的双向同步。本指南涵盖从初始设置到高级方案和运维最佳实践的所有内容。
 
 ![ServiceNow 集成](../assets/img/zh/31_admin_settings_servicenow.png)
 
@@ -326,7 +326,7 @@ active=true^install_statusNOT IN7,8
 | 已获取 | 从 ServiceNow 检索的总记录数 |
 | 已创建 | 在 Turbo EA 中创建的新卡片数 |
 | 已更新 | 更新的现有卡片数 |
-| 已删除 | 归档（软删除）的卡片数 |
+| 已删除 | 归档（软删除）的卡片数。它们遵循正常的归档保留期——在保留期内可以恢复，到期后被永久删除。 |
 | 错误 | 处理失败的记录数 |
 | 时长 | 实际时间 |
 

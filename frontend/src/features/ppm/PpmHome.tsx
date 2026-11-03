@@ -1,11 +1,12 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useSearchParams } from "react-router-dom";
+import { useSearchParams } from "react-router";
 import Box from "@mui/material/Box";
 import CircularProgress from "@mui/material/CircularProgress";
 import Tab from "@mui/material/Tab";
 import Tabs from "@mui/material/Tabs";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import { usePageSection } from "@/hooks/usePageTitle";
 
 const PpmPortfolio = lazy(() => import("./PpmPortfolio"));
 const EaDeliveryReport = lazy(() => import("@/features/reports/EaDeliveryReport"));
@@ -69,9 +70,12 @@ export default function PpmHome() {
     [t],
   );
 
+  usePageSection(labels[tab]);
+
   return (
     <Box>
       <Tabs
+        className="ppm-home-tabs"
         value={tab}
         onChange={handleChange}
         variant="scrollable"

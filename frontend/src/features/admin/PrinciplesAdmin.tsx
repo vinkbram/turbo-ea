@@ -4,6 +4,7 @@ import Box from "@mui/material/Box";
 import Card from "@mui/material/Card";
 import CardContent from "@mui/material/CardContent";
 import Typography from "@mui/material/Typography";
+import LinkifiedText from "@/components/LinkifiedText";
 import Button from "@mui/material/Button";
 import IconButton from "@mui/material/IconButton";
 import Tooltip from "@mui/material/Tooltip";
@@ -20,6 +21,8 @@ import Divider from "@mui/material/Divider";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { api } from "@/api/client";
 import type { EAPrinciple } from "@/types";
+import { useTheme } from "@mui/material/styles";
+import { brand } from "@/theme/tokens";
 
 interface PrincipleForm {
   title: string;
@@ -38,6 +41,7 @@ const EMPTY_FORM: PrincipleForm = {
 };
 
 export default function PrinciplesAdmin() {
+  const theme = useTheme();
   const { t } = useTranslation(["admin", "common"]);
   const [principles, setPrinciples] = useState<EAPrinciple[]>([]);
   const [loading, setLoading] = useState(true);
@@ -199,7 +203,7 @@ export default function PrinciplesAdmin() {
             borderRadius: 2,
           }}
         >
-          <MaterialSymbol icon="bookmark_star" size={40} color="#bbb" />
+          <MaterialSymbol icon="bookmark_star" size={40} color={theme.palette.action.disabled} />
           <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
             {t("metamodel.principles.empty")}
           </Typography>
@@ -220,7 +224,7 @@ export default function PrinciplesAdmin() {
                 <MaterialSymbol
                   icon="bookmark_star"
                   size={22}
-                  color={p.is_active ? "#1976d2" : "#bbb"}
+                  color={p.is_active ? brand.primary : theme.palette.action.disabled}
                 />
                 <Box sx={{ flex: 1, minWidth: 0 }}>
                   <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: 0.5 }}>
@@ -237,7 +241,7 @@ export default function PrinciplesAdmin() {
                   </Box>
                   {p.description && (
                     <Typography variant="body2" color="text.secondary" sx={{ mb: 0.5 }}>
-                      {p.description}
+                      <LinkifiedText text={p.description} />
                     </Typography>
                   )}
                   {(p.rationale || p.implications) && (
@@ -259,7 +263,7 @@ export default function PrinciplesAdmin() {
                                 color="text.secondary"
                                 sx={{ py: 0.1 }}
                               >
-                                {line}
+                                <LinkifiedText text={line} />
                               </Typography>
                             ))}
                           </Box>
@@ -282,7 +286,7 @@ export default function PrinciplesAdmin() {
                                 color="text.secondary"
                                 sx={{ py: 0.1 }}
                               >
-                                {line}
+                                <LinkifiedText text={line} />
                               </Typography>
                             ))}
                           </Box>

@@ -1,6 +1,6 @@
 # Integração com ServiceNow
 
-A integração com ServiceNow (**Admin > Configurações > ServiceNow**) permite a sincronização bidirecional entre o Turbo EA e seu ServiceNow CMDB. Este guia cobre tudo, desde a configuração inicial até receitas avançadas e melhores práticas operacionais.
+A integração com ServiceNow (**Admin > Configurações > Integrações > ServiceNow**) permite a sincronização bidirecional entre o Turbo EA e seu ServiceNow CMDB. Este guia cobre tudo, desde a configuração inicial até receitas avançadas e melhores práticas operacionais.
 
 ![Integração com ServiceNow](../assets/img/pt/31_admin_config_servicenow.png)
 
@@ -326,7 +326,7 @@ A tabela **Histórico de Sincronização** mostra após cada execução:
 | Buscados | Total de registros recuperados do ServiceNow |
 | Criados | Novos cards criados no Turbo EA |
 | Atualizados | Cards existentes atualizados |
-| Excluídos | Cards arquivados (exclusão suave) |
+| Excluídos | Cards arquivados (exclusão suave). Seguem o período de retenção normal do arquivo: podem ser restaurados até expirar e depois são excluídos permanentemente. |
 | Erros | Registros que falharam no processamento |
 | Duração | Tempo total de execução |
 

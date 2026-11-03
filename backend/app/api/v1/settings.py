@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable, Mapping
+from typing import Any
+
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import RedirectResponse, Response
 from pydantic import BaseModel, Field
@@ -18,7 +22,10 @@ from app.models.compliance_regulation import ComplianceRegulation
 from app.models.relation_type import RelationType
 from app.models.resource_type import ResourceType
 from app.models.user import User
+from app.services import audit_changes, audit_labels, audit_log, card_type_categories
 from app.services.ai_service import DEFAULT_AZURE_API_VERSION
+from app.services.app_identity import DEFAULT_APP_TITLE
+from app.services.bedrock import is_valid_region
 from app.services.email_backends.base import (
     ALLOWED_METHODS as ALLOWED_EMAIL_METHODS,
 )
@@ -94,6 +101,12 @@ DEFAULT_CURRENCY = "USD"
 DEFAULT_ARCHIVE_RETENTION_DAYS = 30
 MAX_ARCHIVE_RETENTION_DAYS = 3650  # ~10 years
 
+# Rows of the security & admin audit log (``audit_log``) are purged daily after
+# this many days by default; ``0`` keeps them forever. The values live in
+# ``services/audit_log.py`` beside the purge's own reader.
+DEFAULT_AUDIT_LOG_RETENTION_DAYS = audit_log.DEFAULT_RETENTION_DAYS
+MAX_AUDIT_LOG_RETENTION_DAYS = audit_log.MAX_RETENTION_DAYS
+
 DEFAULT_DATE_FORMAT = "DD MMM YYYY"
 ALLOWED_DATE_FORMATS = {
     "MM/DD/YYYY",
@@ -106,6 +119,16 @@ ALLOWED_DATE_FORMATS = {
 
 class DateFormatPayload(BaseModel):
     date_format: str = DEFAULT_DATE_FORMAT
+
+
+HEX_COLOR_PATTERN = r"^#[0-9a-fA-F]{6}$"
+DEFAULT_NAVBAR_BG = "#1a1a2e"
+DEFAULT_NAVBAR_FG = "#ffffff"
+
+
+class NavbarStylePayload(BaseModel):
+    navbar_bg: str = Field(default=DEFAULT_NAVBAR_BG, pattern=HEX_COLOR_PATTERN)
+    navbar_fg: str = Field(default=DEFAULT_NAVBAR_FG, pattern=HEX_COLOR_PATTERN)
 
 
 # ---------------------------------------------------------------------------
@@ -136,6 +159,134 @@ def _email_configured(stored: dict) -> bool:
     """
     cfg = EmailConfig.from_stored(stored)
     return get_backend(cfg.method).is_configured(cfg)
+
+
+# The ``changes`` field a scalar setting is recorded under, by route slug. Every
+# other ``*-enabled`` toggle reads as ``enabled`` (``setting_field``).
+_SETTING_FIELDS = {
+    "currency": "currency",
+    "date-format": "date_format",
+    "app-title": "app_title",
+    "fiscal-year-start": "fiscal_year_start",
+    "archive-retention-days": "retention_days",
+    "audit-log-retention-days": "retention_days",
+    "bpm-row-order": "row_order",
+    "principles-display": "show_principles_tab",
+    "bpm-separate-approver": "separate_approver",
+    "registration": "enabled",
+}
+
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def snake_case(name: str) -> str:
+    """``providerUrl`` → ``provider_url``; a snake_case name is returned as it is."""
+    return _CAMEL_BOUNDARY.sub("_", name).lower()
+
+
+def setting_field(key: str) -> str:
+    """The field name a scalar setting's change is recorded under."""
+    if key in _SETTING_FIELDS:
+        return _SETTING_FIELDS[key]
+    if key.endswith("-enabled"):
+        return "enabled"
+    return key.replace("-", "_")
+
+
+def setting_changes(key: str, old: Any, new: Any) -> dict[str, dict[str, Any]]:
+    """``{field: {"old", "new"}}`` for the setting ``key``, as the audit row's
+    ``changes`` stores it.
+
+    A structured setting (SMTP, SSO, AI, MCP, branding) is compared key by key,
+    so the row names the one field that moved instead of copying the whole
+    block twice; its stored camelCase keys are recorded snake_case
+    (``providerUrl`` → ``provider_url``), and a key present on one side only
+    reads as ``None`` on the other. A scalar or list setting is one field named
+    by ``setting_field`` (``currency``, ``retention_days``, ``enabled``). Secrets
+    are masked by ``audit_log.redact`` on the way in (``smtp_password``,
+    ``client_secret``, ``api_key`` and any ``enc:`` ciphertext read ``***``).
+    """
+    if isinstance(old, Mapping) or isinstance(new, Mapping):
+        before = {snake_case(k): v for k, v in (old if isinstance(old, Mapping) else {}).items()}
+        after = {snake_case(k): v for k, v in (new if isinstance(new, Mapping) else {}).items()}
+        return {
+            field: {"old": before.get(field), "new": after.get(field)}
+            for field in sorted(set(before) | set(after))
+            if before.get(field) != after.get(field)
+        }
+    field = setting_field(key)
+    return audit_log.diff({field: old}, {field: new})
+
+
+async def _type_labels(db: AsyncSession, keys: Iterable[str]) -> list[str]:
+    """Card-type labels for ``keys``, in order; a key with no type is kept as it is."""
+    keys = list(keys)
+    labels = await audit_labels.card_type_labels(db, keys)
+    return [labels.get(key, key) for key in keys]
+
+
+async def _audit_setting(
+    db: AsyncSession,
+    user: User,
+    key: str,
+    old: Any = None,
+    new: Any = None,
+    *,
+    action: str = "admin.settings.updated",
+    items: list[dict[str, Any]] | None = None,
+    context: dict[str, Any] | None = None,
+) -> None:
+    """Record an admin's change to the setting ``key`` (the route's own slug).
+
+    Called by every mutating handler in this module before its commit; the
+    guard test ``tests/services/test_audit_log_guard.py`` counts a call to this
+    helper as the handler's audit record. Never commits.
+
+    ``old`` / ``new`` become ``changes`` (``setting_changes``); a setting that is
+    better told as change items (the enabled locales, a replaced logo) passes
+    ``items`` and, for plain facts, ``context`` instead. A save that changed
+    nothing (the same value re-sent) records nothing: "nothing changed" is not
+    an audit event. ``record`` redacts the details.
+    """
+    changes = setting_changes(key, old, new)
+    if not changes and not items:
+        return
+    await audit_log.record(
+        db,
+        action=action,
+        category="admin",
+        actor=user,
+        target=("setting", key, key),
+        changes=changes,
+        items=items,
+        context=context,
+    )
+
+
+async def _audit_image(
+    db: AsyncSession,
+    user: User,
+    image: str,
+    *,
+    had_custom: bool,
+    mime: str | None = None,
+    size_bytes: int | None = None,
+) -> None:
+    """Record a custom ``image`` (``logo`` / ``favicon``) uploaded (``mime`` set)
+    or reset to the default (``mime`` ``None``). Resetting when no custom image
+    was set records nothing."""
+    if mime is not None:
+        await _audit_setting(
+            db,
+            user,
+            image,
+            items=[audit_changes.item("image.replaced", image=image)],
+            context={"mime": mime, "size_bytes": size_bytes},
+        )
+    elif had_custom:
+        await _audit_setting(
+            db, user, image, items=[audit_changes.item("image.removed", image=image)]
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -210,6 +361,8 @@ async def get_bootstrap(db: AsyncSession = Depends(get_db)):
         for r in rt_rows
     ]
 
+    card_type_category_rows = await card_type_categories.list_categories(db)
+
     email_settings = (row.email_settings if row else None) or {}
     email_configured = _email_configured(email_settings)
 
@@ -217,21 +370,35 @@ async def get_bootstrap(db: AsyncSession = Depends(get_db)):
         "currency": general.get("currency", DEFAULT_CURRENCY),
         "date_format": general.get("dateFormat", DEFAULT_DATE_FORMAT),
         "app_title": (general.get("app_title") or "").strip() or DEFAULT_APP_TITLE,
+        "navbar_bg": general.get("navbarBg", DEFAULT_NAVBAR_BG),
+        "navbar_fg": general.get("navbarFg", DEFAULT_NAVBAR_FG),
         "bpm_enabled": general.get("bpmEnabled", True),
+        "bpm_require_separate_approver": general.get("bpmRequireSeparateApprover", False),
         "ppm_enabled": general.get("ppmEnabled", False),
         "turbolens_enabled": general.get("turboLensEnabled", True),
         "grc_enabled": general.get("grcEnabled", True),
         "sponsor_button_enabled": general.get("sponsorButtonEnabled", True),
+        "gamification_enabled": general.get("gamificationEnabled", False),
+        "update_check_enabled": general.get("updateCheckEnabled", True),
+        "announce_upgrades_enabled": general.get("announceUpgradesEnabled", True),
+        "extension_notices_enabled": general.get("extensionNoticesEnabled", True),
         "file_uploads_enabled": general.get("fileUploadsEnabled", True),
         "enabled_locales": general.get("enabledLocales", SUPPORTED_LOCALES),
         "fiscal_year_start": general.get("fiscalYearStart", 1),
         "archive_retention_days": general.get(
             "archiveRetentionDays", DEFAULT_ARCHIVE_RETENTION_DAYS
         ),
+        "audit_log_retention_days": audit_log.retention_days(general),
+        # Env-configured (``MUTATION_BATCH_RETENTION_DAYS``), not an admin
+        # setting — carried so the Audit log's Changes tab can name it.
+        "mutation_batch_retention_days": max(1, app_config.MUTATION_BATCH_RETENTION_DAYS),
         "bpm_row_order": general.get("bpmRowOrder", ["management", "core", "support"]),
         "show_principles_tab": general.get("showPrinciplesTab", True),
         "compliance_regulations": compliance_regulations,
         "resource_types": resource_types,
+        "card_type_categories": [
+            card_type_categories.serialize(c) for c in card_type_category_rows
+        ],
         "login_tagline": (general.get("loginTagline") or "").strip(),
         "login_tagline_hidden": bool(general.get("loginTaglineHidden", False)),
         "login_help_text": (general.get("loginHelpText") or "").strip(),
@@ -300,7 +467,8 @@ async def update_email_settings(
 
     row = await _get_or_create_row(db)
 
-    email = dict(row.email_settings or {})
+    before = dict(row.email_settings or {})
+    email = dict(before)
     # Only fields the caller actually sent — a client built against an older
     # payload shape must not reset method/oauth fields to Pydantic defaults.
     payload = body.model_dump(exclude_unset=True)
@@ -315,6 +483,7 @@ async def update_email_settings(
 
     email.update(payload)
     row.email_settings = email
+    await _audit_setting(db, user, "email", before, email)
     await db.commit()
 
     apply_email_settings_to_runtime(email)
@@ -382,8 +551,10 @@ async def update_currency(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
+    old = general.get("currency", DEFAULT_CURRENCY)
     general["currency"] = body.currency
     row.general_settings = general
+    await _audit_setting(db, user, "currency", old, general["currency"])
     await db.commit()
 
     return {"ok": True}
@@ -417,8 +588,10 @@ async def update_date_format(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
+    old = general.get("dateFormat", DEFAULT_DATE_FORMAT)
     general["dateFormat"] = body.date_format
     row.general_settings = general
+    await _audit_setting(db, user, "date-format", old, general["dateFormat"])
     await db.commit()
 
     return {"ok": True}
@@ -427,8 +600,6 @@ async def update_date_format(
 # ---------------------------------------------------------------------------
 # App title endpoint
 # ---------------------------------------------------------------------------
-
-DEFAULT_APP_TITLE = "Turbo EA"
 
 
 @router.get("/app-title")
@@ -456,9 +627,11 @@ async def update_app_title(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
+    old = general.get("app_title", "")
     trimmed = body.app_title.strip()
     general["app_title"] = trimmed
     row.general_settings = general
+    await _audit_setting(db, user, "app-title", old, trimmed)
     await db.commit()
 
     # Mirror to the runtime config so email templates pick up the change
@@ -466,6 +639,55 @@ async def update_app_title(
     app_config.APP_TITLE = trimmed or DEFAULT_APP_TITLE
 
     return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Navbar style (background + text color)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/navbar-style")
+async def get_navbar_style(db: AsyncSession = Depends(get_db)):
+    """Public endpoint — returns the configured navbar colors.
+
+    Public because every authenticated user's shell needs the colors at boot
+    and they are not sensitive. Falls back to the built-in navy defaults.
+    """
+    result = await db.execute(select(AppSettings).where(AppSettings.id == "default"))
+    row = result.scalar_one_or_none()
+    general = (row.general_settings if row else None) or {}
+    return {
+        "navbar_bg": general.get("navbarBg", DEFAULT_NAVBAR_BG),
+        "navbar_fg": general.get("navbarFg", DEFAULT_NAVBAR_FG),
+    }
+
+
+def _read_navbar_style(general: dict) -> dict:
+    return {
+        "navbar_bg": general.get("navbarBg", DEFAULT_NAVBAR_BG),
+        "navbar_fg": general.get("navbarFg", DEFAULT_NAVBAR_FG),
+    }
+
+
+@router.patch("/navbar-style")
+async def update_navbar_style(
+    body: NavbarStylePayload,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Admin endpoint — set the navbar background + text color for all users."""
+    await PermissionService.require_permission(db, user, "admin.settings")
+
+    row = await _get_or_create_row(db)
+    general = dict(row.general_settings or {})
+    old = _read_navbar_style(general)
+    general["navbarBg"] = body.navbar_bg.lower()
+    general["navbarFg"] = body.navbar_fg.lower()
+    row.general_settings = general
+    await _audit_setting(db, user, "navbar-style", old, _read_navbar_style(general))
+    await db.commit()
+
+    return {"navbar_bg": general["navbarBg"], "navbar_fg": general["navbarFg"]}
 
 
 # ---------------------------------------------------------------------------
@@ -518,11 +740,13 @@ async def update_login_branding(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
+    old = _read_login_branding(general)
     general["loginTagline"] = body.login_tagline.strip()
     general["loginTaglineHidden"] = bool(body.login_tagline_hidden)
     general["loginHelpText"] = body.login_help_text.strip()
     general["loginHelpLink"] = body.login_help_link.strip()
     row.general_settings = general
+    await _audit_setting(db, user, "login-branding", old, _read_login_branding(general))
     await db.commit()
 
     return _read_login_branding(general)
@@ -566,6 +790,7 @@ async def update_bpm_enabled(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
+    old = general.get("bpmEnabled", True)
     general["bpmEnabled"] = body.enabled
     row.general_settings = general
 
@@ -588,6 +813,7 @@ async def update_bpm_enabled(
     for rt in rt_result.scalars().all():
         rt.is_hidden = hide
 
+    await _audit_setting(db, user, "bpm-enabled", old, general["bpmEnabled"])
     await db.commit()
 
     return {"ok": True}
@@ -617,9 +843,11 @@ async def update_ppm_enabled(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
+    old = general.get("ppmEnabled", False)
     general["ppmEnabled"] = body.enabled
     row.general_settings = general
 
+    await _audit_setting(db, user, "ppm-enabled", old, general["ppmEnabled"])
     await db.commit()
     return {"ok": True}
 
@@ -648,9 +876,11 @@ async def update_file_uploads_enabled(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
+    old = general.get("fileUploadsEnabled", True)
     general["fileUploadsEnabled"] = body.enabled
     row.general_settings = general
 
+    await _audit_setting(db, user, "file-uploads-enabled", old, general["fileUploadsEnabled"])
     await db.commit()
     return {"ok": True}
 
@@ -679,9 +909,11 @@ async def update_grc_enabled(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
+    old = general.get("grcEnabled", True)
     general["grcEnabled"] = body.enabled
     row.general_settings = general
 
+    await _audit_setting(db, user, "grc-enabled", old, general["grcEnabled"])
     await db.commit()
     return {"ok": True}
 
@@ -715,9 +947,355 @@ async def update_sponsor_button_enabled(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
+    old = general.get("sponsorButtonEnabled", True)
     general["sponsorButtonEnabled"] = body.enabled
     row.general_settings = general
 
+    await _audit_setting(db, user, "sponsor-button-enabled", old, general["sponsorButtonEnabled"])
+    await db.commit()
+    return {"ok": True}
+
+
+class GamificationEnabledPayload(BaseModel):
+    enabled: bool
+
+
+@router.get("/gamification-enabled")
+async def get_gamification_enabled(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Whether saves that raise a card's data-quality score play the reward animation.
+
+    Off by default: the animated score, the flying gain and the sticky score
+    bar only appear once an administrator turns them on. The value also rides
+    along on ``GET /settings/bootstrap``; this read is the hook's fallback.
+    """
+    result = await db.execute(select(AppSettings).where(AppSettings.id == "default"))
+    row = result.scalar_one_or_none()
+    general = (row.general_settings if row else None) or {}
+    return {"enabled": general.get("gamificationEnabled", False)}
+
+
+@router.patch("/gamification-enabled")
+async def update_gamification_enabled(
+    body: GamificationEnabledPayload,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Admin endpoint — turn the gamified data-quality feedback on or off."""
+    await PermissionService.require_permission(db, user, "admin.settings")
+
+    row = await _get_or_create_row(db)
+    general = dict(row.general_settings or {})
+    old = general.get("gamificationEnabled", False)
+    general["gamificationEnabled"] = body.enabled
+    row.general_settings = general
+
+    await _audit_setting(db, user, "gamification-enabled", old, general["gamificationEnabled"])
+    await db.commit()
+    return {"ok": True}
+
+
+@router.get("/update-status")
+async def get_update_status(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Cached result of the last update check, for the release-notes dialog.
+
+    Gated on ``admin.settings`` — the same permission that decides who gets
+    notified in the first place, so the endpoint cannot tell a non-admin
+    anything the notification would not have. Serves only what the daily check
+    already stored; it never reaches out to GitHub itself.
+    """
+    await PermissionService.require_permission(db, user, "admin.settings")
+
+    from app.services.update_check import read_status
+
+    return await read_status(db)
+
+
+@router.get("/extension-store-status")
+async def get_extension_store_status(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Cached result of the last extension-store check, for the Store tab.
+
+    The daily check is otherwise completely silent — a store that refuses the
+    request records the reason in the settings row and nowhere else, so an
+    administrator who is not being notified has no way to tell "nothing was
+    new" from "the fetch has been failing for a fortnight". Gated on
+    ``admin.settings`` like its ``/update-status`` neighbour, and it serves only
+    what the daily check already stored; it never reaches out to the store.
+    """
+    await PermissionService.require_permission(db, user, "admin.settings")
+
+    from app.services.extension_store_check import read_status
+
+    return await read_status(db)
+
+
+@router.post("/extension-store-check")
+async def run_extension_store_check_now(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Run the extension-store check immediately and report what it found.
+
+    Without this, verifying the daily check means waiting up to a day and then
+    inferring the result from whether a notification turned up — which cannot
+    distinguish "nothing was new" from "the fetch is failing".
+
+    Same three phases as the daily loop, over this request's session rather
+    than sessions of its own: read the toggle, hand the connection back, fetch
+    holding nothing, reopen for the writes. It is spelled out here rather than
+    delegated because a helper must never commit a session it was handed, and
+    the loop's entry point owns sessions this request does not have. Honours
+    the notices toggle, so a switched-off instance makes no outbound request
+    here any more than it does on the timer.
+    """
+    await PermissionService.require_permission(db, user, "admin.settings")
+
+    from app.services.extension_store_check import (
+        deliver_digests,
+        extension_notices_enabled,
+        read_status,
+        record_notified,
+        record_result,
+    )
+    from app.services.extensions.store_catalog import fetch_store_catalog_safe
+
+    base_url = app_config.EXTENSION_STORE_URL.strip()
+    if not base_url:
+        return {"configured": False}
+    if not await extension_notices_enabled(db):
+        # Off means off: the toggle governs the outbound request, not just the
+        # bell, so the on-demand path honours it exactly as the timer does.
+        return {"configured": True, "disabled": True}
+
+    # Same three-phase shape as the daily loop, on this request's session
+    # instead of its own: read, hand the connection back, fetch holding
+    # nothing, then reopen for the writes. The commit is what releases the
+    # connection — ``get_db`` is a yield-dependency, so without it the
+    # permission check's connection stays checked out for the whole round-trip
+    # to the store.
+    await db.commit()
+    items, error = await fetch_store_catalog_safe(base_url)
+
+    digests = await record_result(db, items=items, error=error)
+    # Commit before delivering for the same reason as above: the send ends in
+    # an SMTP handshake per emailed administrator and must not sit on this
+    # request's pooled connection.
+    await db.commit()
+    created = await deliver_digests(digests)
+    if created:
+        await record_notified(db, created)
+        await db.commit()
+    status = await read_status(db)
+
+    return {
+        "configured": True,
+        "disabled": False,
+        "new": status["last_new"],
+        "updates": status["last_updates"],
+        "notified": created,
+        "error": status["error"],
+        "checked_at": status["checked_at"],
+    }
+
+
+@router.get("/whats-new")
+async def get_whats_new(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Changelog for the versions this instance was last upgraded across.
+
+    Authenticated but **not** permission-gated, unlike ``/update-status``:
+    every active user is notified when the app is updated, so every one of them
+    has to be able to read what changed. A changelog is public information —
+    the same text is on the project's releases page.
+
+    Served from the changelog bundled in the image, so it needs no network and
+    answers identically on an air-gapped install.
+    """
+    from app.services.upgrade_announce import read_whats_new
+
+    return await read_whats_new(db)
+
+
+@router.get("/release-notes")
+async def get_release_notes(
+    version: str | None = None,
+    from_version: str | None = None,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Release notes for one specific version, as a notification announced it.
+
+    ``/whats-new`` answers "what changed in the most recent upgrade?" — right
+    for the newest notification and wrong for every older one still sitting in
+    the bell. This takes the versions off the notification itself, so a notice
+    from six releases ago still opens its own notes.
+
+    Authenticated but **not** permission-gated, on the same reasoning as
+    ``/whats-new``: every user is told when the app is updated, so every user
+    has to be able to read the changelog, which is public information anyway.
+    The one privileged ingredient is narrower — the cached GitHub body for a
+    release this instance has *not* installed is readable only by holders of
+    ``admin.settings``, matching ``/update-status``, since they are also the
+    only people who ever receive an update-available notification. None of that
+    endpoint's operational state (``checked_at``, ``error``, ``enabled``) is
+    exposed here.
+    """
+    from app.services.release_notes import resolve_release_notes, valid_version
+
+    # Reject junk before it reaches the lenient version parser.
+    for value in (version, from_version):
+        if value is not None and not valid_version(value):
+            raise HTTPException(status_code=422, detail="Invalid version")
+
+    allow_cached_github = await PermissionService.check_permission(db, user, "admin.settings")
+
+    return await resolve_release_notes(
+        db,
+        version=version,
+        from_version=from_version,
+        allow_cached_github=allow_cached_github,
+    )
+
+
+class AnnounceUpgradesEnabledPayload(BaseModel):
+    enabled: bool
+
+
+@router.patch("/announce-upgrades-enabled")
+async def update_announce_upgrades_enabled(
+    body: AnnounceUpgradesEnabledPayload,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Admin endpoint — announce upgrades to all users, or keep them silent.
+
+    Switching it off does not suppress a *pending* announcement retroactively:
+    the version marker still advances on every boot, so re-enabling this later
+    announces the next upgrade rather than replaying an old one.
+    """
+    await PermissionService.require_permission(db, user, "admin.settings")
+
+    row = await _get_or_create_row(db)
+    general = dict(row.general_settings or {})
+    old = general.get("announceUpgradesEnabled", True)
+    general["announceUpgradesEnabled"] = body.enabled
+    row.general_settings = general
+
+    await _audit_setting(
+        db, user, "announce-upgrades-enabled", old, general["announceUpgradesEnabled"]
+    )
+    await db.commit()
+    return {"ok": True}
+
+
+class UpdateCheckEnabledPayload(BaseModel):
+    enabled: bool
+
+
+@router.patch("/update-check-enabled")
+async def update_update_check_enabled(
+    body: UpdateCheckEnabledPayload,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Admin endpoint — enable or disable the daily "newer release available" check.
+
+    Turning it off stops the outbound request to GitHub entirely (the flag is
+    read before the fetch), which is what an egress-restricted or air-gapped
+    install wants. The current value rides along on ``GET /settings/bootstrap``
+    rather than getting its own endpoint — only the admin page reads it.
+    """
+    await PermissionService.require_permission(db, user, "admin.settings")
+
+    row = await _get_or_create_row(db)
+    general = dict(row.general_settings or {})
+    old = general.get("updateCheckEnabled", True)
+    general["updateCheckEnabled"] = body.enabled
+    row.general_settings = general
+
+    await _audit_setting(db, user, "update-check-enabled", old, general["updateCheckEnabled"])
+    await db.commit()
+    return {"ok": True}
+
+
+class ExtensionNoticesEnabledPayload(BaseModel):
+    enabled: bool
+
+
+@router.patch("/extension-notices-enabled")
+async def update_extension_notices_enabled(
+    body: ExtensionNoticesEnabledPayload,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Admin endpoint — enable or disable the daily extension-store check.
+
+    Turning it off stops the outbound request to the store entirely (the flag is
+    read before the fetch), which is what an egress-restricted or air-gapped
+    install wants. Gated on ``admin.settings`` like its two neighbours: who owns
+    the switch for outbound traffic is a separate question from who receives the
+    resulting notifications (``admin.manage_extensions``).
+    """
+    await PermissionService.require_permission(db, user, "admin.settings")
+
+    row = await _get_or_create_row(db)
+    general = dict(row.general_settings or {})
+    old = general.get("extensionNoticesEnabled", True)
+    general["extensionNoticesEnabled"] = body.enabled
+    row.general_settings = general
+
+    await _audit_setting(
+        db, user, "extension-notices-enabled", old, general["extensionNoticesEnabled"]
+    )
+    await db.commit()
+    return {"ok": True}
+
+
+class SeparateApproverPayload(BaseModel):
+    enabled: bool
+
+
+@router.get("/bpm-separate-approver")
+async def get_bpm_separate_approver(db: AsyncSession = Depends(get_db)):
+    """Public endpoint — whether a process flow needs a second person to approve it.
+
+    Off by default so upgrading changes nothing for a team where one person both
+    submits and approves; regulated instances turn it on deliberately.
+    """
+    result = await db.execute(select(AppSettings).where(AppSettings.id == "default"))
+    row = result.scalar_one_or_none()
+    general = (row.general_settings if row else None) or {}
+    return {"enabled": general.get("bpmRequireSeparateApprover", False)}
+
+
+@router.patch("/bpm-separate-approver")
+async def update_bpm_separate_approver(
+    body: SeparateApproverPayload,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Admin endpoint — require a separate approver for BPMN flow revisions."""
+    await PermissionService.require_permission(db, user, "admin.settings")
+
+    row = await _get_or_create_row(db)
+    general = dict(row.general_settings or {})
+    old = general.get("bpmRequireSeparateApprover", False)
+    general["bpmRequireSeparateApprover"] = body.enabled
+    row.general_settings = general
+
+    await _audit_setting(
+        db, user, "bpm-separate-approver", old, general["bpmRequireSeparateApprover"]
+    )
     await db.commit()
     return {"ok": True}
 
@@ -750,9 +1328,11 @@ async def update_turbolens_enabled(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
+    old = general.get("turboLensEnabled", True)
     general["turboLensEnabled"] = body.enabled
     row.general_settings = general
 
+    await _audit_setting(db, user, "turbolens-enabled", old, general["turboLensEnabled"])
     await db.commit()
     return {"ok": True}
 
@@ -777,8 +1357,10 @@ async def update_bpm_row_order(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
+    old = general.get("bpmRowOrder", ["management", "core", "support"])
     general["bpmRowOrder"] = body.row_order
     row.general_settings = general
+    await _audit_setting(db, user, "bpm-row-order", old, general["bpmRowOrder"])
     await db.commit()
 
     return {"ok": True}
@@ -815,8 +1397,10 @@ async def update_fiscal_year_start(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
+    old = general.get("fiscalYearStart", 1)
     general["fiscalYearStart"] = body.month
     row.general_settings = general
+    await _audit_setting(db, user, "fiscal-year-start", old, general["fiscalYearStart"])
     await db.commit()
 
     return {"month": body.month}
@@ -859,8 +1443,58 @@ async def update_archive_retention_days(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
+    old = general.get("archiveRetentionDays", DEFAULT_ARCHIVE_RETENTION_DAYS)
     general["archiveRetentionDays"] = body.days
     row.general_settings = general
+    await _audit_setting(db, user, "archive-retention-days", old, general["archiveRetentionDays"])
+    await db.commit()
+
+    return {"days": body.days}
+
+
+class AuditLogRetentionPayload(BaseModel):
+    days: int  # days to keep security & admin audit log rows; 0 = keep forever
+
+
+@router.get("/audit-log-retention-days")
+async def get_audit_log_retention_days(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Days a security & admin audit log row is kept before the daily purge.
+
+    ``0`` means rows are kept forever.
+    """
+    result = await db.execute(select(AppSettings).where(AppSettings.id == "default"))
+    row = result.scalar_one_or_none()
+    general = (row.general_settings if row else None) or {}
+    return {"days": audit_log.retention_days(general)}
+
+
+@router.patch("/audit-log-retention-days")
+async def update_audit_log_retention_days(
+    body: AuditLogRetentionPayload,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Admin endpoint — set how long security & admin audit log rows are kept.
+
+    ``0`` disables the purge. The daily purge re-reads the value on every run,
+    so the change takes effect without a restart.
+    """
+    await PermissionService.require_permission(db, user, "admin.settings")
+    if body.days < 0 or body.days > MAX_AUDIT_LOG_RETENTION_DAYS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Days must be between 0 and {MAX_AUDIT_LOG_RETENTION_DAYS}",
+        )
+
+    row = await _get_or_create_row(db)
+    general = dict(row.general_settings or {})
+    old = audit_log.retention_days(general)
+    general[audit_log.RETENTION_SETTING_KEY] = body.days
+    row.general_settings = general
+    await _audit_setting(db, user, "audit-log-retention-days", old, body.days)
     await db.commit()
 
     return {"days": body.days}
@@ -874,8 +1508,16 @@ async def update_archive_retention_days(
 @router.get("/logo")
 async def get_logo(db: AsyncSession = Depends(get_db)):
     """Public endpoint — returns the current logo (custom or default)."""
-    result = await db.execute(select(AppSettings).where(AppSettings.id == "default"))
-    row = result.scalar_one_or_none()
+    # `custom_logo` is deferred on the model; select the two columns directly
+    # rather than loading the ORM row, so this is the only settings read that
+    # transfers the blob.
+    row = (
+        await db.execute(
+            select(AppSettings.custom_logo, AppSettings.custom_logo_mime).where(
+                AppSettings.id == "default"
+            )
+        )
+    ).one_or_none()
 
     if row and row.custom_logo:
         return Response(
@@ -900,8 +1542,14 @@ async def get_favicon(db: AsyncSession = Depends(get_db)):
 
     Priority: custom favicon → default favicon.
     """
-    result = await db.execute(select(AppSettings).where(AppSettings.id == "default"))
-    row = result.scalar_one_or_none()
+    # Column-level select — see get_logo above.
+    row = (
+        await db.execute(
+            select(AppSettings.custom_favicon, AppSettings.custom_favicon_mime).where(
+                AppSettings.id == "default"
+            )
+        )
+    ).one_or_none()
 
     if row and row.custom_favicon:
         return Response(
@@ -926,10 +1574,18 @@ async def get_logo_info(
 ):
     """Admin endpoint — returns metadata about the current logo."""
     await PermissionService.require_permission(db, user, "admin.settings")
-    result = await db.execute(select(AppSettings).where(AppSettings.id == "default"))
-    row = result.scalar_one_or_none()
+    # Ask Postgres whether the blob is there instead of fetching it to call
+    # bool() on it — this endpoint only ever needed the answer, not the bytes.
+    row = (
+        await db.execute(
+            select(
+                AppSettings.custom_logo.is_not(None).label("has_custom"),
+                AppSettings.custom_logo_mime,
+            ).where(AppSettings.id == "default")
+        )
+    ).one_or_none()
 
-    has_custom = bool(row and row.custom_logo)
+    has_custom = bool(row and row.has_custom)
     return {
         "has_custom_logo": has_custom,
         "mime_type": (row.custom_logo_mime if has_custom else "image/png"),
@@ -957,8 +1613,12 @@ async def upload_logo(
         raise HTTPException(400, f"Logo must be under {MAX_LOGO_SIZE // (1024 * 1024)} MB.")
 
     row = await _get_or_create_row(db)
+    had_custom = row.custom_logo_mime is not None
     row.custom_logo = data
     row.custom_logo_mime = content_type
+    await _audit_image(
+        db, user, "logo", had_custom=had_custom, mime=content_type, size_bytes=len(data)
+    )
     await db.commit()
 
     return {"ok": True}
@@ -973,8 +1633,10 @@ async def reset_logo(
     await PermissionService.require_permission(db, user, "admin.settings")
 
     row = await _get_or_create_row(db)
+    had_custom = row.custom_logo_mime is not None
     row.custom_logo = None
     row.custom_logo_mime = None
+    await _audit_image(db, user, "logo", had_custom=had_custom)
     await db.commit()
 
     return {"ok": True}
@@ -992,10 +1654,17 @@ async def get_favicon_info(
 ):
     """Admin endpoint — returns metadata about the current favicon."""
     await PermissionService.require_permission(db, user, "admin.settings")
-    result = await db.execute(select(AppSettings).where(AppSettings.id == "default"))
-    row = result.scalar_one_or_none()
+    # Presence check in SQL — see get_logo_info above.
+    row = (
+        await db.execute(
+            select(
+                AppSettings.custom_favicon.is_not(None).label("has_custom"),
+                AppSettings.custom_favicon_mime,
+            ).where(AppSettings.id == "default")
+        )
+    ).one_or_none()
 
-    has_custom = bool(row and row.custom_favicon)
+    has_custom = bool(row and row.has_custom)
     return {
         "has_custom_favicon": has_custom,
         "mime_type": (row.custom_favicon_mime if has_custom else "image/png"),
@@ -1023,8 +1692,12 @@ async def upload_favicon(
         raise HTTPException(400, f"Favicon must be under {MAX_LOGO_SIZE // (1024 * 1024)} MB.")
 
     row = await _get_or_create_row(db)
+    had_custom = row.custom_favicon_mime is not None
     row.custom_favicon = data
     row.custom_favicon_mime = content_type
+    await _audit_image(
+        db, user, "favicon", had_custom=had_custom, mime=content_type, size_bytes=len(data)
+    )
     await db.commit()
 
     return {"ok": True}
@@ -1039,8 +1712,10 @@ async def reset_favicon(
     await PermissionService.require_permission(db, user, "admin.settings")
 
     row = await _get_or_create_row(db)
+    had_custom = row.custom_favicon_mime is not None
     row.custom_favicon = None
     row.custom_favicon_mime = None
+    await _audit_image(db, user, "favicon", had_custom=had_custom)
     await db.commit()
 
     return {"ok": True}
@@ -1087,7 +1762,8 @@ async def update_sso_settings(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
-    sso = dict(general.get("sso", {}))
+    old = dict(general.get("sso", {}))
+    sso = dict(old)
 
     payload = body.model_dump()
 
@@ -1106,6 +1782,7 @@ async def update_sso_settings(
     sso.update(payload)
     general["sso"] = sso
     row.general_settings = general
+    await _audit_setting(db, user, "sso", old, sso)
     await db.commit()
 
     return {"ok": True}
@@ -1150,8 +1827,10 @@ async def update_registration_settings(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
+    old = general.get("registrationEnabled", True)
     general["registrationEnabled"] = body.enabled
     row.general_settings = general
+    await _audit_setting(db, user, "registration", old, general["registrationEnabled"])
     await db.commit()
 
     return {"ok": True}
@@ -1167,7 +1846,7 @@ async def update_registration_settings(
 
 
 _AI_KEY_MASK = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022"
-_VALID_PROVIDER_TYPES = {"ollama", "openai", "azure_openai", "anthropic"}
+_VALID_PROVIDER_TYPES = {"ollama", "openai", "azure_openai", "anthropic", "bedrock"}
 
 
 class AiSettingsPayload(BaseModel):
@@ -1236,6 +1915,30 @@ async def update_ai_settings(
             f"Must be one of: {', '.join(sorted(_VALID_PROVIDER_TYPES))}",
         )
 
+    # Bedrock stores the AWS region in the shared providerUrl slot (the UI
+    # labels that field "AWS Region"), so validate it here rather than letting
+    # the AWS SDK reject it on the first call. Checked before the key is
+    # encrypted below so an unusable configuration is never stored.
+    if provider_type == "bedrock":
+        region = body.provider_url.strip()
+        if not region:
+            raise HTTPException(
+                400,
+                "AWS region is required for Amazon Bedrock (e.g. eu-central-1).",
+            )
+        if not is_valid_region(region):
+            raise HTTPException(
+                400,
+                f"'{region}' is not a valid AWS region (e.g. eu-central-1).",
+            )
+        supplied_key = body.api_key
+        if supplied_key and supplied_key != _AI_KEY_MASK and ":" not in supplied_key:
+            raise HTTPException(
+                400,
+                "Bedrock credentials must be ACCESS_KEY_ID:SECRET_ACCESS_KEY, or leave "
+                "the field empty to use the IAM role of the container.",
+            )
+
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
     prev_ai = general.get("ai", {})
@@ -1253,6 +1956,10 @@ async def update_ai_settings(
     provider_url = body.provider_url
     if provider_type == "anthropic" and not provider_url:
         provider_url = "https://api.anthropic.com"
+
+    # For bedrock, providerUrl holds the AWS region (validated above).
+    if provider_type == "bedrock":
+        provider_url = provider_url.strip()
 
     # Azure requires a provider URL
     if provider_type == "azure_openai" and not provider_url:
@@ -1275,6 +1982,12 @@ async def update_ai_settings(
         "portfolioInsightsEnabled": body.portfolio_insights_enabled,
     }
     row.general_settings = general
+    # The enabled card types are named by label, the way the AI settings list them.
+    audit_old, audit_new = dict(prev_ai), dict(general["ai"])
+    for side in (audit_old, audit_new):
+        if isinstance(side.get("enabledTypes"), list):
+            side["enabledTypes"] = await _type_labels(db, side["enabledTypes"])
+    await _audit_setting(db, user, "ai", audit_old, audit_new)
     await db.commit()
 
     return {"ok": True}
@@ -1300,6 +2013,9 @@ async def test_ai_connection(
     provider_url = ai.get("providerUrl", "")
     model = ai.get("model", "")
     encrypted_key = ai.get("apiKey", "")
+
+    if provider_type == "bedrock" and not provider_url:
+        raise HTTPException(400, "AWS region is required for Amazon Bedrock.")
 
     if not provider_url and provider_type not in ("anthropic", "azure_openai"):
         raise HTTPException(400, "AI provider URL is not configured.")
@@ -1369,8 +2085,21 @@ async def update_enabled_locales(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
+    old = general.get("enabledLocales", SUPPORTED_LOCALES)
     general["enabledLocales"] = valid
     row.general_settings = general
+    await _audit_setting(
+        db,
+        user,
+        "enabled-locales",
+        items=audit_changes.list_items(
+            old,
+            general["enabledLocales"],
+            kind_added="locale.enabled",
+            kind_removed="locale.disabled",
+            arg="locale",
+        ),
+    )
     await db.commit()
 
     return {"locales": valid}
@@ -1414,10 +2143,12 @@ async def update_mcp_settings(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
-    mcp = dict(general.get("mcp", {}))
+    old = dict(general.get("mcp", {}))
+    mcp = dict(old)
     mcp["enabled"] = body.enabled
     general["mcp"] = mcp
     row.general_settings = general
+    await _audit_setting(db, user, "mcp", old, mcp)
     await db.commit()
 
     return {"ok": True}
@@ -1448,8 +2179,10 @@ async def update_principles_display(
 
     row = await _get_or_create_row(db)
     general = dict(row.general_settings or {})
+    old = general.get("showPrinciplesTab", True)
     general["showPrinciplesTab"] = bool(body.get("enabled", True))
     row.general_settings = general
+    await _audit_setting(db, user, "principles-display", old, general["showPrinciplesTab"])
     await db.commit()
 
     return {"ok": True}

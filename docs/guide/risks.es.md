@@ -2,6 +2,8 @@
 
 El **Registro de Riesgos** captura los riesgos de arquitectura durante todo su ciclo de vida — desde la identificación hasta la mitigación, la evaluación residual, la supervisión y el cierre (o la aceptación formal). Vive como la pestaña **Riesgo** del [módulo GRC](grc.md) en `/grc?tab=risk`.
 
+La cuadrícula del registro puede **agruparse**: el botón *Agrupar por* de la barra de herramientas de la tabla ordena los riesgos bajo cabeceras plegables por estado, categoría, nivel inicial o residual, o responsable, con un grupo «Sin definir» al principio — útil para repasar el registro grupo a grupo en una reunión de revisión. Al desplazarse por un grupo largo, su cabecera permanece fijada bajo las cabeceras de columna, de modo que nunca pierde de vista en cuál se encuentra.
+
 ## Alineación con TOGAF
 
 El registro implementa el proceso de Gestión de Riesgos de Arquitectura de **TOGAF ADM Fase G — Gobernanza de la Implementación** (TOGAF 10 §27):
@@ -38,12 +40,16 @@ La misma mecánica se activa de forma independiente para **cada tarea de mitigac
 
 Los riesgos son **muchos-a-muchos** con las fichas. Un riesgo puede afectar a varias Aplicaciones o Componentes de TI, y una ficha puede tener varios riesgos vinculados:
 
-- Desde la página de detalle del riesgo: panel **Fichas afectadas** → busque y añada. Haga clic en `×` para desvincular.
+- Desde la página de detalle del riesgo: panel **Fichas afectadas** → elija una ficha y añádala. Haga clic en `×` para desvincular. El selector muestra de inmediato una lista navegable (no hace falta escribir), carga más fichas al desplazarse y oculta las que ya están vinculadas.
 - Desde cualquier página de detalle de ficha: la nueva pestaña **Riesgos** lista cada riesgo vinculado a esa ficha, con un camino de un clic de vuelta al registro.
+
+Las fichas vinculadas se **agrupan por tipo de ficha**, se ordenan alfabéticamente dentro de cada grupo y se colorean con el color propio del tipo, de modo que un riesgo que toca una docena de fichas de varios tipos sigue leyéndose de un vistazo. El mismo orden y los mismos colores se aplican a la columna **Fichas** de la cuadrícula del registro, donde cada ficha se muestra como un chip en el color de su tipo — la información emergente de la celda lista el conjunto completo bajo encabezados de tipo.
 
 ## Tareas de mitigación {: #mitigation-tasks }
 
 La mitigación se captura como **elementos de trabajo asignados**, no como texto libre. En la página de detalle del riesgo, el panel **Tareas de mitigación** sustituye al antiguo campo único «plan de mitigación» — cada fila es una tarea real con su propio propietario, fecha de vencimiento, historial y (opcionalmente) una regla de recurrencia.
+
+![Tareas de mitigación en la página de detalle del riesgo](../assets/img/es/97_riesgo_tareas_mitigacion.png)
 
 ### De un solo uso vs. recurrente
 
@@ -92,6 +98,8 @@ Cuando hace clic en **Crear riesgo** en un hallazgo no conforme (véase [TurboLe
 
 El botón **Exportar** del Registro de Riesgos escribe un `.xlsx` de dos hojas: la hoja 1 es la cuadrícula de riesgos filtrada, la hoja 2 es una fila por ciclo de cada tarea de cada riesgo en el mismo filtro, incluyendo el tiempo de anticipación y la marca de activación. Úselo para paquetes de auditoría o para partes interesadas sin acceso a Turbo EA. Cada fila de tarea en el panel de detalle dispone también de su propio botón **Exportar historial** para un libro por tarea.
 
+Un riesgo individual también puede imprimirse desde su página de detalle: **PDF** (junto a **Eliminar**) abre un expediente listo para imprimir — identificación, evaluación inicial y residual, tareas de mitigación con sus ciclos más recientes, tarjetas afectadas, flujo de trabajo y justificación de la aceptación — en una pestaña nueva, listo para *Guardar como PDF* del navegador.
+
 ### Importación {: #import }
 
 El botón **Importar**, junto a «Exportar», carga riesgos de forma masiva desde un archivo `.xlsx`. Haga clic en **Descargar plantilla** para obtener un libro inicial con los encabezados correctos, rellene un riesgo por fila y súbalo. Una fila cuya `reference` coincide con un riesgo existente se **omite** (el importador nunca actualiza riesgos existentes), de modo que reimportar un registro exportado anteriormente es idempotente; cada otra fila crea un riesgo **completamente nuevo** con una referencia `R-NNNNNN` generada automáticamente. La vista previa indica cuántas filas se omitirán antes de que confirme.
@@ -100,11 +108,24 @@ Columnas reconocidas: `title` (obligatorio), `description`, `category`, `initial
 
 ## Matriz de riesgos
 
+![La matriz de riesgos 4×4 del registro de riesgos](../assets/img/es/78_matriz_riesgos.png)
+
 Tanto el Resumen de Seguridad de TurboLens como la página del Registro de Riesgos muestran un mapa de calor probabilidad × impacto de 4×4. Las celdas son **clicables** — haga clic en una para filtrar la lista inferior por ese segmento, y de nuevo (o en el × del chip) para borrar. En el Registro de Riesgos puede alternar la matriz entre las vistas **Inicial** y **Residual** para que el progreso de la mitigación se vea de un vistazo.
 
 ## Cuadrícula del registro
 
-El registro es una cuadrícula AG Grid que sigue los estándares de la página [Inventario](inventory.md): columnas ordenables, filtrables y redimensionables con preferencias por usuario persistidas (columnas visibles, orden, estado de la barra lateral). Un botón **+ Nuevo riesgo** en la barra de herramientas abre el diálogo de creación manual. El botón **Exportar** de la barra de herramientas escribe un `.xlsx` de dos hojas con la cuadrícula de riesgos filtrada en la hoja 1 y una fila por ciclo de tarea de mitigación en la hoja 2 — véase [Tareas de mitigación → Exportación](#export) para el formato de columnas.
+El registro es una cuadrícula AG Grid que sigue los estándares de la página [Inventario](inventory.md): columnas ordenables, filtrables y redimensionables con preferencias por usuario persistidas (columnas visibles, orden, estado de la barra lateral). Un botón **+ Nuevo riesgo** en la barra de herramientas abre el diálogo de creación manual. El botón **Exportar** de la barra de herramientas escribe un `.xlsx` de dos hojas con la cuadrícula de riesgos filtrada en la hoja 1 y una fila por ciclo de tarea de mitigación en la hoja 2 — véase [Tareas de mitigación → Exportación](#export) para el formato de columnas. Una columna **Origen** indica si un riesgo se introdujo a mano, se promovió desde un hallazgo de cumplimiento o lo creó una extensión, y sigue el filtro Origen de la barra lateral.
+
+### Filtrar por fichas afectadas
+
+La barra lateral de filtros de la izquierda tiene una sección **Fichas afectadas** que responde a las preguntas de paisaje que el filtro de columna no cubre:
+
+- **Fichas** — elija una o varias fichas concretas para ver todos los riesgos que afectan a *cualquiera* de ellas («mostrar todos los riesgos que afectan a las aplicaciones A, B y C»). La lista ofrece cada ficha vinculada a al menos un riesgo, con búsqueda por nombre.
+- **Tipo de ficha** — marque uno o varios tipos para ver todos los riesgos que tocan *cualquier* ficha de esos tipos («mostrar todos los riesgos que afectan a una aplicación»), sin nombrar fichas individuales.
+
+Cada lista coincide con **cualquiera** de sus propias selecciones; las dos listas se combinan con **y**. Marcar `Application` y elegir la ficha *Payments Gateway* devuelve por tanto los riesgos que afectan a Payments Gateway **y** tocan al menos una aplicación.
+
+Como cualquier otro filtro de la barra lateral, estos acotan la página entera: los indicadores, la matriz 4×4, la cuadrícula y ambas hojas de la exportación `.xlsx` siguen la selección activa.
 
 ## Propagación Riesgo ↔ Hallazgo
 

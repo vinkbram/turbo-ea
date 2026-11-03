@@ -2,6 +2,8 @@
 
 **Risikoregistret** fanger arkitekturrisici gennem hele deres livscyklus — fra identifikation til afhjælpning, residualvurdering, overvågning og lukning (eller formel accept). Det lever som **Risk**-fanen i [GRC-modulet](grc.md) på `/grc?tab=risk`.
 
+Registertabellen kan **grupperes**: knappen *Gruppér efter* i tabellens værktøjslinje ordner risici under sammenfoldelige overskrifter efter status, kategori, indledende eller resterende niveau eller ejer, med gruppen »Ikke angivet« øverst — praktisk til at gennemgå registret gruppe for gruppe på et review-møde. Når du ruller gennem en lang gruppe, forbliver dens overskrift fastgjort under kolonneoverskrifterne, så du aldrig mister overblikket over, hvilken gruppe du er i.
+
 ## TOGAF-tilpasning
 
 Registret implementerer Architecture Risk Management-processen fra **TOGAF ADM Fase G — Implementation Governance** (TOGAF 10 §27):
@@ -41,12 +43,16 @@ Det samme system affyres uafhængigt for **hver afhjælpningsopgave** på risiko
 
 Risici er **mange-til-mange** med kort. En risiko kan påvirke flere applikationer eller IT-komponenter, og et kort kan have flere risici linket til sig:
 
-- Fra risikodetaljesiden: **Affected cards**-panelet → søg og tilføj. Klik på et `×` for at afkoble.
+- Fra risikodetaljesiden: **Affected cards**-panelet → vælg et kort og tilføj det. Klik på et `×` for at afkoble. Vælgeren viser straks en liste, du kan gennemse (du behøver ikke skrive først), henter flere kort, når du ruller, og skjuler kort, der allerede er tilknyttet.
 - Fra enhver Kortdetaljeside: en ny **Risks**-fane viser hver risiko linket til det kort med en ét-klik-vej tilbage til registret.
+
+Tilknyttede kort **grupperes efter korttype**, sorteres alfabetisk inden for hver gruppe og farvelægges med korttypens egen farve, så en risiko med et dusin kort på tværs af flere typer stadig kan læses på et øjeblik. Samme rækkefølge og farver gælder for kolonnen **Cards** i registergitteret, hvor hvert kort vises som en chip i sin typefarve — cellens værktøjstip viser hele listen under typeoverskrifter.
 
 ## Afhjælpningsopgaver
 
 Afhjælpning fanges som **ejede arbejdselementer**, ikke friform-tekst. På risikodetaljesiden erstatter panelet **Mitigation tasks** det gamle enkelte felt "mitigation plan" — hver række er en rigtig opgave med sin egen ejer, forfaldsdato, historik og (valgfrit) en gentagelses-regel.
+
+![Afbødningsopgaver på risikoens detaljeside](../assets/img/da/97_risk_mitigation_tasks.png)
 
 ### Engangs vs. tilbagevendende
 
@@ -95,6 +101,8 @@ Når du klikker på **Create risk** på et ikke-overholdt fund (se [TurboLens](t
 
 Risikoregistrets **Export**-knap skriver et to-arks `.xlsx`: ark 1 er det filtrerede risikogitter, ark 2 er én række pr. cyklus på tværs af hver opgave på hver risiko i samme filter-sæt, inklusive lead-time og aktiverings-tidsstempler. Brug det til audit-pakker eller til overdragelse til interessenter, der ikke har et Turbo EA-login. Hver opgaverække i detaljepanelet har også sin egen **Export history**-knap til en pr.-opgave-projektmappe.
 
+En enkelt risiko kan også udskrives fra dens detaljeside: **PDF** (ved siden af **Slet**) åbner et printklart dossier — identifikation, indledende og residual vurdering, afbødningsopgaver med deres seneste cyklusser, berørte kort, workflow og begrundelse for accept — i en ny fane, klar til browserens *Gem som PDF*.
+
 ### Import {: #import }
 
 Knappen **Importér** ved siden af «Eksportér» indlæser risici i massevis fra en `.xlsx`-fil. Klik på **Download skabelon** for at få en startmappe med de rigtige overskrifter, udfyld én risiko pr. række, og upload den. En række, hvis `reference` matcher en eksisterende risiko, **springes over** (importen opdaterer aldrig eksisterende risici), så genimport af et tidligere eksporteret register er idempotent; hver anden række opretter en **helt ny** risiko med en automatisk genereret reference `R-NNNNNN`. Eksemplet viser, hvor mange rækker der springes over, før du bekræfter.
@@ -103,11 +111,24 @@ Genkendte kolonner: `title` (påkrævet), `description`, `category`, `initial_pr
 
 ## Risikomatrix
 
+![4×4-risikomatricen i risikoregistret](../assets/img/da/78_risk_matrix.png)
+
 Både TurboLens Security Overview og Risikoregister-siden gengiver et 4×4 sandsynlighed × virkning-heatmap. Celler er **klikbare** — klik på en for at filtrere listen nedenfor til bare den bøtte, klik igen (eller chip'ens ×) for at rydde. På Risikoregistret kan du skifte matricen mellem **Initial**- og **Residual**-visninger, så afhjælpningsfremskridt vises visuelt.
 
 ## Register-gitter
 
-Registret er et AG Grid, der spejler [Inventar](inventory.md)-standarderne: sorterbare, filterbare, størrelses-justerbare kolonner med vedvarende pr.-bruger-præferencer (synlige kolonner, sorteringsrækkefølge, sidepanel-tilstand). En værktøjslinje **+ New risk** åbner dialogen til manuel oprettelse. Værktøjslinjens **Export**-knap skriver et to-arks `.xlsx` med det filtrerede risikogitter på ark 1 og én række pr. afhjælpningsopgave-cyklus på ark 2 — se [Afhjælpningsopgaver → Eksport](#export) for kolonneformen.
+Registret er et AG Grid, der spejler [Inventar](inventory.md)-standarderne: sorterbare, filterbare, størrelses-justerbare kolonner med vedvarende pr.-bruger-præferencer (synlige kolonner, sorteringsrækkefølge, sidepanel-tilstand). En værktøjslinje **+ New risk** åbner dialogen til manuel oprettelse. Værktøjslinjens **Export**-knap skriver et to-arks `.xlsx` med det filtrerede risikogitter på ark 1 og én række pr. afhjælpningsopgave-cyklus på ark 2 — se [Afhjælpningsopgaver → Eksport](#export) for kolonneformen. En **Kilde**-kolonne viser, om en risiko er indtastet manuelt, hævet fra et compliance-fund eller oprettet af en udvidelse, og den følger sidepanelets Kilde-filter.
+
+### Filtrering efter berørte kort
+
+Filterpanelet til venstre har en **Affected cards**-sektion, der besvarer de landskabsspørgsmål, kolonnefilteret ikke kan:
+
+- **Cards** — vælg et eller flere konkrete kort for at se alle risici, der berører *et hvilket som helst* af dem («vis alle risici, der berører applikation A, B og C»). Listen tilbyder hvert kort, der er knyttet til mindst én risiko, søgbar efter navn.
+- **Card type** — sæt flueben ved en eller flere korttyper for at se alle risici, der berører *et hvilket som helst* kort af de typer («vis alle risici, der berører en applikation»), uden at navngive enkelte kort.
+
+Hver liste matcher **et hvilket som helst** af sine egne valg; de to lister kombineres med **og**. At sætte flueben ved `Application` og vælge kortet *Payments Gateway* giver derfor risici, der berører Payments Gateway **og** rører mindst én applikation.
+
+Som alle andre filtre i panelet indsnævrer de hele siden — KPI-felterne, 4×4-matricen, gitteret og begge ark i `.xlsx`-eksporten følger det aktive valg.
 
 ## Risiko ↔ Fund-propagering
 

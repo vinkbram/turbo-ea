@@ -2,15 +2,17 @@ import { useState, useMemo, memo } from "react";
 import { useTranslation } from "react-i18next";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
-import { useTheme } from "@mui/material/styles";
+import { useTheme, darken } from "@mui/material/styles";
 import type {
   CardType as FSType,
   RelationType as RType,
 } from "@/types";
 import { truncate } from "./helpers";
+import { readableTextColor } from "@/lib/color";
+import { successorRelationKeys } from "@/lib/successorRelation";
+import { groupCardTypesByCategory } from "@/lib/cardTypeOrder";
+import { useCardTypeCategories } from "@/hooks/useCardTypeCategories";
 import {
-  CATEGORIES,
-  LAYER_ORDER,
   NODE_W,
   NODE_H,
   NODE_RX,
@@ -27,6 +29,10 @@ import {
   LABEL_W,
   LABEL_H,
 } from "./constants";
+import { RAG_COLORS, STATUS_COLORS } from "@/theme/tokens";
+
+/** Hover / highlight accent of an edge (its stroke, arrowhead and label pill). */
+const EDGE_HOVER = RAG_COLORS.amber;
 
 /* ------------------------------------------------------------------ */
 /*  Edge routing types                                                 */
@@ -111,27 +117,27 @@ export interface GraphProps {
 }
 
 const MetamodelGraph = memo(function MetamodelGraph({ types, relationTypes, onNodeClick }: GraphProps) {
-  const { t } = useTranslation(["admin"]);
+  const { t, i18n } = useTranslation(["admin"]);
   const theme = useTheme();
+  const { categories } = useCardTypeCategories();
   const visibleTypes = useMemo(() => types.filter((t) => !t.is_hidden), [types]);
   const [hoveredNode, setHoveredNode] = useState<string | null>(null);
 
   /* ================================================================ */
   /*  Build layers                                                     */
   /* ================================================================ */
-  const layers = useMemo(() => {
-    const byCategory: Record<string, FSType[]> = {};
-    for (const t of visibleTypes) {
-      const cat = CATEGORIES.includes(t.category || "")
-        ? t.category!
-        : "Other";
-      (byCategory[cat] ??= []).push(t);
-    }
-    return LAYER_ORDER.map((cat) => ({
-      category: cat,
-      nodes: byCategory[cat] || [],
-    })).filter((l) => l.nodes.length > 0);
-  }, [visibleTypes]);
+  // One layer per category, in registry order — a custom category is a layer
+  // of its own, never folded into a catch-all. Only types with no category
+  // share the last, "Uncategorized" layer.
+  const layers = useMemo(
+    () =>
+      groupCardTypesByCategory(types, { locale: i18n.language, categories }).map((g) => ({
+        key: g.key,
+        label: g.label ?? t("metamodel.uncategorized"),
+        nodes: g.types,
+      })),
+    [types, i18n.language, categories, t],
+  );
 
   /* ================================================================ */
   /*  Compute node positions                                           */
@@ -162,9 +168,12 @@ const MetamodelGraph = memo(function MetamodelGraph({ types, relationTypes, onNo
   /*  Build edges — track-based routing                                */
   /* ================================================================ */
   const edges = useMemo(() => {
+    // Each card type's ONE lineage relation is drawn by the node itself, not as an
+    // edge — but any other self-pair relation type is a real edge and must render.
+    const successorKeys = successorRelationKeys(relationTypes);
     const visible = relationTypes.filter(
       (r) =>
-        !r.key.endsWith("Successor") &&
+        !successorKeys.has(r.key) &&
         layout.map[r.source_type_key] &&
         layout.map[r.target_type_key],
     );
@@ -494,7 +503,8 @@ const MetamodelGraph = memo(function MetamodelGraph({ types, relationTypes, onNo
   /* ================================================================ */
   const layerLabels = useMemo(() => {
     return layers.map((layer, li) => ({
-      label: layer.category,
+      key: layer.key,
+      label: layer.label,
       y: PAD_Y + li * (NODE_H + LAYER_GAP_Y),
     }));
   }, [layers]);
@@ -560,10 +570,10 @@ const MetamodelGraph = memo(function MetamodelGraph({ types, relationTypes, onNo
         style={{ display: "block", minWidth: svgDimensions.svgW }}
       >
         <style>{`
-          .mm-edge:hover > path, .mm-edge-hl > path { stroke: #e67700; stroke-width: 2; }
+          .mm-edge:hover > path, .mm-edge-hl > path { stroke: ${EDGE_HOVER}; stroke-width: 2; }
           .mm-edge:hover > path[marker-end], .mm-edge-hl > path[marker-end] { marker-end: url(#mm-arrow-hover); }
-          .mm-edge:hover .mm-edge-label rect, .mm-edge-hl .mm-edge-label rect { fill: #e67700; fill-opacity: 1; stroke: #c45d00; }
-          .mm-edge:hover .mm-edge-label text, .mm-edge-hl .mm-edge-label text { fill: #fff; font-weight: 600; }
+          .mm-edge:hover .mm-edge-label rect, .mm-edge-hl .mm-edge-label rect { fill: ${EDGE_HOVER}; fill-opacity: 1; stroke: ${darken(EDGE_HOVER, 0.2)}; }
+          .mm-edge:hover .mm-edge-label text, .mm-edge-hl .mm-edge-label text { fill: ${theme.palette.common.white}; font-weight: 600; }
         `}</style>
         <defs>
           <marker
@@ -574,7 +584,7 @@ const MetamodelGraph = memo(function MetamodelGraph({ types, relationTypes, onNo
             refY="3"
             orient="auto"
           >
-            <path d="M0,0.5 L9,3 L0,5.5 Z" fill="#b0b8c4" />
+            <path d="M0,0.5 L9,3 L0,5.5 Z" fill={theme.palette.grey[400]} />
           </marker>
           <marker
             id="mm-arrow-hover"
@@ -584,7 +594,7 @@ const MetamodelGraph = memo(function MetamodelGraph({ types, relationTypes, onNo
             refY="3"
             orient="auto"
           >
-            <path d="M0,0.5 L9,3 L0,5.5 Z" fill="#e67700" />
+            <path d="M0,0.5 L9,3 L0,5.5 Z" fill={EDGE_HOVER} />
           </marker>
           <filter
             id="mm-shadow"
@@ -597,7 +607,7 @@ const MetamodelGraph = memo(function MetamodelGraph({ types, relationTypes, onNo
               dx="0"
               dy="2"
               stdDeviation="4"
-              floodColor="#000"
+              floodColor={theme.palette.common.black}
               floodOpacity="0.12"
             />
           </filter>
@@ -605,7 +615,7 @@ const MetamodelGraph = memo(function MetamodelGraph({ types, relationTypes, onNo
 
         {/* ---- Layer backgrounds + labels ---- */}
         {layerLabels.map((ll) => (
-          <g key={ll.label}>
+          <g key={ll.key}>
             <rect
               x={LAYER_LABEL_W - 4}
               y={ll.y - 16}
@@ -622,7 +632,7 @@ const MetamodelGraph = memo(function MetamodelGraph({ types, relationTypes, onNo
               y={ll.y + NODE_H / 2 + 5}
               fontSize={12}
               fontWeight={600}
-              fill="#8a8f98"
+              fill={STATUS_COLORS.neutral}
               fontFamily="Inter, Roboto, system-ui, sans-serif"
             >
               {ll.label}
@@ -664,7 +674,7 @@ const MetamodelGraph = memo(function MetamodelGraph({ types, relationTypes, onNo
                 y={e.labelY + 4}
                 textAnchor="middle"
                 fontSize={10}
-                fill="#777"
+                fill={theme.palette.text.secondary}
                 fontFamily="Inter, Roboto, system-ui, sans-serif"
               >
                 {truncate(e.label, 16)}
@@ -700,7 +710,8 @@ const MetamodelGraph = memo(function MetamodelGraph({ types, relationTypes, onNo
                 y={pos.y + NODE_H / 2 + 7}
                 fontFamily="Material Symbols Outlined"
                 fontSize={22}
-                fill="rgba(255,255,255,0.92)"
+                fill={readableTextColor(t.color)}
+                opacity={0.92}
               >
                 {t.icon}
               </text>
@@ -710,7 +721,7 @@ const MetamodelGraph = memo(function MetamodelGraph({ types, relationTypes, onNo
                 y={pos.y + NODE_H / 2 + 5}
                 fontSize={12}
                 fontWeight={600}
-                fill="#fff"
+                fill={readableTextColor(t.color)}
                 fontFamily="Inter, Roboto, system-ui, sans-serif"
               >
                 {truncate(t.label, 14)}

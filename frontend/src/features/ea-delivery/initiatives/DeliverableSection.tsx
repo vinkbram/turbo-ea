@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import Chip from "@mui/material/Chip";
@@ -8,7 +8,7 @@ import IconButton from "@mui/material/IconButton";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import MaterialSymbol from "@/components/MaterialSymbol";
-import { CARD_TYPE_COLORS, STATUS_COLORS } from "@/theme/tokens";
+import { DELIVERABLE_COLORS } from "@/theme/tokens";
 import { SOAW_STATUS_COLORS } from "./constants";
 import type {
   ArchitectureDecision,
@@ -47,9 +47,9 @@ const KIND_META: Record<
   DeliverableKind,
   { icon: string; color: string }
 > = {
-  soaw: { icon: "description", color: "#e65100" },
-  diagram: { icon: "schema", color: CARD_TYPE_COLORS.Application },
-  adr: { icon: "gavel", color: STATUS_COLORS.info },
+  soaw: { icon: "description", color: DELIVERABLE_COLORS.soaw },
+  diagram: { icon: "schema", color: DELIVERABLE_COLORS.diagram },
+  adr: { icon: "gavel", color: DELIVERABLE_COLORS.adr },
 };
 
 /**
@@ -302,7 +302,6 @@ export default function DeliverableSection(props: Props) {
     const statusLabels: Record<string, string> = {
       draft: t("status.draft"),
       in_review: t("status.inReview"),
-      approved: t("status.approved"),
       signed: t("status.signed"),
     };
     return (

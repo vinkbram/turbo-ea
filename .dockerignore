@@ -1,8 +1,18 @@
 .git
 .env
 *.md
+# …except the changelog, which the backend image ships so the post-upgrade
+# "what's new" dialog can read the running version's notes without a network
+# round-trip. Keep this below the `*.md` line — order decides.
+!CHANGELOG.md
 frontend/node_modules
 frontend/dist
+# Test and coverage output (ci.yml, make e2e-coverage)
+frontend/coverage
+frontend/coverage-e2e
+frontend/coverage-merged
+frontend/.e2e-coverage
+frontend/.vitest-reports
 backend/__pycache__
 backend/.pytest_cache
 backend/venv
@@ -31,3 +41,10 @@ mkdocs.yml
 mcp-server/__pycache__
 mcp-server/.pytest_cache
 mcp-server/venv
+
+# Mutation testing working files (scripts/mutation/)
+.mutation
+backend/mutants
+mcp-server/mutants
+frontend/reports
+frontend/.stryker-tmp

@@ -22,15 +22,17 @@ import FormControl from "@mui/material/FormControl";
 import InputLabel from "@mui/material/InputLabel";
 import LinearProgress from "@mui/material/LinearProgress";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import { useSyncedExpanded } from "@/hooks/useSyncedExpanded";
 import { api } from "@/api/client";
+import { useAbortableEffect, useLatestRequest } from "@/hooks/useLatestRequest";
+import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { STATUS_COLORS } from "@/theme/tokens";
+import { toLocalDate } from "@/lib/dates";
+import { isEolType } from "@/lib/eol";
 import type { Card, EolProduct, EolCycle, EolProductMatch } from "@/types";
+import { useTheme } from "@mui/material/styles";
 
-const EOL_TYPES = ["Application", "ITComponent"];
-
-function isEolEligible(cardTypeKey: string): boolean {
-  return EOL_TYPES.includes(cardTypeKey);
-}
+const isEolEligible = isEolType;
 
 /** Parse an EOL date-or-boolean field into a label key (or date string) + color. */
 function formatEolField(
@@ -40,12 +42,25 @@ function formatEolField(
   if (val === true) return { label: t("eol.status.yesEol"), color: STATUS_COLORS.error };
   if (val === false) return { label: t("common:labels.no"), color: STATUS_COLORS.success };
   if (typeof val === "string") {
-    const d = new Date(val);
-    const now = new Date();
-    const isPast = d <= now;
+    const d = toLocalDate(val);
+    const isPast = !!d && d <= new Date();
     return { label: val, color: isPast ? STATUS_COLORS.error : STATUS_COLORS.success };
   }
   return { label: t("eol.status.unknown"), color: STATUS_COLORS.neutral };
+}
+
+/**
+ * Active support reads the other way round from EOL: `true` means the cycle is
+ * still supported, `false` that support has ended. A date means the same in
+ * both (past = ended), so it falls through to `formatEolField`.
+ */
+function formatSupportField(
+  val: string | boolean | null | undefined,
+  t: (key: string) => string,
+): { label: string; color: string } {
+  if (val === true) return { label: t("common:labels.yes"), color: STATUS_COLORS.success };
+  if (val === false) return { label: t("common:labels.no"), color: STATUS_COLORS.error };
+  return formatEolField(val, t);
 }
 
 /** Compute overall status from cycle data. */
@@ -60,8 +75,11 @@ function computeEolStatus(
   const eol = cycle.eol;
   if (eol === true)
     return { label: t("eol.status.endOfLife"), color: STATUS_COLORS.error, icon: "cancel" };
-  if (typeof eol === "string") {
-    const eolDate = new Date(eol);
+  const eolDate = typeof eol === "string" ? toLocalDate(eol) : null;
+  if (eolDate) {
+    // Parsed locally: `new Date("2026-08-27")` is UTC midnight, which is
+    // 17:00 the previous day in the Americas, so the chip flipped to
+    // "End of life" a day early there (#1016).
     const now = new Date();
     if (eolDate <= now)
       return { label: t("eol.status.endOfLife"), color: STATUS_COLORS.error, icon: "cancel" };
@@ -78,7 +96,8 @@ function computeEolStatus(
   // Check active support
   const support = cycle.support;
   if (support === true || support === false || typeof support === "string") {
-    if (support === false || (typeof support === "string" && new Date(support) <= new Date())) {
+    const supportEnds = typeof support === "string" ? toLocalDate(support) : null;
+    if (support === false || (supportEnds && supportEnds <= new Date())) {
       return {
         label: t("eol.status.securityOnly"),
         color: STATUS_COLORS.warning,
@@ -128,53 +147,64 @@ function EolPicker({ onSelect, onCancel, initialProduct, resetKey, cardName }: E
   }, [resetKey]);  // eslint-disable-line react-hooks/exhaustive-deps
 
   // Auto-fuzzy-search using card name (mirrors CreateCardDialog pattern)
-  useEffect(() => {
-    const trimmed = (cardName || "").trim();
-    if (!trimmed || trimmed.length < 2 || selectedProduct) {
-      setEolSuggestions([]);
-      setEolAutoSearchDone(false);
-      return;
-    }
-    if (productSearch && productSearch !== trimmed) return;
-    const timer = setTimeout(async () => {
+  const [debouncedCardName] = useDebouncedValue(cardName, 600);
+  useAbortableEffect(
+    async ({ signal, isCurrent }) => {
+      const trimmed = (debouncedCardName || "").trim();
+      if (!trimmed || trimmed.length < 2 || selectedProduct) {
+        setEolSuggestions([]);
+        setEolAutoSearchDone(false);
+        setEolSearching(false);
+        return;
+      }
+      if (productSearch && productSearch !== trimmed) return;
       setEolSearching(true);
       try {
         const res = await api.get<EolProductMatch[]>(
           `/eol/products/fuzzy?search=${encodeURIComponent(trimmed)}&limit=5`,
+          { signal },
         );
+        if (!isCurrent()) return;
         setEolSuggestions(res);
         setEolAutoSearchDone(true);
       } catch {
+        if (!isCurrent()) return;
         setEolSuggestions([]);
         setEolAutoSearchDone(true);
       } finally {
-        setEolSearching(false);
+        if (isCurrent()) setEolSearching(false);
       }
-    }, 600);
-    return () => clearTimeout(timer);
-  }, [cardName, productSearch, selectedProduct]);
+    },
+    [debouncedCardName, productSearch, selectedProduct],
+  );
 
-  // Search products
-  useEffect(() => {
-    if (productSearch.length < 2) {
-      setProductOptions([]);
-      return;
-    }
-    const timer = setTimeout(async () => {
+  // Search products. The timer was cancelled on each keystroke but a dispatched
+  // request was not, so a stale response could replace newer options (#882).
+  const [debouncedProductSearch] = useDebouncedValue(productSearch, 300);
+  useAbortableEffect(
+    async ({ signal, isCurrent }) => {
+      if (debouncedProductSearch.length < 2) {
+        setProductOptions([]);
+        setProductLoading(false);
+        return;
+      }
       setProductLoading(true);
       try {
         const res = await api.get<EolProduct[]>(
-          `/eol/products?search=${encodeURIComponent(productSearch)}`
+          `/eol/products?search=${encodeURIComponent(debouncedProductSearch)}`,
+          { signal },
         );
+        if (!isCurrent()) return;
         setProductOptions(res);
       } catch {
+        if (!isCurrent()) return;
         setProductOptions([]);
       } finally {
-        setProductLoading(false);
+        if (isCurrent()) setProductLoading(false);
       }
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [productSearch]);
+    },
+    [debouncedProductSearch],
+  );
 
   // Fetch cycles when product is selected
   useEffect(() => {
@@ -326,7 +356,7 @@ function EolPicker({ onSelect, onCancel, initialProduct, resetKey, cardName }: E
                         label={status.label}
                         sx={{
                           bgcolor: status.color,
-                          color: "#fff",
+                          color: "common.white",
                           height: 20,
                           fontSize: "0.65rem",
                         }}
@@ -369,7 +399,7 @@ function EolCycleDetails({ cycle }: { cycle: EolCycle }) {
   const { t } = useTranslation(["cards", "common"]);
   const status = computeEolStatus(cycle, t);
   const eolInfo = formatEolField(cycle.eol, t);
-  const supportInfo = formatEolField(cycle.support, t);
+  const supportInfo = formatSupportField(cycle.support, t);
 
   return (
     <Box>
@@ -378,7 +408,7 @@ function EolCycleDetails({ cycle }: { cycle: EolCycle }) {
         <MaterialSymbol icon={status.icon} size={20} color={status.color} />
         <Chip
           label={status.label}
-          sx={{ bgcolor: status.color, color: "#fff", fontWeight: 600 }}
+          sx={{ bgcolor: status.color, color: "common.white", fontWeight: 600 }}
           size="small"
         />
       </Box>
@@ -485,6 +515,9 @@ function EolCycleDetails({ cycle }: { cycle: EolCycle }) {
 
 // ── Main EolLinkSection (for CardDetail) ───────────────────
 
+/** A cycle-fetch failure: the message as received, or a key worded at render. */
+type EolCycleError = string | { key: string; params?: Record<string, string> };
+
 interface EolLinkSectionProps {
   card: Card;
   onSave: (updates: Record<string, unknown>) => Promise<void>;
@@ -492,6 +525,7 @@ interface EolLinkSectionProps {
 }
 
 export default function EolLinkSection({ card, onSave, initialExpanded }: EolLinkSectionProps) {
+  const theme = useTheme();
   const { t } = useTranslation(["cards", "common"]);
   const eolProduct = (card.attributes?.eol_product as string) || "";
   const eolCycle = (card.attributes?.eol_cycle as string) || "";
@@ -499,33 +533,57 @@ export default function EolLinkSection({ card, onSave, initialExpanded }: EolLin
 
   const [cycleData, setCycleData] = useState<EolCycle | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<EolCycleError>("");
+  // A failed link/unlink save — an error, unlike the fetch warning above.
+  const [saveError, setSaveError] = useState("");
   const [linking, setLinking] = useState(false);
   const [pickerResetKey, setPickerResetKey] = useState(0);
+  // No explicit setting from the metamodel → expand only when a product is
+  // actually linked. Either way the value can change after mount, so the
+  // accordion is controlled rather than relying on `defaultExpanded`.
+  const [expanded, setExpanded] = useSyncedExpanded(initialExpanded ?? isLinked);
 
-  // Fetch cycle data when linked
-  const fetchCycleData = useCallback(async () => {
-    if (!eolProduct || !eolCycle) {
-      setCycleData(null);
-      return;
-    }
-    setLoading(true);
-    setError("");
-    try {
-      const cycles = await api.get<EolCycle[]>(
-        `/eol/products/${encodeURIComponent(eolProduct)}`
-      );
-      const match = cycles.find((c) => String(c.cycle) === String(eolCycle));
-      setCycleData(match || null);
-      if (!match) setError(`Cycle "${eolCycle}" not found for ${eolProduct}`);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to fetch EOL data");
-    } finally {
-      setLoading(false);
-    }
-  }, [eolProduct, eolCycle]);
+  // Fetch cycle data when linked. Effect-driven AND called by Refresh, so it
+  // runs through `useLatestRequest`: a reply for the product the card was
+  // linked to before can never overwrite the current one's.
+  const { run } = useLatestRequest();
+  const fetchCycleData = useCallback(
+    () =>
+      run(async ({ signal, isCurrent }) => {
+        if (!eolProduct || !eolCycle) {
+          setCycleData(null);
+          setLoading(false);
+          return;
+        }
+        setLoading(true);
+        setError("");
+        try {
+          const cycles = await api.get<EolCycle[]>(
+            `/eol/products/${encodeURIComponent(eolProduct)}`,
+            // Stryker disable next-line ObjectLiteral: the signal only cancels the request on the wire; the stale-reply guard, which is what the tests pin, is isCurrent()
+            { signal },
+          );
+          if (!isCurrent()) return;
+          const match = cycles.find((c) => String(c.cycle) === String(eolCycle));
+          setCycleData(match || null);
+          if (!match)
+            setError({ key: "eol.errors.cycleNotFound", params: { cycle: eolCycle, product: eolProduct } });
+        } catch (e) {
+          if (!isCurrent()) return;
+          setError(e instanceof Error ? e.message : { key: "eol.errors.fetchFailed" });
+        } finally {
+          if (isCurrent()) setLoading(false);
+        }
+      }),
+    // Not `t`: the error is stored as a key and worded at render, so a language
+    // switch re-words it without blanking the details and fetching them again.
+    [run, eolProduct, eolCycle],
+  );
 
   useEffect(() => {
+    // A different product/cycle: the previous one's details must not sit under
+    // the new header while its own fetch is in flight. (Refresh keeps them.)
+    setCycleData(null);
     fetchCycleData();
   }, [fetchCycleData]);
 
@@ -543,25 +601,35 @@ export default function EolLinkSection({ card, onSave, initialExpanded }: EolLin
       },
     };
 
-    await onSave(updates);
-    setLinking(false);
+    setSaveError("");
+    try {
+      await onSave(updates);
+      setLinking(false);
+    } catch (e) {
+      setSaveError(e instanceof Error ? e.message : t("common:errors.generic"));
+    }
   };
 
   const handleUnlink = async () => {
     const newAttrs = { ...(card.attributes || {}) };
     delete newAttrs.eol_product;
     delete newAttrs.eol_cycle;
-    await onSave({ attributes: newAttrs });
-    setCycleData(null);
+    setSaveError("");
+    try {
+      await onSave({ attributes: newAttrs });
+      setCycleData(null);
+    } catch (e) {
+      setSaveError(e instanceof Error ? e.message : t("common:errors.generic"));
+    }
   };
 
   return (
-    <Accordion disableGutters defaultExpanded={initialExpanded ?? isLinked}>
+    <Accordion disableGutters expanded={expanded} onChange={(_, v) => setExpanded(v)}>
       <AccordionSummary
         expandIcon={<MaterialSymbol icon="expand_more" size={20} />}
       >
         <Box sx={{ display: "flex", alignItems: "center", gap: 1, flex: 1 }}>
-          <MaterialSymbol icon="update" size={20} color="#666" />
+          <MaterialSymbol icon="update" size={20} color={theme.palette.text.secondary} />
           <Typography fontWeight={600}>{t("eol.title")}</Typography>
           {isLinked && cycleData && (
             <Chip
@@ -572,16 +640,22 @@ export default function EolLinkSection({ card, onSave, initialExpanded }: EolLin
                 height: 20,
                 fontSize: "0.7rem",
                 bgcolor: computeEolStatus(cycleData, t).color,
-                color: "#fff",
+                color: "common.white",
               }}
             />
           )}
         </Box>
       </AccordionSummary>
       <AccordionDetails>
+        {saveError && (
+          // Stryker disable next-line ObjectLiteral: spacing is presentation
+          <Alert severity="error" sx={{ mb: 2 }} onClose={() => setSaveError("")}>
+            {saveError}
+          </Alert>
+        )}
         {error && (
           <Alert severity="warning" sx={{ mb: 2 }} onClose={() => setError("")}>
-            {error}
+            {typeof error === "string" ? error : t(error.key, error.params)}
           </Alert>
         )}
 
@@ -659,6 +733,7 @@ export default function EolLinkSection({ card, onSave, initialExpanded }: EolLin
               onSelect={handleLink}
               onCancel={() => {
                 setLinking(false);
+                setSaveError("");
                 setPickerResetKey((k) => k + 1);
               }}
               initialProduct={eolProduct}

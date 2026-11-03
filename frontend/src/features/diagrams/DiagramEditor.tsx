@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
-import { useParams, useNavigate, Navigate } from "react-router-dom";
+import { useParams, useNavigate, Navigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
@@ -9,6 +9,7 @@ import MenuItem from "@mui/material/MenuItem";
 import ListItemIcon from "@mui/material/ListItemIcon";
 import ListItemText from "@mui/material/ListItemText";
 import Snackbar from "@mui/material/Snackbar";
+import Badge from "@mui/material/Badge";
 import Button from "@mui/material/Button";
 import Tooltip from "@mui/material/Tooltip";
 import CircularProgress from "@mui/material/CircularProgress";
@@ -18,17 +19,21 @@ import DialogContent from "@mui/material/DialogContent";
 import DialogContentText from "@mui/material/DialogContentText";
 import DialogActions from "@mui/material/DialogActions";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import { alpha } from "@mui/material/styles";
+import { DEFAULT_LAYER_COLOR, WARNING_STRONG_COLOR } from "@/theme/tokens";
 import { api } from "@/api/client";
+import { fetchCardsByIds } from "@/api/cardsByIds";
 import InsertCardsDialog from "./InsertCardsDialog";
+import type { PickedCard } from "@/components/CardMultiPicker";
 import CreateOnDiagramDialog from "./CreateOnDiagramDialog";
 import RelationPickerDialog from "./RelationPickerDialog";
 import type { EdgeEndpoints } from "./RelationPickerDialog";
 import DiagramSyncPanel from "./DiagramSyncPanel";
-import type {
-  PendingCard,
-  PendingRelation,
-  StaleItem,
-} from "./DiagramSyncPanel";
+import type { PendingCard, PendingRelation } from "./DiagramSyncPanel";
+import { composeCardLogoImage } from "./cardLogoImage";
+import { cardLogoUrl } from "@/components/CardLogoAvatar";
+import { diffStaleItems, fetchInventoryState } from "./staleCheck";
+import type { StaleItem } from "./staleCheck";
 import {
   buildCardCellData,
   insertCardIntoGraph,
@@ -36,18 +41,23 @@ import {
   addExpandOverlay,
   addResyncOverlay,
   addChevronOverlay,
-  expandCardGroup,
   expandCardGroupAt,
   collapseCardGroup,
+  captureGroupChildLayout,
+  detailRowsHeight,
   getGroupChildCardIds,
+  getGroupChildRelationIds,
+  isGroupExpanded,
   refreshCardOverlays,
   insertPendingCard,
   stampEdgeAsRelation,
   markCellSynced,
   markEdgeSynced,
   updateCellLabel,
+  applyEdgeFlowDirection,
   removeDiagramCell,
   scanDiagramItems,
+  scanSyncedRelationEdges,
   attachCellLifecycleListeners,
   attachParentChangeListener,
   scanForDuplicateCells,
@@ -68,37 +78,103 @@ import {
   convertShapeToPendingCard,
   convertShapeToContainer,
   drillDownInto,
+  resolveMenuCardCell,
+  fitMenuToBand,
+  visibleBand,
+  enableMenuTouchScroll,
   rollUpInto,
   isInsideContainer,
   findExistingCardCellId,
   getNestedCardIds,
   applyViewToGraph,
-  resetViewColors,
+  setRelationLabelsHidden,
   applyCardTypeIcons,
+  applyCardLogos,
+  applyCardLabels,
+  attachCardLabelEditListener,
+  attachCardResizeListener,
+  logoKey,
+  logoLookupFor,
+  readCardCellBoxes,
+  readCardName,
 } from "./drawio-shapes";
 import type {
+  CardLogoLookup,
   HierarchyChild,
   ParentChangeEvent,
   PendingParentChange,
   ResolvedRelationMeta,
 } from "./drawio-shapes";
 import type {
+  CardDetailLine,
+  ChildLayout,
   ExpandChildData,
+  RelationFlowDirection,
   RemovedRelationTombstone,
 } from "./drawio-shapes";
+import { edgeIncoming, groupRelationsByOtherCard } from "./expandChildren";
+import { applyMemory, hasDeletions, recordCollapse, recordExpansion } from "./groupMemory";
+import type { GroupMemory } from "./groupMemory";
+import { relationCreatePayload } from "./relationSync";
+import { cardCreatePayload } from "./cardSync";
 import ExpandMenu from "./ExpandMenu";
-import type {
-  ExpandMenuPick,
-  ExpandMenuTarget,
-} from "./ExpandMenu";
-import ViewSelector, { buildColorMap, extractCardValue } from "./ViewSelector";
-import type { ColorEntry, ViewSource } from "./ViewSelector";
+import type { ExpandMenuPick, ExpandMenuTarget } from "./ExpandMenu";
+import ColorBySelector from "./ColorBySelector";
+import ShowOnCardSelector from "@/components/cardDisplay/ShowOnCardSelector";
+import {
+  buildColorMap,
+  colorKeyForCard,
+  describeView,
+  normaliseViewSource,
+  buildLegend,
+  type ViewResolvers,
+  type ViewSource,
+} from "./viewSource";
+import type { LegendSection } from "./DiagramViewLegend";
 import DiagramViewLegend from "./DiagramViewLegend";
 import CardDetailSidePanel from "@/components/CardDetailSidePanel";
 import { useMetamodel } from "@/hooks/useMetamodel";
-import { relationLabel, useTypeLabel } from "@/hooks/useResolveLabel";
+import { runsAgainstType } from "@/lib/relationSort";
+import { usePageSubject } from "@/hooks/usePageTitle";
+import { useLatestRequest } from "@/hooks/useLatestRequest";
+import {
+  relationLabel,
+  useFieldLabel,
+  useOptionLabel,
+  useTypeLabel,
+} from "@/hooks/useResolveLabel";
+import {
+  aliasLine,
+  buildFieldCatalog,
+  DEFAULT_CARD_LABELS,
+  showsCardLogos,
+  EMPTY_VALUE,
+  formatFieldValue,
+  hasCardLabelLines,
+  type CardLabelSettings,
+} from "@/lib/cardDisplayFields";
+import { useCardSubtypeLabel } from "@/hooks/useCardSubtypeLabel";
 import { useAuthContext } from "@/hooks/AuthContext";
 import type { Card, CardType, Relation, RelationType } from "@/types";
+import {
+  flowDirectionBadge,
+  type RelationAttributes,
+} from "@/features/cards/sections/RelationAttributesEditor";
+
+/**
+ * A relation's flow direction, but only when its relation type actually
+ * declares the `flowDirection` attribute — the same gate the Card Detail
+ * badge uses, so the canvas and the card can never disagree about whether an
+ * Application provides or consumes an Interface. Returns undefined when the
+ * type has no such attribute or the value was never set, which is exactly the
+ * "fall back to the relation's own direction" case.
+ */
+function relationFlowFor(
+  rt: RelationType | undefined,
+  attributes?: RelationAttributes,
+): RelationFlowDirection | undefined {
+  return flowDirectionBadge(rt, attributes)?.value;
+}
 
 /* ------------------------------------------------------------------ */
 /*  DrawIO configuration                                               */
@@ -148,9 +224,19 @@ interface DiagramData {
   id: string;
   name: string;
   type: string;
-  data: { xml?: string; thumbnail?: string; view?: ViewSource };
+  data: {
+    xml?: string;
+    thumbnail?: string;
+    view?: ViewSource;
+    /** Attributes rendered as detail lines under each card name. Rides with
+     *  the diagram like `view` does, so every reader sees the same shapes. */
+    cardLabels?: CardLabelSettings;
+    /** Relation verbs hidden on this diagram (display-only, see
+     *  setRelationLabelsHidden). Rides with the diagram so the viewer
+     *  and any published embed match what the author arranged. */
+    hideRelationLabels?: boolean;
+  };
 }
-
 
 interface DrawIOMessage {
   event:
@@ -168,7 +254,8 @@ interface DrawIOMessage {
     | "relinkCell"
     | "convertCell"
     | "containerizeCell"
-    | "detachCell";
+    | "detachCell"
+    | "popupMenu";
   xml?: string;
   data?: string;
   libraries?: string;
@@ -178,6 +265,8 @@ interface DrawIOMessage {
   y?: number;
   cardId?: string;
   cellId?: string;
+  /** `popupMenu` only: whether DrawIO's right-click menu is now open. */
+  open?: boolean;
   edgeCellId?: string;
   sourceCardId?: string;
   targetCardId?: string;
@@ -307,7 +396,8 @@ function bootstrapDrawIO(iframe: HTMLIFrameElement) {
               _cells: any[],
               evt: MouseEvent,
             ) {
-              if (!parent || !this.graph.getModel().isVertex(parent)) return false;
+              if (!parent || !this.graph.getModel().isVertex(parent))
+                return false;
               const pState = this.graph.view.getState(parent);
               if (!pState) return false;
               const pt = win.mxUtils.convertPoint(
@@ -324,6 +414,32 @@ function bootstrapDrawIO(iframe: HTMLIFrameElement) {
       }
 
       /* ---------- Right-click context menu ---------- */
+      // Fit the menu to the visible screen before DrawIO positions it, so a
+      // menu taller than a tablet in landscape scrolls instead of being
+      // cropped (see visibleBand / fitMenuToBand). The host is told when it opens and
+      // closes: the colour legend floats over the canvas in the parent page
+      // and would otherwise cover the menu's last rows.
+      const popupHandler = graph.popupMenuHandler;
+      if (popupHandler && typeof popupHandler.showMenu === "function") {
+        const origShowMenu = popupHandler.showMenu;
+        popupHandler.showMenu = function (...args: unknown[]) {
+          fitMenuToBand(this.div, visibleBand(win), 8, false);
+          enableMenuTouchScroll(this.div);
+          win.parent.postMessage(JSON.stringify({ event: "popupMenu", open: true }), "*");
+          const result = origShowMenu.apply(this, args);
+          // DrawIO fits the menu to the frame in a deferred callback; this one
+          // is queued after it, so the on-screen band gets the last word.
+          win.setTimeout(() => fitMenuToBand(this.div, visibleBand(win)), 0);
+          return result;
+        };
+      }
+      if (popupHandler && typeof popupHandler.hideMenu === "function") {
+        const origHideMenu = popupHandler.hideMenu;
+        popupHandler.hideMenu = function (...args: unknown[]) {
+          win.parent.postMessage(JSON.stringify({ event: "popupMenu", open: false }), "*");
+          return origHideMenu.apply(this, args);
+        };
+      }
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const menus = ui.menus as any;
       if (menus?.createPopupMenu) {
@@ -344,22 +460,27 @@ function bootstrapDrawIO(iframe: HTMLIFrameElement) {
           const s = graph.view.scale;
           const tr = graph.view.translate;
           const gx = Math.round(
-            (mxEvent.getClientX(evt) - offset.left + container.scrollLeft) / s - tr.x,
+            (mxEvent.getClientX(evt) - offset.left + container.scrollLeft) / s -
+              tr.x,
           );
           const gy = Math.round(
-            (mxEvent.getClientY(evt) - offset.top + container.scrollTop) / s - tr.y,
+            (mxEvent.getClientY(evt) - offset.top + container.scrollTop) / s -
+              tr.y,
           );
 
           // If the right-click landed on (or inside) a card cell, surface
-          // the card-details shortcut. Walk up so clicks on inner labels
-          // still resolve to the card.
-          let cardCell = cell;
-          while (cardCell && !cardCell.value?.getAttribute?.("cardId")) {
-            cardCell = cardCell.parent;
-          }
+          // the card-details shortcut — including the open body of a
+          // drilled-down container, which DrawIO does not hit-test.
+          const cardCell = resolveMenuCardCell(cell, () =>
+            graph.getSwimlaneAt(
+              mxEvent.getClientX(evt) - offset.left + container.scrollLeft,
+              mxEvent.getClientY(evt) - offset.top + container.scrollTop,
+            ),
+          );
           const cardId = cardCell?.value?.getAttribute?.("cardId");
           const isPending = cardCell?.value?.getAttribute?.("pending") === "1";
-          const isSyncedCard = !!cardId && !isPending && !cardId.startsWith("pending-");
+          const isSyncedCard =
+            !!cardId && !isPending && !cardId.startsWith("pending-");
           const isVertex = cell && !cell.edge;
           const hasNoCardId = isVertex && !cardId;
 
@@ -431,7 +552,10 @@ function bootstrapDrawIO(iframe: HTMLIFrameElement) {
           if (isSyncedCard && cardCell) {
             menu.addItem("Convert to Container", null, () => {
               win.parent.postMessage(
-                JSON.stringify({ event: "containerizeCell", cellId: cardCell.id }),
+                JSON.stringify({
+                  event: "containerizeCell",
+                  cellId: cardCell.id,
+                }),
                 "*",
               );
             });
@@ -457,50 +581,53 @@ function bootstrapDrawIO(iframe: HTMLIFrameElement) {
       /* ---------- Edge connection interception ---------- */
       const connHandler = graph.connectionHandler;
       if (connHandler) {
-        connHandler.addListener(win.mxEvent.CONNECT, function (
-          _sender: unknown,
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          evt: any,
-        ) {
-          const edge = evt.getProperty("cell");
-          if (!edge) return;
+        connHandler.addListener(
+          win.mxEvent.CONNECT,
+          function (
+            _sender: unknown,
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            evt: any,
+          ) {
+            const edge = evt.getProperty("cell");
+            if (!edge) return;
 
-          const model = graph.getModel();
-          const src = model.getTerminal(edge, true);
-          const tgt = model.getTerminal(edge, false);
-          if (!src || !tgt) return;
+            const model = graph.getModel();
+            const src = model.getTerminal(edge, true);
+            const tgt = model.getTerminal(edge, false);
+            if (!src || !tgt) return;
 
-          const srcFsId = src.value?.getAttribute?.("cardId");
-          const tgtFsId = tgt.value?.getAttribute?.("cardId");
-          const srcType = src.value?.getAttribute?.("cardType");
-          const tgtType = tgt.value?.getAttribute?.("cardType");
+            const srcFsId = src.value?.getAttribute?.("cardId");
+            const tgtFsId = tgt.value?.getAttribute?.("cardId");
+            const srcType = src.value?.getAttribute?.("cardType");
+            const tgtType = tgt.value?.getAttribute?.("cardType");
 
-          if (srcFsId && tgtFsId && srcType && tgtType) {
-            // Resolve colors via stored style (fillColor)
-            const srcStyle = model.getStyle(src) || "";
-            const tgtStyle = model.getStyle(tgt) || "";
-            const pick = (s: string) => {
-              const m = /fillColor=([^;]+)/.exec(s);
-              return m ? m[1] : "#999";
-            };
+            if (srcFsId && tgtFsId && srcType && tgtType) {
+              // Resolve colors via stored style (fillColor)
+              const srcStyle = model.getStyle(src) || "";
+              const tgtStyle = model.getStyle(tgt) || "";
+              const pick = (s: string) => {
+                const m = /fillColor=([^;]+)/.exec(s);
+                return m ? m[1] : DEFAULT_LAYER_COLOR;
+              };
 
-            win.parent.postMessage(
-              JSON.stringify({
-                event: "edgeConnected",
-                edgeCellId: edge.id,
-                sourceCardId: srcFsId,
-                targetCardId: tgtFsId,
-                sourceType: srcType,
-                targetType: tgtType,
-                sourceName: src.value.getAttribute("label") || "",
-                targetName: tgt.value.getAttribute("label") || "",
-                sourceColor: pick(srcStyle),
-                targetColor: pick(tgtStyle),
-              }),
-              "*",
-            );
-          }
-        });
+              win.parent.postMessage(
+                JSON.stringify({
+                  event: "edgeConnected",
+                  edgeCellId: edge.id,
+                  sourceCardId: srcFsId,
+                  targetCardId: tgtFsId,
+                  sourceType: srcType,
+                  targetType: tgtType,
+                  sourceName: readCardName(src.value),
+                  targetName: readCardName(tgt.value),
+                  sourceColor: pick(srcStyle),
+                  targetColor: pick(tgtStyle),
+                }),
+                "*",
+              );
+            }
+          },
+        );
       }
     });
   } catch {
@@ -535,6 +662,11 @@ export default function DiagramEditor() {
   }, [user?.permissions]);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [diagram, setDiagram] = useState<DiagramData | null>(null);
+  usePageSubject(diagram?.name);
+  // Effects that must run once per diagram open key on the id, never the
+  // diagram object — `saveDiagram` calls `setDiagram`, so an object dep
+  // re-fires after every save (discussion #905).
+  const diagramId = diagram?.id;
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [snackMsg, setSnackMsg] = useState("");
@@ -543,6 +675,18 @@ export default function DiagramEditor() {
   // Metamodel
   const { types: fsTypes, relationTypes } = useMetamodel();
   const typeLabel = useTypeLabel();
+  const fieldLabel = useFieldLabel();
+  const optionLabel = useOptionLabel();
+  const subtypeLabel = useCardSubtypeLabel();
+  /** Label resolvers the pure colour helpers need. */
+  const viewResolvers = useMemo<ViewResolvers>(
+    () => ({ typeLabel, fieldLabel, optionLabel, t }),
+    [typeLabel, fieldLabel, optionLabel, t],
+  );
+  /** Serialises overlapping colour passes. Without it the loser's restore can
+   *  land after the winner's paint and strip its stamps — ticking several rules
+   *  quickly is enough to hit it (#882 pattern). */
+  const viewReq = useLatestRequest();
   const fsTypesRef = useRef(fsTypes);
   fsTypesRef.current = fsTypes;
   const relTypesRef = useRef(relationTypes);
@@ -556,10 +700,24 @@ export default function DiagramEditor() {
   const exitAfterSaveRef = useRef(false);
   const contextInsertPosRef = useRef<{ x: number; y: number } | null>(null);
 
-  // Expand/collapse caches — survive collapse/expand cycles so locally
-  // deleted children don't reappear.
-  const expandCacheRef = useRef<Map<string, ExpandChildData[]>>(new Map());
-  const deletedChildrenRef = useRef<Map<string, Set<string>>>(new Map());
+  // What each expanded group remembers between one expansion and the next:
+  // the children the user removed (so they stay removed) and where they put
+  // each one (so it comes back there). See `groupMemory.ts`. A ref, so it does
+  // not survive a reload.
+  const groupMemoryRef = useRef<Map<string, GroupMemory>>(new Map());
+  // Layout each group's children had immediately after we expanded them.
+  // Compared against the live layout at collapse time to tell "the user
+  // arranged this" apart from "nothing has been touched", so the confirmation
+  // only interrupts when there is actually work to lose.
+  const pristineChildLayoutRef = useRef<Map<string, Map<string, ChildLayout>>>(
+    new Map(),
+  );
+  // Pending collapse awaiting the user's answer.
+  const [collapseConfirm, setCollapseConfirm] = useState<{
+    cellId: string;
+    cardId: string;
+    count: number;
+  } | null>(null);
 
   // Set of cellIds we deliberately inserted ourselves. Drives the
   // copy/paste dedup: anything in the model with a cardId attribute but a
@@ -580,23 +738,20 @@ export default function DiagramEditor() {
   /** Run an mxGraph mutation while suppressing the parent-change
    *  dialog. Clears the suppression on the next tick so the safety-net
    *  mouseup diff (which uses setTimeout(0)) still sees it. */
-  const withSuppressedHierarchy = useCallback(
-    <T,>(fn: () => T): T => {
-      suppressHierarchyEventsRef.current = true;
-      try {
-        return fn();
-      } finally {
-        // 50 ms is conservative — long enough to cover the mouseup
-        // safety net and any deferred re-emission, short enough that a
-        // real drag immediately after a programmatic re-parent isn't
-        // missed.
-        window.setTimeout(() => {
-          suppressHierarchyEventsRef.current = false;
-        }, 50);
-      }
-    },
-    [],
-  );
+  const withSuppressedHierarchy = useCallback(<T,>(fn: () => T): T => {
+    suppressHierarchyEventsRef.current = true;
+    try {
+      return fn();
+    } finally {
+      // 50 ms is conservative — long enough to cover the mouseup
+      // safety net and any deferred re-emission, short enough that a
+      // real drag immediately after a programmatic re-parent isn't
+      // missed.
+      window.setTimeout(() => {
+        suppressHierarchyEventsRef.current = false;
+      }, 50);
+    }
+  }, []);
   const edgeRelationMapRef = useRef<Map<string, ResolvedRelationMeta>>(
     new Map(),
   );
@@ -614,7 +769,9 @@ export default function DiagramEditor() {
   const pendingEdgeRef = useRef<EdgeEndpoints | null>(null);
   // Attributes captured in the relation picker for not-yet-synced edges.
   // Keyed by edgeCellId, drained by handleSyncRel on backend creation.
-  const pendingEdgeAttributesRef = useRef<Map<string, Record<string, unknown>>>(new Map());
+  const pendingEdgeAttributesRef = useRef<Map<string, Record<string, unknown>>>(
+    new Map(),
+  );
 
   // Sync panel
   const [syncOpen, setSyncOpen] = useState(false);
@@ -623,21 +780,38 @@ export default function DiagramEditor() {
   const [staleItems, setStaleItems] = useState<StaleItem[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  // True once the DrawIO iframe has bootstrapped and the graph model is
+  // populated — the gate for the automatic inventory-freshness check.
+  const [drawioReady, setDrawioReady] = useState(false);
+  // Edge cellIds we are about to remove ourselves because their relation
+  // was deleted from the inventory. Both canvas-removal detection paths
+  // (the live CELLS_REMOVED listener and the periodic side-table diff)
+  // funnel into handleTombstones, which consumes entries from this set
+  // instead of raising the "delete this relation?" dialog — the relation
+  // is already gone server-side, there is nothing left to delete.
+  const suppressedEdgeRemovalsRef = useRef<Set<string>>(new Set());
 
   // Relation-deletion tombstones — populated when the user removes a
   // synced relation edge on the canvas. Sync All issues DELETE /relations/{id}
   // for each entry. Card-cell removals are intentionally NOT tombstoned:
   // removing a card from the diagram is treated as a visual-only "I don't
   // want to see this here" gesture; archival happens from the Inventory page.
-  const [pendingRelRemovals, setPendingRelRemovals] = useState<RemovedRelationTombstone[]>([]);
+  const [pendingRelRemovals, setPendingRelRemovals] = useState<
+    RemovedRelationTombstone[]
+  >([]);
 
   // Phase 2 context-menu actions
-  const [relinkTargetCellId, setRelinkTargetCellId] = useState<string | null>(null);
-  const [convertTargetCellId, setConvertTargetCellId] = useState<string | null>(null);
+  const [relinkTargetCellId, setRelinkTargetCellId] = useState<string | null>(
+    null,
+  );
+  const [convertTargetCellId, setConvertTargetCellId] = useState<string | null>(
+    null,
+  );
   const [convertPrefillName, setConvertPrefillName] = useState<string>("");
 
   // Phase 3 — chevron expand menu
-  const [expandMenuTarget, setExpandMenuTarget] = useState<ExpandMenuTarget | null>(null);
+  const [expandMenuTarget, setExpandMenuTarget] =
+    useState<ExpandMenuTarget | null>(null);
 
   // Relation-deletion confirmation queue. Each canvas-side edge removal
   // that carries a real relationId surfaces a "delete from inventory?"
@@ -661,12 +835,42 @@ export default function DiagramEditor() {
 
   // Phase 5 — view perspectives (color cells by attribute)
   const [view, setView] = useState<ViewSource>({ kind: "card_type" });
-  const [viewLegendEntries, setViewLegendEntries] = useState<ColorEntry[]>([]);
+  // Which attributes render as detail lines under each card name. Orthogonal
+  // to `view` — one is what colours a shape, the other is what it says.
+  const [cardLabels, setCardLabels] =
+    useState<CardLabelSettings>(DEFAULT_CARD_LABELS);
+  // Always-current line builder. A ref for the same reason
+  // `hideRelationLabelsRef` is one: the insert callback is declared far above
+  // the builder and doesn't re-create when the settings change, so a plain
+  // closure capture would go stale.
+  const detailLinesForCardRef = useRef<(card: PickedCard) => CardDetailLine[]>(
+    () => [],
+  );
+  /** Re-run the display pass (colours + detail rows) over the whole canvas.
+   *  A ref for the same staleness reason, and because every expand / drill-down
+   *  / roll-up callback is declared long before `applyView` itself. */
+  const applyViewRef = useRef<() => void>(() => {});
+  const [viewLegendSections, setViewLegendSections] = useState<LegendSection[]>(
+    [],
+  );
   const [viewAppliedCount, setViewAppliedCount] = useState(0);
+  // DrawIO's right-click menu lives inside the iframe; while it is open the
+  // legend (which floats over the canvas from this page) steps aside.
+  const [popupMenuOpen, setPopupMenuOpen] = useState(false);
+  // Relation verbs ("provides", "consumes", …) hidden on this diagram. Saved
+  // with the diagram, so the read-only viewer and any published embed show
+  // exactly what the author arranged. A ref mirrors it because the edge-style
+  // builders run from callbacks that would otherwise close over a stale value.
+  const [hideRelationLabels, setHideRelationLabels] = useState(false);
+  const hideRelationLabelsRef = useRef(false);
+  hideRelationLabelsRef.current = hideRelationLabels;
   const [activeTypeKeys, setActiveTypeKeys] = useState<string[]>([]);
 
   // Local autosave restore prompt
-  const [restoreBanner, setRestoreBanner] = useState<{ xml: string; savedAt: string } | null>(null);
+  const [restoreBanner, setRestoreBanner] = useState<{
+    xml: string;
+    savedAt: string;
+  } | null>(null);
   const restoreCheckedRef = useRef(false);
   // True while DrawIO is mid-replace from a restored draft. CELLS_REMOVED
   // fires for every cell on the old canvas during this window — we must
@@ -680,7 +884,11 @@ export default function DiagramEditor() {
       .get<DiagramData>(`/diagrams/${id}`)
       .then((d) => {
         setDiagram(d);
-        if (d.data?.view) setView(d.data.view);
+        // Untrusted: this blob can predate the current shape, and a
+        // workspace-transfer bundle carries it verbatim between instances.
+        if (d.data?.view) setView(normaliseViewSource(d.data.view));
+        if (d.data?.cardLabels) setCardLabels(d.data.cardLabels);
+        setHideRelationLabels(Boolean(d.data?.hideRelationLabels));
         // Check for a newer locally-autosaved draft once per mount.
         if (!restoreCheckedRef.current) {
           restoreCheckedRef.current = true;
@@ -723,6 +931,8 @@ export default function DiagramEditor() {
             xml,
             ...(thumbnail ? { thumbnail } : {}),
             view,
+            cardLabels,
+            hideRelationLabels,
           },
         };
         await api.patch(`/diagrams/${diagram.id}`, payload);
@@ -735,6 +945,8 @@ export default function DiagramEditor() {
                   xml,
                   ...(thumbnail ? { thumbnail } : {}),
                   view,
+                  cardLabels,
+                  hideRelationLabels,
                 },
               }
             : prev,
@@ -753,63 +965,34 @@ export default function DiagramEditor() {
         setSaving(false);
       }
     },
-    [diagram, view],
+    [diagram, view, cardLabels, hideRelationLabels],
   );
 
   /* ---------- Expand / collapse ---------- */
 
-  /** Expand children into the graph and wire up overlays. */
-  const doExpand = useCallback(
-    (frame: HTMLIFrameElement, cellId: string, cardId: string, children: ExpandChildData[]) => {
-      const deleted = deletedChildrenRef.current.get(cellId);
-      const visible = deleted?.size
-        ? children.filter((c) => !deleted.has(c.id))
-        : children;
-
-      if (visible.length === 0) {
-        setSnackMsg(t("editor.noRelatedCards"));
-        return;
-      }
-
-      const inserted = expandCardGroup(frame, cellId, visible);
-      addExpandOverlay(frame, cellId, true, () =>
-        handleCollapseGroup(cellId, cardId),
-      );
-      // If some children were locally removed, show resync icon
-      if (deleted?.size) {
-        addResyncOverlay(frame, cellId, () =>
-          handleResync(cellId, cardId),
-        );
-      }
-      // Each newly-inserted child gets its own chevron so the user can
-      // recursively explore the dependency graph from any node.
-      for (const child of inserted) {
-        addChevronOverlay(frame, child.cellId, (anchor) =>
-          openExpandMenu(child.cellId, child.cardId, anchor),
-        );
-      }
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [],
-  );
-
-  /** Collapse an expanded card group; called from the minus overlay. */
+  /** Collapse an expanded card group; called from the minus overlay.
+   *
+   *  Collapse REMOVES the child cells, so anything the user did to them by hand
+   *  is on the line. Two protections (discussion #905): the child geometry +
+   *  style is snapshotted into the group's memory so re-expanding restores
+   *  their arrangement, and `requestCollapseGroup` asks first when there is
+   *  arranged work to lose. The memory is written here, not in
+   *  `requestCollapseGroup`, because both the direct path and the confirm
+   *  dialog end up here. */
   const handleCollapseGroup = useCallback(
     (cellId: string, cardId: string) => {
       const frame = iframeRef.current;
       if (!frame) return;
 
-      // Before collapsing, detect children the user removed while expanded.
-      const cached = expandCacheRef.current.get(cellId);
-      if (cached) {
-        const stillPresent = getGroupChildCardIds(frame, cellId);
-        const nowDeleted = cached.filter((c) => !stillPresent.has(c.id)).map((c) => c.id);
-        if (nowDeleted.length > 0) {
-          const existing = deletedChildrenRef.current.get(cellId) ?? new Set<string>();
-          nowDeleted.forEach((id) => existing.add(id));
-          deletedChildrenRef.current.set(cellId, existing);
-        }
-      }
+      // Before the children go, write down what the user did to them: which
+      // cards and relations they removed (so the next expand leaves them out)
+      // and where they put each one (so it comes back there).
+      const memory = recordCollapse(groupMemoryRef.current.get(cellId), {
+        cardIds: getGroupChildCardIds(frame, cellId),
+        relationIds: getGroupChildRelationIds(frame, cellId),
+        layouts: captureGroupChildLayout(frame, cellId),
+      });
+      groupMemoryRef.current.set(cellId, memory);
 
       const { removedCellIds } = collapseCardGroup(frame, cellId);
       // Scrub the side-table for every cellId we just intentionally
@@ -825,71 +1008,89 @@ export default function DiagramEditor() {
       addChevronOverlay(frame, cellId, (anchor) =>
         openExpandMenu(cellId, cardId, anchor),
       );
-      if (deletedChildrenRef.current.get(cellId)?.size) {
-        addResyncOverlay(frame, cellId, () => handleResync(cellId, cardId));
+      if (hasDeletions(memory)) {
+        addResyncOverlay(frame, cellId, () => handleForgetGroupMemory(cellId, cardId));
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
-  /** Backwards-compatible signature still passed around as `handleToggleGroup`
-   *  so callers that ask "expand from a fresh state" keep working. New code
-   *  should use the chevron overlay route which opens the ExpandMenu. */
-  const handleToggleGroup = useCallback(
-    (cellId: string, cardId: string, currentlyExpanded: boolean) => {
-      if (currentlyExpanded) {
-        handleCollapseGroup(cellId, cardId);
-        return;
-      }
-      // Default expand falls back to "all relations" — used by the
-      // resync path. Newly-inserted cells get the chevron instead so the
-      // user always sees the per-relation-type picker first.
+  /** Collapse entry point for the `−` overlay.
+   *
+   *  Clicking `−` is one pixel away from every other overlay and wipes the whole
+   *  expansion, so ask first — but only when the user has actually invested in
+   *  the children (moved, resized or restyled one). An untouched auto-layout
+   *  expansion collapses immediately, as before. */
+  const requestCollapseGroup = useCallback(
+    (cellId: string, cardId: string) => {
       const frame = iframeRef.current;
       if (!frame) return;
-      const cached = expandCacheRef.current.get(cellId);
-      if (cached) {
-        doExpand(frame, cellId, cardId, cached);
+
+      const live = captureGroupChildLayout(frame, cellId);
+      const pristine = pristineChildLayoutRef.current.get(cellId);
+      // Heights are compared net of the detail rows. The baseline is snapshotted
+      // the moment the children are inserted, which is *before* the display pass
+      // has fetched them and grown them to hold their rows — so comparing raw
+      // heights would read every expansion as arranged and put a confirm dialog
+      // in front of every collapse.
+      const dragged = (l: ChildLayout) =>
+        l.height - detailRowsHeight(l.detail.length);
+      const arranged =
+        live.size > 0 &&
+        (pristine == null ||
+          Array.from(live.entries()).some(([id, layout]) => {
+            const before = pristine.get(id);
+            if (!before) return true;
+            return (
+              before.x !== layout.x ||
+              before.y !== layout.y ||
+              before.width !== layout.width ||
+              dragged(before) !== dragged(layout) ||
+              before.style !== layout.style
+            );
+          }));
+
+      if (arranged) {
+        setCollapseConfirm({ cellId, cardId, count: live.size });
         return;
       }
-      api
-        .get<Relation[]>(`/relations?card_id=${cardId}`)
-        .then((rels) => {
-          if (!iframeRef.current) return;
-          const seen = new Set<string>();
-          const children: ExpandChildData[] = [];
-          for (const r of rels) {
-            const other = r.source_id === cardId ? r.target : r.source;
-            if (!other || seen.has(other.id)) continue;
-            seen.add(other.id);
-            const ct = fsTypesRef.current.find((tp) => tp.key === other.type);
-            children.push({
-              id: other.id,
-              name: other.name,
-              type: other.type,
-              color: ct?.color || "#999",
-              icon: ct?.icon,
-              relationType: r.type,
-              relationId: r.id,
-            });
-          }
-          if (children.length === 0) {
-            setSnackMsg(t("editor.noRelatedCards"));
-            return;
-          }
-          children.sort((a, b) => {
-            const sa = fsTypesRef.current.find((tp) => tp.key === a.type)?.sort_order ?? 99;
-            const sb = fsTypesRef.current.find((tp) => tp.key === b.type)?.sort_order ?? 99;
-            if (sa !== sb) return sa - sb;
-            return a.name.localeCompare(b.name);
-          });
-          expandCacheRef.current.set(cellId, children);
-          doExpand(iframeRef.current!, cellId, cardId, children);
-        })
-        .catch(() => setSnackMsg(t("editor.errors.loadRelationsFailed")));
+      handleCollapseGroup(cellId, cardId);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [doExpand, handleCollapseGroup],
+    [],
+  );
+
+  /** Verb + direction for an edge inserted by an expansion.
+   *
+   *  The verb is **always the forward label**, never the reverse one. An edge
+   *  on a canvas has no "card you started from" — a reader sees a line with an
+   *  arrowhead and reads it in the arrow's direction. Since the arrowhead
+   *  always marks the relation's *target* (that is the whole job of
+   *  `incoming`: expansion inserts the edge parent → child, and `incoming`
+   *  puts the arrowhead on the semantic target regardless), the sentence along
+   *  the arrow is always source-verb-target. Resolving the verb from the
+   *  expanded card instead made one relation read two different ways depending
+   *  on which end you expanded from — "uses" from the Organization, "is used
+   *  by" from the Application. `layeredDependencyLayout.ts` is forward-only for
+   *  the same reason; this keeps the two surfaces agreeing.
+   *
+   *  `incoming` still decides which end carries the arrowhead, and when the
+   *  relation carries a `flowDirection` attribute that takes over, so an
+   *  Application that *consumes* an Interface is distinguishable from one that
+   *  *provides* it without opening the link (discussion #905). `incoming` is
+   *  read on the relation type's axis (`edgeIncoming`), so a row stored the
+   *  other way round still puts the arrowhead where its flow says (#1140). */
+  const relationEdgeMeta = useCallback(
+    (rel: Relation, expandedCardId: string) => {
+      const rt = relTypesRef.current.find((x) => x.key === rel.type);
+      return {
+        incoming: edgeIncoming(rel, expandedCardId, rt),
+        flow: relationFlowFor(rt, rel.attributes as RelationAttributes | undefined),
+        relationLabel: rt ? relationLabel(rt, i18n.language) : "",
+      };
+    },
+    [i18n.language],
   );
 
   /** Open the per-relation-type ExpandMenu for a card. Snapshots the
@@ -917,7 +1118,7 @@ export default function DiagramEditor() {
   /** Map a hierarchy reference to the metamodel-derived colour we use for
    *  drill-down / roll-up child cells. */
   const colorForType = useCallback((typeKey: string): string => {
-    return fsTypesRef.current.find((tp) => tp.key === typeKey)?.color || "#999";
+    return fsTypesRef.current.find((tp) => tp.key === typeKey)?.color || DEFAULT_LAYER_COLOR;
   }, []);
 
   /** Card-type icon name for drill-down / roll-up child cells. */
@@ -952,14 +1153,18 @@ export default function DiagramEditor() {
 
       if (pick.mode === "show") {
         // Multi-select Show Dependency: load relations for each picked
-        // (type, direction) pair, dedupe by neighbour, and skip any
+        // (type, direction) pair, one CELL per neighbour, and skip any
         // neighbour that's already on the canvas (inserting a second
         // cell with the same cardId would trigger our dedup logic and
-        // unlink one of them).
+        // unlink one of them). Picking two relation types that both reach
+        // the same neighbour draws that card once, with an edge per type.
         try {
-          const seen = new Set<string>();
-          const children: ExpandChildData[] = [];
-          let skippedAlreadyPresent = 0;
+          // Collect every picked relation first, deduped BY RELATION ID: two
+          // picked entries can name the same relation (the expand menu keys on
+          // `direction:type` while the summary groups by `(type, peer type)`),
+          // and folding one relation in twice would draw two edges sharing a
+          // single relationId.
+          const relById = new Map<string, Relation>();
           for (const entry of pick.entries) {
             const params = new URLSearchParams({
               card_id: target.cardId,
@@ -970,25 +1175,48 @@ export default function DiagramEditor() {
               const isOutgoing = r.source_id === target.cardId;
               if (entry.direction === "outgoing" && !isOutgoing) continue;
               if (entry.direction === "incoming" && isOutgoing) continue;
-              const other = isOutgoing ? r.target : r.source;
-              if (!other || seen.has(other.id)) continue;
-              seen.add(other.id);
-              if (findExistingCardCellId(frame, other.id)) {
-                skippedAlreadyPresent += 1;
-                continue;
-              }
-              children.push({
-                id: other.id,
-                name: other.name,
-                type: other.type,
-                color: colorForType(other.type),
-                icon: iconForType(other.type),
-                relationType: r.type,
-                relationId: r.id,
-              });
+              if (!relById.has(r.id)) relById.set(r.id, r);
             }
           }
-          if (children.length === 0) {
+          const allRels = [...relById.values()];
+
+          // Neighbours already drawn are left alone — a second cell with the
+          // same cardId would trip the canvas dedup and unlink one of them.
+          const onCanvas = new Set(
+            [
+              ...new Set(
+                allRels
+                  .map((r) => (r.source_id === target.cardId ? r.target?.id : r.source?.id))
+                  .filter((id): id is string => !!id),
+              ),
+            ].filter((id) => findExistingCardCellId(frame, id)),
+          );
+          const skippedAlreadyPresent = onCanvas.size;
+
+          // One child per related CARD; its further relations become extra edges.
+          const children: ExpandChildData[] = groupRelationsByOtherCard(
+            allRels,
+            target.cardId,
+            (id) => onCanvas.has(id),
+          ).map(({ other, primary, extras }) => ({
+            id: other.id,
+            name: other.name,
+            type: other.type,
+            color: colorForType(other.type),
+            icon: iconForType(other.type),
+            relationType: primary.type,
+            relationId: primary.id,
+            ...relationEdgeMeta(primary, target.cardId),
+            extraRelations: extras.map((r) => ({
+              relationType: r.type,
+              relationId: r.id,
+              ...relationEdgeMeta(r, target.cardId),
+            })),
+          }));
+          // Leave out what the user removed from this group last time, and put
+          // back each child they arranged.
+          const visible = applyMemory(children, groupMemoryRef.current.get(target.cellId));
+          if (visible.length === 0) {
             setSnackMsg(
               skippedAlreadyPresent > 0
                 ? t("editor.allNeighboursAlreadyOnCanvas")
@@ -996,11 +1224,29 @@ export default function DiagramEditor() {
             );
             return;
           }
-          children.sort((a, b) => a.name.localeCompare(b.name));
-          const inserted = expandCardGroupAt(frame, target.cellId, children, "right");
-          addExpandOverlay(frame, target.cellId, true, () =>
-            handleCollapseGroup(target.cellId, target.cardId),
+          visible.sort((a, b) => a.name.localeCompare(b.name));
+          const inserted = expandCardGroupAt(
+            frame,
+            target.cellId,
+            visible,
+            "right",
+            hideRelationLabelsRef.current,
           );
+          pristineChildLayoutRef.current.set(
+            target.cellId,
+            captureGroupChildLayout(frame, target.cellId),
+          );
+          const memory = recordExpansion(groupMemoryRef.current.get(target.cellId), visible);
+          groupMemoryRef.current.set(target.cellId, memory);
+          addExpandOverlay(frame, target.cellId, true, () =>
+            requestCollapseGroup(target.cellId, target.cardId),
+          );
+          // Something is left out on purpose: the `!` brings it back.
+          if (hasDeletions(memory)) {
+            addResyncOverlay(frame, target.cellId, () =>
+              handleForgetGroupMemory(target.cellId, target.cardId),
+            );
+          }
           // Seed the side-table immediately — DrawIO sometimes drops the
           // edge's user-object attributes after the open transaction
           // closes, so this is the authoritative source for the
@@ -1008,19 +1254,32 @@ export default function DiagramEditor() {
           const sourceName = getCellLabel(frame, target.cellId);
           // Build a cardId → display name map for the children we just
           // inserted so we don't have to walk the graph again on delete.
-          const childNameById = new Map(children.map((c) => [c.id, c.name]));
+          const childNameById = new Map(visible.map((c) => [c.id, c.name]));
           for (const child of inserted) {
             registerCellId(child.cellId);
-            if (child.edgeCellId && child.relationId) {
+            // Register EVERY edge to this child, not just the first: a card
+            // reached through several relation types carries one edge per type,
+            // and an unregistered edge has no side-table fallback if DrawIO
+            // drops its user-object attributes.
+            const childEdges = [
+              {
+                edgeCellId: child.edgeCellId,
+                relationId: child.relationId,
+                relationType: child.relationType,
+              },
+              ...(child.extraEdges ?? []),
+            ];
+            for (const e of childEdges) {
+              if (!e.edgeCellId || !e.relationId) continue;
               // Snapshot the live edge state so a future delete +
               // restore puts the edge back with the same colour and
               // label. Show-Dependency edges have label="" so the
               // restored edge won't grow phantom text either.
-              const live = describeEdgeEndpoints(frame, child.edgeCellId);
-              const humanLabel = humanRelationLabel(child.relationType || "");
-              registerEdgeRelation(child.edgeCellId, {
-                relationId: child.relationId,
-                relationType: child.relationType || "",
+              const live = describeEdgeEndpoints(frame, e.edgeCellId);
+              const humanLabel = humanRelationLabel(e.relationType || "");
+              registerEdgeRelation(e.edgeCellId, {
+                relationId: e.relationId,
+                relationType: e.relationType || "",
                 relationLabel: humanLabel,
                 sourceName,
                 targetName: childNameById.get(child.cardId) || "",
@@ -1036,9 +1295,14 @@ export default function DiagramEditor() {
           }
           if (skippedAlreadyPresent > 0) {
             setSnackMsg(
-              t("editor.someNeighboursSkipped", { count: skippedAlreadyPresent }),
+              t("editor.someNeighboursSkipped", {
+                count: skippedAlreadyPresent,
+              }),
             );
           }
+          // Expansion is handed card *stubs* (`{id, name, type}` off the relation),
+          // never full records, so the display pass labels and colours them.
+          applyViewRef.current();
         } catch {
           setSnackMsg(t("editor.errors.loadRelationsFailed"));
         }
@@ -1052,8 +1316,7 @@ export default function DiagramEditor() {
         // currently nested inside (via target.nestedCardIds). We still
         // filter top-level duplicates here: dropping a second copy of
         // the same cardId at the canvas root would trigger our dedup.
-        const nestedInContainer =
-          target.nestedCardIds ?? new Set<string>();
+        const nestedInContainer = target.nestedCardIds ?? new Set<string>();
         const onCanvasTopLevel = new Set<string>(
           pick.children
             .filter((c) => {
@@ -1095,6 +1358,8 @@ export default function DiagramEditor() {
             openExpandMenu(child.cellId, child.cardId, anchor),
           );
         }
+        // Label + colour the freshly-inserted children (see the Show branch).
+        applyViewRef.current();
         return;
       }
 
@@ -1188,73 +1453,31 @@ export default function DiagramEditor() {
             openExpandMenu(child.cellId, child.cardId, anchor),
           );
         }
+        // Label + colour the freshly-inserted children (see the Show branch).
+        applyViewRef.current();
       }
     },
-    [t, handleCollapseGroup, colorForType, registerCellId],
+    [t, requestCollapseGroup, colorForType, registerCellId],
   );
 
-  /** Clear local caches and re-fetch relations from inventory. */
-  const handleResync = useCallback(
+  /** The orange `!` on a group that leaves something out: forget what the user
+   *  removed (and where they put things), so the next expansion draws every
+   *  relation the inventory has. Nothing is fetched — the next expand does
+   *  that. The `!` goes; the cell keeps its `−` or its chevron. */
+  const handleForgetGroupMemory = useCallback(
     (cellId: string, cardId: string) => {
       const frame = iframeRef.current;
       if (!frame) return;
-
-      // Clear caches
-      expandCacheRef.current.delete(cellId);
-      deletedChildrenRef.current.delete(cellId);
-
-      // Collapse first if currently expanded — also scrub the side-
-      // table so the diff scan doesn't tombstone the edges we just
-      // intentionally removed.
-      const { removedCellIds } = collapseCardGroup(frame, cellId);
-      for (const id of removedCellIds) {
-        edgeRelationMapRef.current.delete(id);
-        registeredCellIdsRef.current.delete(id);
+      groupMemoryRef.current.delete(cellId);
+      if (isGroupExpanded(frame, cellId)) {
+        addExpandOverlay(frame, cellId, true, () => requestCollapseGroup(cellId, cardId));
+      } else {
+        addChevronOverlay(frame, cellId, (anchor) => openExpandMenu(cellId, cardId, anchor));
       }
-
-      // Re-fetch and expand
-      api
-        .get<Relation[]>(`/relations?card_id=${cardId}`)
-        .then((rels) => {
-          if (!iframeRef.current) return;
-          const seen = new Set<string>();
-          const children: ExpandChildData[] = [];
-          for (const r of rels) {
-            const other = r.source_id === cardId ? r.target : r.source;
-            if (!other || seen.has(other.id)) continue;
-            seen.add(other.id);
-            const ct = fsTypesRef.current.find((tp) => tp.key === other.type);
-            children.push({
-              id: other.id,
-              name: other.name,
-              type: other.type,
-              color: ct?.color || "#999",
-              icon: ct?.icon,
-              relationType: r.type,
-              relationId: r.id,
-            });
-          }
-          if (children.length === 0) {
-            addExpandOverlay(iframeRef.current!, cellId, false, () =>
-              handleToggleGroup(cellId, cardId, false),
-            );
-            setSnackMsg(t("editor.noRelatedCards"));
-            return;
-          }
-          children.sort((a, b) => {
-            const sa = fsTypesRef.current.find((tp) => tp.key === a.type)?.sort_order ?? 99;
-            const sb = fsTypesRef.current.find((tp) => tp.key === b.type)?.sort_order ?? 99;
-            if (sa !== sb) return sa - sb;
-            return a.name.localeCompare(b.name);
-          });
-          expandCacheRef.current.set(cellId, children);
-          doExpand(iframeRef.current!, cellId, cardId, children);
-          setSnackMsg(t("editor.relationsRestored"));
-        })
-        .catch(() => setSnackMsg(t("editor.errors.resyncFailed")));
+      setSnackMsg(t("editor.relationsRestored"));
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [doExpand],
+    [],
   );
 
   /* ---------- Cell lifecycle (dedup paste + tombstone deletes) ---------- */
@@ -1315,6 +1538,12 @@ export default function DiagramEditor() {
       // CELLS_REMOVED for every previously-loaded edge. Those aren't
       // user-initiated deletes — swallow them.
       if (restoreInProgressRef.current) return;
+      // Edges we removed ourselves because their relation no longer
+      // exists in the inventory — nothing to confirm or delete.
+      tombstones = tombstones.filter(
+        (tb) => !suppressedEdgeRemovalsRef.current.delete(tb.edgeCellId),
+      );
+      if (tombstones.length === 0) return;
       // Relations get the explicit confirmation step. The dialog lets
       // the user abort (re-insert the edge) before the relation is
       // touched in inventory.
@@ -1334,74 +1563,82 @@ export default function DiagramEditor() {
   /** Listener entry point — fires whenever a card cell's parent
    *  changes in mxGraph. Decides whether to surface a confirm dialog
    *  (same-type re-parent) or silently revert (cross-type drop). */
-  const handleParentChanged = useCallback((ev: ParentChangeEvent) => {
-    if (suppressHierarchyEventsRef.current) return;
-    if (restoreInProgressRef.current) return;
-    // Pending cells don't have a real cardId yet — we can't PATCH them,
-    // and re-parenting their visual cell is harmless. Ignore so the
-    // user can re-arrange in-flight cards freely.
-    if (!ev.cardId || ev.cardId.startsWith("pending-")) return;
+  const handleParentChanged = useCallback(
+    (ev: ParentChangeEvent) => {
+      if (suppressHierarchyEventsRef.current) return;
+      if (restoreInProgressRef.current) return;
+      // Pending cells don't have a real cardId yet — we can't PATCH them,
+      // and re-parenting their visual cell is harmless. Ignore so the
+      // user can re-arrange in-flight cards freely.
+      if (!ev.cardId || ev.cardId.startsWith("pending-")) return;
 
-    // Determine "into" vs "out of".
-    const attachingTo = ev.newParentCardId;
-    const detachingFrom = ev.oldParentCardId;
-    // No-op when the move stayed at the graph root or shuffled between
-    // non-card parents.
-    if (!attachingTo && !detachingFrom) return;
+      // Determine "into" vs "out of".
+      const attachingTo = ev.newParentCardId;
+      const detachingFrom = ev.oldParentCardId;
+      // No-op when the move stayed at the graph root or shuffled between
+      // non-card parents.
+      if (!attachingTo && !detachingFrom) return;
 
-    if (attachingTo) {
-      // Cross-type drops snap back silently. This matches the backend's
-      // strict same-type parent_id contract: we'd just get a 4xx
-      // anyway, and the user usually drops by accident.
-      if (ev.newParentType && ev.newParentType !== ev.cardType) {
-        const frame = iframeRef.current;
-        if (frame) {
-          // Suppress so the revert itself doesn't re-fire the dialog.
-          withSuppressedHierarchy(() =>
-            revertParentChange(frame, ev.cellId, ev.oldParentCellId, ev.oldGeometry),
-          );
+      if (attachingTo) {
+        // Cross-type drops snap back silently. This matches the backend's
+        // strict same-type parent_id contract: we'd just get a 4xx
+        // anyway, and the user usually drops by accident.
+        if (ev.newParentType && ev.newParentType !== ev.cardType) {
+          const frame = iframeRef.current;
+          if (frame) {
+            // Suppress so the revert itself doesn't re-fire the dialog.
+            withSuppressedHierarchy(() =>
+              revertParentChange(
+                frame,
+                ev.cellId,
+                ev.oldParentCellId,
+                ev.oldGeometry,
+              ),
+            );
+          }
+          setSnackMsg(t("editor.errors.parentTypeMismatch"));
+          return;
         }
-        setSnackMsg(t("editor.errors.parentTypeMismatch"));
+        // Same-type attach — queue the confirmation.
+        setParentChangeQueue((prev) => [
+          ...prev,
+          {
+            kind: "attach",
+            cellId: ev.cellId,
+            cardId: ev.cardId!,
+            cardName: ev.cardName,
+            cardType: ev.cardType,
+            parentCardId: attachingTo,
+            parentCardName: ev.newParentName,
+            oldParentCellId: ev.oldParentCellId,
+            oldGeometry: ev.oldGeometry,
+          },
+        ]);
         return;
       }
-      // Same-type attach — queue the confirmation.
-      setParentChangeQueue((prev) => [
-        ...prev,
-        {
-          kind: "attach",
-          cellId: ev.cellId,
-          cardId: ev.cardId!,
-          cardName: ev.cardName,
-          cardType: ev.cardType,
-          parentCardId: attachingTo,
-          parentCardName: ev.newParentName,
-          oldParentCellId: ev.oldParentCellId,
-          oldGeometry: ev.oldGeometry,
-        },
-      ]);
-      return;
-    }
 
-    // Detaching: child moved out of a card-shaped container back to
-    // the graph root. Only meaningful when the OLD parent was a card
-    // of the same type (mirrors the attach gate).
-    if (detachingFrom && ev.oldParentType === ev.cardType) {
-      setParentChangeQueue((prev) => [
-        ...prev,
-        {
-          kind: "detach",
-          cellId: ev.cellId,
-          cardId: ev.cardId!,
-          cardName: ev.cardName,
-          cardType: ev.cardType,
-          parentCardId: detachingFrom,
-          parentCardName: ev.oldParentName,
-          oldParentCellId: ev.oldParentCellId,
-          oldGeometry: ev.oldGeometry,
-        },
-      ]);
-    }
-  }, [t, withSuppressedHierarchy]);
+      // Detaching: child moved out of a card-shaped container back to
+      // the graph root. Only meaningful when the OLD parent was a card
+      // of the same type (mirrors the attach gate).
+      if (detachingFrom && ev.oldParentType === ev.cardType) {
+        setParentChangeQueue((prev) => [
+          ...prev,
+          {
+            kind: "detach",
+            cellId: ev.cellId,
+            cardId: ev.cardId!,
+            cardName: ev.cardName,
+            cardType: ev.cardType,
+            parentCardId: detachingFrom,
+            parentCardName: ev.oldParentName,
+            oldParentCellId: ev.oldParentCellId,
+            oldGeometry: ev.oldGeometry,
+          },
+        ]);
+      }
+    },
+    [t, withSuppressedHierarchy],
+  );
 
   /** Confirm: persist the hierarchy change at the next Sync All. */
   const handleConfirmParentChange = useCallback(() => {
@@ -1453,7 +1690,9 @@ export default function DiagramEditor() {
       if (prev.length === 0) return prev;
       const [head, ...rest] = prev;
       setPendingRelRemovals((curr) =>
-        curr.some((c) => c.edgeCellId === head.edgeCellId) ? curr : [...curr, head],
+        curr.some((c) => c.edgeCellId === head.edgeCellId)
+          ? curr
+          : [...curr, head],
       );
       return rest;
     });
@@ -1516,7 +1755,8 @@ export default function DiagramEditor() {
           relationType: meta.relationType,
           // Resolve via the metamodel so the dialog shows "uses"
           // rather than the raw relation-type key like "appUsesItc".
-          relationLabel: humanRelationLabel(meta.relationType) || meta.relationLabel,
+          relationLabel:
+            humanRelationLabel(meta.relationType) || meta.relationLabel,
           sourceName: "",
           targetName: "",
         });
@@ -1538,6 +1778,9 @@ export default function DiagramEditor() {
       // drag-out-of-container gestures and routes them through the
       // hierarchy confirm dialog + Sync drawer.
       attachParentChangeListener(frame, handleParentChanged);
+      // Keep `cardName` in step with a hand-typed (F2) label, so the inventory
+      // rename diff keeps comparing what is actually on the shape.
+      attachCardLabelEditListener(frame);
       // Safety-net periodic scan. Does two things:
       //   (1) Detect cells inserted via DrawIO clipboard paths that don't
       //       surface through CELLS_ADDED to our listener.
@@ -1585,7 +1828,10 @@ export default function DiagramEditor() {
         const liveEdgeIds = collectLiveEdgeCellIds(f);
         // Collect ids to remove + corresponding tombstones so we don't
         // mutate the Map while iterating.
-        const removed: Array<{ edgeCellId: string; meta: ResolvedRelationMeta }> = [];
+        const removed: Array<{
+          edgeCellId: string;
+          meta: ResolvedRelationMeta;
+        }> = [];
         edgeRelationMapRef.current.forEach((meta, edgeCellId) => {
           if (!liveEdgeIds.has(edgeCellId)) {
             removed.push({ edgeCellId, meta });
@@ -1621,7 +1867,7 @@ export default function DiagramEditor() {
 
   /* ---------- Insert existing card(s) ---------- */
   const handleInsertCard = useCallback(
-    (cards: Card[], cardTypeKeysByCardId: Map<string, CardType>) => {
+    (cards: PickedCard[], cardTypeKeysByCardId: Map<string, CardType>) => {
       const frame = iframeRef.current;
       if (!frame || cards.length === 0) return;
 
@@ -1688,6 +1934,9 @@ export default function DiagramEditor() {
           name: c.name,
           color: ct.color,
           icon: ct.icon,
+          // Compose here rather than waiting for the next view pass, so a
+          // freshly inserted card doesn't sit blank next to its neighbours.
+          detailLines: detailLinesForCardRef.current(c),
           x,
           y,
         });
@@ -1710,7 +1959,7 @@ export default function DiagramEditor() {
         setSnackMsg(t("editor.insertedMany", { count: insertedCount }));
       }
     },
-    [handleToggleGroup, relinkTargetCellId],
+    [relinkTargetCellId],
   );
 
   /* ---------- Unlink / Convert handlers (Phase 2) ---------- */
@@ -1810,7 +2059,11 @@ export default function DiagramEditor() {
     (cellId: string) => {
       const frame = iframeRef.current;
       if (!frame) return;
-      const ok = convertShapeToContainer(frame, cellId, t("editor.container.defaultName"));
+      const ok = convertShapeToContainer(
+        frame,
+        cellId,
+        t("editor.container.defaultName"),
+      );
       if (ok) {
         setSnackMsg(t("editor.containerized"));
       } else {
@@ -1825,7 +2078,15 @@ export default function DiagramEditor() {
     const frame = iframeRef.current;
     if (!frame) return;
 
-    const { pendingCards: pfs, pendingRels: prels, syncedFS: _ } = scanDiagramItems(frame);
+    const {
+      pendingCards: pfs,
+      pendingRels: prels,
+      syncedFS,
+    } = scanDiagramItems(frame);
+
+    // Free: this scan already knows what is on the canvas, and it runs on every
+    // change, so the card-display dropdown stays current as cards come and go.
+    setActiveTypeKeys(Array.from(new Set(syncedFS.map((c) => c.type))));
 
     setPendingFS(
       pfs.map((p) => {
@@ -1834,8 +2095,9 @@ export default function DiagramEditor() {
           cellId: p.cellId,
           type: p.type,
           typeLabel: typeLabel(typeInfo) || p.type,
-          typeColor: typeInfo?.color || "#999",
+          typeColor: typeInfo?.color || DEFAULT_LAYER_COLOR,
           name: p.name,
+          description: p.description,
         };
       }),
     );
@@ -1851,8 +2113,8 @@ export default function DiagramEditor() {
           relationLabel: p.relationLabel,
           sourceName: p.sourceName,
           targetName: p.targetName,
-          sourceColor: srcType?.color || "#999",
-          targetColor: "#999",
+          sourceColor: srcType?.color || DEFAULT_LAYER_COLOR,
+          targetColor: DEFAULT_LAYER_COLOR,
           sourceCardId: p.sourceCardId,
           targetCardId: p.targetCardId,
         };
@@ -1867,7 +2129,7 @@ export default function DiagramEditor() {
       if (!frame) return;
 
       const typeInfo = fsTypesRef.current.find((t) => t.key === data.type);
-      const color = typeInfo?.color || "#999";
+      const color = typeInfo?.color || DEFAULT_LAYER_COLOR;
       const tempId = `pending-${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
 
       // Convert mode: replace an existing plain shape rather than create a
@@ -1878,6 +2140,7 @@ export default function DiagramEditor() {
           tempId,
           type: data.type,
           name: data.name,
+          description: data.description,
           color,
           icon: typeInfo?.icon,
         });
@@ -1909,6 +2172,7 @@ export default function DiagramEditor() {
         tempId,
         type: data.type,
         name: data.name,
+        description: data.description,
         color,
         icon: typeInfo?.icon,
         x,
@@ -1936,9 +2200,24 @@ export default function DiagramEditor() {
       const ep = pendingEdgeRef.current;
       if (!frame || !ep) return;
 
-      const color = direction === "as-is" ? ep.sourceColor : ep.targetColor;
+      // "reversed" means the relation runs target -> source while the edge was
+      // drawn source -> target, so the arrowhead belongs on the start and sync
+      // must swap source_id/target_id before POSTing (#905). It does NOT change
+      // the verb: the arrowhead still lands on the relation's target, so the
+      // sentence along the arrow is source-verb-target either way.
+      const reversed = direction === "reversed";
+      const verb = relationLabel(relType, i18n.language);
 
-      stampEdgeAsRelation(frame, ep.edgeCellId, relType.key, relType.label, color, true);
+      stampEdgeAsRelation(
+        frame,
+        ep.edgeCellId,
+        relType.key,
+        verb,
+        reversed,
+        true,
+        hideRelationLabelsRef.current,
+        relationFlowFor(relType, attributes),
+      );
 
       if (attributes && Object.keys(attributes).length > 0) {
         pendingEdgeAttributesRef.current.set(ep.edgeCellId, attributes);
@@ -1948,10 +2227,11 @@ export default function DiagramEditor() {
 
       setRelPickerOpen(false);
       pendingEdgeRef.current = null;
-      setSnackMsg(t("editor.relationAddedPending", { label: relType.label }));
+      setSnackMsg(t("editor.relationAddedPending", { label: verb }));
       refreshSyncPanel();
     },
-    [refreshSyncPanel],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [refreshSyncPanel, i18n.language],
   );
 
   const handleRelationCancelled = useCallback(() => {
@@ -1977,10 +2257,9 @@ export default function DiagramEditor() {
       try {
         const scanned = scanDiagramItems(frame);
         const raw = scanned.pendingCards.find((p) => p.cellId === cellId);
-        const resp = await api.post<Card>("/cards", {
-          type: item.type,
-          name: item.name,
-        });
+        // The cell is the authority (it holds the description); the panel's
+        // snapshot is the fallback should the cell have gone meanwhile.
+        const resp = await api.post<Card>("/cards", cardCreatePayload(raw ?? item));
         markCellSynced(frame, cellId, resp.id, item.typeColor);
         // Attach chevron now that it has a real ID and the per-relation
         // expand menu can resolve its neighbours.
@@ -2007,7 +2286,7 @@ export default function DiagramEditor() {
         setSyncing(false);
       }
     },
-    [pendingCards, handleToggleGroup, refreshSyncPanel],
+    [pendingCards, refreshSyncPanel],
   );
 
   const handleSyncRel = useCallback(
@@ -2023,24 +2302,27 @@ export default function DiagramEditor() {
         if (!rel) return;
 
         // Both endpoints must have real (non-pending) IDs
-        if (rel.sourceCardId.startsWith("pending-") || rel.targetCardId.startsWith("pending-")) {
+        if (
+          rel.sourceCardId.startsWith("pending-") ||
+          rel.targetCardId.startsWith("pending-")
+        ) {
           setSnackMsg(t("editor.errors.syncCardsFirst"));
           return;
         }
 
-        const stashedAttrs = pendingEdgeAttributesRef.current.get(edgeCellId);
-        const payload: Record<string, unknown> = {
-          type: rel.relationType,
-          source_id: rel.sourceCardId,
-          target_id: rel.targetCardId,
-        };
-        if (stashedAttrs && Object.keys(stashedAttrs).length > 0) {
-          payload.attributes = stashedAttrs;
-        }
-        const created = await api.post<Relation>("/relations", payload);
+        const created = await api.post<Relation>(
+          "/relations",
+          relationCreatePayload(rel, pendingEdgeAttributesRef.current.get(edgeCellId)),
+        );
         pendingEdgeAttributesRef.current.delete(edgeCellId);
 
-        markEdgeSynced(frame, edgeCellId, "#666", created.id);
+        markEdgeSynced(
+          frame,
+          edgeCellId,
+          rel.reversed,
+          created.id,
+          hideRelationLabelsRef.current,
+        );
         // Mirror the new relation into the side-table so a later canvas
         // delete still reaches the confirm dialog. The endpoint cellIds,
         // live style and visible label come from the cell so the
@@ -2049,7 +2331,8 @@ export default function DiagramEditor() {
         registerEdgeRelation(edgeCellId, {
           relationId: created.id,
           relationType: rel.relationType,
-          relationLabel: humanRelationLabel(rel.relationType) || rel.relationLabel,
+          relationLabel:
+            humanRelationLabel(rel.relationType) || rel.relationLabel,
           sourceName: rel.sourceName,
           targetName: rel.targetName,
           sourceCellId: endpoints.sourceCellId,
@@ -2079,11 +2362,8 @@ export default function DiagramEditor() {
       for (const p of pfs) {
         const typeInfo = fsTypesRef.current.find((t) => t.key === p.type);
         try {
-          const resp = await api.post<Card>("/cards", {
-            type: p.type,
-            name: p.name,
-          });
-          markCellSynced(frame, p.cellId, resp.id, typeInfo?.color || "#999");
+          const resp = await api.post<Card>("/cards", cardCreatePayload(p));
+          markCellSynced(frame, p.cellId, resp.id, typeInfo?.color || DEFAULT_LAYER_COLOR);
           const insertedCellId = p.cellId;
           const insertedCardId = resp.id;
           addChevronOverlay(frame, insertedCellId, (anchor) =>
@@ -2097,21 +2377,33 @@ export default function DiagramEditor() {
       // 2. Sync all pending relations
       const { pendingRels: prels } = scanDiagramItems(frame);
       for (const r of prels) {
-        if (r.sourceCardId.startsWith("pending-") || r.targetCardId.startsWith("pending-")) {
+        if (
+          r.sourceCardId.startsWith("pending-") ||
+          r.targetCardId.startsWith("pending-")
+        ) {
           continue; // skip if endpoints still pending
         }
         try {
-          const created = await api.post<Relation>("/relations", {
-            type: r.relationType,
-            source_id: r.sourceCardId,
-            target_id: r.targetCardId,
-          });
-          markEdgeSynced(frame, r.edgeCellId, "#666", created.id);
+          // Same body as a single-edge sync, attributes chosen in the picker
+          // included — Sync all used to drop them (#1140).
+          const created = await api.post<Relation>(
+            "/relations",
+            relationCreatePayload(r, pendingEdgeAttributesRef.current.get(r.edgeCellId)),
+          );
+          pendingEdgeAttributesRef.current.delete(r.edgeCellId);
+          markEdgeSynced(
+            frame,
+            r.edgeCellId,
+            r.reversed,
+            created.id,
+            hideRelationLabelsRef.current,
+          );
           const endpoints = describeEdgeEndpoints(frame, r.edgeCellId);
           registerEdgeRelation(r.edgeCellId, {
             relationId: created.id,
             relationType: r.relationType,
-            relationLabel: humanRelationLabel(r.relationType) || r.relationLabel,
+            relationLabel:
+              humanRelationLabel(r.relationType) || r.relationLabel,
             sourceName: r.sourceName,
             targetName: r.targetName,
             sourceCellId: endpoints.sourceCellId,
@@ -2120,7 +2412,9 @@ export default function DiagramEditor() {
             edgeLabel: endpoints.label,
           });
         } catch {
-          setSnackMsg(t("editor.errors.syncRelationFailed", { label: r.relationLabel }));
+          setSnackMsg(
+            t("editor.errors.syncRelationFailed", { label: r.relationLabel }),
+          );
         }
       }
 
@@ -2130,7 +2424,9 @@ export default function DiagramEditor() {
         try {
           await api.delete(`/relations/${r.relationId}`);
         } catch {
-          setSnackMsg(t("editor.errors.deleteRelationFailed", { label: r.relationLabel }));
+          setSnackMsg(
+            t("editor.errors.deleteRelationFailed", { label: r.relationLabel }),
+          );
         }
       }
       if (relRemovals.length > 0) setPendingRelRemovals([]);
@@ -2158,7 +2454,6 @@ export default function DiagramEditor() {
       setSyncing(false);
     }
   }, [
-    handleToggleGroup,
     refreshSyncPanel,
     pendingRelRemovals,
     pendingParentChanges,
@@ -2189,8 +2484,12 @@ export default function DiagramEditor() {
    *  side-table so the next deletion attempt still hits the dialog. */
   const handleDiscardRelRemoval = useCallback(
     (edgeCellId: string) => {
-      const target = pendingRelRemovals.find((r) => r.edgeCellId === edgeCellId);
-      setPendingRelRemovals((prev) => prev.filter((r) => r.edgeCellId !== edgeCellId));
+      const target = pendingRelRemovals.find(
+        (r) => r.edgeCellId === edgeCellId,
+      );
+      setPendingRelRemovals((prev) =>
+        prev.filter((r) => r.edgeCellId !== edgeCellId),
+      );
       if (!target) return;
       const frame = iframeRef.current;
       if (!frame) return;
@@ -2220,15 +2519,25 @@ export default function DiagramEditor() {
   /** Sync a single relation deletion immediately. */
   const handleSyncRelRemoval = useCallback(
     async (edgeCellId: string) => {
-      const target = pendingRelRemovals.find((r) => r.edgeCellId === edgeCellId);
+      const target = pendingRelRemovals.find(
+        (r) => r.edgeCellId === edgeCellId,
+      );
       if (!target) return;
       setSyncing(true);
       try {
         await api.delete(`/relations/${target.relationId}`);
-        setPendingRelRemovals((prev) => prev.filter((r) => r.edgeCellId !== edgeCellId));
-        setSnackMsg(t("editor.relationDeleted", { label: target.relationLabel }));
+        setPendingRelRemovals((prev) =>
+          prev.filter((r) => r.edgeCellId !== edgeCellId),
+        );
+        setSnackMsg(
+          t("editor.relationDeleted", { label: target.relationLabel }),
+        );
       } catch {
-        setSnackMsg(t("editor.errors.deleteRelationFailed", { label: target.relationLabel }));
+        setSnackMsg(
+          t("editor.errors.deleteRelationFailed", {
+            label: target.relationLabel,
+          }),
+        );
       } finally {
         setSyncing(false);
       }
@@ -2236,52 +2545,159 @@ export default function DiagramEditor() {
     [pendingRelRemovals, t],
   );
 
+  /* ---------- Inventory-freshness check ---------- */
+  const staleReq = useLatestRequest();
 
-  const handleCheckUpdates = useCallback(async () => {
-    const frame = iframeRef.current;
-    if (!frame) return;
-    setCheckingUpdates(true);
-
-    try {
-      const { syncedFS } = scanDiagramItems(frame);
-      const stale: StaleItem[] = [];
-
-      for (const item of syncedFS) {
-        try {
-          const card = await api.get<Card>(`/cards/${item.cardId}`);
-          if (card.name !== item.name) {
-            const typeInfo = fsTypesRef.current.find((t) => t.key === item.type);
-            stale.push({
-              cellId: item.cellId,
-              cardId: item.cardId,
-              diagramName: item.name,
-              inventoryName: card.name,
-              typeColor: typeInfo?.color || "#999",
-            });
+  /** Compare the canvas against the inventory: renamed, deleted, and
+   *  archived cards plus relations deleted while still drawn. Runs
+   *  automatically once per diagram open and from the sync drawer's
+   *  Check-updates button (`announce` adds the "all up to date" snack).
+   *  One batched round-trip per 200 cards instead of the old
+   *  request-per-card loop, which also silently skipped deleted cards. */
+  const runStaleCheck = useCallback(
+    async (opts?: { announce?: boolean }) => {
+      const frame = iframeRef.current;
+      if (!frame) return;
+      setCheckingUpdates(true);
+      try {
+        await staleReq.run(async ({ signal, isCurrent }) => {
+          const { syncedFS, syncedChildren } = scanDiagramItems(frame);
+          const cards = [...syncedFS, ...syncedChildren];
+          const edges = scanSyncedRelationEdges(frame);
+          const inventory = await fetchInventoryState(
+            cards.map((c) => c.cardId),
+            signal,
+          );
+          if (!isCurrent()) return;
+          const items = diffStaleItems(
+            cards,
+            edges,
+            inventory,
+            (typeKey) =>
+              fsTypesRef.current.find((tp) => tp.key === typeKey)?.color ||
+              DEFAULT_LAYER_COLOR,
+            (edge) => humanRelationLabel(edge.relationType) || edge.edgeLabel,
+            (relationTypeKey, attributes) =>
+              relationFlowFor(
+                relTypesRef.current.find((x) => x.key === relationTypeKey),
+                attributes as RelationAttributes | undefined,
+              ),
+            (relation) =>
+              runsAgainstType(
+                relTypesRef.current.find((x) => x.key === relation.type),
+                relation.source?.type,
+                relation.target?.type,
+              ),
+          );
+          setStaleItems(items);
+          setCheckingUpdates(false);
+          if (opts?.announce && items.length === 0) {
+            setSnackMsg(t("editor.allUpToDate"));
           }
-        } catch {
-          // Card may have been deleted — skip
-        }
+        });
+      } catch {
+        // Only the current run rethrows (aborted / superseded runs are
+        // swallowed by staleReq), so this is ours to clean up.
+        setCheckingUpdates(false);
       }
+    },
+    [staleReq, humanRelationLabel, t],
+  );
 
-      setStaleItems(stale);
-      if (stale.length === 0) setSnackMsg(t("editor.allUpToDate"));
-    } finally {
-      setCheckingUpdates(false);
-    }
-  }, []);
+  const handleCheckUpdates = useCallback(() => {
+    void runStaleCheck({ announce: true });
+  }, [runStaleCheck]);
+
+  // Auto-check once the DrawIO canvas is ready. Keyed on the diagram *id*
+  // (never the diagram object) so a save's `setDiagram` can't re-trigger
+  // the check — the #905 pattern the view effect below follows too. The
+  // short delay lets the +200 ms bootstrap overlay pass finish so the
+  // scan reads a fully populated model.
+  useEffect(() => {
+    if (!drawioReady || !diagramId) return;
+    const timer = window.setTimeout(() => void runStaleCheck(), 600);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drawioReady, diagramId]);
 
   const handleAcceptStale = useCallback(
     (cellId: string) => {
       const frame = iframeRef.current;
       const item = staleItems.find((s) => s.cellId === cellId);
-      if (!frame || !item) return;
+      if (!frame || !item || item.kind !== "renamed") return;
       updateCellLabel(frame, cellId, item.inventoryName);
       setStaleItems((prev) => prev.filter((s) => s.cellId !== cellId));
       setSnackMsg(t("editor.updatedTo", { name: item.inventoryName }));
     },
     [staleItems],
   );
+
+  /** Remove a card cell whose card was deleted / archived in the
+   *  inventory. Connected edges are removed in the same mxGraph batch,
+   *  which the CELLS_REMOVED listener treats as incidental — no
+   *  tombstones, no confirm dialogs. Tolerates the cell having been
+   *  hand-deleted since the check ran. */
+  const handleRemoveStaleCard = useCallback(
+    (cellId: string) => {
+      const frame = iframeRef.current;
+      if (!frame) return;
+      removeDiagramCell(frame, cellId);
+      setStaleItems((prev) => prev.filter((s) => s.cellId !== cellId));
+      refreshSyncPanel();
+    },
+    [refreshSyncPanel],
+  );
+
+  /** Remove an edge whose relation was deleted from the inventory.
+   *  Ordering is load-bearing: the side-table entry goes first (defuses
+   *  the periodic edge-deletion diff), then the suppression set (defuses
+   *  the live CELLS_REMOVED listener, which reads relationId straight
+   *  off the edge user-object), then the actual removal. */
+  const handleRemoveStaleEdge = useCallback((cellId: string) => {
+    const frame = iframeRef.current;
+    if (!frame) return;
+    edgeRelationMapRef.current.delete(cellId);
+    suppressedEdgeRemovalsRef.current.add(cellId);
+    removeEdgeCellsByIds(frame, [cellId]);
+    setStaleItems((prev) => prev.filter((s) => s.cellId !== cellId));
+  }, []);
+
+  /** Move an edge's arrowhead to match a `flowDirection` that changed in
+   *  the inventory, re-stamping the attribute so the next check agrees. */
+  const handleAcceptStaleFlow = useCallback(
+    (cellId: string) => {
+      const frame = iframeRef.current;
+      const item = staleItems.find((s) => s.cellId === cellId);
+      if (!frame || !item || item.kind !== "relationFlowChanged") return;
+      applyEdgeFlowDirection(
+        frame,
+        cellId,
+        item.newFlow,
+        item.incoming,
+        hideRelationLabelsRef.current,
+      );
+      setStaleItems((prev) => prev.filter((s) => s.cellId !== cellId));
+    },
+    [staleItems],
+  );
+
+  /** Resolve every stale item at once with its kind's default action. */
+  const handleAcceptAllStale = useCallback(() => {
+    for (const item of staleItems) {
+      if (item.kind === "renamed") handleAcceptStale(item.cellId);
+      else if (item.kind === "relationDeleted")
+        handleRemoveStaleEdge(item.cellId);
+      else if (item.kind === "relationFlowChanged")
+        handleAcceptStaleFlow(item.cellId);
+      else handleRemoveStaleCard(item.cellId);
+    }
+  }, [
+    staleItems,
+    handleAcceptStale,
+    handleRemoveStaleEdge,
+    handleAcceptStaleFlow,
+    handleRemoveStaleCard,
+  ]);
 
   /* ---------- PostMessage handler ---------- */
   useEffect(() => {
@@ -2314,10 +2730,18 @@ export default function DiagramEditor() {
                 if (iframeRef.current) {
                   refreshCardOverlays(
                     iframeRef.current,
-                    handleCollapseGroup,
+                    requestCollapseGroup,
                     handleChevron,
                   );
                   attachLifecycleListenersOnce(iframeRef.current);
+                  // Self-heal: the setting normally rides in the saved cell
+                  // styles, but re-asserting it here keeps the stored flag and
+                  // the canvas in step if they ever diverge. A no-op when they
+                  // already agree — the helper skips cells in the right state.
+                  if (hideRelationLabelsRef.current) {
+                    setRelationLabelsHidden(iframeRef.current, true);
+                  }
+                  setDrawioReady(true);
                 }
               }, 200);
             } else if (attempt < 50) {
@@ -2331,8 +2755,16 @@ export default function DiagramEditor() {
             pendingSaveXmlRef.current = msg.xml;
             // "Save & Exit" arrives as a `save` event carrying `exit: true`.
             exitAfterSaveRef.current = !!msg.exit;
-            postToDrawIO({ action: "export", format: "svg", spinKey: "saving" });
-            postToDrawIO({ action: "status", messageKey: "allChangesSaved", modified: false });
+            postToDrawIO({
+              action: "export",
+              format: "svg",
+              spinKey: "saving",
+            });
+            postToDrawIO({
+              action: "status",
+              messageKey: "allChangesSaved",
+              modified: false,
+            });
           }
           break;
 
@@ -2396,8 +2828,8 @@ export default function DiagramEditor() {
               targetType: msg.targetType,
               sourceName: msg.sourceName || "?",
               targetName: msg.targetName || "?",
-              sourceColor: msg.sourceColor || "#999",
-              targetColor: msg.targetColor || "#999",
+              sourceColor: msg.sourceColor || DEFAULT_LAYER_COLOR,
+              targetColor: msg.targetColor || DEFAULT_LAYER_COLOR,
             };
             setRelPickerOpen(true);
           }
@@ -2423,6 +2855,10 @@ export default function DiagramEditor() {
           if (msg.cellId) handleDetachRequest(msg.cellId);
           break;
 
+        case "popupMenu":
+          setPopupMenuOpen(msg.open === true);
+          break;
+
         default:
           break;
       }
@@ -2435,7 +2871,6 @@ export default function DiagramEditor() {
     postToDrawIO,
     saveDiagram,
     navigate,
-    handleToggleGroup,
     handleUnlinkRequest,
     handleRelinkRequest,
     handleConvertRequest,
@@ -2466,7 +2901,9 @@ export default function DiagramEditor() {
         await api.patch(`/cards/${target.cardId}`, {
           parent_id: target.kind === "attach" ? target.parentCardId : null,
         });
-        setPendingParentChanges((prev) => prev.filter((p) => p.cellId !== cellId));
+        setPendingParentChanges((prev) =>
+          prev.filter((p) => p.cellId !== cellId),
+        );
         setSnackMsg(
           target.kind === "attach"
             ? t("editor.parentChange.attachSynced", {
@@ -2519,7 +2956,10 @@ export default function DiagramEditor() {
         const xml = win.mxUtils.getXml(node);
         if (!xml) return;
         const draft = { xml, savedAt: new Date().toISOString() };
-        localStorage.setItem(`turbo-ea-diagram-draft-${id}`, JSON.stringify(draft));
+        localStorage.setItem(
+          `turbo-ea-diagram-draft-${id}`,
+          JSON.stringify(draft),
+        );
       } catch {
         // Editor not ready — try next tick
       }
@@ -2529,22 +2969,214 @@ export default function DiagramEditor() {
 
   /* ---------- Phase 5 — apply view perspective to the canvas ---------- */
 
-  /** Snapshot the synced card cells so we know which ids to fetch + recolor. */
-  const collectCanvasCards = useCallback(():
-    | { ids: string[]; types: Set<string> }
-    | null => {
+  /** Snapshot the synced card cells so we know which ids to fetch + recolor.
+   *
+   *  Expanded-group children count. They are card cells like any other — one
+   *  `/cards?ids=` round-trip feeds both halves of the display pass, so leaving
+   *  them out is what left a card pulled in with `+` unlabelled AND uncoloured
+   *  while its neighbours followed the perspective. Ids are de-duplicated: the
+   *  same card can sit on the canvas more than once. */
+  const collectCanvasCards = useCallback((): {
+    ids: string[];
+    types: Set<string>;
+  } | null => {
     const frame = iframeRef.current;
     if (!frame) return null;
-    const { syncedFS } = scanDiagramItems(frame);
+    const { syncedFS, syncedChildren } = scanDiagramItems(frame);
+    const all = [...syncedFS, ...syncedChildren];
     return {
-      ids: syncedFS.map((c) => c.cardId),
-      types: new Set(syncedFS.map((c) => c.type)),
+      ids: Array.from(new Set(all.map((c) => c.cardId))),
+      types: new Set(all.map((c) => c.type)),
     };
   }, []);
 
-  /** Recompute and apply the active view to the canvas. Pulls a batch
-   *  card payload via /cards?ids=... so a single round-trip recolors
-   *  every cell. */
+  /** Attribute catalogue for whatever card types are on the canvas — the same
+   *  builder the Layered Dependency View's picker uses. */
+  const labelFieldCatalog = useMemo(
+    () => buildFieldCatalog(fsTypes, new Set(activeTypeKeys)),
+    [fsTypes, activeTypeKeys],
+  );
+  const labelFieldMetaByKey = useMemo(
+    () => new Map(labelFieldCatalog.map((f) => [f.key, f] as const)),
+    [labelFieldCatalog],
+  );
+
+  /** Turn one card into the detail rows its shape should show, honouring the
+   *  diagram's `cardLabels` settings. Same catalogue and same formatter as the
+   *  Layered Dependency View — but no row budget: a DrawIO cell is resizable,
+   *  so `applyCardLabels` grows it to hold everything the reader ticked, where
+   *  the report's fixed-size nodes have to stop at `MAX_CARD_LINES`. */
+  const buildDetailLines = useCallback(
+    (
+      card: PickedCard,
+      catalog: Map<string, ReturnType<typeof buildFieldCatalog>[number]>,
+    ) => {
+      const lines: CardDetailLine[] = [];
+      if (cardLabels.showType) {
+        const tp = fsTypesRef.current.find((t2) => t2.key === card.type);
+        lines.push({
+          label: t("common:cardDisplay.cardTypeLine"),
+          value: tp ? typeLabel(tp) : card.type,
+        });
+      }
+      if (cardLabels.showSubtype && card.subtype) {
+        lines.push({
+          label: t("common:cardDisplay.subtypeLine"),
+          value: subtypeLabel(card.type, card.subtype),
+        });
+      }
+      if (cardLabels.showAlias) {
+        const line = aliasLine(card.alias, t("common:labels.alias"));
+        if (line) lines.push(line);
+      }
+      for (const key of cardLabels.fields) {
+        const meta = catalog.get(key);
+        const value = formatFieldValue(card.attributes?.[key], meta, {
+          optionLabel,
+          yes: t("common:labels.yes"),
+          no: t("common:labels.no"),
+        });
+        if (value === EMPTY_VALUE) continue;
+        lines.push({ label: meta ? fieldLabel(meta) : key, value });
+      }
+      return lines;
+    },
+    [cardLabels, t, typeLabel, subtypeLabel, optionLabel, fieldLabel],
+  );
+
+  detailLinesForCardRef.current = (card: PickedCard) =>
+    hasCardLabelLines(cardLabels)
+      ? buildDetailLines(card, labelFieldMetaByKey)
+      : [];
+
+  const buildLinesByCardId = useCallback(
+    (cards: Card[]) => {
+      const out = new Map<string, CardDetailLine[]>();
+      if (!hasCardLabelLines(cardLabels)) return out;
+      for (const c of cards)
+        out.set(c.id, buildDetailLines(c, labelFieldMetaByKey));
+      return out;
+    },
+    [cardLabels, buildDetailLines, labelFieldMetaByKey],
+  );
+
+  /** Fetch the canvas cards and re-render their labels only — used by the
+   *  card-type (no colour perspective) branch, which has no fetch of its own. */
+  /** The composed logo images, as last applied to the canvas — keyed by card
+   *  id AND the cell size each was built for, since the composite is
+   *  card-shaped and one card can sit on the canvas at two sizes. Read by the
+   *  logo pass and by the "Apply card-type icons" action, which needs it so it
+   *  cannot overwrite a logo with a generic glyph. */
+  const logoLookupRef = useRef<CardLogoLookup>(() => undefined);
+  const lastLogoCardsRef = useRef<Card[]>([]);
+
+  /**
+   * Draw each card's own logo on its cell, and take it off cards that no longer
+   * have one.
+   *
+   * Composing downscales and rasterises, so it is asynchronous and deliberately
+   * not awaited by the view pass: colours and labels must not wait on images.
+   * The canvas mutation is one synchronous step at the end, guarded against
+   * landing on a diagram the reader has since navigated away from.
+   */
+  const applyLogosFromCards = useCallback(
+    (frame: HTMLIFrameElement, cards: Card[]) => {
+      const iconByType = new Map<string, string>(
+        fsTypesRef.current
+          .filter((tp) => tp.icon)
+          .map((tp) => [tp.key, tp.icon] as const),
+      );
+      const colorByType = new Map(
+        fsTypesRef.current.map((tp) => [tp.key, tp.color] as const),
+      );
+      // Switched off: hand `applyCardLogos` an empty map so it *restores* the
+      // cells it took over, rather than simply not painting new ones — a card
+      // that already carries a logo has to lose it when the reader turns them
+      // off, not keep the one baked into the saved style.
+      const wanted = showsCardLogos(cardLabels) ? cards : [];
+      // Remembered so a resize can rebuild the pictures at the new size without
+      // going back to the API for cards it already has.
+      lastLogoCardsRef.current = cards;
+
+      // One composite per (card, cell size) actually on the canvas. Reading the
+      // geometry first is what keeps the type glyph inside the card: a picture
+      // built for the plain 210x60 card puts it off a 190x40 group child, off a
+      // 180x50 drill-down child, and off every card exported from the
+      // dependency view (200x72).
+      const byCard = new Map(wanted.filter((c) => c.logo_updated_at).map((c) => [c.id, c]));
+      const boxes = new Map<string, { cardId: string; w: number; h: number }>();
+      for (const b of readCardCellBoxes(frame)) {
+        if (byCard.has(b.cardId)) boxes.set(logoKey(b.cardId, b.w, b.h), b);
+      }
+
+      void (async () => {
+        const composed = await Promise.all(
+          Array.from(boxes.entries()).map(async ([key, b]) => {
+            const c = byCard.get(b.cardId) as Card;
+            const image = await composeCardLogoImage(
+              cardLogoUrl(c.id, c.logo_updated_at as string),
+              iconByType.get(c.type),
+              colorByType.get(c.type) ?? DEFAULT_LAYER_COLOR,
+              b.w,
+              b.h,
+            );
+            return image ? ([key, image] as const) : null;
+          }),
+        );
+        if (iframeRef.current !== frame) return; // the reader moved on mid-compose
+        const map = new Map(
+          composed.filter((e): e is readonly [string, string] => e !== null),
+        );
+        logoLookupRef.current = logoLookupFor(map);
+        applyCardLogos(frame, logoLookupRef.current, iconByType);
+      })();
+    },
+    [cardLabels],
+  );
+
+  // Rebuild the logos after a resize. The composite is card-shaped, so a card
+  // dragged wider keeps a picture whose type glyph now stops short of the
+  // corner — the same wrong-size symptom, arrived at by hand. Cheap: the cards
+  // are already in hand and every unchanged cell hits the compose cache.
+  useEffect(() => {
+    const frame = iframeRef.current;
+    if (!drawioReady || !frame) return;
+    return attachCardResizeListener(frame, () => {
+      const f = iframeRef.current;
+      if (f && lastLogoCardsRef.current.length) {
+        applyLogosFromCards(f, lastLogoCardsRef.current);
+      }
+    });
+  }, [drawioReady, applyLogosFromCards]);
+
+  const refreshCardDisplay = useCallback(
+    async (frame: HTMLIFrameElement, ids: string[], wantLabels: boolean) => {
+      const items = await fetchCardsByIds(ids);
+      applyCardLabels(frame, wantLabels ? buildLinesByCardId(items) : new Map());
+      applyLogosFromCards(frame, items);
+    },
+    [buildLinesByCardId, applyLogosFromCards],
+  );
+
+  /** Refresh the set of card types on the canvas — the list both halves of the
+   *  card-display dropdown are built from.
+   *
+   *  Deliberately its own callback rather than a by-product of `applyView`:
+   *  that effect runs when the diagram id lands, which is *before* DrawIO has a
+   *  graph, so its early return left the type list empty and the dropdown's
+   *  attribute rows blank until something happened to re-run it — in practice,
+   *  picking a colour. That made two independent settings feel ordered. */
+  const refreshActiveTypeKeys = useCallback(() => {
+    const snapshot = collectCanvasCards();
+    if (!snapshot) return;
+    setActiveTypeKeys(Array.from(snapshot.types));
+  }, [collectCanvasCards]);
+
+  /** Recompute and apply the active view to the canvas. Pulls one batched
+   *  card payload (`fetchCardsByIds`, chunked so a big canvas cannot exceed
+   *  the proxy's request-line limit — #1093) that both recolors every cell
+   *  AND re-renders its detail lines — deliberately one fetch, not two,
+   *  since both need the same full card records. */
   const applyView = useCallback(async () => {
     const frame = iframeRef.current;
     if (!frame) return;
@@ -2552,53 +3184,125 @@ export default function DiagramEditor() {
     if (!snapshot) return;
     setActiveTypeKeys(Array.from(snapshot.types));
 
+    const colorByType = new Map(
+      fsTypesRef.current.map((tp) => [tp.key, tp.color] as const),
+    );
+    const restore = { colorByType, fallback: DEFAULT_LAYER_COLOR };
+
     if (view.kind === "card_type") {
-      // Reset to per-type colours, then drop the legend.
-      const colorByType = new Map(
-        fsTypesRef.current.map((tp) => [tp.key, tp.color] as const),
-      );
-      const touched = resetViewColors(frame, colorByType, "#999");
-      setViewLegendEntries([]);
-      setViewAppliedCount(touched);
+      // Nothing to fetch: hand every view-managed cell back to its base colour.
+      const { restored } = applyViewToGraph(frame, new Map(), restore);
+      setViewLegendSections([]);
+      setViewAppliedCount(restored);
+      if (snapshot.ids.length > 0) {
+        // Fetched even when no label rows are switched on: a card's logo is
+        // display state too, and `logo_updated_at` only comes with the payload.
+        await refreshCardDisplay(
+          frame,
+          snapshot.ids,
+          hasCardLabelLines(cardLabels),
+        );
+      } else {
+        applyCardLabels(frame, new Map());
+      }
       return;
     }
 
+    const colorMap = buildColorMap(view, fsTypesRef.current, viewResolvers);
+    const described = describeView(view, fsTypesRef.current, viewResolvers);
+
     if (snapshot.ids.length === 0) {
-      setViewLegendEntries(Array.from(buildColorMap(view, fsTypesRef.current).values()));
+      setViewLegendSections(
+        described.sections.map((sec) => ({
+          key: sec.key,
+          title: sec.title,
+          entries: [],
+        })),
+      );
       setViewAppliedCount(0);
       return;
     }
 
     try {
-      const params = new URLSearchParams({ ids: snapshot.ids.join(",") });
-      const resp = await api.get<{ items: Card[] }>(`/cards?${params.toString()}`);
-      const cardById = new Map(resp.items.map((c) => [c.id, c] as const));
-      const colorMap = buildColorMap(view, fsTypesRef.current);
-      const colorByCardId = new Map<string, string>();
-      let coverable = 0;
-      for (const id of snapshot.ids) {
-        const c = cardById.get(id);
-        if (!c) continue;
-        const value = extractCardValue(view, c);
-        if (value == null) continue;
-        const entry = colorMap.get(value);
-        if (!entry) continue;
-        colorByCardId.set(id, entry.color);
-        coverable += 1;
-      }
-      const touched = applyViewToGraph(frame, colorByCardId, "#cbd5e1");
-      setViewLegendEntries(Array.from(colorMap.values()));
-      // Show how many cells the user can see colored vs total — helps debug
-      // when a field isn't populated on most cards.
-      setViewAppliedCount(coverable > 0 ? coverable : touched);
+      await viewReq.run(async ({ signal, isCurrent }) => {
+        const items = await fetchCardsByIds(snapshot.ids, { signal });
+        // Nothing above this line touched the graph. A rejected fetch must not
+        // leave the canvas half-reset while the toolbar advertises new rules —
+        // and the 5s autosave would snapshot exactly that.
+        if (!isCurrent()) return;
+
+        const cardById = new Map(items.map((c) => [c.id, c] as const));
+        const colorByCardId = new Map<string, string>();
+        const onCanvas: Card[] = [];
+        for (const id of snapshot.ids) {
+          const c = cardById.get(id);
+          if (!c) continue;
+          onCanvas.push(c);
+          const key = colorKeyForCard(view, c);
+          if (key == null) continue; // no rule covers this card — leave it alone
+          const entry = colorMap.get(key);
+          if (!entry) continue;
+          colorByCardId.set(id, entry.color);
+        }
+
+        if (!isCurrent()) return;
+        const { painted } = applyViewToGraph(frame, colorByCardId, restore);
+        applyCardLabels(frame, buildLinesByCardId(items));
+        applyLogosFromCards(frame, items);
+
+        // One legend section per rule — shared with the read-only viewer.
+        const { sections, coloured } = buildLegend(
+          view,
+          fsTypesRef.current,
+          onCanvas,
+          viewResolvers,
+        );
+        setViewLegendSections(sections);
+        // Cells a rule actually coloured — not "cells touched", which used to
+        // report the number greyed out whenever nothing matched.
+        setViewAppliedCount(coloured > 0 ? coloured : painted);
+      });
     } catch {
       setSnackMsg(t("editor.errors.applyViewFailed"));
     }
-  }, [view, collectCanvasCards, t]);
+  }, [
+    view,
+    cardLabels,
+    collectCanvasCards,
+    buildLinesByCardId,
+    refreshCardDisplay,
+    applyLogosFromCards,
+    viewResolvers,
+    viewReq,
+    t,
+  ]);
+
+  applyViewRef.current = () => {
+    void applyView();
+  };
 
   // Overflow ("More") menu for occasional / migration actions that don't
   // warrant a permanent toolbar button.
-  const [moreMenuAnchor, setMoreMenuAnchor] = useState<null | HTMLElement>(null);
+  const [moreMenuAnchor, setMoreMenuAnchor] = useState<null | HTMLElement>(
+    null,
+  );
+
+  /** Show / hide the relation verb on every relation edge. Display-only — the
+   *  label value stays on the cell, so this is reversible and costs no data.
+   *  The new state is persisted with the diagram on the next save. */
+  const handleToggleRelationLabels = useCallback(() => {
+    setMoreMenuAnchor(null);
+    const frame = iframeRef.current;
+    if (!frame) return;
+    const next = !hideRelationLabelsRef.current;
+    const touched = setRelationLabelsHidden(frame, next);
+    setHideRelationLabels(next);
+    setSnackMsg(
+      next
+        ? t("editor.toolbar.relationLabelsHidden", { count: touched })
+        : t("editor.toolbar.relationLabelsShown", { count: touched }),
+    );
+  }, [t]);
 
   /** Upgrade cards already on the canvas with their card-type icon. Lets users
    *  add icons to diagrams created before the icon feature existed. */
@@ -2611,7 +3315,7 @@ export default function DiagramEditor() {
         .filter((tp) => tp.icon)
         .map((tp) => [tp.key, tp.icon] as const),
     );
-    const touched = applyCardTypeIcons(frame, iconByType);
+    const touched = applyCardTypeIcons(frame, iconByType, logoLookupRef.current);
     setSnackMsg(
       touched > 0
         ? t("editor.toolbar.iconsApplied", { count: touched })
@@ -2619,13 +3323,26 @@ export default function DiagramEditor() {
     );
   }, [t]);
 
-  // Re-apply the view whenever the user picks a new perspective or the
-  // diagram object changes (xml loaded / saved). Synced-cell additions
-  // also trigger re-application via syncOpen / refreshSyncPanel hooks.
+  // Re-apply the view when the diagram is first loaded or the user picks a new
+  // perspective. Deliberately keyed on the diagram *id*, not the diagram object:
+  // `saveDiagram` calls `setDiagram`, so depending on the object re-ran the whole
+  // view pass — including its `/cards?ids=` round-trip — after every single save
+  // (discussion #905). Synced-cell additions still re-apply via the
+  // syncOpen / refreshSyncPanel hooks.
+  // Also gated on `drawioReady`: `diagramId` lands well before DrawIO has a
+  // graph, so on a fresh load this fired once, `collectCanvasCards()` returned
+  // null, and the pass returned having done nothing. That went unnoticed for
+  // as long as the pass only set colours and label text, because both are
+  // saved *into the diagram XML* and so are already on the canvas when it
+  // opens. A logo is not — it is derived from the card record at display time
+  // — so opening a diagram showed no logos at all until something happened to
+  // re-run the pass, in practice picking a view. Same shape as the bug the
+  // comment on `refreshActiveTypeKeys` describes.
   useEffect(() => {
-    if (!diagram) return;
+    if (!diagramId || !drawioReady) return;
     void applyView();
-  }, [diagram, view, applyView]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [diagramId, drawioReady, view, cardLabels]);
 
   /* ---------- Restore banner: replace the XML with the locally-saved draft ---------- */
   const acceptRestore = useCallback(() => {
@@ -2654,7 +3371,8 @@ export default function DiagramEditor() {
         relationType: meta.relationType,
         // Resolve to the metamodel's human label so the eventual
         // delete-confirm dialog says "uses" rather than the raw key.
-        relationLabel: humanRelationLabel(meta.relationType) || meta.relationLabel,
+        relationLabel:
+          humanRelationLabel(meta.relationType) || meta.relationLabel,
         sourceName: "",
         targetName: "",
       });
@@ -2691,7 +3409,7 @@ export default function DiagramEditor() {
         // replaces the canvas, so the overlays we hung off the previous
         // cells are gone — without this re-attach the user has no way
         // to expand any card in the restored diagram.
-        refreshCardOverlays(f, handleCollapseGroup, handleChevron);
+        refreshCardOverlays(f, requestCollapseGroup, handleChevron);
       }
       restoreInProgressRef.current = false;
     }, 400);
@@ -2719,7 +3437,8 @@ export default function DiagramEditor() {
       </Box>
     );
   }
-  if (!diagram) return <Typography color="error">{t("editor.notFound")}</Typography>;
+  if (!diagram)
+    return <Typography color="error">{t("editor.notFound")}</Typography>;
 
   const iframeSrc = `${DRAWIO_BASE_URL}?${buildDrawioUrlParams(libsParam)}`;
 
@@ -2757,7 +3476,12 @@ export default function DiagramEditor() {
         <IconButton size="small" onClick={() => navigate(`/diagrams/${id}`)}>
           <MaterialSymbol icon="arrow_back" size={20} />
         </IconButton>
-        <Typography variant="subtitle1" fontWeight={600} noWrap sx={{ flex: 1 }}>
+        <Typography
+          variant="subtitle1"
+          fontWeight={600}
+          noWrap
+          sx={{ flex: 1 }}
+        >
           {diagram.name}
         </Typography>
         {saving && <CircularProgress size={16} sx={{ ml: 1 }} />}
@@ -2765,7 +3489,10 @@ export default function DiagramEditor() {
         {/* Overflow menu for occasional actions (e.g. one-off migration of an
             older diagram to show the card-type icons). */}
         <Tooltip title={t("editor.toolbar.moreActions")}>
-          <IconButton size="small" onClick={(e) => setMoreMenuAnchor(e.currentTarget)}>
+          <IconButton
+            size="small"
+            onClick={(e) => setMoreMenuAnchor(e.currentTarget)}
+          >
             <MaterialSymbol icon="more_vert" size={20} />
           </IconButton>
         </Tooltip>
@@ -2780,14 +3507,51 @@ export default function DiagramEditor() {
             </ListItemIcon>
             <ListItemText>{t("editor.toolbar.applyIcons")}</ListItemText>
           </MenuItem>
+          <MenuItem onClick={handleToggleRelationLabels}>
+            <ListItemIcon>
+              <MaterialSymbol
+                icon={hideRelationLabels ? "label" : "label_off"}
+                size={20}
+              />
+            </ListItemIcon>
+            <ListItemText>
+              {hideRelationLabels
+                ? t("editor.toolbar.showRelationLabels")
+                : t("editor.toolbar.hideRelationLabels")}
+            </ListItemText>
+          </MenuItem>
         </Menu>
 
         {/* View perspective dropdown (Phase 5) */}
-        <ViewSelector
+        {/* Two settings, two buttons. Per-type colour rules make that list one
+            row per field per card type, so sharing a menu meant scrolling past
+            every colour option to reach the display fields. */}
+        <ColorBySelector
+          onOpen={refreshActiveTypeKeys}
           activeTypeKeys={activeTypeKeys}
           types={fsTypes}
           current={view}
           onChange={setView}
+        />
+        <ShowOnCardSelector
+          onOpen={refreshActiveTypeKeys}
+          activeTypeKeys={activeTypeKeys}
+          types={fsTypes}
+          labels={cardLabels}
+          onChange={setCardLabels}
+          // Offered here rather than as a shared row inside the picker: the
+          // Layered Dependency View already carries the same switch in its own
+          // View options, and a shared row would give that surface two
+          // controls for one setting.
+          extraLines={[
+            {
+              key: "showLogos",
+              label: t("editor.showCardLogos"),
+              checked: showsCardLogos(cardLabels),
+              onSet: (checked) =>
+                setCardLabels({ ...cardLabels, showLogos: checked }),
+            },
+          ]}
         />
 
         {/* Sync button — louder when there are unsynced changes so users
@@ -2796,39 +3560,54 @@ export default function DiagramEditor() {
           title={
             totalPending > 0
               ? t("editor.toolbar.syncTooltipPending", { count: totalPending })
-              : t("editor.toolbar.syncTooltip")
+              : staleItems.length > 0
+                ? t("editor.toolbar.syncTooltipStale", {
+                    count: staleItems.length,
+                  })
+                : t("editor.toolbar.syncTooltip")
           }
         >
-          <Button
-            size="small"
-            variant={totalPending > 0 ? "contained" : "outlined"}
-            color={totalPending > 0 ? "warning" : "inherit"}
-            startIcon={
-              <MaterialSymbol
-                icon={totalPending > 0 ? "warning" : "sync"}
-                size={18}
-              />
-            }
-            onClick={() => setSyncOpen(true)}
-            sx={{
-              textTransform: "none",
-              minWidth: 0,
-              px: 1.5,
-              py: 0.25,
-              fontSize: "0.8rem",
-              fontWeight: totalPending > 0 ? 700 : 500,
-              animation:
-                totalPending > 0 ? "turboea-pulse 1.6s ease-in-out infinite" : "none",
-              "@keyframes turboea-pulse": {
-                "0%,100%": { boxShadow: "0 0 0 0 rgba(237,108,2,0.5)" },
-                "50%": { boxShadow: "0 0 0 6px rgba(237,108,2,0)" },
-              },
-            }}
+          {/* Info badge = pull-side inventory changes awaiting review;
+              deliberately NOT folded into totalPending, which drives the
+              push-side warning styling and the beforeunload guard. */}
+          <Badge
+            badgeContent={staleItems.length}
+            color="info"
+            overlap="rectangular"
           >
-            {totalPending > 0
-              ? t("editor.toolbar.unsyncedCount", { count: totalPending })
-              : t("editor.toolbar.sync")}
-          </Button>
+            <Button
+              size="small"
+              variant={totalPending > 0 ? "contained" : "outlined"}
+              color={totalPending > 0 ? "warning" : "inherit"}
+              startIcon={
+                <MaterialSymbol
+                  icon={totalPending > 0 ? "warning" : "sync"}
+                  size={18}
+                />
+              }
+              onClick={() => setSyncOpen(true)}
+              sx={{
+                textTransform: "none",
+                minWidth: 0,
+                px: 1.5,
+                py: 0.25,
+                fontSize: "0.8rem",
+                fontWeight: totalPending > 0 ? 700 : 500,
+                animation:
+                  totalPending > 0
+                    ? "turboea-pulse 1.6s ease-in-out infinite"
+                    : "none",
+                "@keyframes turboea-pulse": {
+                  "0%,100%": { boxShadow: `0 0 0 0 ${alpha(WARNING_STRONG_COLOR, 0.5)}` },
+                  "50%": { boxShadow: `0 0 0 6px ${alpha(WARNING_STRONG_COLOR, 0)}` },
+                },
+              }}
+            >
+              {totalPending > 0
+                ? t("editor.toolbar.unsyncedCount", { count: totalPending })
+                : t("editor.toolbar.sync")}
+            </Button>
+          </Badge>
         </Tooltip>
       </Box>
 
@@ -2867,23 +3646,19 @@ export default function DiagramEditor() {
           <iframe
             ref={iframeRef}
             src={iframeSrc}
-            style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "100%", border: "none" }}
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              width: "100%",
+              height: "100%",
+              border: "none",
+            }}
             title={t("editor.title")}
           />
-          {view.kind !== "card_type" && (
+          {viewLegendSections.length > 0 && !popupMenuOpen && (
             <DiagramViewLegend
-              title={
-                view.kind === "approval_status"
-                  ? t("viewSelector.approvalStatus")
-                  : (() => {
-                      const tp = fsTypes.find((x) => x.key === view.type_key);
-                      const f = (tp?.fields_schema ?? [])
-                        .flatMap((s) => s.fields ?? [])
-                        .find((x) => x.key === view.field_key);
-                      return tp && f ? `${tp.label} · ${f.label}` : t("viewSelector.cardType");
-                    })()
-              }
-              entries={viewLegendEntries}
+              sections={viewLegendSections}
               appliedCount={viewAppliedCount}
               onReset={() => setView({ kind: "card_type" })}
             />
@@ -2945,6 +3720,10 @@ export default function DiagramEditor() {
         onSyncParentChange={handleSyncParentChange}
         onDiscardParentChange={handleDiscardParentChange}
         onAcceptStale={handleAcceptStale}
+        onRemoveStaleCard={handleRemoveStaleCard}
+        onRemoveStaleEdge={handleRemoveStaleEdge}
+        onAcceptStaleFlow={handleAcceptStaleFlow}
+        onAcceptAllStale={handleAcceptAllStale}
         onCheckUpdates={handleCheckUpdates}
         checkingUpdates={checkingUpdates}
       />
@@ -2971,7 +3750,8 @@ export default function DiagramEditor() {
         fullWidth
       >
         <DialogTitle>
-          {parentChangeQueue.length > 0 && parentChangeQueue[0].kind === "attach"
+          {parentChangeQueue.length > 0 &&
+          parentChangeQueue[0].kind === "attach"
             ? t("editor.parentChange.attachTitle")
             : t("editor.parentChange.detachTitle")}
         </DialogTitle>
@@ -3040,6 +3820,43 @@ export default function DiagramEditor() {
             autoFocus
           >
             {t("editor.deleteRelation.yes")}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog
+        open={collapseConfirm !== null}
+        onClose={() => setCollapseConfirm(null)}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle>{t("editor.collapseGroup.title")}</DialogTitle>
+        <DialogContent>
+          {collapseConfirm !== null && (
+            <DialogContentText>
+              {t("editor.collapseGroup.body", { count: collapseConfirm.count })}
+            </DialogContentText>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setCollapseConfirm(null)}>
+            {t("editor.collapseGroup.cancel")}
+          </Button>
+          <Button
+            variant="contained"
+            color="warning"
+            onClick={() => {
+              if (collapseConfirm) {
+                handleCollapseGroup(
+                  collapseConfirm.cellId,
+                  collapseConfirm.cardId,
+                );
+              }
+              setCollapseConfirm(null);
+            }}
+            autoFocus
+          >
+            {t("editor.collapseGroup.confirm")}
           </Button>
         </DialogActions>
       </Dialog>

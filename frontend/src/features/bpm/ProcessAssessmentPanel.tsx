@@ -2,11 +2,13 @@
  * ProcessAssessmentPanel — Assessment form + history chart.
  * Embedded as a tab in CardDetail for BusinessProcess type.
  */
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
+import { DateField } from "@/components/DateField";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import Typography from "@mui/material/Typography";
+import LinkifiedText from "@/components/LinkifiedText";
 import TextField from "@mui/material/TextField";
 import Slider from "@mui/material/Slider";
 import Dialog from "@mui/material/Dialog";
@@ -25,41 +27,29 @@ import IconButton from "@mui/material/IconButton";
 import Tooltip from "@mui/material/Tooltip";
 import Drawer from "@mui/material/Drawer";
 import Divider from "@mui/material/Divider";
-import { useTheme } from "@mui/material/styles";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { api } from "@/api/client";
+import { todayIsoDate } from "@/lib/dates";
 import { useDateFormat } from "@/hooks/useDateFormat";
-import { useIsRtl } from "@/hooks/useIsRtl";
-import { makeRtlAxisTick, rtlLegendItemStyle, rtlTooltipStyle } from "@/lib/rechartsRtl";
-import {
-  LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip as RTooltip,
-  Legend, ResponsiveContainer,
-} from "recharts";
+import EChart from "@/components/charts/EChart";
+import { useEChartsTheme } from "@/components/charts/echartsTheme";
+import { BPM_ASSESSMENT_COLORS } from "@/theme/tokens";
 import type { ProcessAssessment } from "@/types";
+import { DIMENSIONS, assessmentTrendOption } from "./bpmChartOptions";
 
 interface Props {
   processId: string;
 }
 
-const DIMENSIONS = [
-  { key: "overall_score", label: "Overall", color: "#1976d2" },
-  { key: "efficiency", label: "Efficiency", color: "#4caf50" },
-  { key: "effectiveness", label: "Effectiveness", color: "#ff9800" },
-  { key: "compliance", label: "Compliance", color: "#9c27b0" },
-  { key: "automation", label: "Automation", color: "#00bcd4" },
-];
-
 export default function ProcessAssessmentPanel({ processId }: Props) {
   const { t } = useTranslation(["bpm", "common"]);
-  const theme = useTheme();
-  const isRtl = useIsRtl();
-  const rtlAxisTick = makeRtlAxisTick(theme.palette.text.secondary, 11);
+  const chartTheme = useEChartsTheme();
   const { formatDate } = useDateFormat();
   const [assessments, setAssessments] = useState<ProcessAssessment[]>([]);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [form, setForm] = useState({
-    assessment_date: new Date().toISOString().split("T")[0],
+    assessment_date: todayIsoDate(),
     overall_score: 3,
     efficiency: 3,
     effectiveness: 3,
@@ -95,15 +85,26 @@ export default function ProcessAssessmentPanel({ processId }: Props) {
     load();
   };
 
-  // Chart data (oldest first)
-  const chartData = [...assessments].reverse().map((a) => ({
-    date: formatDate(a.assessment_date),
-    Overall: a.overall_score,
-    Efficiency: a.efficiency,
-    Effectiveness: a.effectiveness,
-    Compliance: a.compliance,
-    Automation: a.automation,
-  }));
+  // The dimensions with their names in the reader's language: the legend,
+  // the series names and the dialog's slider captions.
+  const dimensions = useMemo(
+    () => DIMENSIONS.map((d) => ({ key: d.key, label: t(d.labelKey), color: d.color })),
+    [t],
+  );
+
+  // Chart data (oldest first), scores in dimension order
+  const chartData = useMemo(
+    () =>
+      [...assessments].reverse().map((a) => ({
+        date: formatDate(a.assessment_date),
+        scores: DIMENSIONS.map((d) => a[d.key]),
+      })),
+    [assessments, formatDate],
+  );
+  const trendOption = useMemo(
+    () => assessmentTrendOption(chartData, dimensions, { chrome: chartTheme, isRtl: chartTheme.isRtl }),
+    [chartData, dimensions, chartTheme],
+  );
 
   return (
     <Box>
@@ -138,51 +139,8 @@ export default function ProcessAssessmentPanel({ processId }: Props) {
 
       {/* Trend Chart */}
       {chartData.length > 1 && (
-        <Box sx={{ mb: 3 }}>
-          <ResponsiveContainer width="100%" height={260}>
-            <LineChart data={chartData} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke={theme.palette.divider} />
-              <XAxis
-                dataKey="date"
-                reversed={isRtl}
-                tick={{ fill: theme.palette.text.secondary, fontSize: 11 }}
-                tickMargin={8}
-                minTickGap={16}
-              />
-              <YAxis
-                domain={[1, 5]}
-                ticks={[1, 2, 3, 4, 5]}
-                orientation={isRtl ? "right" : "left"}
-                tick={isRtl ? rtlAxisTick : { fill: theme.palette.text.secondary, fontSize: 11 }}
-                width={28}
-              />
-              <RTooltip
-                contentStyle={{
-                  backgroundColor: theme.palette.background.paper,
-                  borderColor: theme.palette.divider,
-                  color: theme.palette.text.primary,
-                  fontSize: 12,
-                  ...rtlTooltipStyle(isRtl),
-                }}
-              />
-              <Legend
-                wrapperStyle={{ fontSize: 12, direction: isRtl ? "rtl" : "ltr" }}
-                formatter={(value: string) => (
-                  <span style={rtlLegendItemStyle(isRtl, theme.palette.text.primary)}>{value}</span>
-                )}
-              />
-              {DIMENSIONS.map((d) => (
-                <Line
-                  key={d.key}
-                  type="monotone"
-                  dataKey={d.label}
-                  stroke={d.color}
-                  strokeWidth={2}
-                  dot={{ r: 3 }}
-                />
-              ))}
-            </LineChart>
-          </ResponsiveContainer>
+        <Box sx={{ height: 260, mb: 3 }}>
+          <EChart option={trendOption} ariaLabel={t("assessment.title")} />
         </Box>
       )}
 
@@ -214,7 +172,7 @@ export default function ProcessAssessmentPanel({ processId }: Props) {
                   <TableCell align="center"><ScoreChip score={a.compliance} /></TableCell>
                   <TableCell align="center"><ScoreChip score={a.automation} /></TableCell>
                   <TableCell sx={{ maxWidth: 200, overflow: "hidden", textOverflow: "ellipsis" }}>
-                    {a.notes || "—"}
+                    {a.notes ? <LinkifiedText text={a.notes} /> : "—"}
                   </TableCell>
                   <TableCell>
                     <IconButton size="small" onClick={() => handleDelete(a.id)}>
@@ -236,22 +194,20 @@ export default function ProcessAssessmentPanel({ processId }: Props) {
       <Dialog open={dialogOpen} onClose={() => setDialogOpen(false)} maxWidth="sm" fullWidth>
         <DialogTitle>{t("assessment.newAssessment")}</DialogTitle>
         <DialogContent>
-          <TextField
+          <DateField
             label={t("common:labels.date")}
-            type="date"
             fullWidth
             margin="normal"
             value={form.assessment_date}
-            onChange={(e) => setForm({ ...form, assessment_date: e.target.value })}
-            slotProps={{ inputLabel: { shrink: true } }}
+            onChange={(v) => setForm({ ...form, assessment_date: v })}
           />
-          {DIMENSIONS.map((d) => (
+          {dimensions.map((d) => (
             <Box key={d.key} sx={{ mt: 2 }}>
               <Typography variant="body2" gutterBottom>
-                {d.label}: {(form as any)[d.key]}
+                {d.label}: {form[d.key]}
               </Typography>
               <Slider
-                value={(form as any)[d.key]}
+                value={form[d.key]}
                 onChange={(_, v) => setForm({ ...form, [d.key]: v as number })}
                 min={1}
                 max={5}
@@ -308,11 +264,11 @@ export default function ProcessAssessmentPanel({ processId }: Props) {
             {t("assessment.helpDimensions")}
           </Typography>
           {[
-            { title: "helpEfficiencyTitle", desc: "helpEfficiencyDesc", color: "#4caf50" },
-            { title: "helpEffectivenessTitle", desc: "helpEffectivenessDesc", color: "#ff9800" },
-            { title: "helpComplianceTitle", desc: "helpComplianceDesc", color: "#9c27b0" },
-            { title: "helpAutomationTitle", desc: "helpAutomationDesc", color: "#00bcd4" },
-            { title: "helpOverallTitle", desc: "helpOverallDesc", color: "#1976d2" },
+            { title: "helpEfficiencyTitle", desc: "helpEfficiencyDesc", color: BPM_ASSESSMENT_COLORS.efficiency },
+            { title: "helpEffectivenessTitle", desc: "helpEffectivenessDesc", color: BPM_ASSESSMENT_COLORS.effectiveness },
+            { title: "helpComplianceTitle", desc: "helpComplianceDesc", color: BPM_ASSESSMENT_COLORS.compliance },
+            { title: "helpAutomationTitle", desc: "helpAutomationDesc", color: BPM_ASSESSMENT_COLORS.automation },
+            { title: "helpOverallTitle", desc: "helpOverallDesc", color: BPM_ASSESSMENT_COLORS.overall_score },
           ].map((d) => (
             <Box
               key={d.title}

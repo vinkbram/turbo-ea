@@ -68,6 +68,9 @@ MCP_PUBLIC_URL=https://il-tuo-dominio.esempio.com/mcp
 | `TURBO_EA_PUBLIC_URL` | `http://localhost:8920` | L'URL pubblico dell'istanza Turbo EA |
 | `MCP_PUBLIC_URL` | `http://localhost:8920/mcp` (docker compose) | L'URL pubblico del server MCP (usato negli URI di reindirizzamento OAuth). Quando il container viene eseguito in modalità standalone, il valore predefinito nel codice è `http://localhost:8001` |
 | `MCP_PORT` | `8001` | Porta interna del container MCP (raramente necessita di modifica) |
+| `SECRET_KEY` | *(nessuno)* | Impostarla al valore del backend. Firma gli identificativi client OAuth emessi dal server MCP, così un client registrato una volta continua a funzionare dopo un riavvio; senza di essa il server firma con una chiave che scompare con il processo e registra un avviso. Docker Compose, il chart Helm e i modelli cloud la passano automaticamente |
+| `MCP_ALLOWED_ORIGINS` | *(vuoto)* | Origini aggiuntive, separate da virgole, le cui richieste del browser l'endpoint MCP accetta. Le richieste senza intestazione `Origin` sono sempre accettate |
+| `MCP_ALLOWED_HOSTS` | *(vuoto)* | Nomi host aggiuntivi, separati da virgole, che l'endpoint MCP accetta nell'intestazione `Host`, oltre agli host di `TURBO_EA_PUBLIC_URL` e `MCP_PUBLIC_URL`. Necessario solo quando un proxy inoltra un nome host diverso; vedere [Dietro un proxy che cambia il nome host](#proxy-host-name) |
 
 ### Passaggio 3: Aggiungere l'URI di reindirizzamento OAuth all'app SSO
 
@@ -85,6 +88,8 @@ Questo è necessario per il flusso OAuth che autentica gli utenti quando si conn
 2. Scorrere fino alla sezione **Integrazione MCP (Accesso strumenti IA)**.
 3. Attivare l'interruttore per **abilitare** MCP.
 4. L'interfaccia mostrerà l'URL del server MCP e le istruzioni di configurazione da condividere con il team.
+
+![Sezione Integrazione MCP della scheda IA](../assets/img/it/95b_admin_impostazioni_mcp.png)
 
 !!! warning
     L'interruttore è disabilitato se l'SSO non è configurato. Configurare prima l'SSO.
@@ -118,6 +123,29 @@ Aggiungere al file `.vscode/mcp.json` del workspace:
 ```
 
 Utilizzare `https://il-tuo-dominio.esempio.com/mcp` come endpoint. La precedente forma doppia `https://il-tuo-dominio.esempio.com/mcp/mcp` continua a funzionare, quindi i connettori esistenti continuano a funzionare senza modifiche.
+
+### Microsoft Copilot Studio
+
+Copilot Studio si connette ai server MCP dal cloud di Microsoft, non dal computer dell'utente. L'istanza deve quindi essere raggiungibile da internet pubblico tramite HTTPS, con un certificato rilasciato da un'autorità di certificazione pubblica. Un'istanza che risponde solo su una rete interna o una VPN funziona con gli strumenti desktop ma non in Copilot Studio.
+
+1. Nel tuo agente, apri **Strumenti > Aggiungi uno strumento > Nuovo strumento > Model Context Protocol**.
+2. Inserisci l'URL del server `https://il-tuo-dominio.esempio.com/mcp`.
+3. In **Autenticazione**, scegli **OAuth 2.0**, poi **Individuazione dinamica** (Dynamic discovery).
+4. Crea la connessione e accedi con il tuo account SSO quando richiesto.
+
+Copilot Studio si registra una sola volta e conserva l'identificativo client ricevuto. Quell'identificativo contiene i propri URI di reindirizzamento, firmati con la `SECRET_KEY` dell'istanza, perciò la connessione continua a funzionare quando il container MCP viene riavviato o aggiornato. Cambiare `SECRET_KEY` invalida tutti i client registrati: ricrea poi lo strumento in Copilot Studio.
+
+### Dietro un proxy che cambia il nome host { #proxy-host-name }
+
+L'endpoint MCP si protegge dal DNS rebinding controllando l'intestazione `Host` di ogni richiesta. Accetta i nomi host di `TURBO_EA_PUBLIC_URL` e `MCP_PUBLIC_URL`, oltre a `localhost` e `127.0.0.1`. Il container MCP registra l'elenco completo una volta all'avvio. Qualsiasi altro nome host viene rifiutato con `421 Misdirected Request` e il container MCP registra `Invalid Host header: <name>`.
+
+Alcuni proxy inoltrano un nome host diverso da quello pubblico. Azure Front Door davanti a una route HTTP di Azure Container Apps, ad esempio, invia il nome proprio della route, `<route>.<environment>.azurecontainerapps.io`. In questo caso l'accesso continua a funzionare, ma ogni connessione MCP fallisce. Indicare il nome inoltrato in `MCP_ALLOWED_HOSTS`:
+
+```dotenv
+MCP_ALLOWED_HOSTS=my-route.my-environment.westeurope.azurecontainerapps.io
+```
+
+Le voci sono solo nomi host, separati da virgole, senza `https://` e senza percorso; il container registra un avviso per una voce che non potrà mai corrispondere. La corrispondenza è esatta, rispetto all'intestazione così come la invia il proxy, in minuscolo. Aggiungere `:port` quando il proxy invia una porta, oppure `:*` per accettare qualsiasi porta. I caratteri jolly per i sottodomini non sono supportati. Su Kubernetes, impostare la variabile tramite `mcp.extraEnv` nei valori Helm.
 
 ---
 
@@ -155,15 +183,20 @@ In questa modalità, il server si autentica con email/password e rinnova il toke
 
 ## Funzionalità disponibili
 
-Il server MCP espone **47 strumenti** suddivisi in due gruppi: **30 strumenti di lettura** che interrogano i dati EA e **17 strumenti di scrittura** (13 additivi, 4 distruttivi) che creano e mantengono card, relazioni, diagrammi, rischi, ADR e altro ancora — inclusa la trasformazione degli artefatti che uno strumento di IA ha nel proprio contesto (fogli di calcolo, BPMN XML, DrawIO XML, documenti, immagini) in dati EA strutturati. Ogni strumento porta `ToolAnnotations` MCP (indicazioni di sola lettura / distruttivo / idempotente) in modo che i connettori possano evidenziare la distruttività nella loro interfaccia.
+Il server MCP espone **51 strumenti** suddivisi in due gruppi: **32 strumenti di lettura** che interrogano i dati EA e **19 strumenti di scrittura** (14 additivi, 5 distruttivi) che creano e mantengono card, relazioni, diagrammi, rischi, ADR e altro ancora — inclusa la trasformazione degli artefatti che uno strumento di IA ha nel proprio contesto (fogli di calcolo, BPMN XML, DrawIO XML, documenti, immagini) in dati EA strutturati. Ogni strumento porta `ToolAnnotations` MCP (indicazioni di sola lettura / distruttivo / idempotente) in modo che i connettori possano evidenziare la distruttività nella loro interfaccia.
 
 ### Sicurezza tramite esecuzione di prova nelle scritture
 
-Ogni strumento di scrittura usa per impostazione predefinita **`dry_run=true`**. In questa modalità il backend esegue ogni validatore e risolutore, costruisce il piano completo e poi **annulla la transazione** in modo che nulla venga persistito. Lo strumento di IA restituisce l'anteprima all'utente; solo dopo conferma esplicita deve richiamare lo strumento con `dry_run=false` per confermare. Questo evita che un agente troppo zelante crei silenziosamente centinaia di card a partire da un foglio di calcolo interpretato male.
+Ogni strumento di scrittura usa per impostazione predefinita **`dry_run=true`**, e nulla viene persistito finché lo strumento di IA non lo richiama con `dry_run=false` — cosa che dovrebbe fare solo dopo che l'utente ha visto l'anteprima e ha confermato. Questo evita che un agente troppo zelante crei silenziosamente centinaia di card a partire da un foglio di calcolo interpretato male. L'anteprima è di due tipi:
+
+- **Verificata dal backend.** Dove l'endpoint sottostante supporta un'esecuzione di prova, il backend esegue ogni validatore e risolutore — permessi, id delle card, ciò che l'utente può leggere —, costruisce il risultato completo e poi **annulla la transazione**. Questo vale per le card (`create_cards_bulk`, `update_cards_bulk`), le relazioni (`upsert_relations_bulk`) e i diagrammi (`create_diagram`, `update_diagram`). L'anteprima di un diagramma restituisce i collegamenti alle card accettati dal backend e, per un aggiornamento, la modifica esatta: campi rinominati, collegamenti alle card aggiunti e rimossi, e se il canvas è cambiato.
+- **Costruita dal server MCP.** Dove l'endpoint non prevede un'esecuzione di prova, lo strumento valida e traduce il proprio input e mostra il payload esatto che un commit invierebbe, senza chiamare l'endpoint di scrittura: `import_bpmn` (il percorso bozza → invio → approvazione; i conteggi dei nodi di flusso sono una stima e l'anteprima riporta `verified: false`), `create_adr`, `update_adr`, `sign_adr`, `create_soaw`, `add_card_comment`, `transition_card_lifecycle`, `assign_stakeholders`, `create_risks`, `update_risks`, `archive_cards` (che mostra l'impatto dell'archiviazione di ogni card) e `set_card_logos` / `clear_card_logos` (che cercano il tipo e il logo attuale di ogni card e scaricano ogni `image_url`).
+
+In entrambi i casi l'anteprima viene registrata nel registro di audit come batch di esecuzione di prova, così un amministratore può vedere ciò che un agente ha proposto e ciò che ha confermato.
 
 ### Strumenti di lettura
 
-Il server espone 30 strumenti di lettura raggruppati in otto cluster.
+Il server espone 32 strumenti di lettura raggruppati in otto cluster.
 
 **Card & metamodello**
 
@@ -173,7 +206,7 @@ Il server espone 30 strumenti di lettura raggruppati in otto cluster.
 | `get_card` | Ottenere i dettagli completi di una card tramite UUID |
 | `get_card_relations` | Ottenere tutte le relazioni connesse a una card |
 | `get_card_hierarchy` | Ottenere antenati e figli di una card |
-| `list_card_types` | Elencare tutti i tipi di card nel metamodello |
+| `list_card_types` | Elencare tutti i tipi di card nel metamodello; il campo `category` di ogni tipo è la chiave della sua categoria (livello architetturale) |
 | `get_relation_types` | Elencare i tipi di relazione, con filtro opzionale per tipo di card |
 | `resolve_card_refs` | Pre-validare i riferimenti alle card basati sul nome (nome → UUID) prima di un'importazione di massa — risolve soltanto, non scrive mai |
 | `analyze_impact` | Analisi del raggio d'impatto delle dipendenze per una modifica proposta a una card |
@@ -226,6 +259,8 @@ Il server espone 30 strumenti di lettura raggruppati in otto cluster.
 | `get_card_stakeholders` | Utenti + ruoli assegnati a una card |
 | `get_card_comments` | Thread di commenti di una card |
 | `get_card_documents` | Link a documenti allegati a una card (URL, non file) |
+| `get_card_logo` | A card's logo: mime, size and a sha256 of the stored bytes, so a write can be verified without transferring the image (pass `include_image` when you do want it) |
+| `list_available_icons` | Search the built-in brand-icon pack for a slug to pass to `set_card_logos` |
 
 **Diagrammi**
 
@@ -244,9 +279,9 @@ Tutti gli strumenti rispettano l'RBAC dell'utente autenticato — un visualizzat
 
 ### Strumenti di scrittura
 
-Il server espone 17 strumenti di scrittura, ciascuno annotato come **additivo** (crea o estende dati) o **distruttivo** (modifica o rimuove dati esistenti), in modo che i connettori possano avvertire di conseguenza.
+Il server espone 19 strumenti di scrittura, ciascuno annotato come **additivo** (crea o estende dati) o **distruttivo** (modifica o rimuove dati esistenti), in modo che i connettori possano avvertire di conseguenza.
 
-**Additivi (13)**
+**Additivi (14)**
 
 | Strumento | Descrizione |
 |-----------|-------------|
@@ -263,8 +298,9 @@ Il server espone 17 strumenti di scrittura, ciascuno annotato come **additivo** 
 | `sign_adr` | Firma un ADR (richiede il permesso `adr.sign`; altrimenti restituisce un deep-link all'interfaccia per firmare nel browser). |
 | `create_diagram` | Crea un diagramma DrawIO libero con collegamenti opzionali a card esistenti. |
 | `import_bpmn` | Salva un diagramma BPMN 2.0 XML su una card Processo di business **esistente**. Se nessuna card corrisponde al nome fornito, lo strumento restituisce un errore `card_not_found` che rimanda l'agente a `create_cards_bulk` — questo forza la creazione esplicita della card con descrizione, sottotipo e attributi prima, invece di una scorciatoia che produce una card scarna. |
+| `set_card_logos` | Set the custom logo on many cards at once — the bulk way to put product marks on an Application inventory. Three ways to supply the image, one per row: a built-in `icon_slug` (resolved server-side, nothing transferred), an `image_url` the MCP server downloads for you from an allowlisted icon host, or `image_base64` from the agent's own context. The packs are a shortcut, not the source of truth — a dry run lists the slugs they do not carry under `unknown_icon_slugs` **and** fetches every `image_url`, so a missing brand or a dead link is reported before anything is written rather than left as a logo nobody could set. `mime` is optional and sniffed from the bytes. PNG/JPEG/WebP/GIF only, 1 MB each. Each row echoes a sha256 so the caller can prove what landed. Use `clear_card_logos` to remove one. |
 
-**Distruttivi (4)**
+**Distruttivi (5)**
 
 | Strumento | Descrizione |
 |-----------|-------------|
@@ -272,6 +308,7 @@ Il server espone 17 strumenti di scrittura, ciascuno annotato come **additivo** 
 | `archive_cards` | Archivia le card (soft-delete). Recuperabile — le card archiviate possono essere ripristinate per 30 giorni prima dell'eliminazione automatica. |
 | `update_diagram` | Sostituisce l'XML DrawIO di un diagramma, il nome o i collegamenti alle card. |
 | `rollback_batch` | Annulla le scritture eseguite in un precedente batch di mutazione. |
+| `clear_card_logos` | Remove the custom logo from cards, falling them back to their card-type icon. Recoverable — set it again to restore. |
 
 ### Caricamento di artefatti
 
@@ -291,9 +328,10 @@ Difesa in profondità sopra l'esecuzione di prova, in modo che un errore del LLM
 
 - **Limite di dimensione per chiamata.** Gli strumenti di scrittura MCP applicano un limite molto più piccolo rispetto agli endpoint sottostanti dell'importatore Excel: 200 righe per `create_cards_bulk`, 500 operazioni per `upsert_relations_bulk`. Sufficientemente grande per qualsiasi caricamento realistico di un singolo artefatto, sufficientemente piccolo perché un'anteprima di esecuzione di prova rimanga visionabile.
 - **Nessuna eliminazione di relazioni per impostazione predefinita.** `upsert_relations_bulk` rifiuta le operazioni `action: "delete"` — per rimuovere relazioni, utilizzare l'interfaccia web dove l'azione viene registrata sotto l'identità dell'utente. Gli operatori possono abilitarla impostando `MCP_ALLOW_RELATION_DELETE=true`.
-- **Interruttore di spegnimento.** `MCP_WRITES_ENABLED=false` disattiva tutti i 17 strumenti di scrittura senza ridistribuire codice. I 30 strumenti di lettura continuano a funzionare.
+- **Interruttore di spegnimento.** `MCP_WRITES_ENABLED=false` disattiva tutti i 19 strumenti di scrittura senza ridistribuire codice. I 32 strumenti di lettura continuano a funzionare.
+- **Il download dei loghi passa da una lista di host consentiti.** I pacchetti di icone inclusi non possono coprire ogni prodotto di un cliente, e un assistente è spesso isolato senza accesso al web: perciò `set_card_logos` accetta un `image_url` che il server MCP scarica. Solo `https`, solo gli host di `MCP_LOGO_FETCH_HOSTS`, solo indirizzi pubblici, al massimo due reindirizzamenti (ricontrollati ogni volta), al massimo 1 MB letto in streaming, e i byte devono portare una vera firma PNG/JPEG/WebP/GIF. Il download avviene al bordo MCP, mai nel backend, e l'immagine viene poi caricata per la via ordinaria: un URL scelto da un LLM non raggiunge mai il processo che detiene il database. `MCP_LOGO_FETCH_ENABLED=false` lo disattiva.
 - **Etichetta di origine per l'audit.** Ogni richiesta al backend dal server MCP porta un'intestazione `X-Turbo-EA-Origin: mcp`. Gli eventi emessi da queste richieste vengono etichettati con `origin: "mcp"` nel payload del log di audit, in modo che gli amministratori possano filtrare le scritture guidate da MCP fuori dalla timeline, separate dalle azioni dell'interfaccia web.
-- **Batch di mutazione.** Ogni chiamata di scrittura MCP apre un batch di mutazione prima di qualsiasi scrittura; ogni evento emesso durante la chiamata viene marcato con l'id del batch. Gli amministratori (o lo strumento `get_change_history`) possono ricostruire il diff completo per evento di un commit a partire da un singolo id, e `rollback_batch` può annullarlo. I commit che superano `MCP_BATCH_CONFIRMATION_THRESHOLD` righe devono restituire un `confirm_token` monouso emesso dalla precedente esecuzione di prova (TTL di 15 minuti), così un commit di grandi dimensioni segue sempre un'anteprima revisionata.
+- **Batch di mutazione.** Ogni chiamata di scrittura MCP — sia l'anteprima sia il commit — è un batch di mutazione nel registro di audit, aperto prima che venga scritto qualsiasi dato; ogni evento emesso durante la chiamata viene marcato con l'id del batch, e ogni strumento di scrittura restituisce quel `batch_id`. Gli amministratori (o lo strumento `get_change_history`) possono ricostruire il diff completo per evento di un commit a partire da un singolo id, e `rollback_batch` può annullarlo, compresa l'eliminazione di un diagramma creato da `create_diagram`, a meno che nel frattempo qualcuno non lo abbia pubblicato. Un aggiornamento di diagramma viene segnalato come non reversibile, perché il canvas precedente non viene conservato. I commit che superano `MCP_BATCH_CONFIRMATION_THRESHOLD` righe devono restituire il `confirm_token` monouso fornito dalla precedente esecuzione di prova. Il backend lo verifica all'apertura del batch del commit, prima di qualsiasi scrittura: deve provenire da un'esecuzione di prova dello stesso strumento, dello stesso utente, di meno di 15 minuti prima, e autorizza un solo commit. Ogni strumento di scrittura massiva segue questo ciclo di anteprima e conferma: `create_cards_bulk`, `update_cards_bulk`, `archive_cards`, `upsert_relations_bulk`, `assign_stakeholders`, `create_risks`, `update_risks`, `set_card_logos`, `clear_card_logos`.
 - **Nessuna eliminazione definitiva.** Il set di strumenti omette deliberatamente l'eliminazione permanente delle card. `archive_cards` e `update_cards_bulk` *sono* esposti, ma l'archiviazione è un soft-delete recuperabile (finestra di ripristino di 30 giorni) ed entrambi sono annotati come distruttivi e protetti dall'esecuzione di prova. Aggiungere uno strumento che esegua una mutazione irreversibile (eliminazione definitiva, force-purge) richiederebbe una revisione di progettazione esplicita.
 
 Le sei variabili di ambiente di salvaguardia sul container MCP:
@@ -303,9 +341,12 @@ Le sei variabili di ambiente di salvaguardia sul container MCP:
 | `MCP_WRITES_ENABLED` | `true` | Interruttore principale degli strumenti di scrittura. `false` → MCP in sola lettura. |
 | `MCP_MAX_CARDS_PER_CALL` | `200` | Limite massimo di righe `create_cards_bulk` / `update_cards_bulk` per richiesta. |
 | `MCP_MAX_RELATIONS_PER_CALL` | `500` | Limite massimo di operazioni `upsert_relations_bulk` per richiesta. |
+| `MCP_MAX_LOGOS_PER_CALL` | `50` | Hard cap on `set_card_logos` rows per request. Lower than the card cap because each logo is its own upload and carries image bytes. |
 | `MCP_ALLOW_RELATION_DELETE` | `false` | Quando `true`, `upsert_relations_bulk` accetta operazioni `action: "delete"`. |
-| `MCP_BATCH_CONFIRMATION_THRESHOLD` | `20` | I commit che toccano più righe di questo valore richiedono il `confirm_token` di una precedente esecuzione di prova. |
-| `MCP_REQUIRE_DRYRUN_FIRST` | `true` | Abilita il gate del token di conferma di cui sopra. Impostare `false` solo per pipeline di automazione fidate che saltano esplicitamente il ciclo di anteprima. |
+| `MCP_LOGO_FETCH_ENABLED` | `true` | Se `true`, `set_card_logos` accetta un `image_url`: il server MCP scarica l'immagine e la carica per la via ordinaria, quindi restano validi tutti i controlli di permesso, dimensione e formato. Impostare `false` rifiuta del tutto la via per URL — gli slug delle icone e i byte incollati continuano a funzionare. |
+| `MCP_LOGO_FETCH_HOSTS` | *(built-in)* | Host da cui è possibile scaricare un logo, separati da virgole e confrontati in modo esatto. Predefiniti: `raw.githubusercontent.com`, `cdn.jsdelivr.net`, `cdn.simpleicons.org`, `upload.wikimedia.org` — hosting pubblico di icone, dove la richiesta contiene un nome di file e nulla sul vostro panorama. Si può aggiungere un servizio di ricerca logo per dominio, al prezzo di rivelargli quali fornitori utilizzate. |
+| `MCP_BATCH_CONFIRMATION_THRESHOLD` | `20` | I commit che toccano più righe di questo valore richiedono il `confirm_token` di una precedente esecuzione di prova. Il backend applica comunque il proprio limite di 20 righe, qualunque sia questo valore: può quindi solo abbassare il limite, mai alzarlo. |
+| `MCP_REQUIRE_DRYRUN_FIRST` | `true` | Con `true`, il server MCP rifiuta con un errore esplicativo, prima di chiamare il backend, un commit oltre la soglia privo di `confirm_token`. `false` disattiva solo quell'errore anticipato: il backend continua a richiedere il token per ogni commit oltre 20 righe. |
 
 ### Risorse
 
@@ -344,6 +385,7 @@ L'accesso ai dati tramite MCP — in lettura o in scrittura — segue lo stesso 
 - **OAuth 2.1 con PKCE**: Il flusso di autenticazione utilizza Proof Key for Code Exchange (S256) per prevenire l'intercettazione dei codici di autorizzazione.
 - **RBAC per utente**: Ogni azione MCP — in lettura o in scrittura — viene eseguita con i permessi dell'utente autenticato. Nessun account di servizio condiviso.
 - **Esecuzione di prova predefinita sulle scritture**: Gli strumenti di scrittura propongono per impostazione predefinita un'anteprima valida-e-annulla. Lo strumento di IA deve richiamare esplicitamente con `dry_run=false` prima che qualunque dato venga persistito, e ogni modifica è registrata sotto l'identità dell'utente.
+- **Ogni record indica che è passato da MCP**: ogni card, diagramma, rischio, decisione, SoAW, commento e versione di flusso BPM creati da un agente riporta `created_via: mcp` accanto alla persona che ha eseguito l'agente, e una modifica successiva di un agente imposta `updated_via: mcp`. L'interfaccia web lo mostra come chip **MCP** sul record, e il filtro **Origine** dell'Inventario elenca tutto ciò che un agente ha creato.
 - **Nessuna analisi di file in MCP**: Il server MCP in sé non accetta PDF, file Excel, immagini o altri artefatti binari. Lo strumento di IA chiamante li analizza nel proprio contesto e invia righe strutturate. Questo mantiene la superficie di attacco ridotta ed evita di esporre il server a input binari malformati.
 - **Rotazione dei token**: I token di accesso scadono dopo 1 ora. I token di rinnovo durano 30 giorni. I codici di autorizzazione sono monouso e scadono dopo 10 minuti.
 - **Porta solo interna**: Il container MCP espone la porta 8001 solo sulla rete Docker interna. Tutto l'accesso esterno passa attraverso il reverse proxy Nginx.
@@ -360,3 +402,6 @@ L'accesso ai dati tramite MCP — in lettura o in scrittura — segue lo stesso 
 | Lo strumento IA non riesce a connettersi | Verificare che `MCP_PUBLIC_URL` corrisponda all'URL accessibile dalla macchina dell'utente. Assicurarsi che HTTPS funzioni. |
 | L'utente ottiene risultati vuoti | MCP rispetta i permessi RBAC. Se un utente ha accesso limitato, vedrà solo le card consentite dal suo ruolo. |
 | La connessione si interrompe dopo 1 ora | Lo strumento IA dovrebbe gestire il rinnovo dei token automaticamente. In caso contrario, riconnettersi. |
+| Copilot Studio segnala «Connection creation failed» | Copilot Studio chiama dal cloud di Microsoft. Verificare che `https://il-tuo-dominio.esempio.com/mcp` sia raggiungibile da internet con un certificato pubblicamente attendibile e che `MCP_PUBLIC_URL` sia quell'indirizzo pubblico. Il log di Nginx durante un tentativo mostra l'ultima richiesta arrivata; se non ne arriva nessuna, l'istanza non è raggiungibile. |
+| Uno strumento di Copilot Studio ha smesso di funzionare dopo l'aggiornamento a 2.175.2 | Gli strumenti creati prima della 2.175.2 hanno un identificativo client che non sopravviveva a un riavvio. Eliminare lo strumento e aggiungerlo di nuovo una volta; il nuovo identificativo sopravvive ai riavvii successivi. |
+| Le connessioni MCP falliscono con `421 Misdirected Request` e il log MCP mostra `Invalid Host header` | Un proxy davanti a Turbo EA inoltra un nome host diverso da quello pubblico. Aggiungere il nome indicato nella riga del log a `MCP_ALLOWED_HOSTS` e riavviare il container MCP; vedere [Dietro un proxy che cambia il nome host](#proxy-host-name). |

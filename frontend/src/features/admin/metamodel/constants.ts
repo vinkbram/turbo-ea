@@ -1,4 +1,5 @@
 import type { FieldDef } from "@/types";
+import { brand } from "@/theme/tokens";
 
 /* ------------------------------------------------------------------ */
 /*  Constants                                                          */
@@ -14,16 +15,12 @@ export const FIELD_TYPE_OPTIONS: { value: FieldDef["type"]; tKey: string }[] = [
   { value: "url", tKey: "common:fieldTypes.url" },
   { value: "single_select", tKey: "common:fieldTypes.singleSelect" },
   { value: "multiple_select", tKey: "common:fieldTypes.multipleSelect" },
+  { value: "percentage", tKey: "common:fieldTypes.percentage" },
 ];
 
-export const CATEGORIES = [
-  "Strategy & Transformation",
-  "Business Architecture",
-  "Application & Data",
-  "Technical Architecture",
-];
-
-export const LAYER_ORDER = [...CATEGORIES, "Other"];
+// The EA layers a card type sits in are data — the category registry
+// (`useCardTypeCategories`), ordered and named through `lib/cardTypeOrder.ts`.
+// There is deliberately no hard-coded list of them here.
 
 export const CARDINALITY_OPTIONS: ("1:1" | "1:n" | "n:m")[] = ["1:1", "1:n", "n:m"];
 
@@ -33,7 +30,7 @@ export const CARDINALITY_OPTIONS: ("1:1" | "1:n" | "n:m")[] = ["1:1", "1:n", "n:
  * value persisted on save — otherwise the picker shows blue but the stored
  * option has no color and its dot never renders (issue #718).
  */
-export const DEFAULT_OPTION_COLOR = "#1976d2";
+export const DEFAULT_OPTION_COLOR = brand.primary;
 
 /* ------------------------------------------------------------------ */
 /*  Graph layout constants                                             */

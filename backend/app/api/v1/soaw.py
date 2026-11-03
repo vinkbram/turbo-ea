@@ -34,6 +34,10 @@ class SoAWCreate(BaseModel):
     version_history: list | None = None
     sections: dict | None = None
 
+    # Unknown keys must fail loudly: silently-ignored extras caused the
+    # ADR body/link loss in #800 and masked the SoAW field mismatch in #802.
+    model_config = {"extra": "forbid"}
+
 
 class SoAWUpdate(BaseModel):
     name: str | None = None
@@ -42,6 +46,8 @@ class SoAWUpdate(BaseModel):
     document_info: dict | None = None
     version_history: list | None = None
     sections: dict | None = None
+
+    model_config = {"extra": "forbid"}
 
 
 class SignatureRequest(BaseModel):
@@ -68,6 +74,8 @@ def _row_to_dict(s: SoAW) -> dict:
         "version_history": s.version_history or [],
         "sections": s.sections or {},
         "created_by": str(s.created_by) if s.created_by else None,
+        "created_via": s.created_via,
+        "updated_via": s.updated_via,
         "created_at": s.created_at.isoformat() if s.created_at else None,
         "updated_at": s.updated_at.isoformat() if s.updated_at else None,
         "revision_number": s.revision_number,
@@ -253,6 +261,7 @@ async def request_signatures(
         await notification_service.create_notification(
             db,
             user_id=uuid.UUID(sig["user_id"]),
+            actor_id=user.id,
             notif_type="soaw_sign_requested",
             title="Signature Requested",
             message=f'{user.display_name} requested your signature on "{s.name}"',
@@ -338,6 +347,7 @@ async def sign_soaw(
             await notification_service.create_notification(
                 db,
                 user_id=s.created_by,
+                actor_id=user.id,
                 notif_type="soaw_signed",
                 title="SoAW Fully Signed",
                 message=f'All signatories have signed "{s.name}"',
@@ -351,6 +361,7 @@ async def sign_soaw(
             await notification_service.create_notification(
                 db,
                 user_id=s.created_by,
+                actor_id=user.id,
                 notif_type="soaw_signed",
                 title="SoAW Signature Received",
                 message=(
@@ -404,6 +415,7 @@ async def recall_signatures(
             await notification_service.create_notification(
                 db,
                 user_id=uuid.UUID(sig["user_id"]),
+                actor_id=user.id,
                 notif_type="soaw_sign_recalled",
                 title="Signature Request Recalled",
                 message=(f'{user.display_name} recalled the signature request for "{s.name}"'),
@@ -463,6 +475,7 @@ async def reject_soaw(
         await notification_service.create_notification(
             db,
             user_id=s.created_by,
+            actor_id=user.id,
             notif_type="soaw_rejected",
             title="SoAW Rejected",
             message=(f'{user.display_name} rejected "{s.name}": {body.comment}'),
@@ -480,6 +493,7 @@ async def reject_soaw(
             await notification_service.create_notification(
                 db,
                 user_id=uuid.UUID(sig["user_id"]),
+                actor_id=user.id,
                 notif_type="soaw_rejected",
                 title="SoAW Rejected",
                 message=(f'{user.display_name} rejected "{s.name}": {body.comment}'),

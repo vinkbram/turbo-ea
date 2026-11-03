@@ -15,7 +15,7 @@ from typing import Any, Awaitable, Callable
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy import Float as SAFloat
-from sqlalchemy import cast, func, select
+from sqlalchemy import cast, func, not_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
@@ -58,6 +58,8 @@ from app.schemas.turbolens import (
     VendorAnalysisOut,
     VendorHierarchyOut,
 )
+from app.services.card_read_scope import CardReadScope, require_card_readable
+from app.services.card_search import card_search_filter, card_search_rank
 from app.services.permission_service import PermissionService
 from app.services.turbolens_ai import get_ai_config, is_ai_configured
 
@@ -198,28 +200,30 @@ async def turbolens_overview(
     """Dashboard KPIs: card counts, quality, vendor/duplicate summaries."""
     await PermissionService.require_permission(db, user, "turbolens.view")
 
-    active = Card.status != "ARCHIVED"
+    # Every KPI below counts only the cards the reader may see.
+    read_scope = await CardReadScope.load(db, user)
+    active = (Card.status != "ARCHIVED", *read_scope.where(Card, mode="module"))
 
     # Card counts by type
     type_counts = await db.execute(
-        select(Card.type, func.count(Card.id)).where(active).group_by(Card.type)
+        select(Card.type, func.count(Card.id)).where(*active).group_by(Card.type)
     )
     cards_by_type = {t: c for t, c in type_counts.all()}
     total_cards = sum(cards_by_type.values())
 
     # Average data quality
-    quality_result = await db.execute(select(func.avg(Card.data_quality)).where(active))
+    quality_result = await db.execute(select(func.avg(Card.data_quality)).where(*active))
     quality_avg = quality_result.scalar() or 0
 
     # Quality distribution: Bronze (<45), Silver (45-79), Gold (>=80)
     bronze_result = await db.execute(
-        select(func.count(Card.id)).where(active, Card.data_quality < 45)
+        select(func.count(Card.id)).where(*active, Card.data_quality < 45)
     )
     silver_result = await db.execute(
-        select(func.count(Card.id)).where(active, Card.data_quality >= 45, Card.data_quality < 80)
+        select(func.count(Card.id)).where(*active, Card.data_quality >= 45, Card.data_quality < 80)
     )
     gold_result = await db.execute(
-        select(func.count(Card.id)).where(active, Card.data_quality >= 80)
+        select(func.count(Card.id)).where(*active, Card.data_quality >= 80)
     )
     quality_bronze = bronze_result.scalar() or 0
     quality_silver = silver_result.scalar() or 0
@@ -228,7 +232,7 @@ async def turbolens_overview(
     # Total annual IT cost
     cost_result = await db.execute(
         select(func.sum(cast(Card.attributes["costTotalAnnual"].as_string(), SAFloat))).where(
-            active, Card.attributes["costTotalAnnual"].isnot(None)
+            *active, Card.attributes["costTotalAnnual"].isnot(None)
         )
     )
     total_cost = cost_result.scalar() or 0
@@ -248,7 +252,7 @@ async def turbolens_overview(
     # Top issues: low quality cards
     low_quality = await db.execute(
         select(Card.id, Card.name, Card.type, Card.data_quality)
-        .where(active, Card.data_quality < 40)
+        .where(*active, Card.data_quality < 40)
         .order_by(Card.data_quality.asc())
         .limit(10)
     )
@@ -311,9 +315,43 @@ async def get_vendors(
     result = await db.execute(
         select(TurboLensVendorAnalysis).order_by(TurboLensVendorAnalysis.app_count.desc())
     )
-    return [
+    vendors = [
         VendorAnalysisOut.model_validate(v, from_attributes=True) for v in result.scalars().all()
     ]
+    read_scope = await CardReadScope.load(db, user)
+    if read_scope.is_unrestricted(mode="module"):
+        return vendors
+    # A vendor is a Provider card, and `app_list` names the Application and IT
+    # Component cards linked to it: a reader denied Provider sees no vendors,
+    # and a card hidden from them is dropped from every list it appears in.
+    if not read_scope.type_readable("Provider", mode="module"):
+        return []
+    hidden_names = await _hidden_vendor_card_names(db, read_scope)
+    out: list[VendorAnalysisOut] = []
+    for v in vendors:
+        apps = [name for name in (v.app_list or []) if name not in hidden_names]
+        if v.app_list and not apps:
+            continue  # the vendor exists only through cards the reader may not see
+        v.app_list = apps
+        v.app_count = len(apps)
+        out.append(v)
+    return out
+
+
+async def _hidden_vendor_card_names(db: AsyncSession, read_scope: CardReadScope) -> set[str]:
+    """Names of every card ``read_scope`` may not read.
+
+    The vendor analysis stores card *names* (``turbolens_vendors``), so the
+    filter has to work by name, and it takes every type rather than only the
+    two the analysis draws on today: a hidden card is hidden whatever wrote
+    its name into the list. ``clause`` is never ``None`` here since the caller
+    has already ruled out an unrestricted scope.
+    """
+    readable = read_scope.clause(Card, mode="module")
+    if readable is None:
+        return set()
+    rows = await db.execute(select(Card.name).where(not_(readable)))
+    return {name for (name,) in rows.all()}
 
 
 # ── Vendor Resolution ─────────────────────────────────────────────────────
@@ -346,6 +384,11 @@ async def get_vendor_hierarchy(
 ) -> list[VendorHierarchyOut]:
     """Get canonical vendor hierarchy tree."""
     await PermissionService.require_permission(db, user, "turbolens.view")
+    # Every node is a Provider card (by canonical name); a reader denied that
+    # type sees none. The payload carries counts and costs, never card names.
+    read_scope = await CardReadScope.load(db, user)
+    if not read_scope.type_readable("Provider", mode="module"):
+        return []
 
     result = await db.execute(
         select(TurboLensVendorHierarchy).order_by(TurboLensVendorHierarchy.app_count.desc())
@@ -389,9 +432,34 @@ async def get_duplicates(
     result = await db.execute(
         select(TurboLensDuplicateCluster).order_by(TurboLensDuplicateCluster.analysed_at.desc())
     )
-    return [
+    clusters = [
         DuplicateClusterOut.model_validate(c, from_attributes=True) for c in result.scalars().all()
     ]
+    read_scope = await CardReadScope.load(db, user)
+    if read_scope.is_unrestricted(mode="module"):
+        return clusters
+    # A cluster is about cards of one type: drop it when the reader may not see
+    # that type, and drop members hidden from them from the rest.
+    member_ids: set[uuid.UUID] = set()
+    for c in clusters:
+        for cid in c.card_ids or []:
+            try:
+                member_ids.add(uuid.UUID(cid))
+            except ValueError:
+                continue
+    hidden = {str(i) for i in await read_scope.hidden_card_ids(db, member_ids, mode="module")}
+    out: list[DuplicateClusterOut] = []
+    for c in clusters:
+        ids = c.card_ids or []
+        names = c.card_names or []
+        keep = [i for i, cid in enumerate(ids) if cid not in hidden]
+        if len(keep) < 2 and ids:
+            continue  # not a duplicate cluster as far as this reader can tell
+        c.card_ids = [ids[i] for i in keep]
+        if len(names) == len(ids):
+            c.card_names = [names[i] for i in keep]
+        out.append(c)
+    return out
 
 
 @router.patch("/duplicates/{cluster_id}/status")
@@ -456,12 +524,33 @@ async def get_modernizations(
     result = await db.execute(
         select(TurboLensModernization).order_by(TurboLensModernization.analysed_at.desc())
     )
-    return [
+    items = [
         ModernizationOut.model_validate(m, from_attributes=True) for m in result.scalars().all()
+    ]
+    read_scope = await CardReadScope.load(db, user)
+    if read_scope.is_unrestricted(mode="module"):
+        return items
+    ids = {uuid.UUID(m.card_id) for m in items if m.card_id}
+    hidden = {str(i) for i in await read_scope.hidden_card_ids(db, ids, mode="module")}
+    return [
+        m
+        for m in items
+        if m.card_id not in hidden and read_scope.type_readable(m.target_type, mode="module")
     ]
 
 
 # ── Architecture AI ───────────────────────────────────────────────────────
+
+
+def _ordered_by_relevance(q, search: str | None):
+    """Best matches first when the user typed something, alphabetical otherwise.
+
+    These two endpoints back type-ahead pickers, so the whole point of the
+    order is "what I typed, at the top" (#918).
+    """
+    if search:
+        return q.order_by(card_search_rank(search).asc(), Card.name.asc())
+    return q.order_by(Card.name.asc())
 
 
 @router.get("/architect/objectives")
@@ -471,21 +560,18 @@ async def architect_objectives(
     search: str | None = None,
 ):
     """Search Objective cards for architect objective selection."""
-    from sqlalchemy import or_
-
     await PermissionService.require_permission(db, user, "turbolens.manage")
 
-    q = select(Card).where(Card.type == "Objective", Card.status != "ARCHIVED")
+    q = select(Card).where(
+        Card.type == "Objective",
+        Card.status != "ARCHIVED",
+        *(await CardReadScope.load(db, user)).where(Card, mode="module"),
+    )
     if search:
-        q = q.where(
-            or_(
-                Card.name.ilike(f"%{search}%"),
-                Card.description.ilike(f"%{search}%"),
-            )
-        )
-    q = q.order_by(Card.name).limit(50)
+        q = q.where(card_search_filter(search))
+    q = _ordered_by_relevance(q, search).limit(50)
     result = await db.execute(q)
-    cards = result.scalars().all()
+    cards: list[Card] = list(result.scalars().all())
     return [
         {
             "id": str(c.id),
@@ -504,21 +590,18 @@ async def architect_capabilities(
     search: str | None = None,
 ):
     """Search BusinessCapability cards for architect capability selection."""
-    from sqlalchemy import or_
-
     await PermissionService.require_permission(db, user, "turbolens.manage")
 
-    q = select(Card).where(Card.type == "BusinessCapability", Card.status != "ARCHIVED")
+    q = select(Card).where(
+        Card.type == "BusinessCapability",
+        Card.status != "ARCHIVED",
+        *(await CardReadScope.load(db, user)).where(Card, mode="module"),
+    )
     if search:
-        q = q.where(
-            or_(
-                Card.name.ilike(f"%{search}%"),
-                Card.description.ilike(f"%{search}%"),
-            )
-        )
-    q = q.order_by(Card.name).limit(50)
+        q = q.where(card_search_filter(search))
+    q = _ordered_by_relevance(q, search).limit(50)
     result = await db.execute(q)
-    cards = result.scalars().all()
+    cards: list[Card] = list(result.scalars().all())
     return [
         {
             "id": str(c.id),
@@ -545,8 +628,10 @@ async def architect_objective_dependencies(
     if not ids:
         return {"nodes": [], "edges": []}
 
-    # Load all active cards
-    full_result = await db.execute(select(Card).where(Card.status == "ACTIVE"))
+    # Load all active cards the reader may see — a hidden card is neither a
+    # node nor a bridge in the dependency walk.
+    readable = (await CardReadScope.load(db, user)).where(Card, mode="module")
+    full_result = await db.execute(select(Card).where(Card.status == "ACTIVE", *readable))
     all_cards = full_result.scalars().all()
     card_map = {str(c.id): c for c in all_cards}
 
@@ -623,7 +708,10 @@ async def architect_objective_dependencies(
     for r in rels:
         sid, tid = str(r.source_id), str(r.target_id)
         if sid in visited and tid in visited:
-            edge_key = f"{min(sid, tid)}:{max(sid, tid)}"
+            # Keyed by card pair AND relation type: several relation types may
+            # connect the same two cards, each with its own verb, so each
+            # contributes its own edge. Two rows of the SAME type still collapse.
+            edge_key = f"{min(sid, tid)}:{max(sid, tid)}:{r.type}"
             if edge_key not in seen_edges:
                 seen_edges.add(edge_key)
                 rt_info = rel_type_info.get(r.type, {})
@@ -640,6 +728,19 @@ async def architect_objective_dependencies(
     return {"nodes": nodes, "edges": edges}
 
 
+async def _require_whole_landscape(db: AsyncSession, user: User) -> None:
+    """The Architecture AI reasons over the whole landscape.
+
+    Its prompts carry every card's name and relations, its dedupe resolves
+    against existing cards and its commit writes relations — none of which can
+    honour a card-type View deny without leaking or silently diverging. A user
+    whose role is denied View on any card type may not run it.
+    """
+    read_scope = await CardReadScope.load(db, user)
+    if not read_scope.is_unrestricted(mode="module"):
+        raise HTTPException(403, "The Architecture AI needs read access to every card type")
+
+
 @router.post("/architect/phase1")
 async def architect_phase1(
     body: TurboLensArchitectRequest,
@@ -648,6 +749,7 @@ async def architect_phase1(
 ):
     """Phase 1: business & functional clarification questions."""
     await PermissionService.require_permission(db, user, "turbolens.manage")
+    await _require_whole_landscape(db, user)
 
     if not body.requirement:
         raise HTTPException(400, "Requirement is required for Phase 1")
@@ -668,6 +770,7 @@ async def architect_phase2(
 ):
     """Phase 2: technical & NFR deep-dive questions."""
     await PermissionService.require_permission(db, user, "turbolens.manage")
+    await _require_whole_landscape(db, user)
 
     if not body.requirement or not body.phase1_qa:
         raise HTTPException(400, "Requirement and phase1QA are required for Phase 2")
@@ -689,6 +792,7 @@ async def architect_phase3_options(
 ):
     """Phase 3a: generate solution options."""
     await PermissionService.require_permission(db, user, "turbolens.manage")
+    await _require_whole_landscape(db, user)
 
     if not body.requirement or not body.all_qa:
         raise HTTPException(400, "Requirement and allQA are required")
@@ -709,6 +813,7 @@ async def architect_phase3_gaps(
 ):
     """Phase 3b: identify products needed for the business requirements."""
     await PermissionService.require_permission(db, user, "turbolens.manage")
+    await _require_whole_landscape(db, user)
 
     if not body.requirement or not body.all_qa:
         raise HTTPException(400, "Requirement and allQA are required")
@@ -732,6 +837,7 @@ async def architect_phase3_deps(
 ):
     """Phase 3c: dependency analysis for selected products."""
     await PermissionService.require_permission(db, user, "turbolens.manage")
+    await _require_whole_landscape(db, user)
 
     if not body.requirement or not body.all_qa:
         raise HTTPException(400, "Requirement and allQA are required")
@@ -756,6 +862,7 @@ async def architect_phase3(
 ):
     """Phase 4: capability mapping with selected option context."""
     await PermissionService.require_permission(db, user, "turbolens.manage")
+    await _require_whole_landscape(db, user)
 
     if not body.requirement or not body.all_qa:
         raise HTTPException(400, "Requirement and allQA are required for Phase 3")
@@ -827,7 +934,8 @@ async def architect_phase3(
             for r in rels:
                 sid, tid = str(r.source_id), str(r.target_id)
                 if sid in visited and tid in visited:
-                    ek = f"{min(sid, tid)}:{max(sid, tid)}"
+                    # Per (card pair, relation type) — see the note above.
+                    ek = f"{min(sid, tid)}:{max(sid, tid)}:{r.type}"
                     if ek not in seen_e:
                         seen_e.add(ek)
                         rt_info = rel_type_info.get(r.type, {})
@@ -1067,6 +1175,13 @@ async def list_compliance(
 
     rows_res = await db.execute(stmt)
     rows = list(rows_res.scalars().all())
+    # A finding about a card hidden from the reader is left out; findings that
+    # name no card (landscape-wide) are kept.
+    read_scope = await CardReadScope.load(db, user)
+    hidden = await read_scope.hidden_card_ids(
+        db, {r.card_id for r in rows if r.card_id}, mode="module"
+    )
+    rows = [r for r in rows if r.card_id not in hidden]
 
     card_ids = {r.card_id for r in rows if r.card_id}
     meta_map = await _load_card_meta(db, card_ids)
@@ -1641,6 +1756,7 @@ async def submit_ai_verdict(
     if card is None:
         raise HTTPException(404, "Impacted card not found")
 
+    from app.services import card_approval
     from app.services.calculation_engine import run_calculations_for_card
     from app.services.data_quality import calc_data_quality
     from app.services.event_bus import event_bus
@@ -1652,25 +1768,28 @@ async def submit_ai_verdict(
         old_attrs["hasAiFeatures"] = new_value
         card.attributes = old_attrs
         card.updated_by = user.id
-        if card.approval_status == "APPROVED":
-            card.approval_status = "BROKEN"
+        approval_broke = card_approval.break_approval(card, ("attributes",))
         card.data_quality = await calc_data_quality(db, card)
         await run_calculations_for_card(db, card)
+        changes: dict[str, dict] = {
+            "attributes": {
+                "old": {"hasAiFeatures": old_value},
+                "new": {"hasAiFeatures": new_value},
+            }
+        }
+        if approval_broke:
+            changes["approval_status"] = card_approval.approval_change_entry()
         await event_bus.publish(
             "card.updated",
-            {
-                "id": str(card.id),
-                "changes": {
-                    "attributes": {
-                        "old": {"hasAiFeatures": old_value},
-                        "new": {"hasAiFeatures": new_value},
-                    }
-                },
-            },
+            {"id": str(card.id), "changes": changes},
             db=db,
             card_id=card.id,
             user_id=user.id,
         )
+        if approval_broke:
+            await card_approval.notify_approval_broken(
+                db, card=card, actor_id=user.id, actor_display_name=user.display_name
+            )
 
     # Move the finding into in_review unless it's already in a state the
     # user has explicitly chosen (mitigated/verified/accepted/risk_tracked).
@@ -1723,6 +1842,7 @@ async def list_card_compliance_findings(
         card_uuid = uuid.UUID(card_id)
     except ValueError as exc:
         raise HTTPException(400, "Invalid card id") from exc
+    await require_card_readable(db, user, card_uuid, mode="module")
 
     stmt = select(TurboLensComplianceFinding).where(TurboLensComplianceFinding.card_id == card_uuid)
     if not include_auto_resolved:
@@ -1940,6 +2060,7 @@ async def architect_commit(
 ):
     """Commit an assessment: create Initiative, cards, relations, and ADR."""
     await PermissionService.require_permission(db, user, "turbolens.manage")
+    await _require_whole_landscape(db, user)
 
     assessment = await db.get(TurboLensAssessment, uuid.UUID(body.assessment_id))
     if not assessment:

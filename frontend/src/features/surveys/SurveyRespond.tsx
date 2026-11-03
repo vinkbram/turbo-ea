@@ -1,8 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate, useParams } from "react-router-dom";
+import { DateField } from "@/components/DateField";
+import { PercentageInput } from "@/components/PercentageInput";
+import { BooleanField } from "@/components/BooleanField";
+import { useNavigate, useParams } from "react-router";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
+import LinkifiedText from "@/components/LinkifiedText";
 import Button from "@mui/material/Button";
 import Card from "@mui/material/Card";
 import Chip from "@mui/material/Chip";
@@ -13,22 +17,33 @@ import MenuItem from "@mui/material/MenuItem";
 import Switch from "@mui/material/Switch";
 import FormControlLabel from "@mui/material/FormControlLabel";
 import Autocomplete from "@mui/material/Autocomplete";
+import Link from "@mui/material/Link";
 import IconButton from "@mui/material/IconButton";
 import { useTheme } from "@mui/material/styles";
+import { CARD_TYPE_COLORS, STATUS_CHIP_COLORS, brand } from "@/theme/tokens";
 import {
   useResolveLabel,
   useResolveMetaLabel,
   useTypeLabel,
   useSubtypeLabel,
   useOptionLabel,
-  useFieldLabel,
 } from "@/hooks/useResolveLabel";
 import { useMetamodel } from "@/hooks/useMetamodel";
+import { useSurveyFieldLabel } from "@/lib/surveyFieldLabel";
+import UserMultiSelect from "@/components/UserMultiSelect";
+import CardDetailSidePanel from "@/components/CardDetailSidePanel";
+import { useDateFormat } from "@/hooks/useDateFormat";
+import { getPhaseLabels, lifecycleOrderIssues, type LifecyclePhase } from "@/lib/lifecyclePhases";
 import Tooltip from "@mui/material/Tooltip";
 import Divider from "@mui/material/Divider";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { api } from "@/api/client";
-import type { SurveyRespondForm, SurveyField } from "@/types";
+import { usePageSubject } from "@/hooks/usePageTitle";
+import { useAbortableEffect } from "@/hooks/useLatestRequest";
+import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { ExtensionBoundary, useExtensionFieldTypes } from "@/lib/extensionHost";
+import { FieldHelp } from "@/features/cards/sections/cardDetailUtils";
+import type { SurveyRespondForm, SurveyField, SurveyPersonRef } from "@/types";
 
 type OptionLabelResolver = (key: string, translations?: Record<string, string>) => string;
 
@@ -45,6 +60,40 @@ function isRelationRefList(val: unknown): val is RelationRef[] {
   );
 }
 
+/** True when a value is a list of people ({id, display_name}). */
+function isPersonRefList(val: unknown): val is SurveyPersonRef[] {
+  return (
+    Array.isArray(val) &&
+    val.every((v) => v !== null && typeof v === "object" && "id" in (v as object))
+  );
+}
+
+/** The lifecycle the card would have if every lifecycle answer were applied:
+ *  the card's stored phases, with each lifecycle field's proposed date (or its
+ *  current one while it is confirmed or untouched) laid over them. The stored
+ *  phases matter: a proposed Active after an existing, unsurveyed Phase Out is
+ *  exactly the order problem the warning exists for. */
+function proposedLifecycle(
+  fields: (SurveyField & { current_value: unknown })[],
+  responses: Record<string, { confirmed: boolean; new_value: unknown }>,
+  stored: Record<string, string | null | undefined> = {},
+): Record<string, string | null> {
+  const out: Record<string, string | null> = {};
+  for (const [phase, value] of Object.entries(stored)) {
+    out[phase] = typeof value === "string" && value ? value : null;
+  }
+  for (const f of fields) {
+    if (f.kind !== "lifecycle" || !f.phase) continue;
+    const resp = responses[f.key];
+    const value =
+      resp && !resp.confirmed && resp.new_value !== null && resp.new_value !== undefined
+        ? resp.new_value
+        : f.current_value;
+    out[f.phase] = typeof value === "string" && value ? value : null;
+  }
+  return out;
+}
+
 /** Resolve a value to its display label using field options when available. */
 function formatValue(
   val: unknown,
@@ -52,6 +101,10 @@ function formatValue(
   t?: (key: string) => string,
   rl?: OptionLabelResolver,
 ): string {
+  if (field?.kind === "stakeholder") {
+    if (!isPersonRefList(val) || val.length === 0) return "—";
+    return val.map((p) => p.display_name).join(", ");
+  }
   if (field?.kind === "relation" || isRelationRefList(val)) {
     if (!isRelationRefList(val) || val.length === 0) return "—";
     return val.map((r) => r.name).join(", ");
@@ -104,25 +157,33 @@ function RelationFieldEditor({
   // Load candidates as soon as the dropdown opens (empty query returns the
   // first cards of the related type) and refine as the user types — users
   // can't be expected to know linkable card names by heart.
-  useEffect(() => {
-    if (!relatedTypeKey || !open) {
-      return;
-    }
-    setLoading(true);
-    const timer = setTimeout(async () => {
+  // `setLoading(true)` used to run outside the timer while `setLoading(false)`
+  // ran inside it, so a cancelled timer left the spinner on forever. The
+  // debounce window is now part of the loading state, and a superseded
+  // response can no longer replace newer options (#882).
+  const [debouncedSearch, searchPending] = useDebouncedValue(search, 250);
+  useAbortableEffect(
+    async ({ signal, isCurrent }) => {
+      if (!relatedTypeKey || !open) {
+        setLoading(false);
+        return;
+      }
+      setLoading(true);
       try {
         const res = await api.get<{ items: RelationRef[] }>(
-          `/cards?type=${encodeURIComponent(relatedTypeKey)}&search=${encodeURIComponent(search)}&page_size=20`,
+          `/cards?type=${encodeURIComponent(relatedTypeKey)}&search=${encodeURIComponent(debouncedSearch)}&page_size=20`,
+          { signal },
         );
+        if (!isCurrent()) return;
         setOptions(res.items.map((c) => ({ id: c.id, name: c.name })));
       } catch {
         // ignore — empty option list
       } finally {
-        setLoading(false);
+        if (isCurrent()) setLoading(false);
       }
-    }, 250);
-    return () => clearTimeout(timer);
-  }, [search, relatedTypeKey, open]);
+    },
+    [debouncedSearch, relatedTypeKey, open],
+  );
 
   const merged = useMemo(() => {
     const ids = new Set(options.map((o) => o.id));
@@ -136,7 +197,7 @@ function RelationFieldEditor({
       open={open}
       onOpen={() => setOpen(true)}
       onClose={() => setOpen(false)}
-      loading={loading}
+      loading={loading || searchPending}
       options={merged}
       getOptionLabel={(o) => o.name}
       isOptionEqualToValue={(opt, val) => opt.id === val.id}
@@ -166,7 +227,7 @@ function RelationFieldEditor({
               ...params.InputProps,
               endAdornment: (
                 <>
-                  {loading ? <CircularProgress color="inherit" size={16} /> : null}
+                  {loading || searchPending ? <CircularProgress color="inherit" size={16} /> : null}
                   {params.InputProps.endAdornment}
                 </>
               ),
@@ -194,20 +255,23 @@ function RelationFieldEditor({
 }
 
 export default function SurveyRespond() {
-  const { t } = useTranslation(["admin", "common"]);
+  const { t, i18n } = useTranslation(["admin", "common"]);
+  const extFieldTypes = useExtensionFieldTypes();
   const rl = useResolveLabel();
   const rml = useResolveMetaLabel();
   const typeLabel = useTypeLabel();
   const stLabel = useSubtypeLabel();
   const optLabel = useOptionLabel();
-  const fieldLabel = useFieldLabel();
+  const surveyFieldLabel = useSurveyFieldLabel();
+  const { formatDate } = useDateFormat();
   const theme = useTheme();
   const { types } = useMetamodel();
   const { surveyId, cardId } = useParams<{ surveyId: string; cardId: string }>();
 
-  // For a relation field, the related cards are all of one type (relation types
-  // are unique per type pair), so colour the pills by that type's metamodel
-  // colour and resolve its label for the "between X and Y" instruction.
+  // A relation field is scoped to ONE relation type, so its related cards are
+  // all of that type's other end — colour the pills by that type's metamodel
+  // colour and resolve its label for the "between X and Y" instruction. (Several
+  // relation types may share a card-type pair; each is its own field.)
   const relatedTypeColor = (key?: string): { bg: string; fg: string } => {
     const bg = types.find((ct) => ct.key === key)?.color || theme.palette.grey[500];
     return { bg, fg: theme.palette.getContrastText(bg) };
@@ -219,6 +283,7 @@ export default function SurveyRespond() {
   const navigate = useNavigate();
 
   const [form, setForm] = useState<SurveyRespondForm | null>(null);
+  usePageSubject(form?.card.name);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -226,6 +291,7 @@ export default function SurveyRespond() {
 
   // Field responses: {field_key: {confirmed: bool, new_value: any}}
   const [fieldResponses, setFieldResponses] = useState<Record<string, FieldResponse>>({});
+  const [previewCardId, setPreviewCardId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!surveyId || !cardId) return;
@@ -234,6 +300,9 @@ export default function SurveyRespond() {
         const data = await api.get<SurveyRespondForm>(
           `/surveys/${surveyId}/respond/${cardId}`,
         );
+        // An empty body is "nothing to respond to", not a crash: leave
+        // `form` null so the not-found copy renders.
+        if (!data) return;
         setForm(data);
 
         // Initialize field responses based on action type
@@ -287,9 +356,21 @@ export default function SurveyRespond() {
     setSubmitting(true);
     setError("");
     try {
-      await api.post(`/surveys/${surveyId}/respond/${cardId}`, {
-        responses: fieldResponses,
-      });
+      // A number/cost box cleared on screen is stored as "" (see
+      // renderFieldInput); the server expects null for "no value".
+      const numericKeys = new Set(
+        (form?.fields ?? [])
+          .filter((f) => f.type === "number" || f.type === "cost")
+          .map((f) => f.key),
+      );
+      const responses = Object.fromEntries(
+        Object.entries(fieldResponses).map(([key, resp]) =>
+          numericKeys.has(key) && resp.new_value === ""
+            ? [key, { ...resp, new_value: null }]
+            : [key, resp],
+        ),
+      );
+      await api.post(`/surveys/${surveyId}/respond/${cardId}`, { responses });
       setSubmitted(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : t("surveys.respond.error.submitFailed"));
@@ -298,8 +379,39 @@ export default function SurveyRespond() {
     }
   };
 
+  // Advisory, as on the card: a phase dated after one that should follow it.
+  const proposed = proposedLifecycle(form?.fields ?? [], fieldResponses, form?.card.lifecycle ?? {});
+  const lifecycleIssues = lifecycleOrderIssues(proposed);
+  const phaseLabels = getPhaseLabels(t);
+  const lifecycleWarning = (phase?: LifecyclePhase) => {
+    const later = phase ? lifecycleIssues[phase] : undefined;
+    if (!later) return null;
+    return t("cards:lifecycle.orderWarning", {
+      phase: phaseLabels[later],
+      date: formatDate(proposed[later] ?? ""),
+    });
+  };
+
   const renderFieldInput = (field: SurveyField & { current_value: unknown }, resp: FieldResponse) => {
     if (resp.confirmed) return null; // No input needed if confirmed
+
+    if (field.kind === "stakeholder") {
+      // Baseline = the role's current holders; the respondent edits the list.
+      const current = isPersonRefList(field.current_value) ? field.current_value : [];
+      const selected = isPersonRefList(resp.new_value) ? resp.new_value : current;
+      return (
+        <UserMultiSelect
+          value={selected.map((p) => ({ id: p.id, display_name: p.display_name, email: "" }))}
+          onChange={(users) =>
+            setNewValue(
+              field.key,
+              users.map((u) => ({ id: u.id, display_name: u.display_name || u.email })),
+            )
+          }
+          placeholder={t("surveys.respond.searchPeople")}
+        />
+      );
+    }
 
     if (field.kind === "relation") {
       // Baseline = current links; respondent edits the set (add/remove).
@@ -318,17 +430,31 @@ export default function SurveyRespond() {
 
     const value = resp.new_value ?? field.current_value ?? "";
 
+    // Extension-contributed custom field type (e.g. a rating widget): render its
+    // editor so a contributed field is answered with the same control as the
+    // card detail. When the extension is missing/disabled it's absent from the
+    // registry and we fall through to the built-in inputs (a plain text box).
+    const custom = extFieldTypes[field.type];
+    if (custom?.contribution.editor) {
+      const Editor = custom.contribution.editor;
+      return (
+        <ExtensionBoundary extensionKey={custom.extKey}>
+          <Editor
+            field={{ key: field.key, label: field.label, type: field.type, config: field.config }}
+            value={value === "" ? undefined : value}
+            config={field.config ?? custom.contribution.defaultConfig}
+            onChange={(v) => setNewValue(field.key, v)}
+          />
+        </ExtensionBoundary>
+      );
+    }
+
     if (field.type === "boolean") {
       return (
-        <FormControlLabel
-          control={
-            <Switch
-              checked={!!value}
-              onChange={(e) => setNewValue(field.key, e.target.checked)}
-            />
-          }
-          label={value ? t("common:labels.yes") : t("common:labels.no")}
-        />
+        // A Yes / No dropdown like the single-select below (#1266): an unset
+        // value used to read as "No". None is a non-answer — applying the
+        // survey leaves the card alone.
+        <BooleanField fullWidth value={value} onChange={(v) => setNewValue(field.key, v)} />
       );
     }
 
@@ -373,6 +499,16 @@ export default function SurveyRespond() {
       );
     }
 
+    if (field.type === "percentage") {
+      return (
+        <PercentageInput
+          fullWidth
+          value={value}
+          onChange={(v) => setNewValue(field.key, v ?? null)}
+        />
+      );
+    }
+
     if (field.type === "number" || field.type === "cost") {
       return (
         <TextField
@@ -380,20 +516,26 @@ export default function SurveyRespond() {
           size="small"
           fullWidth
           value={value ?? ""}
-          onChange={(e) => setNewValue(field.key, e.target.value ? Number(e.target.value) : null)}
+          // A cleared box is kept as "" so it stays empty on screen; `null`
+          // would read as "untouched" and fall back to the current value,
+          // which is how the old number snapped back under the cursor.
+          // `handleSubmit` turns the "" into null on the wire.
+          onChange={(e) =>
+            setNewValue(field.key, e.target.value === "" ? "" : Number(e.target.value))
+          }
         />
       );
     }
 
     if (field.type === "date") {
+      const warning = field.kind === "lifecycle" ? lifecycleWarning(field.phase) : null;
       return (
-        <TextField
-          type="date"
+        <DateField
           size="small"
           fullWidth
-          value={value || ""}
-          onChange={(e) => setNewValue(field.key, e.target.value)}
-          slotProps={{ inputLabel: { shrink: true } }}
+          value={typeof value === "string" ? value : ""}
+          onChange={(v) => setNewValue(field.key, v)}
+          {...(warning ? { error: true, helperText: warning } : {})}
         />
       );
     }
@@ -425,7 +567,7 @@ export default function SurveyRespond() {
   if (submitted) {
     return (
       <Box sx={{ maxWidth: 600, mx: "auto", py: 6, textAlign: "center" }}>
-        <MaterialSymbol icon="check_circle" size={64} color="#2e7d32" />
+        <MaterialSymbol icon="check_circle" size={64} color={STATUS_CHIP_COLORS.success.text} />
         <Typography variant="h5" sx={{ mt: 2, fontWeight: 700 }}>
           {t("surveys.respond.success")}
         </Typography>
@@ -455,7 +597,7 @@ export default function SurveyRespond() {
             <MaterialSymbol icon="arrow_back" size={22} />
           </IconButton>
         </Tooltip>
-        <MaterialSymbol icon="assignment" size={28} color="#1976d2" />
+        <MaterialSymbol icon="assignment" size={28} color={brand.primary} />
         <Typography variant="h5" sx={{ fontWeight: 700, flex: 1 }}>
           {form.survey.name}
         </Typography>
@@ -463,8 +605,35 @@ export default function SurveyRespond() {
 
       {/* Card info */}
       <Card variant="outlined" sx={{ p: 2, mb: 2, display: "flex", alignItems: "center", gap: 1 }}>
-        <MaterialSymbol icon="apps" size={22} color="#0f7eb5" />
-        <Typography sx={{ fontWeight: 600, flex: 1 }}>{form.card.name}</Typography>
+        <MaterialSymbol icon="apps" size={22} color={CARD_TYPE_COLORS.Application} />
+        {form.card.can_view ? (
+          // The card opens in the side panel, so a half-filled form stays
+          // where it is while the respondent checks the card; the panel's own
+          // "Open full page" is there for more.
+          <Box sx={{ flex: 1, minWidth: 0 }}>
+            <Tooltip title={t("surveys.respond.openCardTooltip")}>
+              <Link
+                component="button"
+                type="button"
+                onClick={() => setPreviewCardId(form.card.id)}
+                underline="hover"
+                sx={{
+                  fontWeight: 600,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 0.5,
+                  font: "inherit",
+                  textAlign: "left",
+                }}
+              >
+                {form.card.name}
+                <MaterialSymbol icon="visibility" size={16} />
+              </Link>
+            </Tooltip>
+          </Box>
+        ) : (
+          <Typography sx={{ fontWeight: 600, flex: 1 }}>{form.card.name}</Typography>
+        )}
         <Chip
           label={
             typeLabel(types.find((tp) => tp.key === form.card.type)) ||
@@ -491,7 +660,7 @@ export default function SurveyRespond() {
       {form.survey.message && (
         <Card variant="outlined" sx={{ p: 2, mb: 3, bgcolor: "action.hover" }}>
           <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>
-            {form.survey.message}
+            <LinkifiedText text={form.survey.message} />
           </Typography>
         </Card>
       )}
@@ -511,7 +680,7 @@ export default function SurveyRespond() {
           <Card key={field.key} sx={{ mb: 2, p: 2 }}>
             <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: field.kind === "relation" ? 0.5 : 1 }}>
               <Typography sx={{ fontWeight: 600, flex: 1 }}>
-                {field.kind === "relation" ? field.label : fieldLabel(field)}
+                {surveyFieldLabel(field)}
               </Typography>
               <Chip
                 label={isMaintain ? t("surveys.respond.maintain") : t("surveys.respond.confirmLabel")}
@@ -519,12 +688,39 @@ export default function SurveyRespond() {
                 color={isMaintain ? "primary" : "default"}
                 variant="outlined"
               />
-              {field.kind !== "relation" && (
+              {field.kind === "lifecycle" || field.kind === "stakeholder" ? (
                 <Typography variant="caption" color="text.secondary">
-                  {rl(field.section, field.section_translations)}
+                  {t(
+                    field.kind === "lifecycle"
+                      ? "surveys.respond.lifecycleSection"
+                      : "surveys.respond.stakeholderSection",
+                  )}
                 </Typography>
+              ) : (
+                field.kind !== "relation" && (
+                  <Typography variant="caption" color="text.secondary">
+                    {rl(field.section, field.section_translations)}
+                  </Typography>
+                )
               )}
             </Box>
+
+            {field.kind === "stakeholder" && (
+              <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+                {t(
+                  isMaintain
+                    ? "surveys.respond.stakeholderMaintainInstruction"
+                    : "surveys.respond.stakeholderConfirmInstruction",
+                  { card: form.card.name, role: surveyFieldLabel(field) },
+                )}
+              </Typography>
+            )}
+
+            {(field.kind === undefined || field.kind === "attribute") && (
+              <FieldHelp
+                text={(field.helpTranslations?.[i18n.language] as string) || field.help || ""}
+              />
+            )}
 
             {field.kind === "relation" && (
               <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
@@ -541,7 +737,29 @@ export default function SurveyRespond() {
               <Typography variant="body2" color="text.secondary">
                 {t("surveys.respond.currentValue")}
               </Typography>
-              {field.kind === "relation" ? (
+              {field.kind === "stakeholder" ? (
+                isPersonRefList(field.current_value) && field.current_value.length > 0 ? (
+                  field.current_value.map((p) => (
+                    <Chip
+                      key={p.id}
+                      icon={<MaterialSymbol icon="person" size={16} />}
+                      label={p.display_name}
+                      size="small"
+                      variant="outlined"
+                    />
+                  ))
+                ) : (
+                  <Typography variant="body2" sx={{ fontWeight: 500 }}>
+                    —
+                  </Typography>
+                )
+              ) : field.kind === "lifecycle" ? (
+                <Typography variant="body2" sx={{ fontWeight: 500 }}>
+                  {typeof field.current_value === "string" && field.current_value
+                    ? formatDate(field.current_value)
+                    : "—"}
+                </Typography>
+              ) : field.kind === "relation" ? (
                 isRelationRefList(field.current_value) && field.current_value.length > 0 ? (
                   field.current_value.map((r) => {
                     const c = relatedTypeColor(field.related_type_key);
@@ -645,6 +863,12 @@ export default function SurveyRespond() {
           {submitting ? t("surveys.respond.submitting") : t("surveys.respond.submit")}
         </Button>
       </Box>
+
+      <CardDetailSidePanel
+        cardId={previewCardId}
+        open={!!previewCardId}
+        onClose={() => setPreviewCardId(null)}
+      />
     </Box>
   );
 }

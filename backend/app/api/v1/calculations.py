@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -11,17 +12,54 @@ from app.api.deps import get_current_user
 from app.database import get_db
 from app.models.calculation import Calculation
 from app.models.card import Card
+from app.models.card_type import CardType
 from app.models.user import User
+from app.services import audit_labels, audit_log
 from app.services.calculation_engine import (
     MAX_FORMULA_LENGTH,
     detect_cycles,
     execute_calculation,
     run_calculations_for_type,
+    unknown_fields_message,
     validate_formula,
 )
+from app.services.calculation_lint import lint_formula
 from app.services.permission_service import PermissionService
 
 router = APIRouter(prefix="/calculations", tags=["calculations"])
+
+
+# ── Audit labels ──────────────────────────────────────────────────────
+
+
+def field_label(fields_schema: Any, key: str | None) -> str | None:
+    """The label of the field ``key`` in a card type's ``fields_schema``; the key
+    itself when no field answers to it (or the field has no label)."""
+    for section in fields_schema or []:
+        for field in section.get("fields") or []:
+            if field.get("key") == key:
+                return field.get("label") or key
+    return key
+
+
+async def _type_label_and_schema(db: AsyncSession, type_key: str) -> tuple[str, Any]:
+    """A card type's label (its key when there is no such type) and its
+    ``fields_schema``, for naming a calculation's target in an audit row."""
+    row = (
+        await db.execute(
+            select(CardType.label, CardType.fields_schema).where(CardType.key == type_key)
+        )
+    ).one_or_none()
+    if row is None:
+        return type_key, None
+    return row.label, row.fields_schema
+
+
+async def target_labels(db: AsyncSession, type_key: str, field_key: str | None) -> dict[str, Any]:
+    """``{"target_type": <type label>, "target_field": <field label>}`` for a
+    calculation's target, named the way the metamodel admin shows them."""
+    type_label, schema = await _type_label_and_schema(db, type_key)
+    return {"target_type": type_label, "target_field": field_label(schema, field_key)}
 
 
 # ── Schemas ───────────────────────────────────────────────────────────
@@ -34,6 +72,7 @@ class CalculationCreate(BaseModel):
     target_field_key: str = Field(..., max_length=200)
     formula: str = Field(..., max_length=MAX_FORMULA_LENGTH)
     execution_order: int = 0
+    blanks_as_zero: bool = False
 
 
 class CalculationUpdate(BaseModel):
@@ -43,6 +82,7 @@ class CalculationUpdate(BaseModel):
     target_field_key: str | None = Field(None, max_length=200)
     formula: str | None = Field(None, max_length=MAX_FORMULA_LENGTH)
     execution_order: int | None = None
+    blanks_as_zero: bool | None = None
 
 
 class CalculationResponse(BaseModel):
@@ -54,11 +94,54 @@ class CalculationResponse(BaseModel):
     formula: str
     is_active: bool
     execution_order: int
+    blanks_as_zero: bool = False
+    # Advisory only: things the formula will do that are probably not what the
+    # author meant, and that produce no error at runtime. Computed from the
+    # formula text alone (no DB), so it is cheap enough for the list endpoint.
+    warnings: list[str] = Field(default_factory=list)
     last_error: str | None = None
     last_run_at: str | None = None
     created_by: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
+
+
+class RecalcCardRef(BaseModel):
+    id: str
+    name: str
+
+
+class RecalcFailureGroup(BaseModel):
+    """One distinct error message, and the cards it was raised on.
+
+    Grouped rather than one row per card: a formula that is wrong is wrong the
+    same way on every card, and a list of twenty-one identical messages hides
+    that it is a single fix.
+    """
+
+    error: str
+    count: int
+    cards: list[RecalcCardRef] = Field(default_factory=list)
+    # True when more cards hit this error than are listed above, so the UI can
+    # say "and N more" rather than implying the sample is the whole set.
+    cards_truncated: bool = False
+
+
+class RecalcCalculationReport(BaseModel):
+    calculation_id: str
+    name: str
+    target_field: str
+    succeeded: int
+    failed: int
+    failures: list[RecalcFailureGroup] = Field(default_factory=list)
+
+
+class RecalcReport(BaseModel):
+    cards_processed: int
+    calculations_succeeded: int
+    calculations_failed: int
+    # Only calculations that actually ran, in execution order.
+    calculations: list[RecalcCalculationReport] = Field(default_factory=list)
 
 
 class ValidateRequest(BaseModel):
@@ -83,6 +166,8 @@ def _to_response(calc: Calculation) -> CalculationResponse:
         formula=calc.formula,
         is_active=calc.is_active,
         execution_order=calc.execution_order,
+        blanks_as_zero=bool(calc.blanks_as_zero),
+        warnings=list(lint_formula(calc.formula)),
         last_error=calc.last_error,
         last_run_at=calc.last_run_at.isoformat() if calc.last_run_at else None,
         created_by=str(calc.created_by) if calc.created_by else None,
@@ -97,9 +182,14 @@ def _to_response(calc: Calculation) -> CalculationResponse:
 @router.get("", response_model=list[CalculationResponse])
 async def list_calculations(
     db: AsyncSession = Depends(get_db),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     type_key: str | None = Query(None),
 ):
+    # Formulas and their error text are admin-only configuration, and the error
+    # text now names real field keys — authenticated is not authorized. The
+    # non-admin surfaces that need to know *which* fields are calculated use
+    # /calculations/calculated-fields, which stays open.
+    await PermissionService.require_permission(db, user, "admin.metamodel")
     q = select(Calculation).order_by(Calculation.target_type_key, Calculation.execution_order)
     if type_key:
         q = q.where(Calculation.target_type_key == type_key)
@@ -131,8 +221,9 @@ async def get_calculated_fields(
 async def get_calculation(
     calc_id: str,
     db: AsyncSession = Depends(get_db),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ):
+    await PermissionService.require_permission(db, user, "admin.metamodel")
     result = await db.execute(select(Calculation).where(Calculation.id == uuid.UUID(calc_id)))
     calc = result.scalar_one_or_none()
     if not calc:
@@ -147,6 +238,15 @@ async def create_calculation(
     user: User = Depends(get_current_user),
 ):
     await PermissionService.require_permission(db, user, "admin.metamodel")
+
+    # Reject a formula that reads a field the target type does not have. This
+    # is the check that would have caught #886's first formula outright, and it
+    # is what makes `blanks_as_zero` safe: once a typo cannot be saved, an empty
+    # value at evaluation time can only mean an empty field.
+    problem = await unknown_fields_message(db, body.formula, body.target_type_key)
+    if problem:
+        raise HTTPException(400, problem)
+
     calc = Calculation(
         name=body.name,
         description=body.description,
@@ -154,10 +254,23 @@ async def create_calculation(
         target_field_key=body.target_field_key,
         formula=body.formula,
         execution_order=body.execution_order,
+        blanks_as_zero=body.blanks_as_zero,
         is_active=False,
         created_by=user.id,
     )
     db.add(calc)
+    await db.flush()
+    await audit_log.record(
+        db,
+        action="admin.calculation.created",
+        category="admin",
+        actor=user,
+        target=("calculation", str(calc.id), calc.name),
+        context={
+            **await target_labels(db, calc.target_type_key, calc.target_field_key),
+            "formula": calc.formula,
+        },
+    )
     await db.commit()
     await db.refresh(calc)
     return _to_response(calc)
@@ -183,7 +296,38 @@ async def update_calculation(
     target_changed = (
         "target_field_key" in updates and updates["target_field_key"] != calc.target_field_key
     )
+    type_changed = (
+        "target_type_key" in updates and updates["target_type_key"] != calc.target_type_key
+    )
 
+    # Only re-validate field references when the formula or the type it runs
+    # against actually changed. A calculation saved before this check existed
+    # can still be renamed or reordered; it is only asked to be correct when
+    # someone edits the part that determines correctness.
+    if formula_changed or type_changed:
+        problem = await unknown_fields_message(
+            db,
+            updates.get("formula", calc.formula),
+            updates.get("target_type_key", calc.target_type_key),
+        )
+        if problem:
+            raise HTTPException(400, problem)
+
+    changes = audit_log.diff(calc, updates)
+    if "target_type_key" in changes or "target_field_key" in changes:
+        # The target is recorded by label, under ``target_type`` / ``target_field``.
+        old = await target_labels(db, calc.target_type_key, calc.target_field_key)
+        new = await target_labels(
+            db,
+            updates.get("target_type_key", calc.target_type_key),
+            updates.get("target_field_key", calc.target_field_key),
+        )
+        for raw, named in (
+            ("target_type_key", "target_type"),
+            ("target_field_key", "target_field"),
+        ):
+            if changes.pop(raw, None) is not None:
+                changes[named] = {"old": old[named], "new": new[named]}
     for field, value in updates.items():
         setattr(calc, field, value)
 
@@ -196,6 +340,15 @@ async def update_calculation(
                 f"Formula update would create a dependency cycle: {' -> '.join(cycle)}",
             )
 
+    if changes:
+        await audit_log.record(
+            db,
+            action="admin.calculation.updated",
+            category="admin",
+            actor=user,
+            target=("calculation", str(calc.id), calc.name),
+            changes=changes,
+        )
     await db.commit()
     await db.refresh(calc)
     return _to_response(calc)
@@ -212,6 +365,17 @@ async def delete_calculation(
     calc = result.scalar_one_or_none()
     if not calc:
         raise HTTPException(404, "Calculation not found")
+    await audit_log.record(
+        db,
+        action="admin.calculation.deleted",
+        category="admin",
+        actor=user,
+        target=("calculation", str(calc.id), calc.name),
+        context={
+            "target_type": await audit_labels.card_type_label(db, calc.target_type_key),
+            "was_active": calc.is_active,
+        },
+    )
     await db.delete(calc)
     await db.commit()
 
@@ -240,6 +404,13 @@ async def activate_calculation(
         )
 
     calc.is_active = True
+    await audit_log.record(
+        db,
+        action="admin.calculation.activated",
+        category="admin",
+        actor=user,
+        target=("calculation", str(calc.id), calc.name),
+    )
     await db.commit()
     await db.refresh(calc)
     return _to_response(calc)
@@ -257,6 +428,13 @@ async def deactivate_calculation(
     if not calc:
         raise HTTPException(404, "Calculation not found")
     calc.is_active = False
+    await audit_log.record(
+        db,
+        action="admin.calculation.deactivated",
+        category="admin",
+        actor=user,
+        target=("calculation", str(calc.id), calc.name),
+    )
     await db.commit()
     await db.refresh(calc)
     return _to_response(calc)
@@ -296,11 +474,12 @@ async def test_calculation(
     # Roll back changes (don't persist)
     await db.rollback()
 
-    # Sanitize error to avoid exposing internal exception details
-    safe_error = "Calculation failed" if error else None
+    # The engine's message is already composed for an admin audience — passing
+    # it through is the whole point of the Test dialog. Replacing it with
+    # "Calculation failed" here is what made #886 impossible to diagnose.
     return {
         "success": success,
-        "error": safe_error,
+        "error": error,
         "computed_value": computed_value,
         "card_name": card_name,
     }
@@ -316,12 +495,32 @@ async def validate_formula_endpoint(
     return await validate_formula(body.formula, body.target_type_key, db)
 
 
-@router.post("/recalculate/{type_key}")
+@router.post("/recalculate/{type_key}", response_model=RecalcReport)
 async def recalculate_type(
     type_key: str,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Bulk recalculate all cards of a type."""
+    """Bulk recalculate all cards of a type.
+
+    Reports per calculation how many cards succeeded and failed, and for each
+    distinct error the cards it was raised on — so a failed run can be acted on
+    without testing the formula against every card by hand.
+    """
     await PermissionService.require_permission(db, user, "admin.metamodel")
-    return await run_calculations_for_type(db, type_key)
+    report = await run_calculations_for_type(db, type_key)
+    # The engine commits its own run; the audit row is a second, small commit.
+    await audit_log.record(
+        db,
+        action="admin.calculation.recalculated",
+        category="admin",
+        actor=user,
+        target=("card_type", type_key, await audit_labels.card_type_label(db, type_key)),
+        context={
+            "cards": report["cards_processed"],
+            "succeeded": report["calculations_succeeded"],
+            "failed": report["calculations_failed"],
+        },
+    )
+    await db.commit()
+    return report

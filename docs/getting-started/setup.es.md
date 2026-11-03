@@ -51,7 +51,7 @@ Para cambiar el puerto del host, establezca `HOST_PORT` en `.env` (predeterminad
 
 ## Paso 3: Cargar datos de demostración (opcional)
 
-Turbo EA puede iniciarse vacío (solo el metamodelo integrado) o con el conjunto de datos de demostración **NexaTech Industries**, ideal para evaluación, formación y exploración de funciones.
+Turbo EA puede iniciarse vacío (solo el metamodelo integrado) o con el conjunto de datos de demostración **NexaTech Industries**, ideal para evaluación, formación y exploración de funciones. Incluye logotipos de producto en las aplicaciones y los componentes de TI, tres portales web publicados (un catálogo de aplicaciones, una cartera de entrega y la casa de procesos), un diagrama publicado, diagramas agrupados y marcados como favoritos, y un mapa de capacidades que comienza en el nivel macro.
 
 Establezca el flag de seed en `.env` **antes del primer arranque**:
 
@@ -71,6 +71,14 @@ Luego `docker compose up -d` (si ya ha arrancado, consulte «Restablecer y volve
 | `RESET_DB` | `false` | Elimina todas las tablas y las recrea desde cero al iniciar |
 
 `SEED_DEMO=true` ya incluye datos BPM y PPM — no es necesario establecer los flags de subconjunto por separado.
+
+!!! note "Los datos de demostración se cargan una sola vez"
+    Cada cargador se ejecuta **una vez por instalación** y lo registra. Eliminar
+    contenido de demostración — un diagrama de ejemplo, una encuesta de
+    demostración — es definitivo: no volverá en el siguiente reinicio, aunque
+    `SEED_DEMO=true` siga definido. Para recuperar el conjunto de datos de
+    demostración, restablece la base de datos (consulta *Restablecer y recargar*
+    más abajo).
 
 ### Cuenta de administrador de demostración
 
@@ -167,6 +175,31 @@ Coloque `cert.pem` y `key.pem` en `./certs/` (el directorio se monta en modo sol
 
 Para configuraciones detrás de un proxy inverso existente (Caddy, Traefik, Cloudflare Tunnel), deje `TURBO_EA_TLS_ENABLED=false` y deje que el proxy gestione TLS.
 
+## Exposición en la red
+
+Turbo EA contiene un mapa de todo su panorama de TI (aplicaciones, proveedores, costes y riesgos), por lo que debe operarlo como una aplicación interna. No necesita ningún acceso entrante desde internet, y sus llamadas salientes opcionales (la tienda de extensiones, la comprobación diaria de nuevas versiones, un proveedor de IA) salen por su conexión de salida habitual.
+
+- **Manténgalo fuera de la internet abierta.** Publíquelo en su red privada, o detrás de un balanceador de carga o un ingress internos, en lugar de en una dirección pública.
+- **Permita el acceso solo a dispositivos corporativos aprobados.** Acceda a él a través de su VPN o de una pasarela de acceso zero-trust (por ejemplo Cloudflare Access delante de un Cloudflare Tunnel, Microsoft Entra Private Access o Zscaler Private Access) y exija un dispositivo gestionado y conforme en la política de acceso condicional de su proveedor de identidad.
+- **Mantenga el inicio de sesión único.** Las restricciones de red se suman a [SSO](../admin/sso.md) y a los roles; no los sustituyen.
+- **Revise quién inicia sesión.** El [Registro de auditoría](../admin/audit-log.md) registra cada inicio de sesión, intento fallido y bloqueo con la dirección IP del cliente — el rastro del que parte una revisión de amenazas internas o de cuentas comprometidas. Detrás de un balanceador de carga o un ingress, defina `NGINX_TRUSTED_PROXIES` en el nginx perimetral (y mantenga activado `TRUST_PROXY_HEADERS` en el backend) para que registre la dirección de cada usuario en lugar de la del balanceador — consulte [Dirección IP del cliente](../admin/audit-log.md#client-ip-address).
+
+Algunas funciones existen precisamente para llegar a personas fuera de ese perímetro: un [diagrama publicado](../guide/diagrams.md) incrustado en un sitio externo, un [portal web](../admin/web-portals.md) público y un asistente de IA que se conecta al [servidor MCP](../admin/mcp.md) desde la nube de su proveedor. Cada una necesita una ruta hasta Turbo EA, así que actívelas de forma deliberada: manténgalas en la red interna siempre que pueda y, si no, exponga solo lo que necesitan.
+
+La mayoría de los ejemplos en la nube de [Kubernetes y nube](../admin/kubernetes.md) y todas las plantillas de [Servicios de contenedores gestionados](../admin/managed-containers.md) publican un endpoint público para que un primer despliegue sea accesible. Ambas páginas explican cómo hacerlo privado antes de pasar a producción.
+
+## Permitir la inserción de diagramas (opcional)
+
+Un [diagrama publicado](../guide/diagrams.md) puede insertarse en otro sitio — una página de Confluence, un portal de intranet — pero solo si indicas antes ese sitio. De forma predeterminada, ningún sitio externo puede colocar Turbo EA en un marco.
+
+```dotenv
+TURBO_EA_EMBED_ALLOWED_ORIGINS=https://tuempresa.atlassian.net
+```
+
+Separa varios orígenes con comas. Reinicia la pila para que el cambio surta efecto.
+
+Esto se aplica **solo** a las páginas de diagramas publicados. La aplicación en sí — incluido el editor de diagramas — no puede insertarse en ningún caso, y los enlaces publicados siguen funcionando al abrirlos directamente aunque no configures esto.
+
 ## Anclar una versión
 
 `docker compose pull` toma `:latest` por defecto. Para anclar a una versión específica en producción, establezca `TURBO_EA_TAG`:
@@ -180,6 +213,9 @@ Las versiones publicadas se etiquetan como `:<full-version>`, `:<major>.<minor>`
 ## Usar un PostgreSQL existente
 
 Si ya ejecuta una instancia de PostgreSQL gestionada o compartida, apunte el backend a ella y prescinda del servicio `db` integrado.
+
+!!! tip "¿Despliegue en Kubernetes?"
+    El [chart de Helm](../admin/kubernetes.md) instala Turbo EA en EKS, AKS, GKE o cualquier clúster contra exactamente este tipo de PostgreSQL externo; la misma página recorre cada nube. Sin clúster, la página [Servicios de contenedores gestionados](../admin/managed-containers.md) cubre Azure Container Apps, Cloud Run y ECS Fargate.
 
 Cree la base de datos y el usuario en su servidor existente:
 
@@ -199,6 +235,32 @@ POSTGRES_PASSWORD=your-password
 ```
 
 Luego inicie como de costumbre: `docker compose up -d`. El servicio `db` integrado sigue definido en `docker-compose.yml`; puede dejarlo en reposo o detenerlo explícitamente.
+
+### Presupuesto de conexiones
+
+El backend se ejecuta como un único proceso y abre **hasta `DB_POOL_SIZE + DB_MAX_OVERFLOW` conexiones (30 de forma predeterminada)**. El servicio `db` incluido permite 100, por lo que los valores predeterminados nunca causan problemas ahí. Una instancia gestionada en un plan económico suele limitar la base de datos muy por debajo de 30, y PostgreSQL responde entonces:
+
+```
+too many connections for database "turboea"
+```
+
+Compruebe sus límites antes de cambiar:
+
+```sql
+SELECT datname, datconnlimit FROM pg_database WHERE datname = 'turboea';
+SELECT rolname, rolconnlimit FROM pg_roles    WHERE rolname = 'turboea';
+SHOW max_connections;
+```
+
+`-1` en `datconnlimit` o `rolconnlimit` significa «sin límite específico»; cualquier valor inferior a 30 exige subir el tope o reducir el pool:
+
+```dotenv
+DB_POOL_SIZE=8
+DB_MAX_OVERFLOW=2
+DB_POOL_TIMEOUT=30
+```
+
+Un pool más pequeño significa menos solicitudes atendidas simultáneamente, no solicitudes perdidas: cuando el pool está lleno, una solicitud espera hasta `DB_POOL_TIMEOUT` segundos a que se libere una conexión. Deje algunas conexiones libres para las copias de seguridad y sus propias sesiones de `psql`.
 
 ## Verificar imágenes
 

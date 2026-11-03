@@ -1,6 +1,7 @@
 import { useEffect, useState, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import { useParams, useNavigate, useSearchParams } from "react-router-dom";
+import { DateField } from "@/components/DateField";
+import { useParams, useNavigate, useSearchParams } from "react-router";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
 import Button from "@mui/material/Button";
@@ -25,8 +26,9 @@ import TableCell from "@mui/material/TableCell";
 import TableHead from "@mui/material/TableHead";
 import TableRow from "@mui/material/TableRow";
 import useMediaQuery from "@mui/material/useMediaQuery";
-import { useTheme } from "@mui/material/styles";
+import { alpha, useTheme } from "@mui/material/styles";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import OriginChip from "@/components/OriginChip";
 import RichTextEditor from "./RichTextEditor";
 import EditableTable from "./EditableTable";
 import SignatureRequestDialog from "./SignatureRequestDialog";
@@ -38,8 +40,11 @@ import {
 } from "./soawTemplate";
 import { exportToDocx, exportToPdf } from "./soawExport";
 import { api } from "@/api/client";
+import { useSubmitOnce } from "@/hooks/useSubmitOnce";
 import { useDateFormat } from "@/hooks/useDateFormat";
+import { usePageSubject } from "@/hooks/usePageTitle";
 import type { Card, SoAW, SoAWSectionData, SoAWSignatory } from "@/types";
+import { DELIVERABLE_COLORS, RAG_COLORS, WARNING_STRONG_COLOR, brand } from "@/theme/tokens";
 
 // ─── constants ──────────────────────────────────────────────────────────────
 
@@ -63,6 +68,7 @@ export default function SoAWEditor() {
 
   // SoAW state
   const [name, setName] = useState("");
+  usePageSubject(name);
   const [initiativeId, setInitiativeId] = useState("");
   const [status, setStatus] = useState("draft");
   const [docInfo, setDocInfo] = useState({
@@ -106,6 +112,9 @@ export default function SoAWEditor() {
   const [signatories, setSignatories] = useState<SoAWSignatory[]>([]);
   const [signedAt, setSignedAt] = useState<string | null>(null);
   const [revisionNumber, setRevisionNumber] = useState(1);
+  // The channel the document was created through (MCP, API, …) — null for
+  // the web UI and for documents made before it was tracked.
+  const [createdVia, setCreatedVia] = useState<string | null>(null);
   const [signDialogOpen, setSignDialogOpen] = useState(false);
   const [rejectDialogOpen, setRejectDialogOpen] = useState(false);
   const [rejectComment, setRejectComment] = useState("");
@@ -162,6 +171,7 @@ export default function SoAWEditor() {
         setSignatories(data.signatories ?? []);
         setSignedAt(data.signed_at);
         setRevisionNumber(data.revision_number ?? 1);
+        setCreatedVia(data.created_via ?? null);
 
         // Merge persisted sections with template defaults so new template
         // sections added later still appear.
@@ -265,11 +275,15 @@ export default function SoAWEditor() {
 
   // ── save ───────────────────────────────────────────────────────────────
 
+  // One save at a time: a second click before the first answered would
+  // create the document twice.
+  const save = useSubmitOnce();
   const handleSave = async () => {
     if (!name.trim()) {
       setError(t("editor.documentNameRequired"));
       return;
     }
+    await save.run(async () => {
     setSaving(true);
     setError("");
     try {
@@ -297,8 +311,11 @@ export default function SoAWEditor() {
       } else {
         const created = await api.post<SoAW>("/soaw", payload);
         soawIdRef.current = created.id;
-        // Update URL without re-rendering
-        window.history.replaceState(null, "", `/ea-delivery/soaw/${created.id}`);
+        // Route to the saved record so `id` resolves: the header, the
+        // Preview and Request-signatures buttons and the `?action=` deep
+        // links all key off it. A bare `history.replaceState` left the
+        // editor in its "new document" shape until a reload.
+        navigate(`/ea-delivery/soaw/${created.id}`, { replace: true });
       }
       setSnack(t("editor.savedSuccessfully"));
     } catch (e) {
@@ -306,6 +323,7 @@ export default function SoAWEditor() {
     } finally {
       setSaving(false);
     }
+    });
   };
 
   // ── signing helpers ────────────────────────────────────────────────────
@@ -501,7 +519,7 @@ export default function SoAWEditor() {
             <MaterialSymbol icon="arrow_back" size={22} />
           </IconButton>
         </Tooltip>
-        {!compact && <MaterialSymbol icon="description" size={26} color="#e65100" />}
+        {!compact && <MaterialSymbol icon="description" size={26} color={DELIVERABLE_COLORS.soaw} />}
         <Typography
           variant={compact ? "subtitle1" : "h5"}
           sx={{ fontWeight: 700, flex: 1, minWidth: 0 }}
@@ -705,14 +723,12 @@ export default function SoAWEditor() {
             }
             disabled={isSigned}
           />
-          <TextField
+          <DateField
             label={t("editor.reviewDate")}
             fullWidth
-            type="date"
-            InputLabelProps={{ shrink: true }}
             value={docInfo.review_date}
-            onChange={(e) =>
-              setDocInfo((p) => ({ ...p, review_date: e.target.value }))
+            onChange={(v) =>
+              setDocInfo((p) => ({ ...p, review_date: v }))
             }
             disabled={isSigned}
           />
@@ -745,6 +761,7 @@ export default function SoAWEditor() {
               variant="outlined"
             />
           )}
+          <OriginChip origin={createdVia} />
         </Box>
       </Paper>
 
@@ -790,18 +807,14 @@ export default function SoAWEditor() {
                   />
                 </TableCell>
                 <TableCell sx={{ p: 0.5 }}>
-                  <TextField
+                  <DateField
                     size="small"
                     fullWidth
                     disabled={isSigned}
-                    type="date"
                     value={row.date}
-                    onChange={(e) =>
-                      updateVersionRow(idx, "date", e.target.value)
-                    }
+                    onChange={(v) => updateVersionRow(idx, "date", v)}
                     variant="standard"
                     InputProps={{ disableUnderline: true }}
-                    InputLabelProps={{ shrink: true }}
                     sx={{ px: 1 }}
                   />
                 </TableCell>
@@ -867,7 +880,7 @@ export default function SoAWEditor() {
         if (entry.kind === "custom") {
           const { cs } = entry;
           return (
-            <Paper key={cs.id} sx={{ p: 3, mb: 2, borderLeft: "4px solid #1976d2" }}>
+            <Paper key={cs.id} sx={{ p: 3, mb: 2, borderLeft: `4px solid ${brand.primary}` }}>
               <Box sx={{ display: "flex", alignItems: "center", mb: 1.5 }}>
                 <Chip label={t("editor.customLabel")} size="small" color="primary" sx={{ mr: 1 }} />
                 <Typography sx={{ fontWeight: 600, flex: 1 }}>
@@ -1105,7 +1118,7 @@ export default function SoAWEditor() {
             <MaterialSymbol
               icon={isSigned ? "verified" : "draw"}
               size={24}
-              color={isSigned ? "#2e7d32" : "#ed6c02"}
+              color={isSigned ? RAG_COLORS.green : WARNING_STRONG_COLOR}
             />
             <Typography variant="h6" sx={{ fontWeight: 700 }}>
               {t("editor.signatures")}
@@ -1124,13 +1137,16 @@ export default function SoAWEditor() {
                   border: "1px solid",
                   borderColor: sig.status === "signed" ? "success.light" : "divider",
                   borderRadius: 1,
-                  bgcolor: sig.status === "signed" ? "success.50" : "action.hover",
+                  bgcolor:
+                    sig.status === "signed"
+                      ? alpha(theme.palette.success.main, 0.08)
+                      : "action.hover",
                 }}
               >
                 {sig.status === "signed" ? (
                   <>
                     <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: 1 }}>
-                      <MaterialSymbol icon="verified" size={20} color="#2e7d32" />
+                      <MaterialSymbol icon="verified" size={20} color={RAG_COLORS.green} />
                       <Typography variant="subtitle2" sx={{ fontWeight: 700, color: "success.dark" }}>
                         {t("editor.sigApproved")}
                       </Typography>
@@ -1150,7 +1166,7 @@ export default function SoAWEditor() {
                 ) : (
                   <>
                     <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: 1 }}>
-                      <MaterialSymbol icon="pending" size={20} color="#ed6c02" />
+                      <MaterialSymbol icon="pending" size={20} color={WARNING_STRONG_COLOR} />
                       <Typography variant="subtitle2" sx={{ fontWeight: 700, color: "warning.dark" }}>
                         {t("editor.sigPending")}
                       </Typography>

@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
 import Alert from "@mui/material/Alert";
@@ -9,6 +9,7 @@ import MenuItem from "@mui/material/MenuItem";
 import ListItemIcon from "@mui/material/ListItemIcon";
 import ListItemText from "@mui/material/ListItemText";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import { RAG_COLORS, brand } from "@/theme/tokens";
 import { api } from "@/api/client";
 import CreateSoAWDialog from "@/features/ea-delivery/CreateSoAWDialog";
 import CreateAdrDialog from "@/features/ea-delivery/CreateAdrDialog";
@@ -19,7 +20,7 @@ import NewArtefactSplitButton, {
 } from "@/features/ea-delivery/initiatives/NewArtefactSplitButton";
 import { UNLINKED_KEY } from "@/features/ea-delivery/initiatives/InitiativeTreeSidebar";
 import CreateDiagramDialog from "@/features/diagrams/CreateDiagramDialog";
-import type { DiagramSummary, SoAW } from "@/types";
+import type { Card, DiagramSummary, SoAW } from "@/types";
 import type { useInitiativeData } from "@/features/ea-delivery/initiatives";
 
 /**
@@ -78,10 +79,16 @@ export default function EaDeliveryReport() {
 
   // ── Data from InitiativesTab (exposed via callback) ─────────────────────
   const dataRef = useRef<ReturnType<typeof useInitiativeData> | null>(null);
+  // What the dialogs render from lives in state, not only in the ref, so a
+  // refresh of the workspace data reaches a dialog that is already open.
+  const [initiatives, setInitiatives] = useState<Card[]>([]);
+  const [diagrams, setDiagrams] = useState<DiagramSummary[]>([]);
 
   const handleDataReady = useCallback(
     (d: ReturnType<typeof useInitiativeData>) => {
       dataRef.current = d;
+      setInitiatives(d.initiatives);
+      setDiagrams(d.diagrams);
     },
     [],
   );
@@ -183,27 +190,28 @@ export default function EaDeliveryReport() {
 
   const handleCreateArtefact = useCallback(
     (kind: ArtefactKind, initiativeId?: string) => {
-      const target = initiativeId && initiativeId !== UNLINKED_KEY ? initiativeId : "";
+      // Only a loaded initiative counts: a stale id (a deleted initiative still
+      // in the URL), the Unlinked bucket, or any id before the workspace has
+      // reported its initiatives is never handed on as a parent.
+      const init = initiatives.find((i) => i.id === initiativeId);
       if (kind === "soaw") {
-        handleCreateSoawForInitiative(target);
+        handleCreateSoawForInitiative(init?.id ?? "");
         return;
       }
       if (kind === "diagram") {
-        handleCreateDiagramForInitiative(target || undefined);
+        handleCreateDiagramForInitiative(init?.id);
         return;
       }
       if (kind === "adr") {
-        if (target) {
-          const init = dataRef.current?.initiatives.find((i) => i.id === target);
-          openAdrCreateDialog(
-            init ? [{ id: init.id, name: init.name, type: init.type }] : [],
-          );
-        } else {
-          openAdrCreateDialog([]);
-        }
+        openAdrCreateDialog(init ? [{ id: init.id, name: init.name, type: init.type }] : []);
       }
     },
-    [handleCreateSoawForInitiative, handleCreateDiagramForInitiative, openAdrCreateDialog],
+    [
+      initiatives,
+      handleCreateSoawForInitiative,
+      handleCreateDiagramForInitiative,
+      openAdrCreateDialog,
+    ],
   );
 
   // ── Render ─────────────────────────────────────────────────────────────
@@ -222,7 +230,7 @@ export default function EaDeliveryReport() {
         }}
       >
         <Box sx={{ display: "flex", alignItems: "center", flex: "1 1 auto", minWidth: 0 }}>
-          <MaterialSymbol icon="architecture" size={28} color="#1976d2" />
+          <MaterialSymbol icon="architecture" size={28} color={brand.primary} />
           <Box sx={{ ml: 1, minWidth: 0 }}>
             <Typography variant="h5" sx={{ fontWeight: 700 }}>
               {t("page.title")}
@@ -299,7 +307,7 @@ export default function EaDeliveryReport() {
           sx={{ color: "error.main" }}
         >
           <ListItemIcon>
-            <MaterialSymbol icon="delete" size={18} color="#d32f2f" />
+            <MaterialSymbol icon="delete" size={18} color={RAG_COLORS.red} />
           </ListItemIcon>
           <ListItemText>{t("menu.delete")}</ListItemText>
         </MenuItem>
@@ -314,7 +322,7 @@ export default function EaDeliveryReport() {
           navigate(`/ea-delivery/soaw/${created.id}`);
         }}
         fixedInitiativeId={soawCreateInitiativeId || undefined}
-        initiatives={dataRef.current?.initiatives ?? []}
+        initiatives={initiatives}
       />
 
       {/* ADR create dialog */}
@@ -340,8 +348,8 @@ export default function EaDeliveryReport() {
       <LinkDiagramsDialog
         open={linkOpen}
         onClose={() => setLinkOpen(false)}
-        diagrams={dataRef.current?.diagrams ?? []}
-        initiatives={dataRef.current?.initiatives ?? []}
+        diagrams={diagrams}
+        initiatives={initiatives}
         linkInitiativeId={linkInitiativeId}
         linkSelected={linkSelected}
         linking={linking}

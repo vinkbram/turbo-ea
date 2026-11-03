@@ -3,6 +3,7 @@ from fastapi import APIRouter
 from app.api.v1 import (
     adr,
     ai_suggest,
+    audit_log,
     auth,
     bookmarks,
     bpm,
@@ -11,13 +12,16 @@ from app.api.v1 import (
     bpm_workflow,
     calculations,
     capability_catalogue,
+    card_logos,
     cards,
     comments,
+    dashboards,
     diagram_groups,
     diagrams,
     documents,
     eol,
     events,
+    extensions,
     favorites,
     file_attachments,
     metamodel,
@@ -31,6 +35,7 @@ from app.api.v1 import (
     process_catalogue,
     relations,
     reports,
+    resources,
     risk_mitigation_tasks,
     risks,
     roles,
@@ -69,11 +74,13 @@ api_router.include_router(soaw.router)
 api_router.include_router(eol.router)
 api_router.include_router(events.router)
 api_router.include_router(mutation_batches.router)
+api_router.include_router(audit_log.router)
 api_router.include_router(users.router)
 api_router.include_router(notifications.router)
 api_router.include_router(surveys.router)
 api_router.include_router(settings.router)
 api_router.include_router(web_portals.router)
+api_router.include_router(dashboards.router)
 api_router.include_router(bpm.router)
 api_router.include_router(bpm_assessments.router)
 api_router.include_router(bpm_reports.router)
@@ -84,6 +91,9 @@ api_router.include_router(calculations.router)
 api_router.include_router(servicenow.router)
 api_router.include_router(migration.router)
 api_router.include_router(workspace.router)
+api_router.include_router(extensions.router)
+api_router.include_router(extensions.status_router)
+api_router.include_router(extensions.assets_router)
 api_router.include_router(turbolens.router)
 api_router.include_router(turbolens.cards_router)
 api_router.include_router(turbolens.compliance_router)
@@ -96,6 +106,8 @@ api_router.include_router(risks.cards_risks_router)
 api_router.include_router(risk_mitigation_tasks.risks_router)
 api_router.include_router(risk_mitigation_tasks.tasks_router)
 api_router.include_router(file_attachments.router)
+api_router.include_router(card_logos.router)
+api_router.include_router(resources.router)
 api_router.include_router(favorites.router)
 api_router.include_router(capability_catalogue.router)
 api_router.include_router(process_catalogue.router)

@@ -2,6 +2,8 @@
 
 O **Registo de Riscos** captura os riscos de arquitetura ao longo de todo o seu ciclo de vida — da identificação à mitigação, avaliação residual, monitorização e fecho (ou aceitação formal). Vive como o separador **Risco** do [módulo GRC](grc.md) em `/grc?tab=risk`.
 
+A grelha do registo pode ser **agrupada**: o botão *Agrupar por* na barra de ferramentas da tabela organiza os riscos sob cabeçalhos expansíveis por estado, categoria, nível inicial ou residual, ou responsável, com um grupo «Não definido» no topo — útil para percorrer o registo grupo a grupo numa reunião de revisão. Ao percorrer um grupo longo, o seu cabeçalho permanece fixo sob os cabeçalhos de coluna, pelo que nunca perde de vista em qual se encontra.
+
 ## Alinhamento com TOGAF
 
 O registo implementa o processo de Gestão de Riscos de Arquitetura da **TOGAF ADM Fase G — Governança da Implementação** (TOGAF 10 §27):
@@ -38,12 +40,16 @@ A mesma mecânica é acionada de forma independente para **cada tarefa de mitiga
 
 Os riscos são **muitos-para-muitos** com os cards. Um risco pode afetar várias Aplicações ou Componentes de TI, e um card pode ter vários riscos ligados:
 
-- A partir da página de detalhe do risco: painel **Cards afetados** → procurar e adicionar. Clique num `×` para desligar.
+- A partir da página de detalhe do risco: painel **Fichas afetadas** → escolha uma ficha e adicione-a. Clique num `×` para desligar. O seletor mostra logo uma lista navegável (não é preciso escrever), carrega mais fichas ao percorrer e esconde as que já estão associadas.
 - A partir de qualquer página de detalhe de card: o novo separador **Riscos** lista cada risco ligado a esse card, com um regresso em um clique ao registo.
+
+As fichas associadas são **agrupadas por tipo de ficha**, ordenadas alfabeticamente dentro de cada grupo e coloridas com a cor do próprio tipo, pelo que um risco que toca uma dúzia de fichas de vários tipos continua legível num relance. A mesma ordenação e as mesmas cores aplicam-se à coluna **Fichas** da grelha do registo, onde cada ficha surge como um chip na cor do seu tipo — a dica da célula lista o conjunto completo sob cabeçalhos de tipo.
 
 ## Tarefas de mitigação {: #mitigation-tasks }
 
 A mitigação é capturada como **itens de trabalho atribuídos**, não como texto livre. Na página de detalhe do risco, o painel **Tarefas de mitigação** substitui o antigo campo único «plano de mitigação» — cada linha é uma tarefa real com o próprio proprietário, data-limite, histórico e (opcionalmente) regra de recorrência.
+
+![Tarefas de mitigação na página de detalhes do risco](../assets/img/pt/97_risco_tarefas_mitigacao.png)
 
 ### Única vs. recorrente
 
@@ -92,6 +98,8 @@ Quando clica em **Criar risco** numa constatação não conforme (ver [TurboLens
 
 O botão **Exportar** do Registo de Riscos escreve um `.xlsx` de duas folhas: a folha 1 é a grelha de riscos filtrada, a folha 2 é uma linha por ciclo de cada tarefa de cada risco no mesmo filtro, incluindo tempo de antecedência e carimbo de ativação. Use-o para pacotes de auditoria ou para partes interessadas sem acesso ao Turbo EA. Cada linha de tarefa no painel de detalhe dispõe também do próprio botão **Exportar histórico** para um livro por tarefa.
 
+Um risco individual também pode ser impresso a partir da sua página de detalhes: **PDF** (ao lado de **Excluir**) abre um dossiê pronto para impressão — identificação, avaliação inicial e residual, tarefas de mitigação com seus ciclos mais recentes, cartões afetados, fluxo de trabalho e justificativa da aceitação — em uma nova aba, pronto para *Salvar como PDF* do navegador.
+
 ### Importação {: #import }
 
 O botão **Importar**, ao lado de «Exportar», carrega riscos em massa a partir de um ficheiro `.xlsx`. Clique em **Descarregar modelo** para obter um livro inicial com os cabeçalhos corretos, preencha um risco por linha e carregue-o. Uma linha cuja `reference` corresponde a um risco existente é **ignorada** (o importador nunca atualiza riscos existentes), pelo que reimportar um registo exportado anteriormente é idempotente; cada outra linha cria um risco **totalmente novo** com uma referência `R-NNNNNN` gerada automaticamente. A pré-visualização indica quantas linhas serão ignoradas antes de confirmar.
@@ -100,11 +108,24 @@ Colunas reconhecidas: `title` (obrigatório), `description`, `category`, `initia
 
 ## Matriz de riscos
 
+![A matriz de riscos 4×4 no registo de riscos](../assets/img/pt/78_matriz_riscos.png)
+
 Tanto a Visão Geral de Segurança do TurboLens como a página do Registo de Riscos apresentam um mapa de calor probabilidade × impacto 4×4. As células são **clicáveis** — clique numa para filtrar a lista abaixo por esse compartimento, clique novamente (ou no × do chip) para limpar. No Registo de Riscos pode alternar a matriz entre as vistas **Inicial** e **Residual** para que o progresso da mitigação apareça visualmente.
 
 ## Grelha do registo
 
-O registo é um AG Grid que segue os padrões da página [Inventário](inventory.md): colunas ordenáveis, filtráveis e redimensionáveis com preferências por utilizador persistidas (colunas visíveis, ordenação, estado da barra lateral). Um botão **+ Novo risco** na barra de ferramentas abre o diálogo de criação manual. O botão **Exportar** da barra de ferramentas escreve um `.xlsx` de duas folhas com a grelha de riscos filtrada na folha 1 e uma linha por ciclo de tarefa de mitigação na folha 2 — ver [Tarefas de mitigação → Exportação](#export) para o formato de colunas.
+O registo é um AG Grid que segue os padrões da página [Inventário](inventory.md): colunas ordenáveis, filtráveis e redimensionáveis com preferências por utilizador persistidas (colunas visíveis, ordenação, estado da barra lateral). Um botão **+ Novo risco** na barra de ferramentas abre o diálogo de criação manual. O botão **Exportar** da barra de ferramentas escreve um `.xlsx` de duas folhas com a grelha de riscos filtrada na folha 1 e uma linha por ciclo de tarefa de mitigação na folha 2 — ver [Tarefas de mitigação → Exportação](#export) para o formato de colunas. Uma coluna **Origem** indica se um risco foi introduzido à mão, promovido a partir de uma constatação de conformidade ou criado por uma extensão, e segue o filtro Origem da barra lateral.
+
+### Filtrar por fichas afetadas
+
+A barra lateral de filtros à esquerda tem uma secção **Fichas afetadas** que responde às perguntas de paisagem que o filtro de coluna não cobre:
+
+- **Fichas** — escolha uma ou mais fichas concretas para ver todos os riscos que afetam *qualquer uma* delas («mostrar todos os riscos que afetam as aplicações A, B e C»). A lista oferece cada ficha associada a pelo menos um risco, pesquisável por nome.
+- **Tipo de ficha** — marque um ou mais tipos para ver todos os riscos que tocam *qualquer* ficha desses tipos («mostrar todos os riscos que afetam uma aplicação»), sem nomear fichas individuais.
+
+Cada lista corresponde a **qualquer uma** das suas próprias seleções; as duas listas combinam-se com **e**. Marcar `Application` e escolher a ficha *Payments Gateway* devolve portanto os riscos que afetam Payments Gateway **e** tocam pelo menos uma aplicação.
+
+Tal como qualquer outro filtro da barra lateral, estes restringem a página inteira — os mosaicos de KPI, a matriz 4×4, a grelha e ambas as folhas da exportação `.xlsx` seguem a seleção ativa.
 
 ## Propagação Risco ↔ Constatação
 

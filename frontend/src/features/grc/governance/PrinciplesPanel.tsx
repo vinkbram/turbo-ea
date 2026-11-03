@@ -5,6 +5,8 @@ import CircularProgress from "@mui/material/CircularProgress";
 import MuiCard from "@mui/material/Card";
 import CardContent from "@mui/material/CardContent";
 import Typography from "@mui/material/Typography";
+import { useTheme } from "@mui/material/styles";
+import LinkifiedText from "@/components/LinkifiedText";
 import { api } from "@/api/client";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { surface } from "@/theme/tokens";
@@ -12,6 +14,7 @@ import type { EAPrinciple } from "@/types";
 
 export default function PrinciplesPanel() {
   const { t } = useTranslation("grc");
+  const theme = useTheme();
   const [loading, setLoading] = useState(true);
   const [principles, setPrinciples] = useState<EAPrinciple[]>([]);
 
@@ -51,7 +54,7 @@ export default function PrinciplesPanel() {
           borderRadius: 2,
         }}
       >
-        <MaterialSymbol icon="bookmark_star" size={40} color="#bbb" />
+        <MaterialSymbol icon="bookmark_star" size={40} color={theme.palette.action.disabled} />
         <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
           {t("governance.principles.empty")}
         </Typography>
@@ -92,7 +95,7 @@ export default function PrinciplesPanel() {
                 </Typography>
                 {p.description && (
                   <Typography variant="body2" color="text.secondary" sx={{ mb: 0.5 }}>
-                    {p.description}
+                    <LinkifiedText text={p.description} />
                   </Typography>
                 )}
                 {(p.rationale || p.implications) && (
@@ -114,7 +117,7 @@ export default function PrinciplesPanel() {
                                 color="text.secondary"
                                 sx={{ py: 0.1 }}
                               >
-                                {line}
+                                <LinkifiedText text={line} />
                               </Typography>
                             ))}
                         </Box>
@@ -137,7 +140,7 @@ export default function PrinciplesPanel() {
                                 color="text.secondary"
                                 sx={{ py: 0.1 }}
                               >
-                                {line}
+                                <LinkifiedText text={line} />
                               </Typography>
                             ))}
                         </Box>

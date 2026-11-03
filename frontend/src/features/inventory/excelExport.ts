@@ -1,28 +1,46 @@
 import * as XLSX from "xlsx";
 
 import { api } from "@/api/client";
+import { fetchCardsByIdsLenient } from "@/api/cardsByIds";
 import i18n from "@/i18n";
 import { typeLabel } from "@/hooks/useResolveLabel";
-import type { Card, CardType, Relation, RelationType } from "@/types";
+import type { Card, CardType, Relation, RelationType, StakeholderRoleOption } from "@/types";
+import { escapeListItem, LIST_SEPARATOR, WORKBOOK_FORMAT_VERSION } from "./listCell";
 
 /**
  * Excel export — LeanIX-style multi-sheet workbook.
  *
  * For a single-type selection, only that type's card sheet is produced
- * (plus an optional `Relations` sheet if any of its relation types carry
- * attributes). For mixed selections, every card type present produces its
- * own sheet, and the workbook can be edited and re-imported in one shot.
+ * (plus the `Relations` sheet). For mixed selections, every card type present
+ * produces its own sheet, and the workbook can be edited and re-imported in
+ * one shot.
  *
  * Card sheets carry:
  *   - core columns (id, type, name, parent_path, …)
  *   - `attr_<key>` columns derived from `fields_schema`
- *   - `rel:<relation_type_key>` columns for relation types whose source is
- *     this card type and whose `attributes_schema` is empty (the simple
- *     case that fits in a comma-separated cell)
+ *   - `rel:<relation_type_key>` columns, one per relation type whose source
+ *     is this card type, holding the target refs separated by `; ` (the cell
+ *     grammar lives in `listCell.ts`)
+ *   - a `tags` column of `Group: Tag` entries, also separated by `; `
+ *   - `stakeholder:<role_key>` columns — one per stakeholder role of the
+ *     sheet's type, cells of semicolon-separated email addresses
+ *     (`ada@corp.com; bob@corp.com`), mirroring LeanIX's
+ *     `subscriptions:<RoleType>` convention. Emails are the only user
+ *     reference (display names collide); `serializeStakeholderCell` /
+ *     `parseStakeholderEntry` in excelImport.ts are the two halves of the
+ *     round-trip.
  *
- * The `Relations` sheet captures relation rows for relation types that
- * carry attributes (cost, description, etc.) — these need a column per
- * attribute and so can't live inline on the card sheet.
+ * The `Relations` sheet carries **one row per relation** of the exported
+ * cards — every relation type, not only those with attributes — because it is
+ * the only place a relation's own values (`attr_<key>`) and `description` can
+ * be read or filled in. A relation type that carries values has no inline
+ * card-sheet column, since that cell is a list of names with nowhere to put
+ * them; so when this sheet listed only types that ALREADY had attributes,
+ * giving a relation type its first value left that value with no row anywhere
+ * in the workbook (#1089).
+ *
+ * Its `attr_*` columns are the union over the relation types touching the
+ * exported card types only — not the whole metamodel.
  *
  * Reference encoding for relation cells and the Relations sheet: the
  * target card's `name` when unique within `(target_type, name)` across
@@ -30,14 +48,30 @@ import type { Card, CardType, Relation, RelationType } from "@/types";
  * escapes mirroring `parent_path`). This matches the backend's
  * `CardResolver.resolve()` matching rules.
  */
-const FORMAT_VERSION = "2";
+// 3: the `Relations` sheet became values-only — it lost its `action` column and
+// no longer creates or deletes relations. A version-2 workbook still imports;
+// the mismatch banner is what tells its author that an `action = delete` row is
+// no longer honoured.
+// 4: the `tags` column is `; `-separated like every other list cell, and a `;`
+// inside a value is escaped `\;` (#1171). A version-3 workbook imports with
+// nothing lost — `isCurrentWorkbookFormat()` in `listCell.ts`.
+const FORMAT_VERSION = WORKBOOK_FORMAT_VERSION;
 const LIFECYCLE_PHASES = ["plan", "phaseIn", "active", "phaseOut", "endOfLife"] as const;
 const MAX_PATH_DEPTH = 8;
+// Card ids per `GET /relations?card_ids=` request. Keeps URLs reasonable and
+// stays under the endpoint's 500-id cap. (Cards by id go through
+// `fetchCardsByIdsLenient`, which chunks on its own.)
+const RELATION_ID_CHUNK = 200;
 const META_SHEET_NAME = "_Meta";
 const RELATIONS_SHEET_NAME = "Relations";
 
+/** Escape a card name for a ref or `parent_path`: `\` first, then the two
+ * characters the ref grammar gives a meaning — `/` (path separator) and `;`
+ * (list separator in a `rel:` cell, #1171). `decodePath()` reads any `\x`
+ * back as `x`, so `parent_path` and the `Relations` sheet take the `;`
+ * escape too without needing it. */
 export function encodePathSegment(name: string): string {
-  return name.replace(/\\/g, "\\\\").replace(/\//g, "\\/");
+  return name.replace(/\\/g, "\\\\").replace(/\//g, "\\/").replace(/;/g, "\\;");
 }
 
 function buildParentPath(card: Card, byId: Map<string, Card>): string {
@@ -76,6 +110,24 @@ function buildCardRef(
   const parentPath = buildParentPath(card, byId);
   if (!parentPath) return safeName;
   return `${parentPath} / ${safeName}`;
+}
+
+/**
+ * Serialize one role's stakeholders to a cell: plain email addresses joined
+ * with `; ` — the same convention as LeanIX's `subscriptions:<RoleType>`
+ * export columns. Emails are the only stable, unambiguous user reference
+ * (display names collide); a stakeholder without an email (shouldn't happen
+ * — users always have one) degrades to the display name so the data is at
+ * least visible in the sheet.
+ */
+export function serializeStakeholderCell(
+  card: Card,
+  roleKey: string,
+): string {
+  return (card.stakeholders || [])
+    .filter((s) => s.role === roleKey)
+    .map((s) => s.user_email?.trim() || s.user_display_name?.trim() || s.user_id)
+    .join("; ");
 }
 
 function exportTimestamp(now: Date = new Date()): string {
@@ -128,62 +180,83 @@ function sheetNameForType(type: CardType, taken: Set<string>): string {
 }
 
 /**
- * Fetch every active relation in one round-trip and filter client-side to
- * outgoing edges from the export's source set. Replaces an earlier per-card
- * loop that was both O(N) HTTP calls and silently swallowed any single
- * failure into an empty list — making the workbook ship with empty `rel:`
- * columns when the network blipped on any one request.
+ * Fetch every relation touching the exported cards, in both directions.
+ *
+ * Scoped server-side via `GET /relations?card_ids=`, chunked like
+ * `enrichMissingCards` below — this used to pull *every* relation in the
+ * instance and filter client-side, which grew linearly with the landscape no
+ * matter how small the export. (An earlier version before that did one request
+ * per card, which was O(N) HTTP calls and silently swallowed any single
+ * failure into an empty list.)
+ *
+ * `card_ids` matches source **or** target, so a relation whose two endpoints
+ * land in different chunks comes back twice — dedup by relation id.
+ *
+ * BOTH directions are kept. The `Relations` sheet lists a relation once,
+ * naming both of its ends, so a relation pointing *at* an exported card
+ * belongs there just as much as one leaving it; the old
+ * `.filter(r => sourceIds.has(r.source_id))` dropped those outright. The
+ * card sheets still take only the outgoing half — see `outgoingBySource`.
+ *
+ * A failing chunk is deliberately NOT swallowed: half the relations is worse
+ * than none, because the workbook would look complete while quietly missing
+ * edges. Letting it throw aborts the download, exactly as the single-request
+ * version did. (Contrast `enrichMissingCards`, which does skip failed
+ * chunks — it degrades a ref to a bare name, it never drops a row.)
  */
-async function fetchOutgoingRelations(sourceIds: Set<string>): Promise<Relation[]> {
-  if (sourceIds.size === 0) return [];
-  const rels = await api.get<Relation[]>("/relations");
-  return rels.filter((r) => sourceIds.has(r.source_id));
+async function fetchRelationsForCards(cardIds: Set<string>): Promise<Relation[]> {
+  if (cardIds.size === 0) return [];
+  const ids = [...cardIds];
+  const byId = new Map<string, Relation>();
+  for (let i = 0; i < ids.length; i += RELATION_ID_CHUNK) {
+    const chunk = ids.slice(i, i + RELATION_ID_CHUNK);
+    const rels = await api.get<Relation[]>(`/relations?card_ids=${chunk.join(",")}`);
+    for (const rel of rels) byId.set(rel.id, rel);
+  }
+  return [...byId.values()];
 }
 
 /**
  * Top up `byId` with cards we know we'll need to render relation refs but
- * that aren't part of the export's filtered slice. Uses `GET /cards?ids=`
- * (existing endpoint, batched up to ~200 ids per request to keep URLs
- * reasonable) so single-type exports still resolve cross-type targets to
- * proper `parent_path/name` refs.
+ * that aren't part of the export's filtered slice. Uses
+ * `fetchCardsByIdsLenient` (chunked so no URL hits a proxy limit; a failed
+ * chunk is skipped) so single-type exports still resolve cross-type endpoints
+ * to proper `parent_path/name` refs.
  *
- * Walks ancestors too: the immediate target's parent chain is needed to
+ * Fed BOTH endpoints of every relation, not just targets: a `Relations` row
+ * writes a `source_ref` as well, and for a relation pointing *at* an exported
+ * card that source is the one outside the slice.
+ *
+ * Walks ancestors too: the immediate card's parent chain is needed to
  * reconstruct the path. Bounded by MAX_PATH_DEPTH levels so a corrupt
  * cycle can't spin forever.
  */
-async function enrichMissingTargets(
+async function enrichMissingCards(
   byId: Map<string, Card>,
-  targetIds: Iterable<string>,
+  cardIds: Iterable<string>,
 ): Promise<void> {
-  const queue: string[] = [];
-  for (const tid of targetIds) {
-    if (!byId.has(tid)) queue.push(tid);
+  let level: string[] = [];
+  const queued = new Set<string>();
+  for (const cid of cardIds) {
+    if (byId.has(cid) || queued.has(cid)) continue;
+    queued.add(cid);
+    level.push(cid);
   }
-  const CHUNK = 200;
-  for (let depth = 0; depth < MAX_PATH_DEPTH && queue.length > 0; depth++) {
+  for (let depth = 0; depth < MAX_PATH_DEPTH && level.length > 0; depth++) {
     const nextLevel: string[] = [];
-    for (let i = 0; i < queue.length; i += CHUNK) {
-      const chunk = queue.slice(i, i + CHUNK);
-      let resp: { items: Card[] };
-      try {
-        resp = await api.get<{ items: Card[] }>(
-          `/cards?ids=${chunk.join(",")}&page_size=${CHUNK}`,
-        );
-      } catch {
-        // Permission-denied or transient error: skip this chunk. The
-        // exporter will fall back to bare names for any target whose
-        // full card we couldn't fetch.
-        continue;
-      }
-      for (const card of resp.items) {
-        if (!byId.has(card.id)) byId.set(card.id, card);
-        if (card.parent_id && !byId.has(card.parent_id)) {
-          nextLevel.push(card.parent_id);
-        }
+    // Lenient: a permission-denied or transient chunk is skipped, and the
+    // exporter falls back to bare names for any endpoint whose full card we
+    // couldn't fetch.
+    const { cards } = await fetchCardsByIdsLenient(level);
+    for (const card of cards) {
+      if (!byId.has(card.id)) byId.set(card.id, card);
+      const parentId = card.parent_id;
+      if (parentId && !byId.has(parentId) && !queued.has(parentId)) {
+        queued.add(parentId);
+        nextLevel.push(parentId);
       }
     }
-    queue.length = 0;
-    queue.push(...nextLevel);
+    level = nextLevel;
   }
 }
 
@@ -224,6 +297,7 @@ function buildCardRowForType(
   attrFieldKeys: string[],
   attrIsCost: Map<string, boolean>,
   canViewCosts: boolean,
+  stakeholderRoleKeys: string[] = [],
 ): Record<string, unknown> {
   const row: Record<string, unknown> = {
     id: card.id,
@@ -232,12 +306,18 @@ function buildCardRowForType(
     description: card.description ?? "",
     subtype: card.subtype ?? "",
     parent_path: buildParentPath(card, byId),
+    // The raw option key, not its label: the importer resolves keys, so an
+    // export has to round-trip. Every other option-valued column does the same.
+    parent_label: card.parent_label ?? "",
     external_id: card.external_id ?? "",
+    reference: card.reference ?? "",
     alias: card.alias ?? "",
     approval_status: card.approval_status ?? "",
+    // `; `, not `, `: a tag name may hold a comma ("Acme, Inc."), and the
+    // importer would read it as two tags (#1171).
     tags: (card.tags || [])
-      .map((tg) => (tg.group_name ? `${tg.group_name}: ${tg.name}` : tg.name))
-      .join(", "),
+      .map((tg) => escapeListItem(tg.group_name ? `${tg.group_name}: ${tg.name}` : tg.name))
+      .join(LIST_SEPARATOR),
   };
 
   for (const phase of LIFECYCLE_PHASES) {
@@ -252,14 +332,23 @@ function buildCardRowForType(
 
   for (const rt of inlineRelTypes) {
     const targets = outgoingByRelType.get(rt.key) || [];
+    // Alphabetical, not the backend's UUID order — so re-exporting an
+    // unchanged landscape produces an identical cell and a real edit is the
+    // only thing that shows up in a diff.
     // Semicolons (not commas) separate targets within a cell — card names
-    // are free-form and commonly contain `,` (e.g. "Acme, Inc."). Read by
-    // `splitRelationCell()` in `excelImport.ts`, which also accepts the
-    // old comma format for backwards compatibility with workbooks
-    // exported before this convention.
+    // are free-form and commonly contain `,` (e.g. "Acme, Inc."), and a `;`
+    // inside a name is escaped by `encodePathSegment()`. Read by
+    // `splitListCell()` (`listCell.ts`),
+    // which never treats a comma as a separator in a workbook carrying
+    // `_Meta` — so a lone "This is X, it does Y" stays one target (#1171).
     row[`rel:${rt.key}`] = targets
       .map((t) => buildTargetRef(t, byId, nameAmbiguity))
-      .join("; ");
+      .sort((a, b) => a.localeCompare(b, i18n.language, { sensitivity: "base" }))
+      .join(LIST_SEPARATOR);
+  }
+
+  for (const roleKey of stakeholderRoleKeys) {
+    row[`stakeholder:${roleKey}`] = serializeStakeholderCell(card, roleKey);
   }
 
   // Type is the same across the sheet; keep the column for clarity but
@@ -290,17 +379,21 @@ export async function buildExportWorkbook(
   const byId = new Map<string, Card>();
   for (const card of cards) byId.set(card.id, card);
 
-  // Single round-trip: every active outgoing relation from the export set.
-  // (See fetchOutgoingRelations for why this replaced the previous per-card loop.)
-  const sourceIdSet = new Set(cards.map((c) => c.id));
-  const allRelations = await fetchOutgoingRelations(sourceIdSet);
+  // Single round-trip: every active relation touching the export set, in both
+  // directions. (See fetchRelationsForCards for why this replaced the previous
+  // per-card loop, and why the incoming half is kept.)
+  const exportedIdSet = new Set(cards.map((c) => c.id));
+  const allRelations = await fetchRelationsForCards(exportedIdSet);
 
-  // Top up `byId` with relation targets that aren't in the filtered export
+  // Top up `byId` with relation endpoints that aren't in the filtered export
   // (e.g. when the grid is filtered to Applications, the ITComponent on
   // the other end of each `depends_on` won't be in `cards`). Without this
   // we lose the parent_path needed for disambiguated refs — and previously
   // we dropped the relations entirely.
-  await enrichMissingTargets(byId, allRelations.map((r) => r.target_id));
+  await enrichMissingCards(
+    byId,
+    allRelations.flatMap((r) => [r.source_id, r.target_id]),
+  );
 
   // Detect (type, name) ambiguity across *every card we may reference* —
   // exported set plus the targets we just fetched. Bare names are safe
@@ -310,12 +403,15 @@ export async function buildExportWorkbook(
     const key = `${card.type}|${card.name.trim().toLowerCase()}`;
     nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
   }
-  // Also account for targets whose card we couldn't fetch — use the
+  // Also account for endpoints whose card we couldn't fetch — use the
   // embedded ref's `type` + `name` from the relation payload. If the same
   // (type, name) appears more than once across these, treat it as ambiguous.
+  // Both ends: a `Relations` row writes a `source_ref` as well, and an
+  // incoming relation's source is exactly the card we may have missed.
   for (const rel of allRelations) {
-    if (!byId.has(rel.target_id) && rel.target) {
-      const key = `${rel.target.type}|${rel.target.name.trim().toLowerCase()}`;
+    for (const ref of [rel.source, rel.target]) {
+      if (!ref || byId.has(ref.id)) continue;
+      const key = `${ref.type}|${ref.name.trim().toLowerCase()}`;
       nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
     }
   }
@@ -327,8 +423,15 @@ export async function buildExportWorkbook(
   // Group relations by source_id then by relation_type_key for fast lookup
   // during row building. Use TargetHandle so a missing-from-byId target
   // still gets emitted via the embedded `rel.target` ref.
+  //
+  // Outgoing only. `allRelations` now carries both directions for the
+  // `Relations` sheet's benefit, but a card sheet's `rel:` cell means "the
+  // targets of this row's card", and the importer reads it back that way.
+  // Without this guard an incoming relation would file itself under a source
+  // card that isn't even in the export.
   const outgoingBySource = new Map<string, Map<string, TargetHandle[]>>();
   for (const rel of allRelations) {
+    if (!exportedIdSet.has(rel.source_id)) continue;
     const targetCard = byId.get(rel.target_id);
     let handle: TargetHandle;
     if (targetCard) {
@@ -376,16 +479,26 @@ export async function buildExportWorkbook(
     costKeysByType.set(t.key, set);
   }
 
-  // Inline vs Relations-sheet split for relation types.
-  // Inline: cardinality permits multiple sources/targets *and* no attributes.
-  // Relations sheet: attribute-bearing relation types.
-  const inlineRelTypes = relationTypes.filter(
-    (rt) =>
-      !rt.is_hidden && (!rt.attributes_schema || rt.attributes_schema.length === 0),
-  );
+  // One `rel:<key>` column per relation type that STARTS at the sheet's card
+  // type. That is the whole rule — no exception for types that carry values.
+  // Splitting on `attributes_schema` is what produced a sheet showing four of
+  // an Organization's five outgoing relation types and silently omitting
+  // `relOrgToApp` because it happens to carry a Usage Type.
+  const inlineRelTypes = relationTypes.filter((rt) => !rt.is_hidden);
+  const relTypeByKey = new Map(relationTypes.map((rt) => [rt.key, rt]));
+
+  // Attribute columns for the `Relations` sheet, scoped to relation types with
+  // an end among the exported types. Unscoped, an Organization export carried
+  // `attr_supportType`, `attr_flowDirection`, `attr_crud*` and
+  // `attr_costTotalAnnual` from App↔ITC / App↔Interface / App↔DataObject —
+  // eight columns of which one was meaningful.
+  const exportedTypeKeys = new Set(typesInExport.map((t) => t.key));
   const attributeRelTypes = relationTypes.filter(
     (rt) =>
-      !rt.is_hidden && rt.attributes_schema && rt.attributes_schema.length > 0,
+      !rt.is_hidden &&
+      rt.attributes_schema &&
+      rt.attributes_schema.length > 0 &&
+      (exportedTypeKeys.has(rt.source_type_key) || exportedTypeKeys.has(rt.target_type_key)),
   );
 
   // Per-type card sheets.
@@ -400,6 +513,20 @@ export async function buildExportWorkbook(
     // Relation types whose forward direction starts from this type. Hidden
     // types and attribute-bearing types are excluded.
     const inlineForType = inlineRelTypes.filter((rt) => rt.source_type_key === type.key);
+
+    // Stakeholder roles for this type — one `stakeholder:<role>` column each.
+    // Fetched from /stakeholder-roles (the authoritative source; the JSONB
+    // copy on CardType can lag behind the role-definition table). A fetch
+    // failure degrades to a workbook without stakeholder columns.
+    let stakeholderRoleKeys: string[] = [];
+    try {
+      const roles = await api.get<StakeholderRoleOption[]>(
+        `/stakeholder-roles?type_key=${encodeURIComponent(type.key)}`,
+      );
+      stakeholderRoleKeys = roles.map((r) => r.key);
+    } catch {
+      stakeholderRoleKeys = [];
+    }
 
     const rows: Record<string, unknown>[] = [];
     for (const card of cardsOfType) {
@@ -416,6 +543,7 @@ export async function buildExportWorkbook(
           attrFieldKeys.filter((k) => !attrIsCost.get(k) || canViewCosts),
           attrIsCost,
           canViewCosts,
+          stakeholderRoleKeys,
         ),
       );
     }
@@ -447,6 +575,7 @@ export async function buildExportWorkbook(
             attrFieldKeys,
             attrIsCost,
             canViewCosts,
+            stakeholderRoleKeys,
           ),
         ];
     const ws = XLSX.utils.json_to_sheet(headerSeed);
@@ -460,9 +589,21 @@ export async function buildExportWorkbook(
     XLSX.utils.book_append_sheet(wb, ws, sheetNameForType(type, takenSheetNames));
   }
 
-  // Relations sheet (attribute-bearing only). The card-sheet inline columns
-  // already cover simple relations.
-  if (attributeRelTypes.length > 0) {
+  // Relations sheet — what a relation HOLDS, never who is linked.
+  //
+  // Membership is the card sheets' job, for every relation type without
+  // exception. This sheet is the annex for the values a `rel:` cell has no room
+  // for: one row per relation whose type carries an `attributes_schema`, in
+  // both directions so an Application export can still edit the Usage Type on
+  // the `Organization uses Application` relations pointing at it.
+  //
+  // It therefore has no `action` column: it cannot create a relation and it
+  // never deletes one. A row removed from the file removes nothing — a person
+  // trimming a workbook down to the rows they care about must not lose data,
+  // and the sheet has no trustworthy scope to delete within anyway (the
+  // importer's baseline is fetched per relation TYPE, instance-wide, and this
+  // sheet legitimately omits hidden types and unresolvable endpoints).
+  {
     const relRows: Record<string, unknown>[] = [];
     const attrColumnSet = new Set<string>();
     for (const rt of attributeRelTypes) {
@@ -471,9 +612,15 @@ export async function buildExportWorkbook(
         attrColumnSet.add(`attr_${f.key}`);
       }
     }
+    const attributeRelTypeKeys = new Set(attributeRelTypes.map((r) => r.key));
+    // Sort so two exports of the same landscape are byte-identical and an edit
+    // shows up as one changed row. The backend returns relations in UUID order,
+    // concatenated per fetch chunk, which diffs against itself for nothing.
+    const sortable: { row: Record<string, unknown>; sortKey: [string, string, string] }[] = [];
     for (const rel of allRelations) {
-      const rt = attributeRelTypes.find((r) => r.key === rel.type);
-      if (!rt) continue;
+      const rt = relTypeByKey.get(rel.type);
+      if (!rt || rt.is_hidden) continue;
+      if (!attributeRelTypeKeys.has(rt.key)) continue;
       // Build endpoint handles in the same TargetHandle shape used for inline
       // relations — full card when available, otherwise the embedded ref.
       const sourceCard = byId.get(rel.source_id);
@@ -491,8 +638,11 @@ export async function buildExportWorkbook(
         targetHandle = { kind: "ref", type: rel.target.type, name: rel.target.name };
       }
       if (!sourceHandle || !targetHandle) continue;
+      const sourceName =
+        sourceHandle.kind === "card" ? sourceHandle.card.name : sourceHandle.name;
+      const targetName =
+        targetHandle.kind === "card" ? targetHandle.card.name : targetHandle.name;
       const row: Record<string, unknown> = {
-        action: "upsert",
         relation_type: rel.type,
         source_type: sourceHandle.kind === "card" ? sourceHandle.card.type : sourceHandle.type,
         source_ref: buildTargetRef(sourceHandle, byId, nameAmbiguity),
@@ -511,8 +661,17 @@ export async function buildExportWorkbook(
         const val = (rel.attributes || {})[fieldKey];
         row[colKey] = Array.isArray(val) ? val.join(", ") : (val ?? "");
       }
-      relRows.push(row);
+      sortable.push({ row, sortKey: [sourceName, rel.type, targetName] });
     }
+    const locale = i18n.language;
+    sortable.sort((a, b) => {
+      for (let i = 0; i < 3; i++) {
+        const cmp = a.sortKey[i].localeCompare(b.sortKey[i], locale, { sensitivity: "base" });
+        if (cmp !== 0) return cmp;
+      }
+      return 0;
+    });
+    for (const { row } of sortable) relRows.push(row);
     if (relRows.length > 0) {
       const ws = XLSX.utils.json_to_sheet(relRows);
       ws["!cols"] = autoSizeColumns(relRows);
@@ -542,7 +701,14 @@ export async function buildExportWorkbook(
 
 /** Render a single grid cell value to a flat string for the current-view
  * export. Mirrors what the grid shows: arrays join with ", ", tag refs
- * collapse to "Group: Tag", and plain objects fall back to their `name`. */
+ * collapse to "Group: Tag", and plain objects fall back to their `name`.
+ *
+ * The array/object branches are a safety net, not the main path: the caller
+ * reads cells through AG Grid's `getCellValue({ useFormatter: true })`, which
+ * has already applied each column's `valueFormatter` (and joined any leftover
+ * array) by the time we see the value. Display text is a column's
+ * responsibility — a column that needs a label instead of a key gets a
+ * `valueFormatter`, it does not get special-cased here. */
 function stringifyViewCell(value: unknown): string {
   if (value === null || value === undefined) return "";
   if (Array.isArray(value)) {
@@ -586,13 +752,19 @@ export function buildCurrentViewWorkbook(
   columns: { colId: string; headerName: string }[],
   options: CurrentViewOptions = {},
 ): XLSX.WorkBook {
-  // Build unique, stable header labels (two columns can share a display name;
-  // object keys can't collide, so disambiguate with the colId on conflict).
+  // Build unique, stable header labels. Two columns can share a display name,
+  // but `json_to_sheet` addresses cells by `header.indexOf(key)`, so two equal
+  // headers would resolve to the same column and silently collapse one of
+  // them. The colId suffix settles the ordinary clash; the counter covers the
+  // case where that suffixed name is itself another column's literal header.
   const usedHeaders = new Set<string>();
   const headerFor = new Map<string, string>();
   for (const col of columns) {
     let header = col.headerName?.trim() || col.colId;
     if (usedHeaders.has(header)) header = `${header} (${col.colId})`;
+    for (let n = 2; usedHeaders.has(header); n++) {
+      header = `${col.headerName?.trim() || col.colId} (${col.colId} ${n})`;
+    }
     usedHeaders.add(header);
     headerFor.set(col.colId, header);
   }

@@ -161,7 +161,6 @@ export function exportTaskHistory(task: MitigationTask, riskReference: string): 
     const ref = task.reference || task.id;
     XLSX.writeFile(wb, `mitigation-task-${ref}-${timestamp()}.xlsx`);
   } catch (err) {
-    // eslint-disable-next-line no-console
     console.error("Failed to export mitigation task history:", err);
     throw err;
   }
@@ -172,6 +171,7 @@ interface RiskRow {
   title: string;
   description: string;
   category: string;
+  source: string;
   initial_level: string;
   residual_level: string;
   status: string;
@@ -187,6 +187,7 @@ export function risksToRows(risks: Risk[]): RiskRow[] {
     title: r.title,
     description: r.description ?? "",
     category: r.category,
+    source: r.source_type,
     initial_level: r.initial_level,
     residual_level: r.residual_level ?? "",
     status: r.status,
@@ -202,6 +203,7 @@ const RISK_COLUMNS: readonly (keyof RiskRow)[] = [
   "title",
   "description",
   "category",
+  "source",
   "initial_level",
   "residual_level",
   "status",
@@ -241,7 +243,6 @@ export function exportRegister(risks: Risk[], allTasks: MitigationTask[]): void 
     XLSX.utils.book_append_sheet(wb, buildOccurrenceSheet(taskRows), "Mitigation tasks");
     XLSX.writeFile(wb, `risk-register-${timestamp()}.xlsx`);
   } catch (err) {
-    // eslint-disable-next-line no-console
     console.error("Failed to export risk register:", err);
     throw err;
   }

@@ -1,6 +1,8 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { createContext, useState, useEffect, useCallback, useContext, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
+import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
+import CircularProgress from "@mui/material/CircularProgress";
 import Typography from "@mui/material/Typography";
 import Chip from "@mui/material/Chip";
 import IconButton from "@mui/material/IconButton";
@@ -13,6 +15,10 @@ import ToggleButton from "@mui/material/ToggleButton";
 import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Menu from "@mui/material/Menu";
 import MenuItem from "@mui/material/MenuItem";
+import Dialog from "@mui/material/Dialog";
+import DialogTitle from "@mui/material/DialogTitle";
+import DialogContent from "@mui/material/DialogContent";
+import DialogActions from "@mui/material/DialogActions";
 import ListItemIcon from "@mui/material/ListItemIcon";
 import ListItemText from "@mui/material/ListItemText";
 import ListSubheader from "@mui/material/ListSubheader";
@@ -43,10 +49,18 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 
-import type { CardType, SectionDef, FieldDef, SectionConfig } from "@/types";
+import type { CardType, SectionDef, FieldDef, SectionConfig, TranslationMap } from "@/types";
 import { useResolveLabel, useFieldLabel } from "@/hooks/useResolveLabel";
+import {
+  buildSectionOrder,
+  customSectionsOf,
+  isSectionCollapsedByDefault,
+} from "@/features/cards/sectionConfig";
+import { LOCALE_LABELS, SUPPORTED_LOCALES } from "@/i18n";
 import { api } from "@/api/client";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import { FIELD_TYPE_COLORS, brand, STATUS_COLORS } from "@/theme/tokens";
+import { useTheme } from "@mui/material/styles";
 
 // ── Constants ────────────────────────────────────────────────────
 
@@ -56,6 +70,7 @@ const BUILTIN_SECTIONS: { key: string; labelKey: string; icon: string; onlyIf?: 
   { key: "lifecycle", labelKey: "cardLayout.builtinSections.lifecycle", icon: "timeline" },
   { key: "hierarchy", labelKey: "cardLayout.builtinSections.hierarchy", icon: "account_tree", onlyIf: (ct) => ct.has_hierarchy },
   { key: "successors", labelKey: "cardLayout.builtinSections.successors", icon: "arrow_forward", onlyIf: (ct) => ct.has_successors },
+  { key: "tags", labelKey: "cardLayout.builtinSections.tags", icon: "sell" },
   { key: "relations", labelKey: "cardLayout.builtinSections.relations", icon: "hub" },
 ];
 
@@ -63,38 +78,7 @@ const BUILTIN_SECTIONS: { key: string; labelKey: string; icon: string; onlyIf?: 
 // header shows the same weight badge as fields (mirrors __dataQuality buckets).
 const DQ_SECTION_KEYS = new Set(["description", "lifecycle", "relations"]);
 
-const DEFAULT_ORDER = ["description", "eol", "lifecycle", "__custom__", "hierarchy", "successors", "relations"];
-
 // ── Helpers ──────────────────────────────────────────────────────
-
-function getSectionOrder(cfg: Record<string, SectionConfig>, customSections: SectionDef[], hasHierarchy: boolean, hasSuccessors: boolean): string[] {
-  const raw = cfg?.__order as unknown as string[] | undefined;
-  if (raw && Array.isArray(raw) && raw.length > 0) {
-    const customKeys = customSections.map((_, i) => `custom:${i}`);
-    const existing = new Set(raw);
-    const result = [...raw];
-    for (const k of customKeys) { if (!existing.has(k)) result.push(k); }
-    // Inject "successors" before "relations" if not already present
-    if (!existing.has("successors") && hasSuccessors) {
-      const relIdx = result.indexOf("relations");
-      if (relIdx >= 0) result.splice(relIdx, 0, "successors");
-      else result.push("successors");
-    }
-    return result.filter((k) => {
-      if (k === "hierarchy" && !hasHierarchy) return false;
-      if (k === "successors" && !hasSuccessors) return false;
-      return true;
-    });
-  }
-  const order: string[] = [];
-  for (const key of DEFAULT_ORDER) {
-    if (key === "__custom__") customSections.forEach((_, i) => order.push(`custom:${i}`));
-    else if (key === "hierarchy" && !hasHierarchy) { /* skip */ }
-    else if (key === "successors" && !hasSuccessors) { /* skip */ }
-    else order.push(key);
-  }
-  return order;
-}
 
 function getSectionInfo(key: string, customSections: SectionDef[], type: CardType) {
   if (key.startsWith("custom:")) {
@@ -109,11 +93,8 @@ function getSectionInfo(key: string, customSections: SectionDef[], type: CardTyp
 }
 
 function fieldTypeColor(type: string): string {
-  const map: Record<string, string> = {
-    text: "#1976d2", number: "#7b1fa2", cost: "#e65100", boolean: "#2e7d32",
-    date: "#c2185b", url: "#0277bd", single_select: "#00838f", multiple_select: "#4527a0",
-  };
-  return map[type] || "#666";
+  const map: Record<string, string> = FIELD_TYPE_COLORS;
+  return map[type] || FIELD_TYPE_COLORS.other;
 }
 
 // ── Container ↔ Fields conversion ────────────────────────────────
@@ -205,6 +186,43 @@ export function moveFieldBetweenSections(
 
 // ── FieldCard (display component, used by sortable wrapper + overlay) ──
 
+/**
+ * Every change in this editor is written the moment it is made — there is no
+ * Save button — so a failed PATCH has to be said somewhere. On success the
+ * caller's refresh runs; on failure `onSaveError` surfaces the alert and the
+ * refresh is skipped, so the screen keeps the stored layout rather than one
+ * the server never accepted. Returns whether the save landed.
+ */
+async function patchLayout(
+  typeKey: string,
+  body: Record<string, unknown>,
+  onRefresh: () => void,
+  onSaveError: () => void,
+): Promise<boolean> {
+  try {
+    await api.patch(`/metamodel/types/${typeKey}`, body);
+  } catch {
+    onSaveError();
+    return false;
+  }
+  onRefresh();
+  return true;
+}
+
+/**
+ * The editor's one save path, provided by `CardLayoutEditor` to the section
+ * panels it renders. A layout change that touches the scoring configuration
+ * re-scores every card of the type on the server, which can take a moment on
+ * a large landscape, so the provider runs one save at a time: a save asked for
+ * while another is in flight is refused (returns false, calls neither
+ * callback), and `saving` lets the panels lock their controls and say so.
+ * The default is the bare `patchLayout`, for a panel rendered on its own.
+ */
+const LayoutSaveContext = createContext<{ save: typeof patchLayout; saving: boolean }>({
+  save: patchLayout,
+  saving: false,
+});
+
 function FieldCard({
   field,
   isCalc,
@@ -236,14 +254,14 @@ function FieldCard({
       }}
     >
       {field.required && (
-        <Box sx={{ width: 7, height: 7, borderRadius: "50%", bgcolor: "#1976d2", flexShrink: 0 }} />
+        <Box sx={{ width: 7, height: 7, borderRadius: "50%", bgcolor: brand.primary, flexShrink: 0 }} />
       )}
       <Typography variant="body2" fontWeight={500} sx={{ flex: 1 }} noWrap>
         {isProtected ? field.label : fieldLabel(field)}
         {isCalc && <Chip component="span" size="small" label="calc" color="info" sx={{ ml: 0.5, height: 16, fontSize: "0.6rem" }} />}
       </Typography>
       <WeightBadge weight={field.weight} />
-      <Chip size="small" label={field.type.replace("_", " ")} sx={{ bgcolor: fieldTypeColor(field.type), color: "#fff", height: 18, fontSize: "0.6rem" }} />
+      <Chip size="small" label={field.type.replace("_", " ")} sx={{ bgcolor: fieldTypeColor(field.type), color: "common.white", height: 18, fontSize: "0.6rem" }} />
       {(!isProtected && (onEdit || onDelete || onMove)) && (
         <Box className="field-actions" sx={{ display: "flex", gap: 0.25, opacity: 0, transition: "opacity 0.15s" }}>
           {onMove && (
@@ -268,6 +286,7 @@ function SortableFieldCard({
   onEdit?: () => void; onDelete?: () => void;
   onMove?: (e: React.MouseEvent<HTMLElement>) => void;
 }) {
+  const theme = useTheme();
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id,
     data: { type: "field", field },
@@ -278,7 +297,7 @@ function SortableFieldCard({
     <Box ref={setNodeRef} style={style} sx={{ mb: 0.75 }}>
       <Box sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
         <Box {...attributes} {...listeners} sx={{ cursor: "grab", display: "flex", flexShrink: 0, "&:active": { cursor: "grabbing" } }}>
-          <MaterialSymbol icon="drag_indicator" size={16} color="#bbb" />
+          <MaterialSymbol icon="drag_indicator" size={16} color={theme.palette.action.disabled} />
         </Box>
         <Box sx={{ flex: 1, minWidth: 0 }}>
           <FieldCard field={field} isCalc={isCalc} onEdit={onEdit} onDelete={onDelete} onMove={onMove} isDragging={isDragging} />
@@ -288,24 +307,82 @@ function SortableFieldCard({
   );
 }
 
+// ── GroupTranslationsDialog ──────────────────────────────────────
+// Per-locale display names for a subsection (group) header. Persists to the
+// section's `groupTranslations[groupName]` map; AttributeSection resolves the
+// header via the same label resolver, so translated headers appear on the card.
+
+export function GroupTranslationsDialog({
+  groupName, initial, onClose, onSave, saving = false,
+}: {
+  groupName: string;
+  initial: TranslationMap;
+  onClose: () => void;
+  onSave: (map: TranslationMap) => void;
+  /** The save is in flight: Save and Cancel are locked and the dialog cannot be dismissed. */
+  saving?: boolean;
+}) {
+  const { t } = useTranslation(["admin", "common"]);
+  const [map, setMap] = useState<TranslationMap>({ ...initial });
+  return (
+    <Dialog
+      open
+      onClose={() => {
+        if (!saving) onClose();
+      }}
+      maxWidth="xs"
+      fullWidth
+      disableRestoreFocus
+    >
+      <DialogTitle>{t("cardLayout.groupTranslationsTitle", { group: groupName })}</DialogTitle>
+      <DialogContent>
+        <Typography variant="caption" color="text.secondary" sx={{ display: "block", mb: 1.5 }}>
+          {t("cardLayout.groupTranslationsHint")}
+        </Typography>
+        <Box sx={{ display: "flex", flexDirection: "column", gap: 1.5, mt: 0.5 }}>
+          {SUPPORTED_LOCALES.map((loc) => (
+            <TextField
+              key={loc}
+              size="small"
+              label={LOCALE_LABELS[loc] || loc}
+              value={map[loc] ?? ""}
+              placeholder={groupName}
+              onChange={(e) => setMap((m) => ({ ...m, [loc]: e.target.value }))}
+            />
+          ))}
+        </Box>
+      </DialogContent>
+      <DialogActions>
+        <Button onClick={onClose} disabled={saving}>
+          {t("common:actions.cancel")}
+        </Button>
+        <Button variant="contained" onClick={() => onSave(map)} disabled={saving}>
+          {saving ? t("metamodel.typeDrawer.saving") : t("common:actions.save")}
+        </Button>
+      </DialogActions>
+    </Dialog>
+  );
+}
+
 // ── SortableGroupCard ────────────────────────────────────────────
 
 function SortableGroupCard({
-  id, groupName, children, onRename, onRemove,
+  id, groupName, displayName, children, onRename, onRemove, onEditTranslations,
 }: {
-  id: string; groupName: string; children: React.ReactNode;
+  id: string; groupName: string; displayName?: string; children: React.ReactNode;
   onRename?: (newName: string) => void;
   onRemove?: () => void;
+  onEditTranslations?: () => void;
 }) {
   const { t } = useTranslation(["admin"]);
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging, isOver } = useSortable({
     id,
     data: { type: "group", groupName },
   });
   const style = { transform: CSS.Transform.toString(transform), transition, opacity: isDragging ? 0.4 : 1 };
-
-  // Inner droppable for accepting fields when group is empty
-  const { setNodeRef: innerRef, isOver } = useDroppable({ id });
+  // `useSortable` registers the card as a droppable under its own id, which is
+  // what accepts a field dropped into the group (empty or not). A second
+  // `useDroppable` under the SAME id used to shadow it with the body's rect.
 
   const [renaming, setRenaming] = useState(false);
   const [rname, setRname] = useState(groupName);
@@ -345,13 +422,20 @@ function SortableGroupCard({
               sx={{ flex: 1, color: "text.secondary", cursor: onRename ? "pointer" : "default" }}
               onDoubleClick={onRename ? () => { setRname(groupName); setRenaming(true); } : undefined}
             >
-              {groupName}
+              {displayName || groupName}
             </Typography>
           )}
           {!renaming && onRename && (
             <Tooltip title={t("cardLayout.renameGroup")}>
               <IconButton size="small" onClick={() => { setRname(groupName); setRenaming(true); }} sx={{ p: 0.25 }}>
                 <MaterialSymbol icon="edit" size={14} />
+              </IconButton>
+            </Tooltip>
+          )}
+          {!renaming && onEditTranslations && (
+            <Tooltip title={t("cardLayout.editGroupTranslations")}>
+              <IconButton size="small" onClick={onEditTranslations} sx={{ p: 0.25 }}>
+                <MaterialSymbol icon="translate" size={14} />
               </IconButton>
             </Tooltip>
           )}
@@ -363,8 +447,8 @@ function SortableGroupCard({
             </Tooltip>
           )}
         </Box>
-        {/* Group body (droppable) */}
-        <Box ref={innerRef} sx={{ p: 0.75, minHeight: 40 }}>
+        {/* Group body */}
+        <Box sx={{ p: 0.75, minHeight: 40 }}>
           {children}
           {(!children || (Array.isArray(children) && (children as React.ReactNode[]).every(c => c == null))) && (
             <Typography variant="body2" color="text.disabled" sx={{ display: "block", textAlign: "center", py: 1 }}>
@@ -373,6 +457,64 @@ function SortableGroupCard({
           )}
         </Box>
       </Box>
+    </Box>
+  );
+}
+
+// ── UngroupedDropZone ────────────────────────────────────────────
+
+/** Droppable id of a column's "Ungrouped fields" zone (#1286). */
+const UNGROUPED_PREFIX = "ungrouped:";
+const ungroupedZoneId = (colKey: string) => `${UNGROUPED_PREFIX}${colKey}`;
+/** The column a zone id belongs to, or undefined for any other id. */
+export function ungroupedZoneColumn(id: string): string | undefined {
+  return id.startsWith(UNGROUPED_PREFIX) ? id.slice(UNGROUPED_PREFIX.length) : undefined;
+}
+
+/**
+ * The "Ungrouped fields" zone a dragged FIELD is over, if any. It outranks a
+ * group the pointer is also inside, which is what lets a field leave its group
+ * (#1286). A dragged group gets none: it treats a zone as that zone's column.
+ */
+export function ungroupedZoneHit<T extends { id: UniqueIdentifier }>(
+  hits: T[],
+  activeType: unknown,
+): T | undefined {
+  if (activeType === "group") return undefined;
+  return hits.find((c) => ungroupedZoneColumn(String(c.id)) !== undefined);
+}
+
+/**
+ * Where a grouped field is dropped to take it OUT of its group (#1286). A
+ * column that holds only groups otherwise has no spot that is not inside a
+ * group, and the collision detection prefers a group whenever the pointer is
+ * over one, so the field could never leave. Rendered at the end of a column
+ * whenever that column contains at least one group.
+ */
+function UngroupedDropZone({ colKey }: { colKey: string }) {
+  const { t } = useTranslation(["admin"]);
+  const { setNodeRef, isOver } = useDroppable({
+    id: ungroupedZoneId(colKey),
+    data: { type: "ungrouped", column: colKey },
+  });
+  return (
+    <Box
+      ref={setNodeRef}
+      data-ungrouped-drop={colKey}
+      sx={{
+        mt: 0.75, py: 1.25, px: 1,
+        border: 2, borderStyle: "dashed", borderRadius: 1.5,
+        borderColor: isOver ? "primary.main" : "divider",
+        bgcolor: isOver ? "primary.50" : "transparent",
+        display: "flex", alignItems: "center", justifyContent: "center", gap: 0.75,
+        color: "text.disabled",
+        transition: "border-color 0.2s, background-color 0.2s",
+      }}
+    >
+      <MaterialSymbol icon="move_up" size={16} color="inherit" />
+      <Typography variant="body2" color="inherit">
+        {t("cardLayout.ungroupedDropZone")}
+      </Typography>
     </Box>
   );
 }
@@ -413,7 +555,7 @@ function DroppableColumn({ id, label, children, isEmpty }: {
 
 function VisualFieldLayout({
   sectionIdx, section, typeKey, fieldsSchema, calculatedFieldKeys,
-  onRefresh, openAddField, openEditField, promptDeleteField,
+  onRefresh, onSaveError, openAddField, openEditField, promptDeleteField,
 }: {
   sectionIdx: number;
   section: SectionDef;
@@ -421,12 +563,14 @@ function VisualFieldLayout({
   fieldsSchema: SectionDef[];
   calculatedFieldKeys: string[];
   onRefresh: () => void;
+  onSaveError: () => void;
   openAddField: (si: number) => void;
   openEditField: (si: number, fi: number) => void;
   promptDeleteField: (si: number, fi: number) => void;
 }) {
   const { t } = useTranslation(["admin", "common"]);
   const rl = useResolveLabel();
+  const { save: saveLayout, saving } = useContext(LayoutSaveContext);
   const cols = section.columns || 1;
   const [containers, setContainers] = useState<Containers>(() => fieldsToContainers(section.fields, cols, section.groups));
   const [activeId, setActiveId] = useState<UniqueIdentifier | null>(null);
@@ -462,10 +606,9 @@ function VisualFieldLayout({
       if (!key) return;
       const next = moveFieldBetweenSections(fieldsSchema, sectionIdx, key, targetIdx);
       if (!next) return;
-      await api.patch(`/metamodel/types/${typeKey}`, { fields_schema: next });
-      onRefresh();
+      await saveLayout(typeKey, { fields_schema: next }, onRefresh, onSaveError);
     },
-    [moveFieldKey, closeMoveMenu, fieldsSchema, sectionIdx, typeKey, onRefresh],
+    [moveFieldKey, closeMoveMenu, fieldsSchema, sectionIdx, typeKey, onRefresh, onSaveError, saveLayout],
   );
 
   const fieldMap = useMemo(() => {
@@ -497,10 +640,12 @@ function VisualFieldLayout({
 
   // Custom collision detection: prioritize groups (inner containers) over columns
   const collisionDetection: CollisionDetection = useCallback((args) => {
+    const activeType = args.active.data.current?.type;
     const pointer = pointerWithin(args);
     if (pointer.length > 0) {
+      const zoneHit = ungroupedZoneHit(pointer, activeType);
+      if (zoneHit) return [zoneHit];
       const groupHit = pointer.find((c) => String(c.id).startsWith("group:"));
-      const activeType = args.active.data.current?.type;
 
       if (groupHit && activeType !== "group") {
         const groupId = String(groupHit.id);
@@ -531,15 +676,36 @@ function VisualFieldLayout({
   }, [containers]);
 
   // Persist containers to backend
-  const saveContainers = useCallback(async (c: Containers) => {
+  const saveContainers = useCallback(async (c: Containers, extra?: Partial<SectionDef>) => {
     const newFields = containersToFields(c, fieldMap);
     // Extract all group names (including empty groups) so they survive round-trips
     const groups = Object.keys(c).filter(k => k.startsWith("group:")).map(k => k.slice(6));
     const schema = [...fieldsSchema];
-    schema[sectionIdx] = { ...schema[sectionIdx], fields: newFields, groups };
-    await api.patch(`/metamodel/types/${typeKey}`, { fields_schema: schema });
-    onRefresh();
-  }, [fieldMap, fieldsSchema, sectionIdx, typeKey, onRefresh]);
+    schema[sectionIdx] = { ...schema[sectionIdx], fields: newFields, groups, ...(extra ?? {}) };
+    await saveLayout(typeKey, { fields_schema: schema }, onRefresh, onSaveError);
+  }, [fieldMap, fieldsSchema, sectionIdx, typeKey, onRefresh, onSaveError, saveLayout]);
+
+  // Per-locale group (subsection) header translations, persisted to the
+  // section's groupTranslations map. Empty values are pruned.
+  const [groupTxName, setGroupTxName] = useState<string | null>(null);
+  const saveGroupTranslations = useCallback(
+    async (groupName: string, map: TranslationMap) => {
+      const cleaned: TranslationMap = {};
+      for (const [k, v] of Object.entries(map)) if (v && v.trim()) cleaned[k] = v.trim();
+      const nextGT: Record<string, TranslationMap> = { ...(section.groupTranslations ?? {}) };
+      if (Object.keys(cleaned).length > 0) nextGT[groupName] = cleaned;
+      else delete nextGT[groupName];
+      const schema = [...fieldsSchema];
+      schema[sectionIdx] = {
+        ...schema[sectionIdx],
+        groupTranslations: Object.keys(nextGT).length > 0 ? nextGT : undefined,
+      };
+      // The dialog stays open on a failed save, so the admin can retry.
+      if (!(await saveLayout(typeKey, { fields_schema: schema }, onRefresh, onSaveError))) return;
+      setGroupTxName(null);
+    },
+    [section.groupTranslations, fieldsSchema, sectionIdx, typeKey, onRefresh, onSaveError, saveLayout],
+  );
 
   const handleDragStart = (event: DragStartEvent) => {
     setActiveId(event.active.id);
@@ -555,9 +721,12 @@ function VisualFieldLayout({
     const activeType = active.data.current?.type;
 
     if (activeType === "group") {
-      // Group movement: find source column, resolve target column
+      // Group movement: find source column, resolve target column (a
+      // column's Ungrouped zone stands for that column)
       const fromCol = findGroupColumn(activeStr);
-      const toCol = overStr.startsWith("col-") ? overStr : findGroupColumn(overStr);
+      const toCol =
+        ungroupedZoneColumn(overStr) ??
+        (overStr.startsWith("col-") ? overStr : findGroupColumn(overStr));
       if (!fromCol || !toCol || fromCol === toCol) return;
 
       setContainers((prev) => {
@@ -574,9 +743,12 @@ function VisualFieldLayout({
       return;
     }
 
-    // Field movement: use findContainer (returns group or column)
+    // Field movement: use findContainer (returns group or column). The
+    // "Ungrouped fields" zone stands for its column: the field leaves its group
+    // and lands at the end of the column (containersToFields writes group: undefined).
     const from = findContainer(activeStr);
-    const to = findContainer(overStr);
+    const zoneCol = ungroupedZoneColumn(overStr);
+    const to = zoneCol ?? findContainer(overStr);
     if (!from || !to || from === to) return;
 
     setContainers((prev) => {
@@ -586,7 +758,12 @@ function VisualFieldLayout({
       if (activeIdx === -1) return prev;
       fromItems.splice(activeIdx, 1);
       const overIdx = toItems.indexOf(overStr);
-      const insertAt = overStr in prev ? toItems.length : (overIdx >= 0 ? overIdx : toItems.length);
+      const insertAt =
+        zoneCol !== undefined || overStr in prev
+          ? toItems.length
+          : overIdx >= 0
+            ? overIdx
+            : toItems.length;
       toItems.splice(insertAt, 0, activeStr);
       return { ...prev, [from]: fromItems, [to]: toItems };
     });
@@ -661,8 +838,7 @@ function VisualFieldLayout({
     } else {
       schema[sectionIdx] = { ...schema[sectionIdx], columns: val as 1 | 2 };
     }
-    await api.patch(`/metamodel/types/${typeKey}`, { fields_schema: schema });
-    onRefresh();
+    await saveLayout(typeKey, { fields_schema: schema }, onRefresh, onSaveError);
   };
 
   // Add a new group
@@ -708,7 +884,16 @@ function VisualFieldLayout({
       }
     }
     setContainers(updated);
-    await saveContainers(updated);
+    // Carry any per-locale translations across the rename so the header stays
+    // translated under its new name.
+    const oldName = oldGid.slice(6);
+    const gt = section.groupTranslations;
+    let extra: Partial<SectionDef> | undefined;
+    if (gt && gt[oldName]) {
+      const { [oldName]: moved, ...rest } = gt;
+      extra = { groupTranslations: { ...rest, [newName]: moved } };
+    }
+    await saveContainers(updated, extra);
   };
 
   // Find field index in the original section.fields for edit/delete callbacks
@@ -726,8 +911,10 @@ function VisualFieldLayout({
             <SortableGroupCard
               id={itemId}
               groupName={gname}
+              displayName={rl(gname, section.groupTranslations?.[gname])}
               onRename={(newName) => handleRenameGroup(itemId, newName)}
               onRemove={() => handleRemoveGroup(itemId)}
+              onEditTranslations={() => setGroupTxName(gname)}
             >
               {groupItems.map((fk) => {
                 const f = fieldMap.get(fk);
@@ -761,6 +948,10 @@ function VisualFieldLayout({
       );
     });
   };
+
+  // A column shows the "Ungrouped fields" zone once it holds a group (#1286).
+  const hasGroup = (colKey: string) =>
+    (containers[colKey] || []).some((id) => id.startsWith("group:"));
 
   // Determine what the active dragged item is for the DragOverlay
   const activeField = activeId && !String(activeId).startsWith("group:") ? fieldMap.get(String(activeId)) : null;
@@ -819,6 +1010,7 @@ function VisualFieldLayout({
           <SortableContext id="col-0" items={containers["col-0"] || []} strategy={verticalListSortingStrategy}>
             <DroppableColumn id="col-0" label={t("cardLayout.column1")} isEmpty={(containers["col-0"] || []).length === 0}>
               {renderItems("col-0")}
+              {hasGroup("col-0") && <UngroupedDropZone colKey="col-0" />}
             </DroppableColumn>
           </SortableContext>
 
@@ -827,6 +1019,7 @@ function VisualFieldLayout({
             <SortableContext id="col-1" items={containers["col-1"] || []} strategy={verticalListSortingStrategy}>
               <DroppableColumn id="col-1" label={t("cardLayout.column2")} isEmpty={(containers["col-1"] || []).length === 0}>
                 {renderItems("col-1")}
+                {hasGroup("col-1") && <UngroupedDropZone colKey="col-1" />}
               </DroppableColumn>
             </SortableContext>
           )}
@@ -861,6 +1054,16 @@ function VisualFieldLayout({
           </MenuItem>
         ))}
       </Menu>
+
+      {groupTxName !== null && (
+        <GroupTranslationsDialog
+          groupName={groupTxName}
+          initial={section.groupTranslations?.[groupTxName] ?? {}}
+          onClose={() => setGroupTxName(null)}
+          onSave={(map) => saveGroupTranslations(groupTxName, map)}
+          saving={saving}
+        />
+      )}
     </Box>
   );
 }
@@ -869,15 +1072,17 @@ function VisualFieldLayout({
 
 function DescriptionFieldsPanel({
   typeKey, fieldsSchema, calculatedFieldKeys,
-  onRefresh, openAddField, openEditField, promptDeleteField,
+  onRefresh, onSaveError, openAddField, openEditField, promptDeleteField,
 }: {
   typeKey: string; fieldsSchema: SectionDef[]; calculatedFieldKeys: string[];
   onRefresh: () => void;
+  onSaveError: () => void;
   openAddField: (si: number) => void;
   openEditField: (si: number, fi: number) => void;
   promptDeleteField: (si: number, fi: number) => void;
 }) {
   const { t } = useTranslation(["admin"]);
+  const { save: saveLayout } = useContext(LayoutSaveContext);
   const descIdx = fieldsSchema.findIndex((s) => s.section === "__description");
   const descSection = descIdx >= 0 ? fieldsSchema[descIdx] : null;
   const customFields = descSection?.fields || [];
@@ -898,8 +1103,7 @@ function DescriptionFieldsPanel({
     const newFields = arrayMove(customFields, oldIdx, newIdx);
     const schema = [...fieldsSchema];
     schema[actualDescIdx] = { ...schema[actualDescIdx], fields: newFields };
-    await api.patch(`/metamodel/types/${typeKey}`, { fields_schema: schema });
-    onRefresh();
+    await saveLayout(typeKey, { fields_schema: schema }, onRefresh, onSaveError);
   };
 
   const addFieldToDescription = async () => {
@@ -907,8 +1111,7 @@ function DescriptionFieldsPanel({
       openAddField(actualDescIdx);
     } else {
       const schema: SectionDef[] = [...fieldsSchema, { section: "__description", fields: [] }];
-      await api.patch(`/metamodel/types/${typeKey}`, { fields_schema: schema });
-      onRefresh();
+      await saveLayout(typeKey, { fields_schema: schema }, onRefresh, onSaveError);
     }
   };
 
@@ -961,6 +1164,7 @@ function SortableSectionItem({
   children?: React.ReactNode;
   dqWeight?: number;
 }) {
+  const theme = useTheme();
   const { t } = useTranslation(["admin"]);
   const rl = useResolveLabel();
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id });
@@ -971,16 +1175,16 @@ function SortableSectionItem({
     <Box ref={setNodeRef} style={style} sx={{ border: 1, borderColor: cfg.hidden ? "action.disabled" : "divider", borderRadius: 1.5, mb: 1, bgcolor: cfg.hidden ? "action.disabledBackground" : "background.paper" }}>
       <Box sx={{ display: "flex", alignItems: "center", px: 1.5, py: 0.75, gap: 0.75 }}>
         <Box {...attributes} {...listeners} sx={{ cursor: "grab", display: "flex", mr: 0.5, "&:active": { cursor: "grabbing" } }}>
-          <MaterialSymbol icon="drag_indicator" size={20} color="#999" />
+          <MaterialSymbol icon="drag_indicator" size={20} color={STATUS_COLORS.neutral} />
         </Box>
         <Box onClick={canExpand ? onToggleExpand : undefined} sx={{ display: "flex", alignItems: "center", gap: 0.75, flex: 1, cursor: canExpand ? "pointer" : "default" }}>
-          <MaterialSymbol icon={info.icon} size={20} color={cfg.hidden ? "#bbb" : "#666"} />
+          <MaterialSymbol icon={info.icon} size={20} color={cfg.hidden ? theme.palette.action.disabled : theme.palette.text.secondary} />
           <Typography variant="body2" fontWeight={600} sx={{ color: cfg.hidden ? "text.disabled" : "text.primary" }}>{info.labelKey ? t(info.labelKey) : (info.isCustom ? rl(info.label, info.section?.translations) : info.label)}</Typography>
           {dqWeight !== undefined && <WeightBadge weight={dqWeight} />}
         </Box>
         <Tooltip title={t("cardLayout.collapsedByDefault")}>
           <FormControlLabel
-            control={<Switch size="small" checked={cfg.defaultExpanded === false} disabled={!!cfg.hidden} onChange={onToggleCollapsed} />}
+            control={<Switch size="small" checked={isSectionCollapsedByDefault(cfg, sectionKey)} disabled={!!cfg.hidden} onChange={onToggleCollapsed} />}
             label={<Typography variant="caption" color="text.secondary">{t("cardLayout.collapsedByDefault")}</Typography>}
             sx={{ mr: 0, ml: 0 }}
           />
@@ -995,7 +1199,7 @@ function SortableSectionItem({
         {onDelete && (
           <Tooltip title={t("cardLayout.deleteSection")}>
             <IconButton size="small" onClick={onDelete}>
-              <MaterialSymbol icon="delete" size={18} color="#999" />
+              <MaterialSymbol icon="delete" size={18} color={STATUS_COLORS.neutral} />
             </IconButton>
           </Tooltip>
         )}
@@ -1028,8 +1232,13 @@ export default function CardLayoutEditor({
   const { t } = useTranslation(["admin", "common"]);
   const secCfg = (cardType.section_config || {}) as Record<string, SectionConfig> & { __order?: string[]; __dataQuality?: Record<string, number> };
   const dqConfig = secCfg.__dataQuality || {};
-  const customSections = cardType.fields_schema.filter((s) => s.section !== "__description");
-  const sectionOrder = getSectionOrder(secCfg, customSections, cardType.has_hierarchy, cardType.has_successors);
+  const customSections = customSectionsOf(cardType.fields_schema);
+  // The same order card detail renders (buildSectionOrder), so the editor
+  // never lists the sections in an order the card does not show.
+  const sectionOrder = buildSectionOrder(secCfg, customSections.length, {
+    hierarchy: !!cardType.has_hierarchy,
+    successors: !!cardType.has_successors,
+  });
 
   const [expandedSections, setExpandedSections] = useState<Set<string>>(() => {
     const initial = new Set<string>();
@@ -1053,11 +1262,47 @@ export default function CardLayoutEditor({
     });
   };
 
+  // A failed save is shown once, at the top of the editor, whichever section
+  // or panel it came from; the next successful save clears it.
+  const [saveError, setSaveError] = useState(false);
+  const reportSaveError = useCallback(() => setSaveError(true), []);
+  const refreshAfterSave = useCallback(() => {
+    setSaveError(false);
+    onRefresh();
+  }, [onRefresh]);
+
+  // One save at a time (see LayoutSaveContext). The ref is the guard, since a
+  // second change can land before the re-render; the flag is cleared before
+  // the caller's callback runs, so a refresh never sees the editor still busy.
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const saveLayout = useCallback<typeof patchLayout>(async (typeKey, body, refresh, fail) => {
+    if (savingRef.current) return false;
+    savingRef.current = true;
+    setSaving(true);
+    const settle = () => {
+      savingRef.current = false;
+      setSaving(false);
+    };
+    return patchLayout(
+      typeKey,
+      body,
+      () => {
+        settle();
+        refresh();
+      },
+      () => {
+        settle();
+        fail();
+      },
+    );
+  }, []);
+  const saveState = useMemo(() => ({ save: saveLayout, saving }), [saveLayout, saving]);
+
   const persistSectionConfig = useCallback(async (patch: Record<string, unknown>) => {
     const updated = { ...secCfg, ...patch };
-    await api.patch(`/metamodel/types/${cardType.key}`, { section_config: updated });
-    onRefresh();
-  }, [secCfg, cardType.key, onRefresh]);
+    await saveLayout(cardType.key, { section_config: updated }, refreshAfterSave, reportSaveError);
+  }, [secCfg, cardType.key, refreshAfterSave, reportSaveError, saveLayout]);
 
   const updateSectionProp = async (sectionKey: string, prop: Partial<SectionConfig>) => {
     await persistSectionConfig({ [sectionKey]: { ...(secCfg[sectionKey] || {}), ...prop } });
@@ -1088,92 +1333,128 @@ export default function CardLayoutEditor({
     const schema = [...cardType.fields_schema, { section: newSectionName, fields: [] }];
     const newCustomIdx = customSections.length;
     const newOrder = [...sectionOrder, `custom:${newCustomIdx}`];
-    await api.patch(`/metamodel/types/${cardType.key}`, {
-      fields_schema: schema,
-      section_config: { ...secCfg, __order: newOrder },
-    });
-    onRefresh();
+    const saved = await saveLayout(
+      cardType.key,
+      { fields_schema: schema, section_config: { ...secCfg, __order: newOrder } },
+      refreshAfterSave,
+      reportSaveError,
+    );
+    if (!saved) return;
     setNewSectionName("");
     setAddSectionOpen(false);
     setExpandedSections((prev) => new Set([...prev, `custom:${newCustomIdx}`]));
   };
 
   return (
-    <Box>
-      <Typography variant="subtitle1" fontWeight={700} sx={{ mb: 0.5 }}>
-        {t("cardLayout.title")}
-      </Typography>
-      <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-        {t("cardLayout.dragSections")}
-      </Typography>
-
-      <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleSectionDragEnd}>
-        <SortableContext items={sectionOrder} strategy={verticalListSortingStrategy}>
-          {sectionOrder.map((key) => {
-            const info = getSectionInfo(key, customSections, cardType);
-            if (!info) return null;
-            const cfgForSection = key.startsWith("custom:")
-              ? (secCfg[key] || secCfg[info.label] || {})
-              : (secCfg[key] || {});
-            const schemaIdx = info.isCustom ? customToSchemaIdx(info.idx) : -1;
-
-            return (
-              <SortableSectionItem
-                key={key} id={key} sectionKey={key} info={info} cfg={cfgForSection}
-                expanded={expandedSections.has(key)}
-                onToggleExpand={() => toggleExpand(key)}
-                onToggleCollapsed={() => updateSectionProp(key, { defaultExpanded: cfgForSection.defaultExpanded === false })}
-                onToggleHidden={() => updateSectionProp(key, { hidden: !cfgForSection.hidden })}
-                onDelete={info.isCustom && promptDeleteSection && schemaIdx >= 0 ? () => promptDeleteSection(schemaIdx) : undefined}
-                dqWeight={DQ_SECTION_KEYS.has(key) ? (dqConfig[key] ?? 1) : undefined}
-              >
-                {info.isCustom && info.section && schemaIdx >= 0 && (
-                  <VisualFieldLayout
-                    sectionIdx={schemaIdx}
-                    section={info.section}
-                    typeKey={cardType.key}
-                    fieldsSchema={cardType.fields_schema}
-                    calculatedFieldKeys={calculatedFieldKeys}
-                    onRefresh={onRefresh}
-                    openAddField={openAddField}
-                    openEditField={openEditField}
-                    promptDeleteField={promptDeleteField}
-                  />
-                )}
-                {key === "description" && (
-                  <DescriptionFieldsPanel
-                    typeKey={cardType.key}
-                    fieldsSchema={cardType.fields_schema}
-                    calculatedFieldKeys={calculatedFieldKeys}
-                    onRefresh={onRefresh}
-                    openAddField={openAddField}
-                    openEditField={openEditField}
-                    promptDeleteField={promptDeleteField}
-                  />
-                )}
-              </SortableSectionItem>
-            );
-          })}
-        </SortableContext>
-      </DndContext>
-
-      {addSectionOpen ? (
-        <Box sx={{ display: "flex", gap: 1, alignItems: "center", mt: 1 }}>
-          <TextField size="small" placeholder={t("cardLayout.sectionName")} value={newSectionName} autoFocus
-            onChange={(e) => setNewSectionName(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") handleAddSection(); }}
-            sx={{ flex: 1 }}
-          />
-          <Button size="small" variant="contained" onClick={handleAddSection} disabled={!newSectionName}>{t("common:actions.add")}</Button>
-          <IconButton size="small" onClick={() => { setAddSectionOpen(false); setNewSectionName(""); }}>
-            <MaterialSymbol icon="close" size={18} />
-          </IconButton>
+    <LayoutSaveContext.Provider value={saveState}>
+      <Box>
+        <Box sx={{ display: "flex", alignItems: "center", gap: 1.5, mb: 0.5 }}>
+          <Typography variant="subtitle1" fontWeight={700}>
+            {t("cardLayout.title")}
+          </Typography>
+          {saving && (
+            <Box role="status" sx={{ display: "flex", alignItems: "center", gap: 0.75 }}>
+              <CircularProgress size={14} />
+              <Typography variant="caption" color="text.secondary">
+                {t("metamodel.typeDrawer.saving")}
+              </Typography>
+            </Box>
+          )}
         </Box>
-      ) : (
-        <Button size="small" startIcon={<MaterialSymbol icon="add" size={16} />} onClick={() => setAddSectionOpen(true)} sx={{ mt: 0.5 }}>
-          {t("cardLayout.addSection")}
-        </Button>
-      )}
-    </Box>
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+          {t("cardLayout.dragSections")}
+        </Typography>
+
+        {saveError && (
+          <Alert severity="error" onClose={() => setSaveError(false)} sx={{ mb: 2 }}>
+            {t("metamodel.typeDrawer.failedToSave")}
+          </Alert>
+        )}
+
+        {/* While a save is in flight the editor takes no pointer input, so a
+            second drag or switch cannot start from the stale layout; the dim
+            only sets in after a beat, so a fast save does not flicker. */}
+        <Box
+          aria-busy={saving}
+          data-testid="card-layout-body"
+          sx={saving ? { pointerEvents: "none", opacity: 0.6, transition: "opacity 150ms 300ms" } : undefined}
+        >
+          <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleSectionDragEnd}>
+            <SortableContext items={sectionOrder} strategy={verticalListSortingStrategy}>
+              {sectionOrder.map((key) => {
+                const info = getSectionInfo(key, customSections, cardType);
+                if (!info) return null;
+                const cfgForSection = key.startsWith("custom:")
+                  ? (secCfg[key] || secCfg[info.label] || {})
+                  : (secCfg[key] || {});
+                const schemaIdx = info.isCustom ? customToSchemaIdx(info.idx) : -1;
+
+                return (
+                  <SortableSectionItem
+                    key={key} id={key} sectionKey={key} info={info} cfg={cfgForSection}
+                    expanded={expandedSections.has(key)}
+                    onToggleExpand={() => toggleExpand(key)}
+                    // The switch means "collapsed", so a click writes the negation
+                    // of the *effective* current state — which, for a section that
+                    // was never configured, depends on that section's own default.
+                    onToggleCollapsed={() => updateSectionProp(key, { defaultExpanded: isSectionCollapsedByDefault(cfgForSection, key) })}
+                    onToggleHidden={() => updateSectionProp(key, { hidden: !cfgForSection.hidden })}
+                    onDelete={info.isCustom && promptDeleteSection && schemaIdx >= 0 ? () => promptDeleteSection(schemaIdx) : undefined}
+                    dqWeight={DQ_SECTION_KEYS.has(key) ? (dqConfig[key] ?? 1) : undefined}
+                  >
+                    {info.isCustom && info.section && schemaIdx >= 0 && (
+                      <VisualFieldLayout
+                        sectionIdx={schemaIdx}
+                        section={info.section}
+                        typeKey={cardType.key}
+                        fieldsSchema={cardType.fields_schema}
+                        calculatedFieldKeys={calculatedFieldKeys}
+                        onRefresh={refreshAfterSave}
+                        onSaveError={reportSaveError}
+                        openAddField={openAddField}
+                        openEditField={openEditField}
+                        promptDeleteField={promptDeleteField}
+                      />
+                    )}
+                    {key === "description" && (
+                      <DescriptionFieldsPanel
+                        typeKey={cardType.key}
+                        fieldsSchema={cardType.fields_schema}
+                        calculatedFieldKeys={calculatedFieldKeys}
+                        onRefresh={refreshAfterSave}
+                        onSaveError={reportSaveError}
+                        openAddField={openAddField}
+                        openEditField={openEditField}
+                        promptDeleteField={promptDeleteField}
+                      />
+                    )}
+                  </SortableSectionItem>
+                );
+              })}
+            </SortableContext>
+          </DndContext>
+
+          {addSectionOpen ? (
+            <Box sx={{ display: "flex", gap: 1, alignItems: "center", mt: 1 }}>
+              <TextField size="small" placeholder={t("cardLayout.sectionName")} value={newSectionName} autoFocus
+                onChange={(e) => setNewSectionName(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") handleAddSection(); }}
+                sx={{ flex: 1 }}
+              />
+              <Button size="small" variant="contained" onClick={handleAddSection} disabled={!newSectionName || saving}>
+                {saving ? t("metamodel.typeDrawer.saving") : t("common:actions.add")}
+              </Button>
+              <IconButton size="small" onClick={() => { setAddSectionOpen(false); setNewSectionName(""); }}>
+                <MaterialSymbol icon="close" size={18} />
+              </IconButton>
+            </Box>
+          ) : (
+            <Button size="small" startIcon={<MaterialSymbol icon="add" size={16} />} onClick={() => setAddSectionOpen(true)} sx={{ mt: 0.5 }}>
+              {t("cardLayout.addSection")}
+            </Button>
+          )}
+        </Box>
+      </Box>
+    </LayoutSaveContext.Provider>
   );
 }

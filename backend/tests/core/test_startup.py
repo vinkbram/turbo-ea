@@ -8,6 +8,8 @@ use a minimal mock approach.
 from __future__ import annotations
 
 import logging
+import re
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +25,17 @@ class TestDefaultSecretKeys:
         """Both known default keys should be in the tuple."""
         assert "change-me-in-production" in _DEFAULT_SECRET_KEYS
         assert "dev-secret-key-change-in-production" in _DEFAULT_SECRET_KEYS
+
+    def test_env_example_placeholder_is_refused(self):
+        """An operator who copies .env.example unedited must not get a well-known key.
+
+        The example value used to be missing from the denylist, so the manual's claim that
+        the backend refuses it was false. Read the value off disk so the two cannot drift.
+        """
+        env_example = Path(__file__).resolve().parents[3] / ".env.example"
+        match = re.search(r"^SECRET_KEY=(\S+)$", env_example.read_text(encoding="utf-8"), re.M)
+        assert match, ".env.example no longer ships a SECRET_KEY= line"
+        assert match.group(1) in _DEFAULT_SECRET_KEYS
 
     def test_default_keys_are_strings(self):
         for key in _DEFAULT_SECRET_KEYS:
@@ -254,3 +267,26 @@ class TestAppVersion:
 
         parts = APP_VERSION.split(".")
         assert len(parts) >= 2  # At least major.minor
+
+
+# ---------------------------------------------------------------------------
+# Extension store URL resolution
+# ---------------------------------------------------------------------------
+
+
+class TestExtensionStoreUrl:
+    def test_store_url_is_a_baked_in_https_constant(self):
+        """The store is part of the product — a constant, not configuration.
+
+        Deliberately NOT env-driven: there is no opt-in/opt-out knob, and
+        repointing it means forking (same posture as the trusted vendor
+        keys). Air-gapped installs degrade to the offline hint.
+        """
+        import inspect
+
+        import app.config as config
+
+        assert config.settings.EXTENSION_STORE_URL.startswith("https://")
+        assert config.settings.EXTENSION_STORE_URL == config.EXTENSION_STORE_URL
+        # Guard the invariant at the source level: no env lookup for it.
+        assert 'os.getenv("EXTENSION_STORE_URL"' not in inspect.getsource(config)

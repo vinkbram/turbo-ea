@@ -4,13 +4,16 @@ La page **Paramètres** sous **Admin → Paramètres** (`/admin/settings`) est l
 
 | Onglet | URL | Ce qu'il contrôle | Guide complet |
 |--------|-----|-------------------|---------------|
-| **Général** | `/admin/settings?tab=general` | Apparence (logo, favicon, devise, format de date, langues activées, année fiscale), envoi d'e-mails, **bascules de modules** (BPM, PPM, GRC, TurboLens, Sponsor button) | Cette page |
+| **Général** | `/admin/settings?tab=general` | Apparence (logo, favicon, devise, format de date, langues activées, année fiscale), envoi d'e-mails, **bascules de modules** (BPM, PPM, GRC, TurboLens, Sponsor button, Mode TurboRPG) | Cette page |
 | **Authentification** | `/admin/settings?tab=authentication` | Fournisseurs SSO, inscription, politique de mot de passe | [Authentification & SSO](sso.md) |
 | **IA** | `/admin/settings?tab=ai` | Fournisseur LLM, modèle, backend de recherche web, bascules de suggestion IA par type de fiche | [Capacités IA](ai.md) |
 | **EOL** | `/admin/settings?tab=eol` | Liaison en masse des produits aux entrées endoflife.date | [Fin de vie (EOL)](eol.md) |
 | **Portails web** | `/admin/settings?tab=web-portals` | Slugs de portail en lecture seule, filtres de visibilité | [Portails web](web-portals.md) |
-| **ServiceNow** | `/admin/settings?tab=servicenow` | Connexion ServiceNow, configuration de synchronisation, mappage d'identité | [Intégration ServiceNow](servicenow.md) |
+| **Intégrations** | `/admin/settings?tab=integrations` | Synchronisation ServiceNow et intégrations ajoutées par des extensions | [Intégration ServiceNow](servicenow.md) |
 | **TurboLens** | `/admin/settings?tab=turbolens` | Bascules spécifiques à TurboLens, réglementations activées, sondage d'analyses | Voir la section [Paramètres TurboLens](#parametres-turbolens) ci-dessous |
+| **Migration** | `/admin/settings?tab=migration` | Imports depuis d'autres plateformes EA, et transfert complet d'espace de travail entre instances Turbo EA | [Migration de plateforme](migration.md) |
+| **Journal d'audit** | `/admin/settings?tab=audit-log` | **Modifications** : le registre des lots de mutations — qui a changé quoi, et si cela provient de l'interface web, de l'API, d'un outil IA ou d'une extension. **Sécurité et administration** : connexions, tentatives échouées, verrouillages et autres événements de sécurité | [Journal d'audit](audit-log.md) |
+| **Ressources** | `/admin/settings?tab=resources` | Tous les fichiers et liens attachés à une fiche, avec statistiques de stockage et nettoyage en masse | [Ressources](resources.md) |
 
 Le reste de cette page couvre l'onglet **Général**.
 
@@ -21,6 +24,16 @@ Le reste de cette page couvre l'onglet **Général**.
 ### Logo
 
 Téléchargez un logo personnalisé qui apparaît dans la barre de navigation supérieure. Formats pris en charge : PNG, JPEG, SVG, WebP, GIF. Cliquez sur **Réinitialiser** pour revenir au logo Turbo EA par défaut.
+
+### Style de la barre de navigation
+
+Choisissez les couleurs d'arrière-plan et de texte de la barre de navigation supérieure. Le style choisi s'applique à **tous les utilisateurs** de l'instance, sur ordinateur comme sur mobile (y compris le menu latéral mobile). Sélectionnez l'un des sept préréglages — Bleu marine (par défaut), Clair, Anthracite, Ardoise, Bleu, Vert forêt ou Prune — ou choisissez **Personnalisé** pour définir librement les couleurs d'arrière-plan et de texte avec les sélecteurs de couleurs. Un aperçu en direct montre l'apparence de la barre de navigation avant l'enregistrement, et un avertissement apparaît lorsque le contraste entre le texte et l'arrière-plan est trop faible (inférieur à WCAG AA). Cliquez sur **Réinitialiser par défaut** pour revenir au style par défaut.
+
+### Titre de l'application
+
+Définissez le nom sous lequel cette instance est connue. Il remplace « Turbo EA » dans l'onglet du navigateur, sur la page de connexion et dans les e-mails envoyés par l'instance.
+
+L'onglet du navigateur affiche la page en cours devant ce nom — `Inventaire | Turbo EA` dans l'inventaire, `SAP S/4HANA | Turbo EA` sur une fiche, `GRC · Risque | Turbo EA` sur une page ouverte sur un onglet particulier — afin qu'une série d'onglets ouverts reste lisible. La page d'accueil et la page de connexion affichent le titre seul.
 
 ### Favicon
 
@@ -52,7 +65,7 @@ Au moins une langue doit rester activée en permanence.
 
 ### Début de l'exercice fiscal
 
-Sélectionnez le mois de début de l'exercice fiscal de votre organisation (janvier à décembre). Ce paramètre affecte le regroupement des **lignes budgétaires** dans le module PPM par exercice fiscal. Par exemple, si l'exercice fiscal commence en avril, une ligne budgétaire de juin 2026 appartient à l'EF 2026–2027.
+Sélectionnez le mois de début de l'exercice fiscal de votre organisation (janvier à décembre). Ce paramètre affecte le regroupement des **lignes budgétaires** dans le module PPM par exercice fiscal. Par exemple, si l'exercice fiscal commence en avril, une ligne budgétaire de juin 2026 appartient à l'EF 2026–2027. Il détermine aussi l'exercice présenté par le [Rapport Coûts](../guide/reports.md).
 
 La valeur par défaut est **janvier** (année civile = exercice fiscal).
 
@@ -69,6 +82,10 @@ Lorsqu'une fiche est archivée, elle est masquée de l'inventaire, des rapports 
 
 La purge s'exécute toutes les heures et relit ce paramètre à chaque passage, de sorte que les modifications prennent effet sans redémarrer l'application. Les bannières d'archivage et les boîtes de dialogue de confirmation reflètent automatiquement la durée configurée.
 
+### Conservation du journal de sécurité
+
+Le champ **Conservation du journal de sécurité** fixe le nombre de jours pendant lesquels les entrées du sous-onglet **Sécurité et administration** du [Journal d'audit](audit-log.md) sont conservées : **365** par défaut, **3650** au maximum, ou **0** pour les conserver indéfiniment. Les entrées plus anciennes sont supprimées chaque nuit ; rien d'autre ne supprime jamais une entrée.
+
 ## E-mail
 
 Turbo EA envoie des e-mails d'invitation, des notifications d'enquête, des réinitialisations de mot de passe et d'autres messages système. Choisissez une **méthode d'envoi** adaptée à votre plateforme de messagerie.
@@ -77,6 +94,8 @@ Turbo EA envoie des e-mails d'invitation, des notifications d'enquête, des réi
     Microsoft 365 désactive l'authentification SMTP de base (indisponible pour les nouveaux locataires, supprimée pour les existants au cours de 2026–2027) et Google Workspace l'a désactivée en mars 2025. Pour ces plateformes, utilisez l'une des méthodes OAuth ci-dessous au lieu d'un mot de passe de boîte aux lettres.
 
 ### Méthodes d'envoi
+
+![Envoi d'e-mails avec la liste des méthodes d'envoi](../assets/img/fr/95a_admin_parametres_email.png)
 
 | Méthode | Quand l'utiliser |
 |---------|------------------|
@@ -96,10 +115,10 @@ Turbo EA envoie des e-mails d'invitation, des notifications d'enquête, des réi
 | Champ | Description |
 |-------|-------------|
 | **Hôte SMTP** | Le nom d'hôte de votre serveur de messagerie (par ex. `smtp.gmail.com`) |
-| **Port SMTP** | Le port du serveur (généralement 587 pour TLS) |
+| **Port SMTP** | Le port du serveur (587 pour STARTTLS, 465 pour TLS/SSL implicite) |
 | **Utilisateur SMTP** | Le nom d'utilisateur d'authentification |
 | **Mot de passe SMTP** | Le mot de passe d'authentification (stocké chiffré) |
-| **Utiliser TLS** | Activer le chiffrement STARTTLS (recommandé) |
+| **Utiliser TLS** | Activer le chiffrement STARTTLS (recommandé). Ignoré sur le port 465, qui utilise toujours le TLS/SSL implicite |
 
 ### API Microsoft Graph (recommandée pour Microsoft 365)
 
@@ -126,12 +145,20 @@ Après avoir configuré une méthode, cliquez sur **Envoyer un e-mail de test** 
 
 ## Module BPM
 
+![Activation des modules dans Paramètres → Général](../assets/img/fr/95_admin_parametres_modules.png)
+
 Activez ou désactivez le module **Gestion des processus métier**. Lorsqu'il est désactivé :
 
 - L'élément de navigation **BPM** est masqué pour tous les utilisateurs
 - Les fiches Processus Métier restent dans la base de données mais les fonctionnalités spécifiques au BPM (éditeur de flux de processus, tableau de bord BPM, rapports BPM) ne sont pas accessibles
 
 Ceci est utile pour les organisations qui n'utilisent pas le BPM et souhaitent une expérience de navigation plus épurée.
+
+### Exiger un approbateur distinct
+
+Désactivé par défaut. Lorsque l'option est active, la personne qui soumet une révision d'un flux de processus ne peut pas être celle qui l'approuve — séparation des tâches, telle que l'attendent les systèmes qualité comme les BPx et l'ISO 9001.
+
+Laissez-la désactivée pour une petite équipe où la même personne rédige et valide. L'activer ne change rien à ce qui est enregistré : soumission, approbation, rejet et retrait sont consignés dans l'onglet **Historique** de la fiche dans tous les cas.
 
 ## Module PPM
 
@@ -153,11 +180,59 @@ Activez ou désactivez le module **Gouvernance, Risque et Conformité** (GRC). L
 
 Voir le [guide GRC](../guide/grc.md) pour la référence complète des fonctionnalités.
 
+## Notifications de mise à jour
+
+Turbo EA vérifie une fois par jour si une version plus récente a été publiée et, le cas échéant, dépose une notification dans la cloche de chaque utilisateur dont le rôle accorde `admin.settings`. Un clic ouvre les notes de version — le changelog de cette version — dans une boîte de dialogue au sein de Turbo EA. Chaque notification continue d'afficher la version qu'elle a annoncée, quel que soit le temps passé dans la cloche : les notes sont lues dans le changelog embarqué dans l'image, elles ne déclenchent donc aucune requête sortante et fonctionnent à l'identique sur une installation isolée. Seule une version que vous n'avez pas encore installée provient du cache de la vérification quotidienne, car un changelog écrit au moment de la construction ne peut pas la décrire ; pour celles-là, un bouton **Voir sur GitHub** ouvre la page de la version dans un nouvel onglet.
+
+Les notifications portent le nom configuré pour cette instance, afin qu'un déploiement renommé ne s'annonce pas sous un autre nom de produit.
+
+La vérification se limite à **prévenir** : rien n'est téléchargé et rien n'est modifié sur l'hôte. La mise à niveau reste la procédure délibérée et sauvegardée décrite dans [Exploitation](operations.md#the-upgrade-procedure). Un administrateur qui préfère ne pas être notifié peut désactiver la ligne **Mise à jour disponible** dans ses propres préférences de notification.
+
+Désactiver l'option supprime totalement la requête quotidienne vers github.com, ce que recherche une installation isolée ou à sortie réseau restreinte. Dans les deux cas l'instance fonctionne normalement : si le flux des versions est injoignable, l'échec est consigné discrètement et rien n'est affiché.
+
+### Une fois la mise à niveau effectuée
+
+Un second interrupteur, **Annoncer les mises à niveau aux utilisateurs**, couvre l'autre moitié. Lorsque l'instance redémarre sur une version plus récente, **tous** les utilisateurs — pas seulement les administrateurs — reçoivent une notification indiquant que l'application a été mise à jour, et un clic affiche le changelog de toutes les versions franchies. Une instance passant de 2.57.0 à 2.60.0 montre les quatre versions, pas seulement la dernière. Chacun de ces avis reste rattaché à sa propre mise à niveau : ouvrir un avis vieux d'un an affiche toujours les versions franchies par *cette* mise à niveau.
+
+L'annonce est envoyée **une fois par version** : dix redémarrages sur la même version ne produisent qu'une notification, et un retour arrière n'en produit aucune. Une installation toute neuve n'annonce rien, puisqu'il n'y a aucune mise à niveau à décrire. Ces notes proviennent du changelog embarqué dans l'image : cette moitié ne nécessite aucun réseau.
+
+Celle-ci est **uniquement dans l'application** et n'est jamais envoyée par e-mail — elle touche chaque utilisateur actif à chaque mise à niveau, et un canal e-mail transformerait chaque correctif en publipostage. Chaque utilisateur peut toutefois la désactiver sous **Notifications de mise à jour** dans ses propres préférences, où l'interrupteur e-mail apparaît désactivé.
+
+### Notifications de la boutique d'extensions
+
+Un troisième commutateur, **Notifications de la boutique d'extensions**, remplit le même rôle pour la [boutique d'extensions](extensions.md). Une fois par jour, l'instance lit le catalogue public de la boutique et, en cas de changement, prévient tous les utilisateurs dont le rôle accorde `admin.manage_extensions` — la permission qui ouvre la page Extensions. Deux choses sont annoncées : une extension publiée dans la boutique que vous n'avez pas installée, et une version plus récente d'une extension que vous avez.
+
+Les jours de sortie chargés restent lisibles : quel que soit le nombre d'extensions concernées, chaque administrateur reçoit **une** notification par catégorie (« 3 mises à jour d'extensions disponibles »), et non une par extension. Chaque changement est annoncé **une seule fois** — un catalogue inchangé pendant un mois produit une notification, pas trente — et un clic ouvre l'onglet Boutique dans Turbo EA.
+
+La toute première lecture réussie du catalogue n'annonce **aucune** nouvelle extension : une instance qui découvre la boutique signalerait sinon tout son contenu. Les mises à jour des extensions déjà installées sont signalées immédiatement, car elles sont toujours peu nombreuses et directement actionnables.
+
+Comme la vérification des versions, ceci relève **uniquement de l'information** — rien n'est téléchargé ni installé, et l'installation reste une action délibérée sur la page Extensions. Désactiver le commutateur supprime totalement la requête quotidienne vers la boutique. Chaque administrateur peut désactiver séparément les lignes **Nouvelle extension disponible** et **Mise à jour d'extension disponible** dans ses propres préférences de notification.
+
 ## Bouton Soutenir
 
 Affichez ou masquez le bouton **Soutenir** dans le menu utilisateur (avatar). Lorsqu'il est masqué, les utilisateurs ne voient plus le bouton Soutenir dans leur menu de profil. Le bouton Soutenir — et la boîte de dialogue expliquant comment soutenir Turbo EA — reste toujours disponible depuis ce panneau de paramètres, de sorte que les administrateurs peuvent toujours y accéder même lorsqu'il est masqué du menu.
 
 Si votre entreprise sponsorise Turbo EA et souhaite que son logo soit mis en avant sur turbo-ea.org, contactez-nous à [sponsorship@turbo-ea.org](mailto:sponsorship@turbo-ea.org).
+
+## TurboRPG (qualité des données gamifiée)
+
+![Activation du mode TurboRPG](../assets/img/fr/95c_admin_parametres_gamification.png)
+
+Le **mode TurboRPG** transforme la qualité des données en jeu. Activez cette option pour célébrer chaque enregistrement qui améliore la qualité des données d'une fiche. Elle est **désactivée** par défaut et s'applique à tout le monde ; il n'existe pas de réglage par utilisateur.
+
+Lorsqu'elle est active, l'enregistrement d'une modification qui augmente le score d'une fiche déclenche une courte récompense sur la page de la fiche et dans le panneau d'aperçu de la fiche, comme lorsqu'on gagne de la vie dans un jeu :
+
+- un **+X%** vert lumineux (les points ajoutés par l'enregistrement) quitte la section enregistrée – plus précisément son en-tête, où se trouve le bouton Enregistrer – et file en arc de cercle vers l'**anneau de qualité des données** ;
+- à l'**impact**, l'anneau s'illumine, un halo et une lueur de la couleur du score s'en diffusent, un reflet le balaie, il pulse, son remplissage grandit jusqu'au nouveau score comme une barre de vie, et le chiffre s'incrémente ;
+- sur la page de la fiche, dès que vous dépassez l'en-tête de la fiche, une fine **barre de score** reste épinglée sous la barre supérieure avec le nom et le score de la fiche ; tant qu'elle est affichée, le gain s'envole vers elle à la place. Cliquez sur le score de la barre — la pastille avec le chevron — pour ouvrir le même détail de la qualité des données que celui de l'anneau.
+
+Un enregistrement effectué depuis l'en-tête (le nom ou le sous-type) ou depuis la section End of Life n'a pas de section d'où partir : le **+X%** s'élève alors simplement au-dessus de l'anneau.
+
+Deux moments comptent comme des **paliers** et déclenchent une courte pluie de confettis accompagnée d'une légende : l'entrée dans la zone verte (**80%** et plus, *Terminé !*) et l'atteinte de **100%** (*Score parfait !*).
+
+Un enregistrement qui **efface ou supprime des données** et fait baisser le score joue l'inverse atténué, de sorte que l'on y voit des points qui partent plutôt qu'une pénalité : un **−X%** rouge quitte l'anneau et retourne vers la section, la barre se vide – la largeur perdue reste affichée en rouge un court instant – et le chiffre décompte et s'estompe brièvement. Il n'y a ni éclat, ni halo, ni confettis.
+
+Les utilisateurs qui ont activé la **réduction des animations** dans leur système d'exploitation ne voient aucun mouvement : rien ne s'envole, le score est mis à jour immédiatement et une étiquette **+X%** (ou **−X%** rouge) statique s'affiche pendant deux secondes. Les lecteurs d'écran annoncent chaque changement une seule fois (par exemple *+6,7% de qualité des données* ou *−6,7% de qualité des données*).
 
 ## Paramètres TurboLens
 

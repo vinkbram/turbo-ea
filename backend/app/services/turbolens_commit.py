@@ -8,22 +8,25 @@ import logging
 import uuid
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.models.architecture_decision import ArchitectureDecision
-from app.models.architecture_decision_card import ArchitectureDecisionCard
 from app.models.card import Card
 from app.models.card_type import CardType
 from app.models.relation import Relation
 from app.models.relation_type import RelationType
 from app.models.turbolens import TurboLensAnalysisRun, TurboLensAssessment
+from app.services import adr_service
 from app.services.data_quality import calc_data_quality
+from app.services.relation_orientation import orient_endpoints
 
 logger = logging.getLogger("turboea.turbolens.commit")
 
 # Map card type key → relation type key for Initiative → card type
+# One canonical Initiative→X relation type per target card type. Several relation
+# types may share an ordered pair, so this names the type a committed initiative
+# creates by default, not the only one that can exist.
 INITIATIVE_RELATION_MAP: dict[str, str] = {
     "Application": "relInitiativeToApp",
     "ITComponent": "relInitiativeToITC",
@@ -94,17 +97,6 @@ async def _generate_description(
     except Exception:
         logger.exception("AI description generation failed for %s", name)
         return None
-
-
-async def _next_adr_reference(db: AsyncSession) -> str:
-    """Generate the next ADR reference number."""
-    result = await db.execute(select(func.max(ArchitectureDecision.reference_number)))
-    max_ref = result.scalar_one_or_none()
-    if max_ref:
-        num = int(max_ref.replace("ADR-", "")) + 1
-    else:
-        num = 1
-    return f"ADR-{num:03d}"
 
 
 async def _validate_relation_type(db: AsyncSession, key: str) -> bool:
@@ -182,7 +174,11 @@ async def execute_commit(db: AsyncSession, run_id: str, data: dict[str, Any]) ->
     selected_option_id = session_data.get("selectedOptionId")
 
     # Count total steps for progress tracking
-    cards_to_create = [c for c in proposed_cards if c.get("isNew") and c["id"] in selected_card_ids]
+    # The mapping is model output: an entry can come back without an id, and
+    # such an entry can be neither selected nor referenced by a relation.
+    cards_to_create = [
+        c for c in proposed_cards if c.get("isNew") and c.get("id") in selected_card_ids
+    ]
     rels_to_create = [
         proposed_relations[i]
         for i in sorted(selected_relation_indices)
@@ -195,13 +191,15 @@ async def execute_commit(db: AsyncSession, run_id: str, data: dict[str, Any]) ->
     id_map: dict[str, uuid.UUID] = {}
 
     # Map existing card references from proposed_cards
+    # An entry without an id is not keyed: an unset relation end ("") must
+    # never resolve to it.
     for pc in proposed_cards:
-        if not pc.get("isNew") and pc.get("existingCardId"):
+        if pc.get("id") and not pc.get("isNew") and pc.get("existingCardId"):
             id_map[pc["id"]] = uuid.UUID(pc["existingCardId"])
 
     # Map existing capabilities
     for cap in cap_mapping.get("capabilities", []):
-        if not cap.get("isNew") and cap.get("existingCardId"):
+        if cap.get("id") and not cap.get("isNew") and cap.get("existingCardId"):
             id_map[cap["id"]] = uuid.UUID(cap["existingCardId"])
 
     # ── Step 1: Create Initiative Card ────────────────────────────────────
@@ -343,6 +341,9 @@ async def execute_commit(db: AsyncSession, run_id: str, data: dict[str, Any]) ->
         if not rel_type or not await _validate_relation_type(db, rel_type):
             continue
 
+        # The ends come from model output; store them the way the relation
+        # type runs whichever order the model gave them in (#1140).
+        source_uuid, target_uuid = await orient_endpoints(db, rel_type, source_uuid, target_uuid)
         rel = Relation(
             id=uuid.uuid4(),
             type=rel_type,
@@ -422,38 +423,19 @@ async def execute_commit(db: AsyncSession, run_id: str, data: dict[str, Any]) ->
         if isinstance(cap, dict) and cap.get("isNew") and cap.get("rationale"):
             consequences_parts.append(f"New capability: {cap['rationale']}")
 
-    ref_number = await _next_adr_reference(db)
-    adr = ArchitectureDecision(
-        id=uuid.uuid4(),
-        reference_number=ref_number,
+    # The shared writer behind POST /adr — one reference-number sequence,
+    # and the initiative plus every created card linked in the same flush.
+    adr = await adr_service.create_decision(
+        db,
         title=f"Architecture Decision: {initiative_name}",
-        status="draft",
         context="\n\n".join(context_parts) or None,
         decision="\n".join(decision_parts) or None,
         consequences="\n".join(consequences_parts) or None,
         alternatives_considered=alternatives_text or None,
         related_decisions=[{"type": "assessment", "id": assessment_id}],
+        linked_card_ids=[initiative.id, *(uuid.UUID(c) for c in created_card_ids)],
         created_by=user_id,
     )
-    db.add(adr)
-    await db.flush()
-
-    # Link ADR to Initiative
-    db.add(
-        ArchitectureDecisionCard(
-            architecture_decision_id=adr.id,
-            card_id=initiative.id,
-        )
-    )
-
-    # Link ADR to all newly created cards
-    for card_id_str in created_card_ids:
-        db.add(
-            ArchitectureDecisionCard(
-                architecture_decision_id=adr.id,
-                card_id=uuid.UUID(card_id_str),
-            )
-        )
 
     # ── Step 6: Update Assessment ────────────────────────────────────────
     assessment.status = "committed"
@@ -468,5 +450,5 @@ async def execute_commit(db: AsyncSession, run_id: str, data: dict[str, Any]) ->
         "card_count": len(created_card_ids),
         "relation_count": relations_created,
         "adr_id": str(adr.id),
-        "adr_reference": ref_number,
+        "adr_reference": adr.reference_number,
     }

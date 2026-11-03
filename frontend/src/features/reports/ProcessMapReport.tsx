@@ -8,18 +8,15 @@
  * Modeled after CapabilityMapReport.
  */
 import { useEffect, useState, useMemo, useCallback } from "react";
+import { alpha } from "@mui/material/styles";
 import { useTranslation } from "react-i18next";
 import Box from "@mui/material/Box";
 import TextField from "@mui/material/TextField";
 import MenuItem from "@mui/material/MenuItem";
 import CircularProgress from "@mui/material/CircularProgress";
+import Alert from "@mui/material/Alert";
 import Typography from "@mui/material/Typography";
 import Tooltip from "@mui/material/Tooltip";
-import Drawer from "@mui/material/Drawer";
-import IconButton from "@mui/material/IconButton";
-import List from "@mui/material/List";
-import ListItemButton from "@mui/material/ListItemButton";
-import ListItemText from "@mui/material/ListItemText";
 import Chip from "@mui/material/Chip";
 import Breadcrumbs from "@mui/material/Breadcrumbs";
 import Link from "@mui/material/Link";
@@ -27,9 +24,41 @@ import ReportShell from "./ReportShell";
 import FilterSelect from "@/components/FilterSelect";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import CardDetailSidePanel from "@/components/CardDetailSidePanel";
+import ColumnCountPicker from "@/components/ColumnCountPicker";
+import {
+  columnGridProps,
+  isColumnCount,
+  nestedColumns,
+  nestedGridProps,
+  CARD_TITLE_MIN_WIDTH,
+  DEFAULT_COLUMNS,
+  type ColumnCount,
+} from "@/components/cardColumns";
+import ReportCardListPanel, {
+  ReportCardListRows,
+  type ReportCardListItem,
+} from "./ReportCardListPanel";
+import { buildInventorySliceUrl } from "./portfolioInventoryLink";
 import { api } from "@/api/client";
+import { readableTextColor } from "@/lib/color";
+import { useMetamodel } from "@/hooks/useMetamodel";
+import { useCardSubtypeLabel } from "@/hooks/useCardSubtypeLabel";
+import { useProcessTypeOptions } from "@/features/bpm/useProcessTypeOptions";
+import {
+  CARD_TYPE_COLORS,
+  CATEGORICAL_COLORS,
+  PRINT_COLORS,
+  RAG_COLORS,
+  SEVERITY_COLORS,
+  STATUS_COLORS,
+} from "@/theme";
+import { HEAT_EMPTY, heatShade } from "./heatScale";
 import { useCurrency } from "@/hooks/useCurrency";
 import { useSavedReport } from "@/hooks/useSavedReport";
+import { applyScope, useCardScope } from "@/hooks/useCardScope";
+import CardScopeFilter from "@/components/CardScopeFilter";
+import type { CardScopeOption } from "@/components/CardScopeDialog";
+import { costValue } from "@/lib/costValue";
 
 /* ------------------------------------------------------------------ */
 /*  Types                                                              */
@@ -86,30 +115,24 @@ const METRIC_OPTIONS: { key: Metric; tKey: string; icon: string }[] = [
 ];
 
 const MATURITY_MAP: Record<string, { order: number; tKey: string; color: string }> = {
-  initial: { order: 1, tKey: "processMap.maturityInitial", color: "#d32f2f" },
-  managed: { order: 2, tKey: "processMap.maturityManaged", color: "#f57c00" },
-  defined: { order: 3, tKey: "processMap.maturityDefined", color: "#fbc02d" },
-  measured: { order: 4, tKey: "processMap.maturityMeasured", color: "#66bb6a" },
-  optimized: { order: 5, tKey: "processMap.maturityOptimized", color: "#2e7d32" },
+  initial: { order: 1, tKey: "processMap.maturityInitial", color: SEVERITY_COLORS.critical },
+  managed: { order: 2, tKey: "processMap.maturityManaged", color: SEVERITY_COLORS.high },
+  defined: { order: 3, tKey: "processMap.maturityDefined", color: SEVERITY_COLORS.medium },
+  measured: { order: 4, tKey: "processMap.maturityMeasured", color: SEVERITY_COLORS.low },
+  optimized: { order: 5, tKey: "processMap.maturityOptimized", color: RAG_COLORS.green },
 };
 
 const AUTOMATION_MAP: Record<string, { order: number; tKey: string; color: string }> = {
-  manual: { order: 1, tKey: "processMap.automationManual", color: "#d32f2f" },
-  partially: { order: 2, tKey: "processMap.automationPartially", color: "#f57c00" },
-  fully: { order: 3, tKey: "processMap.automationFully", color: "#2e7d32" },
+  manual: { order: 1, tKey: "processMap.automationManual", color: SEVERITY_COLORS.critical },
+  partially: { order: 2, tKey: "processMap.automationPartially", color: SEVERITY_COLORS.high },
+  fully: { order: 3, tKey: "processMap.automationFully", color: RAG_COLORS.green },
 };
 
 const RISK_MAP: Record<string, { order: number; tKey: string; color: string }> = {
-  low: { order: 1, tKey: "processMap.riskLow", color: "#66bb6a" },
-  medium: { order: 2, tKey: "processMap.riskMedium", color: "#fbc02d" },
-  high: { order: 3, tKey: "processMap.riskHigh", color: "#f57c00" },
-  critical: { order: 4, tKey: "processMap.riskCritical", color: "#d32f2f" },
-};
-
-const PROCESS_TYPE_MAP: Record<string, { tKey: string; color: string }> = {
-  core: { tKey: "processMap.processTypeCore", color: "#1976d2" },
-  support: { tKey: "processMap.processTypeSupport", color: "#7b1fa2" },
-  management: { tKey: "processMap.processTypeManagement", color: "#00695c" },
+  low: { order: 1, tKey: "processMap.riskLow", color: SEVERITY_COLORS.low },
+  medium: { order: 2, tKey: "processMap.riskMedium", color: SEVERITY_COLORS.medium },
+  high: { order: 3, tKey: "processMap.riskHigh", color: SEVERITY_COLORS.high },
+  critical: { order: 4, tKey: "processMap.riskCritical", color: SEVERITY_COLORS.critical },
 };
 
 const SUBTYPE_TKEYS: Record<string, string> = {
@@ -133,28 +156,13 @@ function metricValue(attrs: Record<string, unknown>, metric: Metric, appCount: n
 }
 
 function heatColor(value: number, max: number, metric: Metric): string {
-  if (max === 0 || value === 0) return "rgba(128, 128, 128, 0.1)";
+  if (max === 0 || value === 0) return HEAT_EMPTY;
   const ratio = Math.min(value / max, 1);
-
-  // Risk: white → red
-  if (metric === "risk") {
-    const r = Math.round(255 - ratio * 55);
-    const g = Math.round(255 - ratio * 207);
-    const b = Math.round(255 - ratio * 215);
-    return `rgb(${r},${g},${b})`;
-  }
-  // Maturity/automation: white → green (higher is better)
-  if (metric === "maturity" || metric === "automation") {
-    const r = Math.round(255 - ratio * 213);
-    const g = Math.round(255 - ratio * 130);
-    const b = Math.round(255 - ratio * 210);
-    return `rgb(${r},${g},${b})`;
-  }
-  // App count / cost: white → blue
-  const r = Math.round(227 - ratio * 202);
-  const g = Math.round(242 - ratio * 152);
-  const b = Math.round(253 - ratio * 51);
-  return `rgb(${r},${g},${b})`;
+  // Risk: white → red. Maturity / automation: white → green (higher is better).
+  // App count / cost: pale → deep blue.
+  if (metric === "risk") return heatShade("risk", ratio);
+  if (metric === "maturity" || metric === "automation") return heatShade("better", ratio);
+  return heatShade("amount", ratio);
 }
 
 function metricLabel(attrs: Record<string, unknown>, metric: Metric, appCount: number, fmtCost: (v: number) => string, totalCost: number, tr: (key: string) => string): string {
@@ -222,9 +230,17 @@ function buildTree(
   }
 
   const roots: ProcNode[] = [];
+  // Links made so far, child id → parent node. A parent chain that loops back
+  // on itself has no root, so every process on it would vanish: the link that
+  // would close the loop is left out, and that process stands as the root.
+  const linkedTo = new Map<string, ProcNode>();
   for (const node of nodeMap.values()) {
-    if (node.parent_id && nodeMap.has(node.parent_id)) {
-      nodeMap.get(node.parent_id)!.children.push(node);
+    const parent = node.parent_id ? nodeMap.get(node.parent_id) : undefined;
+    let up = parent;
+    while (up && up !== node) up = linkedTo.get(up.id);
+    if (parent && up !== node) {
+      parent.children.push(node);
+      linkedTo.set(node.id, parent);
     } else {
       roots.push(node);
     }
@@ -257,7 +273,7 @@ function buildTree(
     n.deepCost = 0;
     for (const app of appMap.values()) {
       const attrs = app.attributes || {};
-      n.deepCost += ((attrs.costTotalAnnual as number) || (attrs.totalAnnualCost as number) || 0);
+      n.deepCost += costValue(attrs.costTotalAnnual) || costValue(attrs.totalAnnualCost);
     }
     return { apps: appMap, dos: doMap };
   }
@@ -329,6 +345,8 @@ function getAncestors(nodes: ProcNode[], id: string): ProcNode[] {
 function ProcessCard({
   node,
   displayLevel,
+  columns,
+  depth = 1,
   showRelated,
   metric,
   maxVal,
@@ -339,6 +357,10 @@ function ProcessCard({
 }: {
   node: ProcNode;
   displayLevel: number;
+  /** The toolbar's top-level pick; the children grid tapers from it. */
+  columns: ColumnCount;
+  /** 1-based depth of THIS card, relative to the rendered root. */
+  depth?: number;
   showRelated: ShowRelated;
   metric: Metric;
   maxVal: number;
@@ -351,6 +373,13 @@ function ProcessCard({
   const val = metricValue(attrs, metric, node.deepAppCount, node.deepCost);
   const label = metricLabel(attrs, metric, node.deepAppCount, fmtCost, node.deepCost, tr);
   const isLeaf = node.level >= displayLevel || node.children.length === 0;
+  // Related-card chips carry the metamodel color of their card type
+  // (admin-editable), with the static token as fallback.
+  const { getType } = useMetamodel();
+  const relatedChipColor =
+    showRelated === "apps"
+      ? getType("Application")?.color || CARD_TYPE_COLORS.Application
+      : getType("DataObject")?.color || CARD_TYPE_COLORS.DataObject;
 
   const visibleApps = useMemo(
     () => (showRelated === "apps" ? getVisibleApps(node, displayLevel) : []),
@@ -362,7 +391,8 @@ function ProcessCard({
   );
 
   const subtypeTKey = SUBTYPE_TKEYS[node.subtype || ""] || null;
-  const processType = PROCESS_TYPE_MAP[attrs.processType as string];
+  const { resolve: resolveProcessType } = useProcessTypeOptions();
+  const processType = attrs.processType ? resolveProcessType(attrs.processType as string) : null;
   const isHighContrast = val > maxVal * 0.65 && maxVal > 0;
 
   const relatedChips = showRelated === "apps" ? visibleApps : showRelated === "data_objects" ? visibleDOs : [];
@@ -389,26 +419,32 @@ function ProcessCard({
             borderBottom: relatedChips.length > 0 ? 1 : "none",
             borderColor: "divider",
             display: "flex",
+            flexWrap: "wrap",
             alignItems: "center",
             gap: 0.5,
           }}
         >
           <Typography
             variant="subtitle2"
-            sx={{ fontWeight: 700, flex: 1, color: isHighContrast ? "#fff" : "#333" }}
+            sx={{
+              fontWeight: 700,
+              flex: 1,
+              minWidth: CARD_TITLE_MIN_WIDTH,
+              color: isHighContrast ? "common.white" : PRINT_COLORS.text,
+            }}
             noWrap
           >
             {node.name}
           </Typography>
           {subtypeTKey && (
-            <Chip size="small" label={tr(subtypeTKey)} sx={{ height: 18, fontSize: "0.65rem", bgcolor: "rgba(255,255,255,0.6)" }} />
+            <Chip size="small" label={tr(subtypeTKey)} sx={{ height: 18, fontSize: "0.65rem", bgcolor: (th) => alpha(th.palette.common.white, 0.6) }} />
           )}
           {processType && (
-            <Chip size="small" label={tr(processType.tKey)}
-              sx={{ height: 18, fontSize: "0.65rem", bgcolor: processType.color, color: "#fff" }} />
+            <Chip size="small" label={processType.label}
+              sx={{ height: 18, fontSize: "0.65rem", bgcolor: processType.color, color: readableTextColor(processType.color) }} />
           )}
           <Chip size="small" label={label}
-            sx={{ height: 20, fontSize: "0.7rem", bgcolor: "rgba(255,255,255,0.7)" }} />
+            sx={{ height: 20, fontSize: "0.7rem", bgcolor: (th) => alpha(th.palette.common.white, 0.7) }} />
         </Box>
 
         {relatedChips.length > 0 && (
@@ -426,8 +462,8 @@ function ProcessCard({
                       fontSize: "0.7rem",
                       maxWidth: 160,
                       cursor: "pointer",
-                      bgcolor: showRelated === "apps" ? "#0f7eb5" : "#774fcc",
-                      color: "#fff",
+                      bgcolor: relatedChipColor,
+                      color: readableTextColor(relatedChipColor),
                       "&:hover": { opacity: 0.85 },
                     }}
                   />
@@ -449,6 +485,7 @@ function ProcessCard({
           borderBottom: 1,
           borderColor: "divider",
           display: "flex",
+          flexWrap: "wrap",
           alignItems: "center",
           gap: 0.5,
           cursor: "pointer",
@@ -458,16 +495,21 @@ function ProcessCard({
       >
         <Typography
           variant="subtitle2"
-          sx={{ fontWeight: 700, flex: 1, color: isHighContrast ? "#fff" : "#333" }}
+          sx={{
+            fontWeight: 700,
+            flex: 1,
+            minWidth: CARD_TITLE_MIN_WIDTH,
+            color: isHighContrast ? "common.white" : PRINT_COLORS.text,
+          }}
           noWrap
         >
           {node.name}
         </Typography>
         {subtypeTKey && (
-          <Chip size="small" label={tr(subtypeTKey)} sx={{ height: 18, fontSize: "0.65rem", bgcolor: "rgba(255,255,255,0.6)" }} />
+          <Chip size="small" label={tr(subtypeTKey)} sx={{ height: 18, fontSize: "0.65rem", bgcolor: (th) => alpha(th.palette.common.white, 0.6) }} />
         )}
         <Chip size="small" label={tr("processMap.apps", { count: node.deepAppCount })}
-          sx={{ height: 20, fontSize: "0.7rem", bgcolor: "rgba(255,255,255,0.7)" }} />
+          sx={{ height: 20, fontSize: "0.7rem", bgcolor: (th) => alpha(th.palette.common.white, 0.7) }} />
       </Box>
 
       {relatedChips.length > 0 && (
@@ -485,8 +527,8 @@ function ProcessCard({
                     fontSize: "0.7rem",
                     maxWidth: 160,
                     cursor: "pointer",
-                    bgcolor: showRelated === "apps" ? "#0f7eb5" : "#774fcc",
-                    color: "#fff",
+                    bgcolor: relatedChipColor,
+                    color: readableTextColor(relatedChipColor),
                     "&:hover": { opacity: 0.85 },
                   }}
                 />
@@ -495,12 +537,14 @@ function ProcessCard({
         </Box>
       )}
 
-      <Box sx={{ p: 1, display: "flex", flexWrap: "wrap", gap: 1 }}>
+      <Box {...nestedGridProps(nestedColumns(columns, depth + 1), { gap: 1, sx: { p: 1 } })}>
         {node.children.map((ch) => (
-          <Box key={ch.id} sx={{ flex: "1 1 200px", minWidth: 180, maxWidth: 400 }}>
+          <Box key={ch.id}>
             <ProcessCard
               node={ch}
               displayLevel={displayLevel}
+              columns={columns}
+              depth={depth + 1}
               showRelated={showRelated}
               metric={metric}
               maxVal={maxVal}
@@ -523,10 +567,13 @@ function ProcessCard({
 export default function ProcessMapReport() {
   const { t } = useTranslation(["reports", "common"]);
   const { fmtShort } = useCurrency();
+  const { options: processTypeOptions, resolve: resolveProcessType } = useProcessTypeOptions();
+  const subtypeLabel = useCardSubtypeLabel();
   const saved = useSavedReport("process-map");
 
   // Data
   const [data, setData] = useState<ProcItem[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [organizations, setOrganizations] = useState<RefItem[]>([]);
   const [contexts, setContexts] = useState<RefItem[]>([]);
   const [drawer, setDrawer] = useState<ProcNode | null>(null);
@@ -535,6 +582,7 @@ export default function ProcessMapReport() {
   // Controls
   const [metric, setMetric] = useState<Metric>("maturity");
   const [displayLevel, setDisplayLevel] = useState(2);
+  const [columns, setColumns] = useState<ColumnCount>(DEFAULT_COLUMNS);
   const [showRelated, setShowRelated] = useState<ShowRelated>("none");
 
   // Drill-down: zoom into a subtree
@@ -544,34 +592,58 @@ export default function ProcessMapReport() {
   const [filterOrgs, setFilterOrgs] = useState<string[]>([]);
   const [filterCtxs, setFilterCtxs] = useState<string[]>([]);
 
+  // Narrow the map to chosen processes and everything beneath them (#954).
+  // `/reports/bpm/process-map` takes no query params and returns every ACTIVE
+  // BusinessProcess with its parent chain, so the hook needs no fetch here.
+  const scope = useCardScope({ typeKey: "BusinessProcess", hierarchy: data });
+  const { scopeIds, setScopeIds, effectiveScopeIds } = scope;
+
+  /** Processes as picker options, so the chips label without a round-trip. */
+  const scopeOptions = useMemo<CardScopeOption[]>(
+    () =>
+      (data ?? []).map((p) => ({
+        id: p.id,
+        name: p.name,
+        type: "BusinessProcess",
+        parent_id: p.parent_id,
+      })),
+    [data],
+  );
+
   // Load saved/local config
   useEffect(() => {
     const cfg = saved.consumeConfig();
     if (cfg) {
       if (cfg.metric) setMetric(cfg.metric as Metric);
       if (cfg.displayLevel != null) setDisplayLevel(cfg.displayLevel as number);
+      if (isColumnCount(cfg.columns)) setColumns(cfg.columns);
       if (cfg.showRelated) setShowRelated(cfg.showRelated as ShowRelated);
       if (cfg.filterOrgs) setFilterOrgs(cfg.filterOrgs as string[]);
       if (cfg.filterCtxs) setFilterCtxs(cfg.filterCtxs as string[]);
+      if (Array.isArray(cfg.scopeIds)) {
+        setScopeIds((cfg.scopeIds as unknown[]).filter((v): v is string => typeof v === "string"));
+      }
     }
   }, [saved.loadedConfig]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const getConfig = () => ({ metric, displayLevel, showRelated, filterOrgs, filterCtxs });
+  const getConfig = () => ({ metric, displayLevel, columns, showRelated, filterOrgs, filterCtxs, scopeIds });
 
   // Auto-persist config to localStorage
   useEffect(() => {
     saved.persistConfig(getConfig());
-  }, [metric, displayLevel, showRelated, filterOrgs, filterCtxs]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [metric, displayLevel, columns, showRelated, filterOrgs, filterCtxs, scopeIds]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Reset all parameters to defaults
   const handleReset = useCallback(() => {
     saved.resetAll();
     setMetric("maturity");
     setDisplayLevel(2);
+    setColumns(DEFAULT_COLUMNS);
     setShowRelated("none");
     setZoomNodeId(null);
     setFilterOrgs([]);
     setFilterCtxs([]);
+    setScopeIds([]);
   }, [saved]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -581,13 +653,17 @@ export default function ProcessMapReport() {
       setData(r.items);
       setOrganizations(r.organizations ?? []);
       setContexts(r.business_contexts ?? []);
-    });
-  }, []);
+    }).catch((err) => setLoadError(err instanceof Error ? err.message : t("common:errors.generic")));
+    // Stryker disable next-line ArrayDeclaration: fetched once, on mount, by design
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- fetched once, on mount
 
-  // Build full tree (with filters applied)
+  // Build full tree (with filters applied). The scope is applied to the flat
+  // items *before* `buildTree`, so its `addAncestors` pass cannot climb above
+  // the scope root, and the existing `setLevel(roots, 1)` re-levels the scoped
+  // subtree with no extra handling.
   const fullTree = useMemo(
-    () => (data ? buildTree(data, filterOrgs, filterCtxs) : []),
-    [data, filterOrgs, filterCtxs],
+    () => (data ? buildTree(applyScope(data, scope.closure), filterOrgs, filterCtxs) : []),
+    [data, scope.closure, filterOrgs, filterCtxs],
   );
 
   // If zoomed, find the subtree root and render only its children
@@ -604,6 +680,27 @@ export default function ProcessMapReport() {
   }, [fullTree, zoomNodeId]);
 
   const maxLvl = useMemo(() => getMaxLevel(fullTree), [fullTree]);
+
+  // Scoping into a shallow branch re-ranges the Display Depth options, which
+  // can strand the current value outside them — a MUI Select with no matching
+  // MenuItem renders blank and warns. `99` ("all levels") is a sentinel.
+  // A stored depth below the first level matches no option either.
+  useEffect(() => {
+    if (displayLevel === 99) return;
+    // Stryker disable next-line EqualityOperator: setting the level it already has is a no-op
+    if (displayLevel < 1) setDisplayLevel(1);
+    // Stryker disable next-line EqualityOperator: setting the level it already has is a no-op
+    else if (maxLvl > 0 && displayLevel > maxLvl) setDisplayLevel(maxLvl);
+  }, [maxLvl, displayLevel]);
+
+  // A zoom target outside a newly-set scope, or hidden by an Organization /
+  // Business Context filter, is no longer in the tree. The derivation above
+  // already falls back to the whole (scoped) tree, so nothing breaks — but the
+  // stale id would linger in state with no breadcrumb to clear it from, and
+  // clearing the filter would silently zoom back in.
+  useEffect(() => {
+    if (zoomNodeId && !findNode(fullTree, zoomNodeId)) setZoomNodeId(null);
+  }, [zoomNodeId, fullTree]);
 
   // Compute max metric value across visible tree
   const maxVal = useMemo(() => {
@@ -638,6 +735,55 @@ export default function ProcessMapReport() {
     setZoomNodeId(id);
     setDrawer(null);
   }, []);
+
+  /**
+   * "View in inventory" for the drawer, on LEAF processes only.
+   *
+   * The list shows every app in the node's whole subtree, while the inventory
+   * can only filter on a direct relation to one process — so on a parent the
+   * link would land on fewer rows than the panel just listed. A leaf has no
+   * descendants, so there the two sets are identical.
+   *
+   * The report's Organization / Business Context filters have no inventory
+   * equivalent and are dropped, which can only widen the landing.
+   */
+  const drawerInventoryHref = useMemo(() => {
+    if (!drawer || drawer.children.length > 0) return undefined;
+    return buildInventorySliceUrl({
+      cardType: "Application",
+      mode: { kind: "relation", typeKey: "BusinessProcess" },
+      group: { key: drawer.id, label: drawer.name },
+    });
+  }, [drawer]);
+
+  // The drawer's two lists. Data objects render through the same row
+  // component as the applications, so they cannot drift apart visually.
+  const drawerApps = useMemo<ReportCardListItem[]>(
+    () =>
+      drawer
+        ? Array.from(drawer.deepUniqueApps.values())
+            .sort((a, b) => a.name.localeCompare(b.name))
+            .map((a) => ({
+              id: a.id,
+              name: a.name,
+              // These rows are Applications, not the drawer's BusinessProcess,
+              // so `SUBTYPE_TKEYS` does not apply — resolve off the metamodel.
+              secondary: subtypeLabel("Application", a.subtype) || undefined,
+              warn: !!a.lifecycle?.endOfLife,
+            }))
+        : [],
+    [drawer, subtypeLabel],
+  );
+
+  const drawerDataObjects = useMemo<ReportCardListItem[]>(
+    () =>
+      drawer
+        ? Array.from(drawer.deepDataObjects.values())
+            .sort((a, b) => a.name.localeCompare(b.name))
+            .map((d) => ({ id: d.id, name: d.name }))
+        : [],
+    [drawer],
+  );
 
   const orgOptions = useMemo(
     () => organizations.map((o) => ({ key: o.id, label: o.name })),
@@ -675,6 +821,13 @@ export default function ProcessMapReport() {
     params.push({ label: t("common.metric"), value: mLabel });
     const depthLabel = levelOptions.find((o) => o.value === displayLevel)?.label || "";
     params.push({ label: t("common.depth"), value: depthLabel });
+    params.push({ label: t("common:cardColumns.label"), value: String(columns) });
+    if (effectiveScopeIds.length > 0) {
+      params.push({
+        label: t("common.scope"),
+        value: t("processMap.scopeCount", { count: effectiveScopeIds.length }),
+      });
+    }
     if (showRelated !== "none") params.push({ label: t("processMap.showRelated"), value: showRelatedLabel });
     if (filterOrgs.length > 0) {
       const orgNames = filterOrgs.map((id) => orgOptions.find((o) => o.key === id)?.label || id).join(", ");
@@ -685,7 +838,15 @@ export default function ProcessMapReport() {
       params.push({ label: t("processMap.businessContext"), value: ctxNames });
     }
     return params;
-  }, [metric, displayLevel, showRelated, showRelatedLabel, filterOrgs, orgOptions, filterCtxs, ctxOptions, levelOptions, t]);
+  }, [metric, displayLevel, columns, effectiveScopeIds, showRelated, showRelatedLabel, filterOrgs, orgOptions, filterCtxs, ctxOptions, levelOptions, t]);
+
+  if (loadError)
+    return (
+      // Stryker disable next-line ObjectLiteral: spacing is presentation
+      <Box sx={{ py: 4 }}>
+        <Alert severity="error">{loadError}</Alert>
+      </Box>
+    );
 
   if (data === null)
     return (
@@ -698,7 +859,7 @@ export default function ProcessMapReport() {
     <ReportShell
       title={t("processMap.title")}
       icon="account_tree"
-      iconColor="#e65100"
+      iconColor={CATEGORICAL_COLORS[3]}
       hasTableToggle={false}
       onReset={handleReset}
       printParams={printParams}
@@ -731,6 +892,24 @@ export default function ProcessMapReport() {
             ))}
           </TextField>
 
+          <ColumnCountPicker value={columns} onChange={setColumns} />
+
+          {/* Scopes which *processes* the map draws. The Row 2 block below is
+              also labelled "Scope", but that one narrows by related
+              Organization / Business Context — a different axis, and this
+              belongs with the structural controls. */}
+          <CardScopeFilter
+            types="BusinessProcess"
+            value={effectiveScopeIds}
+            onChange={setScopeIds}
+            labelAll={t("processMap.scopeAll")}
+            labelCount={(count) => t("processMap.scopeCount", { count })}
+            dialogTitle={t("processMap.scopeDialogTitle")}
+            helperText={t("processMap.scopeHelper")}
+            tooltip={t("processMap.scopeTooltip")}
+            initialOptions={scopeOptions}
+          />
+
           <TextField
             select
             size="small"
@@ -755,7 +934,7 @@ export default function ProcessMapReport() {
               pt: 0.5,
             }}
           >
-            <MaterialSymbol icon="filter_alt" size={18} color="#999" />
+            <MaterialSymbol icon="filter_alt" size={18} color={STATUS_COLORS.neutral} />
             <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>
               {t("processMap.scope")}
             </Typography>
@@ -810,10 +989,10 @@ export default function ProcessMapReport() {
           {/* Process type legend */}
           <Box sx={{ display: "flex", alignItems: "center", gap: 1.5, ml: 2 }}>
             <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>{t("processMap.typeLabel")}</Typography>
-            {Object.values(PROCESS_TYPE_MAP).map((pt) => (
-              <Box key={pt.tKey} sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
+            {processTypeOptions.map((pt) => (
+              <Box key={pt.key} sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
                 <Box sx={{ width: 10, height: 10, borderRadius: "50%", bgcolor: pt.color, flexShrink: 0 }} />
-                <Typography variant="caption" color="text.secondary">{t(pt.tKey)}</Typography>
+                <Typography variant="caption" color="text.secondary">{pt.label}</Typography>
               </Box>
             ))}
           </Box>
@@ -858,7 +1037,7 @@ export default function ProcessMapReport() {
 
       {displayTree.length === 0 ? (
         <Box sx={{ py: 8, textAlign: "center" }}>
-          <MaterialSymbol icon="route" size={48} color="#999" />
+          <MaterialSymbol icon="route" size={48} color={STATUS_COLORS.neutral} />
           <Typography color="text.secondary" sx={{ mt: 1 }}>
             {hasActiveFilters
               ? t("processMap.noProcessesFiltered")
@@ -866,24 +1045,13 @@ export default function ProcessMapReport() {
           </Typography>
         </Box>
       ) : (
-        <Box
-          className={displayLevel <= 1 ? "report-print-grid-4" : "report-print-grid-3"}
-          sx={{
-            display: "grid",
-            gridTemplateColumns: {
-              xs: "1fr",
-              sm: "1fr 1fr",
-              md: displayLevel <= 1 ? "1fr 1fr 1fr" : "1fr 1fr",
-              lg: displayLevel <= 1 ? "1fr 1fr 1fr 1fr" : "1fr 1fr 1fr",
-            },
-            gap: 2,
-          }}
-        >
+        <Box {...columnGridProps(columns)}>
           {displayTree.map((proc) => (
             <ProcessCard
               key={proc.id}
               node={proc}
               displayLevel={displayLevel}
+              columns={columns}
               showRelated={showRelated}
               metric={metric}
               maxVal={maxVal}
@@ -897,34 +1065,24 @@ export default function ProcessMapReport() {
       )}
 
       {/* Detail drawer */}
-      <Drawer
-        anchor="right"
+      <ReportCardListPanel
         open={!!drawer}
-        onClose={() => setDrawer(null)}
-        PaperProps={{ sx: { width: { xs: "100%", sm: 420 } } }}
-      >
-        {drawer && (
-          <Box sx={{ p: 2 }}>
-            <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
-              <Typography variant="h6" sx={{ fontWeight: 700, flex: 1 }}>
-                {drawer.name}
-              </Typography>
-              <IconButton onClick={() => setDrawer(null)} size="small">
-                <MaterialSymbol icon="close" size={20} />
-              </IconButton>
-            </Box>
-
-            {/* Metadata chips */}
+        title={drawer?.name ?? ""}
+        items={drawerApps}
+        headerContent={
+          drawer ? (
             <Box sx={{ display: "flex", gap: 0.5, mb: 2, flexWrap: "wrap" }}>
               {drawer.subtype && SUBTYPE_TKEYS[drawer.subtype] && (
                 <Chip size="small" label={t(SUBTYPE_TKEYS[drawer.subtype])} variant="outlined" />
               )}
-              {PROCESS_TYPE_MAP[(drawer.attributes?.processType as string) || ""] && (
+              {!!drawer.attributes?.processType && (
                 <Chip size="small"
-                  label={t(PROCESS_TYPE_MAP[(drawer.attributes?.processType as string) || ""].tKey)}
+                  label={resolveProcessType(drawer.attributes.processType as string).label}
                   sx={{
-                    bgcolor: PROCESS_TYPE_MAP[(drawer.attributes?.processType as string) || ""].color,
-                    color: "#fff",
+                    bgcolor: resolveProcessType(drawer.attributes.processType as string).color,
+                    color: readableTextColor(
+                      resolveProcessType(drawer.attributes.processType as string).color,
+                    ),
                   }}
                 />
               )}
@@ -933,7 +1091,7 @@ export default function ProcessMapReport() {
                   label={t(MATURITY_MAP[(drawer.attributes?.maturity as string) || ""].tKey)}
                   sx={{
                     bgcolor: MATURITY_MAP[(drawer.attributes?.maturity as string) || ""].color,
-                    color: "#fff",
+                    color: "common.white",
                   }}
                 />
               )}
@@ -942,7 +1100,7 @@ export default function ProcessMapReport() {
                   label={t("processMap.risk", { level: t(RISK_MAP[(drawer.attributes?.riskLevel as string) || ""].tKey) })}
                   sx={{
                     bgcolor: RISK_MAP[(drawer.attributes?.riskLevel as string) || ""].color,
-                    color: "#fff",
+                    color: "common.white",
                   }}
                 />
               )}
@@ -953,109 +1111,74 @@ export default function ProcessMapReport() {
                 />
               )}
             </Box>
-
-            {/* Metric summary */}
-            <Box sx={{ display: "flex", gap: 2, mb: 2, flexWrap: "wrap" }}>
-              <Box sx={{ textAlign: "center", minWidth: 80 }}>
-                <Typography variant="h6" sx={{ fontWeight: 700 }}>{drawer.deepAppCount}</Typography>
-                <Typography variant="caption" color="text.secondary">{t("processMap.showApplications")}</Typography>
-              </Box>
-              <Box sx={{ textAlign: "center", minWidth: 80 }}>
-                <Typography variant="h6" sx={{ fontWeight: 700 }}>{drawer.deepDataObjects.size}</Typography>
-                <Typography variant="caption" color="text.secondary">{t("processMap.showDataObjects")}</Typography>
-              </Box>
-              <Box sx={{ textAlign: "center", minWidth: 80 }}>
-                <Typography variant="h6" sx={{ fontWeight: 700 }}>{fmtShort(drawer.deepCost)}</Typography>
-                <Typography variant="caption" color="text.secondary">{t("processMap.cost")}</Typography>
-              </Box>
-            </Box>
-
-            {/* Actions */}
-            <Box sx={{ display: "flex", gap: 1, mb: 2 }}>
-              <Chip
-                size="small"
-                icon={<MaterialSymbol icon="open_in_new" size={14} />}
-                label={t("processMap.openCard")}
-                onClick={() => handleItemClick(drawer.id)}
-                sx={{ cursor: "pointer" }}
-              />
-              {drawer.children.length > 0 && (
+          ) : undefined
+        }
+        metrics={[
+          { value: drawer?.deepAppCount ?? 0, label: t("processMap.showApplications") },
+          { value: drawer?.deepDataObjects.size ?? 0, label: t("processMap.showDataObjects") },
+          { value: fmtShort(drawer?.deepCost ?? 0), label: t("processMap.cost") },
+        ]}
+        beforeList={
+          drawer ? (
+            <>
+              {/* Actions — neither is a card click, so both stay out of `items` */}
+              <Box sx={{ display: "flex", gap: 1, mb: 2 }}>
                 <Chip
                   size="small"
-                  icon={<MaterialSymbol icon="zoom_in" size={14} />}
-                  label={t("processMap.drillDown")}
-                  onClick={() => handleDrillDown(drawer.id)}
+                  icon={<MaterialSymbol icon="open_in_new" size={14} />}
+                  label={t("processMap.openCard")}
+                  onClick={() => handleItemClick(drawer.id)}
                   sx={{ cursor: "pointer" }}
-                  color="primary"
                 />
-              )}
-            </Box>
-
-            {/* Sub-processes */}
-            {drawer.children.length > 0 && (
-              <>
-                <Typography variant="subtitle2" sx={{ fontWeight: 600, mb: 1 }}>
-                  {t("processMap.subProcesses", { count: drawer.children.length })}
-                </Typography>
-                <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5, mb: 2 }}>
-                  {drawer.children.map((ch) => (
-                    <Chip
-                      key={ch.id}
-                      size="small"
-                      label={`${ch.name} (${ch.deepAppCount})`}
-                      onClick={() => setDrawer(ch)}
-                      sx={{ fontWeight: 500, fontSize: "0.75rem", cursor: "pointer" }}
-                    />
-                  ))}
-                </Box>
-              </>
-            )}
-
-            {/* Applications */}
-            <Typography variant="subtitle2" sx={{ fontWeight: 600, mb: 1 }}>
-              {t("processMap.applications", { count: drawer.deepAppCount })}
-            </Typography>
-            <List dense>
-              {Array.from(drawer.deepUniqueApps.values())
-                .sort((a, b) => a.name.localeCompare(b.name))
-                .map((a) => (
-                  <ListItemButton key={a.id} onClick={() => handleItemClick(a.id)}>
-                    <ListItemText
-                      primary={a.name}
-                      secondary={a.subtype || undefined}
-                    />
-                    {a.lifecycle?.endOfLife && (
-                      <MaterialSymbol icon="warning" size={16} color="#e65100" />
-                    )}
-                  </ListItemButton>
-                ))}
-              {drawer.deepAppCount === 0 && (
-                <Typography variant="body2" color="text.secondary" sx={{ py: 1, textAlign: "center" }}>
-                  {t("processMap.noLinkedApps")}
-                </Typography>
-              )}
-            </List>
-
-            {/* Data Objects */}
-            {drawer.deepDataObjects.size > 0 && (
-              <>
-                <Typography variant="subtitle2" sx={{ fontWeight: 600, mb: 1, mt: 2 }}>
-                  {t("processMap.dataObjects", { count: drawer.deepDataObjects.size })}
-                </Typography>
-                <List dense>
-                  {Array.from(drawer.deepDataObjects.values())
-                    .sort((a, b) => a.name.localeCompare(b.name))
-                    .map((d) => (
-                      <ListItemButton key={d.id} onClick={() => handleItemClick(d.id)}>
-                        <ListItemText primary={d.name} />
-                      </ListItemButton>
+                {drawer.children.length > 0 && (
+                  <Chip
+                    size="small"
+                    icon={<MaterialSymbol icon="zoom_in" size={14} />}
+                    label={t("processMap.drillDown")}
+                    onClick={() => handleDrillDown(drawer.id)}
+                    sx={{ cursor: "pointer" }}
+                    color="primary"
+                  />
+                )}
+              </Box>
+              {drawer.children.length > 0 && (
+                <>
+                  <Typography variant="subtitle2" sx={{ fontWeight: 600, mb: 1 }}>
+                    {t("processMap.subProcesses", { count: drawer.children.length })}
+                  </Typography>
+                  <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5, mb: 2 }}>
+                    {drawer.children.map((ch) => (
+                      <Chip
+                        key={ch.id}
+                        size="small"
+                        label={`${ch.name} (${ch.deepAppCount})`}
+                        onClick={() => setDrawer(ch)}
+                        sx={{ fontWeight: 500, fontSize: "0.75rem", cursor: "pointer" }}
+                      />
                     ))}
-                </List>
-              </>
-            )}
-          </Box>
-        )}
-      </Drawer>
+                  </Box>
+                </>
+              )}
+            </>
+          ) : undefined
+        }
+        inventoryHref={drawerInventoryHref}
+        listHeading={t("processMap.applications", { count: drawer?.deepAppCount ?? 0 })}
+        emptyLabel={t("processMap.noLinkedApps")}
+        afterList={
+          drawerDataObjects.length > 0 ? (
+            <>
+              <Typography variant="subtitle2" sx={{ fontWeight: 600, mb: 1, mt: 2 }}>
+                {t("processMap.dataObjects", { count: drawerDataObjects.length })}
+              </Typography>
+              {/* Second list, same rows as the first — see ReportCardListRows */}
+              <ReportCardListRows items={drawerDataObjects} onItemClick={handleItemClick} />
+            </>
+          ) : undefined
+        }
+        onItemClick={handleItemClick}
+        onClose={() => setDrawer(null)}
+      />
       <CardDetailSidePanel
         cardId={sidePanelCardId}
         open={!!sidePanelCardId}

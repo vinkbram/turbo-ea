@@ -1,5 +1,6 @@
 import { useEffect, useState, useMemo, useRef, useLayoutEffect, useCallback } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { useTheme, alpha } from "@mui/material/styles";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
@@ -17,6 +18,13 @@ import TextField from "@mui/material/TextField";
 import MenuItem from "@mui/material/MenuItem";
 import Alert from "@mui/material/Alert";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import {
+  EOL_COVERAGE_COLORS,
+  LIFECYCLE_PHASE_COLORS,
+  RAG_COLORS,
+  STATUS_COLORS,
+  brand,
+} from "@/theme/tokens";
 import ReportShell from "./ReportShell";
 import SaveReportDialog from "./SaveReportDialog";
 import ReportLegend from "./ReportLegend";
@@ -26,6 +34,8 @@ import { useThumbnailCapture } from "@/hooks/useThumbnailCapture";
 import { useTypeLabel } from "@/hooks/useResolveLabel";
 import CardDetailSidePanel from "@/components/CardDetailSidePanel";
 import { api } from "@/api/client";
+import { toLocalDate } from "@/lib/dates";
+import { useDateFormat } from "@/hooks/useDateFormat";
 
 /* ------------------------------------------------------------------ */
 /*  Types                                                              */
@@ -56,8 +66,9 @@ interface EolItem {
   subtype?: string;
   eol_product: string | null;
   eol_cycle: string | null;
-  status: "eol" | "approaching" | "supported" | "unknown";
-  source: "api" | "manual";
+  status: "eol" | "approaching" | "supported" | "unknown" | "missing";
+  /** `"none"` — nothing recorded at all, neither a link nor a manual date. */
+  source: "api" | "manual" | "none";
   cycle_data: CycleData | null;
   lifecycle?: Record<string, string>;
   affected_apps: AffectedApp[];
@@ -69,6 +80,8 @@ interface EolReportData {
     eol: number;
     approaching: number;
     supported: number;
+    /** Applications / IT Components with no EOL information recorded. */
+    missing: number;
     impacted_apps: number;
     approaching_impacted_apps: number;
     manual: number;
@@ -80,10 +93,14 @@ interface EolReportData {
 /* ------------------------------------------------------------------ */
 
 const STATUS_CONFIG = {
-  eol: { labelKey: "eol.statusEol", color: "#d32f2f", icon: "cancel" },
-  approaching: { labelKey: "eol.statusApproaching", color: "#ed6c02", icon: "warning" },
-  supported: { labelKey: "eol.statusSupported", color: "#2e7d32", icon: "check_circle" },
-  unknown: { labelKey: "eol.statusUnknown", color: "#9e9e9e", icon: "help" },
+  eol: { labelKey: "eol.statusEol", color: LIFECYCLE_PHASE_COLORS.endOfLife, icon: "cancel" },
+  approaching: { labelKey: "eol.statusApproaching", color: LIFECYCLE_PHASE_COLORS.phaseOut, icon: "warning" },
+  supported: { labelKey: "eol.statusSupported", color: LIFECYCLE_PHASE_COLORS.active, icon: "check_circle" },
+  unknown: { labelKey: "eol.statusUnknown", color: STATUS_COLORS.neutral, icon: "help" },
+  // Not a classification but the absence of one: nobody has recorded an end
+  // of life for this card. Grey rather than red — it is a gap in the
+  // inventory, not a risk anyone has established.
+  missing: { labelKey: "eol.statusMissing", color: STATUS_COLORS.neutral, icon: "event_busy" },
 };
 
 /* ------------------------------------------------------------------ */
@@ -96,33 +113,52 @@ function parseDate(s: string | undefined | null): number | null {
   return isNaN(d.getTime()) ? null : d.getTime();
 }
 
-function fmtDate(s: string | boolean | undefined | null): string {
-  if (s === true) return "Yes (EOL)";
-  if (s === false) return "No";
+/**
+ * A cycle date, or the flag endoflife.date sends in its place. `true` means
+ * "yes" for both fields, which is not the same answer: an EOL of `true` has
+ * reached its end, a support of `true` still has support.
+ */
+function fmtDate(
+  s: string | boolean | undefined | null,
+  t: (key: string) => string,
+  trueLabel: string,
+  formatDate: (d: Date) => string,
+): string {
+  if (s === true) return trueLabel;
+  if (s === false) return t("common:labels.no");
   if (!s || typeof s !== "string") return "\u2014";
-  return new Date(s).toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" });
+  const d = toLocalDate(s);
+  if (!d) return "\u2014";
+  return formatDate(d);
+}
+
+/** "product cycle", or as much of it as is known ("" for a card with no EOL link). */
+function productName(item: { eol_product: string | null; eol_cycle: string | null }): string {
+  return [item.eol_product, item.eol_cycle].filter(Boolean).join(" ");
 }
 
 function daysUntil(dateStr: string | undefined | null): number | null {
   if (!dateStr || typeof dateStr !== "string") return null;
-  const d = new Date(dateStr);
-  if (isNaN(d.getTime())) return null;
+  const d = toLocalDate(dateStr);
+  if (!d) return null;
   return Math.ceil((d.getTime() - Date.now()) / 86400000);
 }
 
-function countdownLabel(days: number | null): string {
+function countdownLabel(days: number | null, t: TFunction): string {
   if (days === null) return "";
-  if (days <= 0) return `${Math.abs(days)}d ago`;
-  if (days < 30) return `${days}d`;
-  if (days < 365) return `${Math.round(days / 30)}mo`;
-  return `${(days / 365).toFixed(1)}y`;
+  if (days <= 0) return t("eol.countdownDaysAgo", { count: Math.abs(days) });
+  if (days < 30) return t("eol.countdownDays", { count: days });
+  if (days < 365) return t("eol.countdownMonths", { count: Math.round(days / 30) });
+  return t("eol.countdownYears", { count: Number((days / 365).toFixed(1)) });
 }
 
 /** Source badge for manual vs API items */
-function SourceBadge({ source }: { source: "api" | "manual" }) {
+function SourceBadge({ source }: { source: "api" | "manual" | "none" }) {
   const { t } = useTranslation(["reports"]);
   const theme = useTheme();
-  if (source === "api") return null;
+  // A missing row's status chip already says everything there is to say
+  // about where its data came from: nowhere.
+  if (source !== "manual") return null;
   return (
     <Tooltip title={t("eol.manualTooltip")}>
       <Chip
@@ -151,21 +187,26 @@ function KpiCard({
   label,
   value,
   color,
+  onClick,
 }: {
   icon: string;
   label: string;
   value: number;
   color: string;
+  /** When given, the tile filters the table to what it counts. */
+  onClick?: () => void;
 }) {
   return (
     <Paper
       variant="outlined"
+      onClick={onClick}
       sx={{
         p: 2,
         flex: "1 1 0",
         minWidth: 140,
         display: "flex",
         flexDirection: "column",
+        ...(onClick ? { cursor: "pointer", "&:hover": { borderColor: color } } : {}),
         alignItems: "center",
         gap: 0.5,
         bgcolor: alpha(color, 0.08),
@@ -188,6 +229,7 @@ function KpiCard({
 /* ------------------------------------------------------------------ */
 
 export default function EolReport() {
+  const theme = useTheme();
   const { t } = useTranslation(["reports", "common"]);
   const { getType } = useMetamodel();
   const typeLabel = useTypeLabel();
@@ -202,7 +244,12 @@ export default function EolReport() {
   const [sortK, setSortK] = useState("status");
   const [sortD, setSortD] = useState<"asc" | "desc">("asc");
   const [expandedItem, setExpandedItem] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
+  const { formatDate } = useDateFormat();
+  const fmtEol = (s: CycleData["eol"]) => fmtDate(s, t, t("eol.yesEol"), formatDate);
+  const fmtSupport = (s: CycleData["support"]) =>
+    fmtDate(s, t, t("common:labels.yes"), formatDate);
 
   // Load saved report config
   useEffect(() => {
@@ -234,11 +281,15 @@ export default function EolReport() {
     setSortK("status");
     setSortD("asc");
     setExpandedItem(null);
-  }, [saved]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [saved]);
 
   useEffect(() => {
-    api.get<EolReportData>("/reports/eol").then(setData);
-  }, []);
+    api
+      .get<EolReportData>("/reports/eol")
+      .then(setData)
+      .catch((err) => setLoadError(err instanceof Error ? err.message : t("common:errors.generic")));
+    // Stryker disable next-line ArrayDeclaration: fetched once, on mount, by design
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- fetched once, on mount
 
   // Filter items
   const filteredItems = useMemo(() => {
@@ -252,7 +303,16 @@ export default function EolReport() {
 
   // Sorted items for table
   const sortedItems = useMemo(() => {
-    const statusOrder = { eol: 0, approaching: 1, unknown: 2, supported: 3 };
+    // Same order the backend sorts by, so a table the user has not re-sorted
+    // arrives in the order it was served: "missing" last, a backlog rather
+    // than a risk.
+    const statusOrder: Record<string, number> = {
+      eol: 0,
+      approaching: 1,
+      unknown: 2,
+      supported: 3,
+      missing: 4,
+    };
     return [...filteredItems].sort((a, b) => {
       const d = sortD === "asc" ? 1 : -1;
       if (sortK === "name") return a.name.localeCompare(b.name) * d;
@@ -329,11 +389,20 @@ export default function EolReport() {
       const statusLabel = cfg ? t(cfg.labelKey) : filterStatus;
       params.push({ label: t("eol.status"), value: statusLabel });
     }
-    if (filterType) params.push({ label: t("common:labels.type"), value: filterType === "ITComponent" ? "IT Component" : filterType });
+    // Stryker disable next-line ConditionalExpression: the shell prints only parameters with a value
+    if (filterType) params.push({ label: t("common:labels.type"), value: typeLabel(getType(filterType)) || filterType });
     if (filterSource) params.push({ label: t("eol.source"), value: filterSource === "api" ? "endoflife.date" : t("eol.manual") });
     if (view === "table") params.push({ label: t("common.view"), value: t("common.table") });
     return params;
-  }, [filterStatus, filterType, filterSource, view, t]);
+  }, [filterStatus, filterType, filterSource, view, t, typeLabel, getType]);
+
+  if (loadError)
+    return (
+      // Stryker disable next-line ObjectLiteral: spacing is presentation
+      <Box sx={{ py: 4 }}>
+        <Alert severity="error">{loadError}</Alert>
+      </Box>
+    );
 
   if (!data)
     return (
@@ -351,7 +420,7 @@ export default function EolReport() {
     <ReportShell
       title={t("eol.title")}
       icon="update"
-      iconColor="#d32f2f"
+      iconColor={STATUS_CONFIG.eol.color}
       view={view}
       onViewChange={setView}
       chartRef={chartRef}
@@ -389,8 +458,8 @@ export default function EolReport() {
             sx={{ minWidth: 160 }}
           >
             <MenuItem value="">{t("eol.allTypes")}</MenuItem>
-            <MenuItem value="Application">Application</MenuItem>
-            <MenuItem value="ITComponent">IT Component</MenuItem>
+            <MenuItem value="Application">{typeLabel(getType("Application")) || "Application"}</MenuItem>
+            <MenuItem value="ITComponent">{typeLabel(getType("ITComponent")) || "ITComponent"}</MenuItem>
           </TextField>
           <TextField
             select
@@ -403,13 +472,13 @@ export default function EolReport() {
             <MenuItem value="">{t("eol.allSources")}</MenuItem>
             <MenuItem value="api">
               <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-                <MaterialSymbol icon="cloud" size={16} color="#1976d2" />
+                <MaterialSymbol icon="cloud" size={16} color={EOL_COVERAGE_COLORS.linked} />
                 endoflife.date
               </Box>
             </MenuItem>
             <MenuItem value="manual">
               <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-                <MaterialSymbol icon="edit_note" size={16} color="#3949ab" />
+                <MaterialSymbol icon="edit_note" size={16} color={EOL_COVERAGE_COLORS.manual} />
                 {t("eol.manual")}
               </Box>
             </MenuItem>
@@ -423,7 +492,7 @@ export default function EolReport() {
               label: t(s.labelKey),
               color: s.color,
             })),
-            { label: t("eol.manuallyMaintained"), color: "#3949ab" },
+            { label: t("eol.manuallyMaintained"), color: EOL_COVERAGE_COLORS.manual },
           ]}
         />
       }
@@ -434,37 +503,49 @@ export default function EolReport() {
           icon="cancel"
           label={t("eol.statusEol")}
           value={data.summary.eol}
-          color="#d32f2f"
+          color={STATUS_CONFIG.eol.color}
         />
         <KpiCard
           icon="warning"
           label={t("eol.statusApproaching")}
           value={data.summary.approaching}
-          color="#ed6c02"
+          color={STATUS_CONFIG.approaching.color}
         />
         <KpiCard
           icon="check_circle"
           label={t("eol.statusSupported")}
           value={data.summary.supported}
-          color="#2e7d32"
+          color={STATUS_CONFIG.supported.color}
         />
         <KpiCard
           icon="apps"
           label={t("eol.impactedApps")}
           value={data.summary.impacted_apps}
-          color="#1565c0"
+          color={brand.primary}
         />
         <KpiCard
           icon="edit_note"
           label={t("eol.manuallyMaintained")}
           value={data.summary.manual}
-          color="#3949ab"
+          color={EOL_COVERAGE_COLORS.manual}
+        />
+        {/* The backlog: components nobody has recorded an end of life for.
+            Clicking filters the table to exactly them — the question this
+            report could not answer before #1065. */}
+        <KpiCard
+          icon="event_busy"
+          label={t("eol.noEolDataKpi")}
+          value={data.summary.missing}
+          color={STATUS_CONFIG.missing.color}
+          onClick={() =>
+            setFilterStatus((current) => (current === "missing" ? "" : "missing"))
+          }
         />
       </Box>
 
       {filteredItems.length === 0 ? (
         <Paper variant="outlined" sx={{ p: 4, textAlign: "center" }}>
-          <MaterialSymbol icon="info" size={40} color="#bdbdbd" />
+          <MaterialSymbol icon="info" size={40} color={theme.palette.action.disabled} />
           <Typography color="text.secondary" sx={{ mt: 1 }}>
             {data.items.length === 0
               ? t("eol.noEolData")
@@ -515,6 +596,7 @@ export default function EolReport() {
                   const typeConf = getType(item.type);
                   const isExpanded = expandedItem === item.id;
                   const isManual = item.source === "manual";
+                  const product = productName(item);
                   return (
                     <Box key={item.id}>
                       <Box
@@ -547,7 +629,9 @@ export default function EolReport() {
                         <Tooltip title={
                           isManual
                             ? `${item.name} (${t("eol.manuallyMaintained").toLowerCase()})`
-                            : `${item.name} (${item.eol_product} ${item.eol_cycle})`
+                            : product
+                              ? `${item.name} (${product})`
+                              : item.name
                         }>
                           <Typography
                             variant="body2"
@@ -586,7 +670,7 @@ export default function EolReport() {
                           <MaterialSymbol
                             icon={isExpanded ? "expand_less" : "expand_more"}
                             size={14}
-                            color="#999"
+                            color={STATUS_COLORS.neutral}
                           />
                         )}
                       </Box>
@@ -610,8 +694,8 @@ export default function EolReport() {
                               setSidePanelCardId(app.id);
                             }}
                           >
-                            <MaterialSymbol icon="subdirectory_arrow_right" size={14} color="#90caf9" />
-                            <MaterialSymbol icon="apps" size={14} color="#1565c0" />
+                            <MaterialSymbol icon="subdirectory_arrow_right" size={14} color={brand.primaryLight} />
+                            <MaterialSymbol icon="apps" size={14} color={brand.primary} />
                             <Typography variant="caption" noWrap sx={{ flex: 1, minWidth: 0 }}>
                               {app.name}
                             </Typography>
@@ -687,10 +771,8 @@ export default function EolReport() {
 
                     const eolDays =
                       typeof cd?.eol === "string" ? daysUntil(cd.eol) : null;
-                    const productLabel = isManual
-                      ? t("eol.manual")
-                      : `${item.eol_product} ${item.eol_cycle}`;
-                    const tipText = `${productLabel} \u00B7 EOL: ${fmtDate(cd?.eol)}${eolDays !== null ? ` (${countdownLabel(eolDays)})` : ""}`;
+                    const productLabel = isManual ? t("eol.manual") : productName(item);
+                    const tipText = `${productLabel ? `${productLabel} \u00B7 ` : ""}${t("eol.endOfLifeDate", { date: fmtEol(cd?.eol) })}${eolDays !== null ? ` (${countdownLabel(eolDays, t)})` : ""}`;
 
                     return (
                       <Box key={item.id}>
@@ -729,7 +811,8 @@ export default function EolReport() {
                             </Tooltip>
                             {/* Active support bar (release → support end) */}
                             {supportWidthPct && (
-                              <Tooltip title={t("eol.activeSupportUntil", { date: fmtDate(cd?.support) })}>
+                              // Stryker disable next-line OptionalChaining: defensive; a bar is drawn only from cycle data
+                              <Tooltip title={t("eol.activeSupportUntil", { date: fmtSupport(cd?.support) })}>
                                 <Box
                                   className="bar"
                                   sx={{
@@ -746,7 +829,8 @@ export default function EolReport() {
                             )}
                             {/* EOL marker */}
                             {eolMs && (
-                              <Tooltip title={t("eol.endOfLifeDate", { date: fmtDate(cd?.eol) })}>
+                              // Stryker disable next-line OptionalChaining: defensive; a marker is drawn only from cycle data
+                              <Tooltip title={t("eol.endOfLifeDate", { date: fmtEol(cd?.eol) })}>
                                 <Box
                                   sx={{
                                     position: "absolute",
@@ -763,7 +847,7 @@ export default function EolReport() {
                                       cy="12"
                                       r="10"
                                       fill={cfg.color}
-                                      stroke="#fff"
+                                      stroke={theme.palette.common.white}
                                       strokeWidth="2"
                                     />
                                     {isManual ? (
@@ -772,7 +856,7 @@ export default function EolReport() {
                                         x="12"
                                         y="16"
                                         textAnchor="middle"
-                                        fill="#fff"
+                                        fill={theme.palette.common.white}
                                         fontSize="12"
                                         fontWeight="bold"
                                       >
@@ -785,7 +869,7 @@ export default function EolReport() {
                                         width="14"
                                         height="4"
                                         rx="1"
-                                        fill="#fff"
+                                        fill={theme.palette.common.white}
                                       />
                                     )}
                                   </svg>
@@ -807,7 +891,7 @@ export default function EolReport() {
                                 fontStyle: isManual ? "italic" : "normal",
                               }}
                             >
-                              {isManual ? "lifecycle" : `${item.eol_product} ${item.eol_cycle}`}
+                              {isManual ? t("cards:lifecycle.title") : productLabel}
                             </Typography>
                           </Box>
                         </Box>
@@ -828,7 +912,7 @@ export default function EolReport() {
                       top: 0,
                       bottom: 0,
                       width: 0,
-                      borderLeft: "2px dashed #d32f2f",
+                      borderLeft: `2px dashed ${RAG_COLORS.red}`,
                       pointerEvents: "none",
                       zIndex: 3,
                     }}
@@ -840,8 +924,8 @@ export default function EolReport() {
                       left: `${todayPct}%`,
                       top: -2,
                       transform: "translateX(-50%)",
-                      bgcolor: "#d32f2f",
-                      color: "#fff",
+                      bgcolor: RAG_COLORS.red,
+                      color: "common.white",
                       px: 0.5,
                       borderRadius: 0.5,
                       fontSize: "0.6rem",
@@ -1005,35 +1089,40 @@ export default function EolReport() {
                         label={t(cfg.labelKey)}
                         sx={{
                           bgcolor: cfg.color,
-                          color: "#fff",
+                          color: "common.white",
                           fontWeight: 600,
                           height: 22,
                           fontSize: "0.7rem",
-                          "& .MuiChip-icon": { color: "#fff" },
+                          "& .MuiChip-icon": { color: "common.white" },
                         }}
                       />
                     </TableCell>
                     <TableCell>
                       <Box sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
                         <Typography variant="body2">
-                          {fmtDate(cd?.eol)}
+                          {fmtEol(cd?.eol)}
                         </Typography>
                         {eolDays !== null && (
                           <Typography
                             variant="caption"
                             sx={{
-                              color: eolDays <= 0 ? "#d32f2f" : eolDays <= 182 ? "#ed6c02" : "#2e7d32",
+                              color:
+                                eolDays <= 0
+                                  ? STATUS_CONFIG.eol.color
+                                  : eolDays <= 182
+                                    ? STATUS_CONFIG.approaching.color
+                                    : STATUS_CONFIG.supported.color,
                               fontWeight: 600,
                             }}
                           >
-                            ({countdownLabel(eolDays)})
+                            ({countdownLabel(eolDays, t)})
                           </Typography>
                         )}
                       </Box>
                     </TableCell>
                     <TableCell>
                       <Typography variant="body2">
-                        {fmtDate(cd?.support)}
+                        {fmtSupport(cd?.support)}
                       </Typography>
                     </TableCell>
                     <TableCell>

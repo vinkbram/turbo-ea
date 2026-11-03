@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.services.seed import RELATIONS, TYPES
+from app.services.seed import CARD_TYPE_CATEGORIES, DASHBOARD_NAMES, RELATIONS, TYPES
 
 SUPPORTED_LOCALES = ["de", "fr", "es", "it", "pt", "zh", "ru", "da", "ar"]
 
@@ -352,4 +352,170 @@ class TestRelationTranslations:
             assert isinstance(value, str) and len(value) > 0, (
                 f"Relation '{relation['key']}' reverse_label translation "
                 f"for locale '{locale}' is empty or not a string"
+            )
+
+
+def _relation_attribute_entries():
+    """Every attribute field and option on a built-in relation, as a pytest param."""
+    for r in RELATIONS:
+        for field in r.get("attributes_schema") or []:
+            yield pytest.param(field, id=f"{r['key']}.{field['key']}")
+            for opt in field.get("options") or []:
+                yield pytest.param(opt, id=f"{r['key']}.{field['key']}.{opt['key']}")
+
+
+class TestRelationAttributeTranslations:
+    """Relation attributes are labelled in card detail, the inventory and the
+    value editor like any field. Business Process → Application's Usage and its
+    values, the CRUD flags and the support / usage types shipped without
+    translations and read in English in every locale (#1327)."""
+
+    @pytest.mark.parametrize("entry", list(_relation_attribute_entries()))
+    def test_translated_to_all_locales(self, entry):
+        translations = entry.get("translations") or {}
+        missing = [
+            loc
+            for loc in SUPPORTED_LOCALES
+            if not (isinstance(translations.get(loc), str) and translations[loc].strip())
+        ]
+        assert not missing, f"'{entry['label']}' has no translation for {missing}"
+
+
+# ---------------------------------------------------------------------------
+# A parent's translation must not be one of its children's
+# ---------------------------------------------------------------------------
+
+
+def _flat(translations) -> dict:
+    """A flat ``{locale: text}`` map from either translation shape the seed uses."""
+    if not isinstance(translations, dict):
+        return {}
+    label = translations.get("label")
+    return label if isinstance(label, dict) else translations
+
+
+def _entry(label, translations) -> tuple[str, dict]:
+    return (label or "", _flat(translations))
+
+
+def _option_entries(field: dict) -> list[tuple[str, dict]]:
+    return [_entry(o.get("label"), o.get("translations")) for o in field.get("options") or []]
+
+
+def _field_entries(field: dict) -> list[tuple[str, dict]]:
+    return [_entry(field.get("label"), field.get("translations")), *_option_entries(field)]
+
+
+def _parent_child_pairs():
+    """(where, parent, descendants) for every translated entry that contains others."""
+    for t in TYPES:
+        key = t["key"]
+        descendants = [
+            _entry(s.get("label"), s.get("translations"))
+            for s in [*(t.get("subtypes") or []), *(t.get("stakeholder_roles") or [])]
+        ]
+        for section in t.get("fields_schema") or []:
+            fields = section.get("fields") or []
+            section_children = [e for f in fields for e in _field_entries(f)]
+            yield (
+                f"{key} section '{section['section']}'",
+                _entry(section["section"], section.get("translations")),
+                section_children,
+            )
+            for f in fields:
+                if f.get("options"):
+                    yield (
+                        f"{key} field '{f['key']}'",
+                        _entry(f.get("label"), f.get("translations")),
+                        _option_entries(f),
+                    )
+            descendants += [_entry(section["section"], section.get("translations"))]
+            descendants += section_children
+        yield f"type '{key}'", _entry(t["label"], t.get("translations")), descendants
+    for r in RELATIONS:
+        attrs = []
+        for item in r.get("attributes_schema") or []:
+            for f in item.get("fields") or [item]:
+                attrs += _field_entries(f)
+                # Business Process → Application's Usage read «Orchestriert», like
+                # its last value, in every language when it was first translated.
+                if f.get("options"):
+                    yield (
+                        f"relation '{r['key']}' attribute '{f['key']}'",
+                        _entry(f.get("label"), f.get("translations")),
+                        _option_entries(f),
+                    )
+        if attrs:
+            yield f"relation '{r['key']}'", _entry(r["label"], r.get("translations")), attrs
+
+
+# Genuine synonyms: the English words differ, but a language uses one word for both.
+_SHARED_WORD_ALLOWED = {
+    ("provider", "vendor"),  # «Fournisseur», «Proveedor», «供应商», …
+    ("supports", "supporting"),  # «支持»
+}
+
+
+class TestNoTranslationLeaksFromChildren:
+    """Guards the shape of the Danish bug fixed by migration 152.
+
+    A bulk pass that adds a locale by injecting a value into every translation
+    dict can land a child's text on its parent — Application became «Produktnavn»
+    (its Product Name field), the Organization Information section «Kunde» (a
+    subtype). A parent may share a word with a descendant only where the English
+    labels are the same word too.
+    """
+
+    @pytest.mark.parametrize("locale", SUPPORTED_LOCALES)
+    def test_parent_never_carries_a_childs_translation(self, locale):
+        leaks = []
+        for where, (parent_en, parent_tr), descendants in _parent_child_pairs():
+            parent_text = parent_tr.get(locale)
+            if not parent_text:
+                continue
+            for child_en, child_tr in descendants:
+                same_word = child_en.lower() == parent_en.lower()
+                allowed = (parent_en.lower(), child_en.lower()) in _SHARED_WORD_ALLOWED
+                if child_tr.get(locale) == parent_text and not same_word and not allowed:
+                    leaks.append(f"{where}: '{parent_en}' reads «{parent_text}» like '{child_en}'")
+        assert not leaks, "\n".join(leaks)
+
+
+# ---------------------------------------------------------------------------
+# Card type categories (the EA layers)
+# ---------------------------------------------------------------------------
+
+
+class TestCardTypeCategoryTranslations:
+    @pytest.mark.parametrize(
+        "category", [pytest.param(c, id=c["key"]) for c in CARD_TYPE_CATEGORIES]
+    )
+    def test_category_label_translated_to_all_locales(self, category):
+        """Every built-in layer names itself in every non-English locale — the
+        lanes and group headers render the translation."""
+        translations = category.get("translations", {})
+        for locale in SUPPORTED_LOCALES:
+            value = translations.get(locale)
+            assert isinstance(value, str) and value.strip(), (
+                f"Category '{category['key']}' missing '{locale}' translation"
+            )
+            assert value != category["label"], (
+                f"Category '{category['key']}' '{locale}' is the untranslated English label"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Built-in homepage dashboards
+# ---------------------------------------------------------------------------
+
+
+class TestDashboardNameTranslations:
+    @pytest.mark.parametrize("entry", [pytest.param(d, id=d["key"]) for d in DASHBOARD_NAMES])
+    def test_dashboard_name_translated_to_all_locales(self, entry):
+        """Every built-in dashboard names its tab in every non-English locale."""
+        translations = entry.get("translations", {})
+        for locale in SUPPORTED_LOCALES:
+            value = translations.get(locale)
+            assert isinstance(value, str) and value.strip(), (
+                f"Dashboard '{entry['key']}' missing '{locale}' translation"
             )

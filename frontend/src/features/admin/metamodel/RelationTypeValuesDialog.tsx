@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
@@ -18,19 +18,16 @@ import ColorPicker from "@/components/ColorPicker";
 import KeyInput, { isValidKey } from "@/components/KeyInput";
 import { useFieldLabel, useOptionLabel } from "@/hooks/useResolveLabel";
 import { LOCALE_LABELS } from "@/i18n";
-import { api, ApiError } from "@/api/client";
+import { api } from "@/api/client";
+import { useSubmitOnce } from "@/hooks/useSubmitOnce";
 import type { FieldDef, FieldOption, RelationType, TranslationMap } from "@/types";
 import { DEFAULT_OPTION_COLOR } from "./constants";
+import { cleanTranslationMap } from "./helpers";
+import { relationValueErrorMessage } from "./relationValueErrors";
+import { STATUS_COLORS } from "@/theme/tokens";
 
-/** Remove empty-string entries from a TranslationMap. Returns undefined if all empty. */
-function cleanTranslationMap(map: TranslationMap | undefined): TranslationMap | undefined {
-  if (!map) return undefined;
-  const cleaned: TranslationMap = {};
-  for (const [k, v] of Object.entries(map)) {
-    if (v && v.trim()) cleaned[k] = v.trim();
-  }
-  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
-}
+/** A dimension or a value, as far as its name goes. */
+type LabelledRow = { label?: string; translations?: TranslationMap };
 
 interface Props {
   open: boolean;
@@ -54,18 +51,39 @@ export default function RelationTypeValuesDialog({ open, relationType, onClose, 
 
   const [schema, setSchema] = useState<FieldDef[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
+  // One PATCH at a time: a second click that lands before `saving` re-renders
+  // the button disabled is ignored too.
+  const { busy: saving, run: submit } = useSubmitOnce();
 
+  // The language in use when the dialog opens, read through a ref: a
+  // dependency on it would reset the dialog — and throw away the edits made
+  // in it — on a language switch while it is open.
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
+
+  // Reset on open.
   useEffect(() => {
     if (open && relationType) {
+      const locale = localeRef.current;
       // Deep clone so edits don't mutate the cached metamodel. Mark every
       // existing dimension/option as original so its key stays locked — a row's
       // original-ness travels with the row, so a new row never locks just
       // because its typed key matches an existing one.
       const cloned: FieldDef[] = JSON.parse(JSON.stringify(relationType.attributes_schema ?? []));
+      // A stored custom row with no label but with text in this locale takes
+      // that text as its label: the name field shows it, so the rule the red
+      // flag and Save read must be met by it too.
+      const adoptLabel = (row: LabelledRow & { built_in?: boolean }) => {
+        const here = row.translations?.[locale];
+        if (!row.built_in && !(row.label ?? "").trim() && here?.trim()) row.label = here;
+      };
       for (const f of cloned) {
         f._original = true;
-        for (const o of f.options ?? []) o._original = true;
+        adoptLabel(f);
+        for (const o of f.options ?? []) {
+          o._original = true;
+          adoptLabel(o);
+        }
       }
       setSchema(cloned);
       setError(null);
@@ -142,47 +160,64 @@ export default function RelationTypeValuesDialog({ open, relationType, onClose, 
     );
   };
 
-  const handleSave = async () => {
-    if (!relationType) return;
-    setSaving(true);
-    setError(null);
-    // Clean translations before persisting.
-    const cleaned = schema.map(({ _original, ...f }) => ({
-      ...f,
-      translations: cleanTranslationMap(f.translations),
-      options: (f.options ?? []).map(({ _original: _o, ...o }) => ({
-        ...o,
-        // Persist the picker's displayed default so an untouched swatch still
-        // saves a color and its badge renders (issue #718).
-        color: o.color || DEFAULT_OPTION_COLOR,
-        translations: cleanTranslationMap(o.translations),
-      })),
-    }));
-    try {
-      await api.patch(`/metamodel/relation-types/${relationType.key}`, {
-        attributes_schema: cleaned,
-      });
-      onSaved();
-      onClose();
-    } catch (e) {
-      const msg =
-        e instanceof ApiError && typeof e.detail === "string"
-          ? e.detail
-          : e instanceof Error
-            ? e.message
-            : t("metamodel.relationValuesSaveFailed");
-      setError(msg);
-    } finally {
-      setSaving(false);
-    }
+  const handleSave = () =>
+    submit(async () => {
+      if (!relationType) return;
+      setError(null);
+      // Clean translations before persisting. A built-in dimension or value is
+      // locked: it goes back exactly as stored, because the server refuses any
+      // change but `hidden` — a default color stamped on a built-in value that
+      // has none made every save on that relation fail (issue #1327).
+      const cleaned = schema.map(({ _original, ...f }) => ({
+        ...f,
+        translations: f.built_in ? f.translations : cleanTranslationMap(f.translations),
+        options: (f.options ?? []).map(({ _original: _o, ...o }) =>
+          o.built_in
+            ? o
+            : {
+                ...o,
+                // Persist the picker's displayed default so an untouched swatch
+                // still saves a color and its badge renders (issue #718).
+                color: o.color || DEFAULT_OPTION_COLOR,
+                translations: cleanTranslationMap(o.translations),
+              },
+        ),
+      }));
+      try {
+        await api.patch(`/metamodel/relation-types/${relationType.key}`, {
+          attributes_schema: cleaned,
+        });
+        onSaved();
+        onClose();
+      } catch (e) {
+        // Names come from the stored schema: a removed built-in is not in the
+        // edited one.
+        setError(
+          relationValueErrorMessage(e, t, relationType.attributes_schema ?? [], fieldLabel),
+        );
+      }
+    });
+
+  // A custom row is labelled by its `label`: the canonical fallback every
+  // locale without a translation shows. A translation alone leaves the row
+  // unlabelled everywhere else, so the red flag, the key's `required` and the
+  // Save check below all read this one rule.
+  const labelled = (row: { label?: string }) => !!(row.label ?? "").trim();
+
+  // What a custom row's name field shows: this locale's text, or — when it has
+  // none — the label, as that locale would. Never an empty translation over a
+  // label, so the field is empty exactly when the row is unlabelled.
+  const shownLabel = (row: LabelledRow) => {
+    const here = row.translations?.[locale];
+    return here?.trim() ? here : (row.label ?? "");
   };
 
   // Validation: every custom field/option needs a valid key + label.
   const invalid = schema.some(
     (f) =>
       isManaged(f) &&
-      ((!f.built_in && (!isValidKey(f.key) || !f.label.trim())) ||
-        (f.options ?? []).some((o) => !o.built_in && (!isValidKey(o.key) || !o.label.trim()))),
+      ((!f.built_in && (!isValidKey(f.key) || !labelled(f))) ||
+        (f.options ?? []).some((o) => !o.built_in && (!isValidKey(o.key) || !labelled(o)))),
   );
 
   // Keys must be unique: dimension keys across the whole schema, and option keys
@@ -228,7 +263,7 @@ export default function RelationTypeValuesDialog({ open, relationType, onClose, 
             <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: 1 }}>
               {f.built_in ? (
                 <>
-                  <MaterialSymbol icon="lock" size={16} color="#888" />
+                  <MaterialSymbol icon="lock" size={16} color={STATUS_COLORS.neutral} />
                   <Typography variant="subtitle2">{fieldLabel(f)}</Typography>
                   <Chip size="small" label={t("metamodel.builtIn")} color="info" sx={{ height: 20 }} />
                 </>
@@ -237,10 +272,10 @@ export default function RelationTypeValuesDialog({ open, relationType, onClose, 
                   <TextField
                     size="small"
                     label={`${t("metamodel.dimensionLabel")} (${LOCALE_LABELS[locale as keyof typeof LOCALE_LABELS] || locale})`}
-                    value={f.translations?.[locale] ?? f.label}
+                    value={shownLabel(f)}
                     onChange={(e) => setFieldLabel(fi, e.target.value)}
                     sx={{ flex: 1 }}
-                    error={!(f.translations?.[locale] ?? f.label ?? "").trim()}
+                    error={!labelled(f)}
                   />
                   <Tooltip title={t("common:actions.delete")}>
                     <IconButton size="small" onClick={() => removeField(fi)}>
@@ -260,7 +295,7 @@ export default function RelationTypeValuesDialog({ open, relationType, onClose, 
                 locked={!!f._original}
                 lockedReason={t("metamodel.fieldEditor.keyLockedReason")}
                 sx={{ mb: 1.5 }}
-                required={!!(f.translations?.[locale] ?? f.label ?? "").trim()}
+                required={labelled(f)}
                 externalError={
                   duplicateDimensionKeys.has(f.key) ? t("validation:key.duplicate") : undefined
                 }
@@ -279,13 +314,13 @@ export default function RelationTypeValuesDialog({ open, relationType, onClose, 
                     opacity: opt.hidden ? 0.5 : 1,
                   }}
                 >
-                  <MaterialSymbol icon="lock" size={16} color="#aaa" />
+                  <MaterialSymbol icon="lock" size={16} color={STATUS_COLORS.neutral} />
                   <Box
                     sx={{
                       width: 14,
                       height: 14,
                       borderRadius: "50%",
-                      bgcolor: opt.color || "#bbb",
+                      bgcolor: opt.color || "grey.400",
                       flexShrink: 0,
                     }}
                   />
@@ -311,7 +346,7 @@ export default function RelationTypeValuesDialog({ open, relationType, onClose, 
                     locked={!!opt._original}
                     lockedReason={t("metamodel.fieldEditor.optionKeyLocked")}
                     sx={{ flex: 1 }}
-                    required={!!(opt.translations?.[locale] ?? opt.label ?? "").trim()}
+                    required={labelled(opt)}
                     externalError={
                       duplicateOptionKeysByField.get(fi)?.has(opt.key)
                         ? t("validation:key.duplicate")
@@ -321,10 +356,10 @@ export default function RelationTypeValuesDialog({ open, relationType, onClose, 
                   <TextField
                     size="small"
                     label={t("metamodel.fieldEditor.optionLabelLabel")}
-                    value={opt.translations?.[locale] ?? opt.label}
+                    value={shownLabel(opt)}
                     onChange={(e) => setOptionLabel(fi, oi, e.target.value)}
                     sx={{ flex: 1 }}
-                    error={!(opt.translations?.[locale] ?? opt.label ?? "").trim()}
+                    error={!labelled(opt)}
                   />
                   <ColorPicker
                     compact

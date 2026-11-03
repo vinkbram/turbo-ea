@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
+import LinkifiedText from "@/components/LinkifiedText";
 import Button from "@mui/material/Button";
 import Card from "@mui/material/Card";
 import CardContent from "@mui/material/CardContent";
@@ -14,6 +15,7 @@ import DialogContent from "@mui/material/DialogContent";
 import DialogActions from "@mui/material/DialogActions";
 import TextField from "@mui/material/TextField";
 import MenuItem from "@mui/material/MenuItem";
+import ListSubheader from "@mui/material/ListSubheader";
 import FormControlLabel from "@mui/material/FormControlLabel";
 import Switch from "@mui/material/Switch";
 import Alert from "@mui/material/Alert";
@@ -27,6 +29,7 @@ import TableCell from "@mui/material/TableCell";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import TagPicker from "@/components/TagPicker";
 import { api } from "@/api/client";
+import { useApiQuery } from "@/hooks/useApiQuery";
 import { useMetamodel } from "@/hooks/useMetamodel";
 import {
   useTypeLabel,
@@ -34,7 +37,20 @@ import {
   useFieldLabel,
   useSubtypeLabel,
 } from "@/hooks/useResolveLabel";
-import type { WebPortal, TagGroup } from "@/types";
+import { usePpmEnabled } from "@/hooks/usePpmEnabled";
+import { subtypeGroupBy } from "@/features/ppm/ppmPortfolioModel";
+import { useBpmEnabled } from "@/hooks/useBpmEnabled";
+import CardFilterSection from "@/features/reports/CardFilterSection";
+import {
+  EMPTY_CARD_FILTERS,
+  type CardFilterValue,
+  type FilterMember,
+} from "@/features/reports/cardFilters";
+import type { RelTypeDef, TagGroupDef } from "@/features/reports/portfolioHelpers";
+import { useCardFilterOptions } from "@/features/reports/useCardFilterOptions";
+import type { WebPortal, TagGroup, PortalView, PpmGroupOption } from "@/types";
+import { legacyTagsSpanGroups, portalCardFilters, portalFiltersBody } from "./webPortalFilters";
+import { alpha, useTheme } from "@mui/material/styles";
 
 interface ToggleEntry {
   card: boolean;
@@ -69,6 +85,13 @@ const DEFAULT_DETAIL: Record<string, boolean> = {
   approval_status: true,
 };
 
+/** What `GET /web-portals/filter-options` returns for one card type. */
+interface FilterOptionsResponse {
+  relation_types: RelTypeDef[];
+  groupable_types: Record<string, FilterMember[]>;
+  tag_groups: TagGroupDef[];
+}
+
 function slugify(text: string): string {
   return text
     .toLowerCase()
@@ -76,7 +99,12 @@ function slugify(text: string): string {
     .replace(/^-|-$/g, "");
 }
 
+const EMPTY_REL_TYPES: RelTypeDef[] = [];
+const EMPTY_GROUPABLE: Record<string, FilterMember[]> = {};
+const EMPTY_TAG_GROUPS: TagGroupDef[] = [];
+
 export default function WebPortalsAdmin() {
+  const theme = useTheme();
   const { t } = useTranslation(["admin", "common"]);
   const { types, relationTypes } = useMetamodel();
   const typeLabel = useTypeLabel();
@@ -104,8 +132,33 @@ export default function WebPortalsAdmin() {
   const [toggles, setToggles] = useState<Toggles>({});
   const [filterSubtypes, setFilterSubtypes] = useState<string[]>([]);
   const [filterTagIds, setFilterTagIds] = useState<string[]>([]);
+  // A card-list portal's preset: the filter set the portfolio reports share.
+  const [cardFilters, setCardFilters] = useState<CardFilterValue>(EMPTY_CARD_FILTERS);
+  const [cardFiltersCollapsed, setCardFiltersCollapsed] = useState(false);
+  // Approval statuses have no control here (seeds and the API set them), so
+  // a save carries back whatever the portal already had.
+  const [approvalStatuses, setApprovalStatuses] = useState<string[]>([]);
   const [tagGroups, setTagGroups] = useState<TagGroup[]>([]);
   const [showLogo, setShowLogo] = useState(true);
+  const [accessMode, setAccessMode] = useState<"public" | "sso">("public");
+  const [view, setView] = useState<PortalView>("cards");
+  const [ppmShowCosts, setPpmShowCosts] = useState(true);
+  const [ppmShowPeople, setPpmShowPeople] = useState(false);
+  const [ppmShowNarrative, setPpmShowNarrative] = useState(true);
+  // What the published board opens on. Visitors can change both; nothing is
+  // persisted, so a reload returns to whatever is configured here.
+  const [ppmGroupBy, setPpmGroupBy] = useState("Organization");
+  const [ppmSubtype, setPpmSubtype] = useState("");
+  const [ppmGroupOptions, setPpmGroupOptions] = useState<PpmGroupOption[]>([]);
+  // Process Navigator portal: one exposure switch plus the state the house opens on.
+  const [bpmShowElementLinks, setBpmShowElementLinks] = useState(false);
+  const [bpmLevel, setBpmLevel] = useState(2);
+  const [bpmOverlay, setBpmOverlay] = useState("processType");
+  const [allowedDomains, setAllowedDomains] = useState<string[]>([]);
+  const [domainInput, setDomainInput] = useState("");
+  const [ssoEnabled, setSsoEnabled] = useState(false);
+  const { ppmEnabled } = usePpmEnabled();
+  const { bpmEnabled } = useBpmEnabled();
 
   const visibleTypes = types.filter((tp) => !tp.is_hidden);
 
@@ -124,6 +177,16 @@ export default function WebPortalsAdmin() {
       .get<TagGroup[]>("/tag-groups")
       .then(setTagGroups)
       .catch(() => setTagGroups([]));
+    // The same list the board's Group by dropdown is built from, so the admin
+    // cannot configure a grouping the board would not offer.
+    api
+      .get<PpmGroupOption[]>("/reports/ppm/group-options")
+      .then(setPpmGroupOptions)
+      .catch(() => setPpmGroupOptions([]));
+    api
+      .get<{ enabled: boolean }>("/auth/sso/config")
+      .then((cfg) => setSsoEnabled(cfg.enabled === true))
+      .catch(() => setSsoEnabled(false));
   }, []);
 
   const resetForm = () => {
@@ -136,7 +199,22 @@ export default function WebPortalsAdmin() {
     setToggles({});
     setFilterSubtypes([]);
     setFilterTagIds([]);
+    setCardFilters(EMPTY_CARD_FILTERS);
+    setCardFiltersCollapsed(false);
+    setApprovalStatuses([]);
     setShowLogo(true);
+    setAccessMode("public");
+    setView("cards");
+    setBpmShowElementLinks(false);
+    setBpmLevel(2);
+    setBpmOverlay("processType");
+    setPpmShowCosts(true);
+    setPpmShowPeople(false);
+    setPpmShowNarrative(true);
+    setPpmGroupBy("Organization");
+    setPpmSubtype("");
+    setAllowedDomains([]);
+    setDomainInput("");
     setError("");
     setEditingPortal(null);
   };
@@ -166,6 +244,32 @@ export default function WebPortalsAdmin() {
     setFilterTagIds(
       ((portal.filters as Record<string, unknown>)?.tag_ids as string[]) || []
     );
+    setCardFilters(portalCardFilters(portal.filters));
+    setCardFiltersCollapsed(false);
+    const approval = (portal.filters as Record<string, unknown> | undefined)?.approval_statuses;
+    setApprovalStatuses(
+      Array.isArray(approval) ? approval.filter((v): v is string => typeof v === "string") : [],
+    );
+    setAccessMode(portal.access_mode === "sso" ? "sso" : "public");
+    setView(
+      portal.view === "ppm_portfolio" || portal.view === "process_navigator"
+        ? portal.view
+        : "cards",
+    );
+    const bpmCfg =
+      ((portal.card_config as Record<string, unknown>)?.bpm as Record<string, unknown>) || {};
+    setBpmShowElementLinks(bpmCfg.show_element_links === true);
+    setBpmLevel(typeof bpmCfg.default_level === "number" ? bpmCfg.default_level : 2);
+    setBpmOverlay((bpmCfg.default_overlay as string) || "processType");
+    const ppmCfg =
+      ((portal.card_config as Record<string, unknown>)?.ppm as Record<string, unknown>) || {};
+    setPpmShowCosts(ppmCfg.show_costs !== false);
+    setPpmShowPeople(ppmCfg.show_people === true);
+    setPpmShowNarrative(ppmCfg.show_report_narrative !== false);
+    setPpmGroupBy((ppmCfg.default_group_by as string) || "Organization");
+    setPpmSubtype((ppmCfg.default_subtype as string) || "");
+    setAllowedDomains(portal.allowed_email_domains || []);
+    setDomainInput("");
     setError("");
     setDialogOpen(true);
   };
@@ -178,6 +282,22 @@ export default function WebPortalsAdmin() {
   };
 
   const selectedType = visibleTypes.find((tp) => tp.key === cardType);
+
+  // The options the card filters offer, for a card-list portal with a type.
+  const filterOptionsPath =
+    dialogOpen && view === "cards" && cardType
+      ? `/web-portals/filter-options?type=${encodeURIComponent(cardType)}`
+      : null;
+  const { data: filterOptions, loading: filterOptionsLoading } = useApiQuery<FilterOptionsResponse>(
+    filterOptionsPath,
+    { keepPreviousData: false },
+  );
+  const { relationOptions, relSubtypes, subtypeOptions, facetFields } = useCardFilterOptions({
+    cardTypeKey: filterOptionsPath ? cardType : "",
+    relationTypes: filterOptions?.relation_types ?? EMPTY_REL_TYPES,
+    groupableTypes: filterOptions?.groupable_types ?? EMPTY_GROUPABLE,
+    includeDescendants: cardFilters.includeDescendants,
+  });
   const allFields =
     selectedType?.fields_schema?.flatMap((s) => s.fields) || [];
 
@@ -207,26 +327,79 @@ export default function WebPortalsAdmin() {
     return tp ? typeLabel(tp) : otherKey;
   };
 
+  const commitDomainInput = (raw: string): string[] => {
+    const parts = raw
+      .split(/[\s,;]+/)
+      .map((d) => d.trim().toLowerCase())
+      .filter(Boolean);
+    if (!parts.length) return allowedDomains;
+    const next = Array.from(new Set([...allowedDomains, ...parts]));
+    setAllowedDomains(next);
+    setDomainInput("");
+    return next;
+  };
+
   const handleSave = async () => {
     setError("");
-    const hasToggles = Object.keys(toggles).length > 0;
-    const hasCardConfig = hasToggles || !showLogo;
+    const isPortfolio = view === "ppm_portfolio";
+    const isNavigator = view === "process_navigator";
+    const isBoard = isPortfolio || isNavigator;
+    // Per-field toggles are meaningless on the portfolio board, which has a
+    // fixed set of columns; it carries its own three exposure switches instead.
+    const hasToggles = !isBoard && Object.keys(toggles).length > 0;
+    const ppmConfig = isPortfolio
+      ? {
+          show_costs: ppmShowCosts,
+          show_people: ppmShowPeople,
+          show_report_narrative: ppmShowNarrative,
+          default_group_by: ppmGroupBy,
+          default_subtype: ppmSubtype,
+        }
+      : null;
+    // `card_config` collapses to null when there is nothing in it — the PPM
+    // block has to count, or the switches would silently vanish on save.
+    const bpmConfig = isNavigator
+      ? {
+          show_element_links: bpmShowElementLinks,
+          default_level: bpmLevel,
+          default_overlay: bpmOverlay,
+        }
+      : null;
+    // `card_config` collapses to null when there is nothing in it — each board's
+    // block has to count, or its switches silently vanish on save.
+    const hasCardConfig = hasToggles || !showLogo || ppmConfig !== null || bpmConfig !== null;
+    // Fold any un-committed text in the domain input into the list on save.
+    const effectiveDomains =
+      accessMode === "sso" && domainInput.trim()
+        ? commitDomainInput(domainInput)
+        : allowedDomains;
     const body = {
       name,
       slug,
       description: description || null,
-      card_type: cardType,
+      // The backend pins a portfolio portal to Initiative; send what the form
+      // shows so the two never disagree.
+      card_type: isPortfolio ? "Initiative" : isNavigator ? "BusinessProcess" : cardType,
+      view,
       is_published: isPublished,
+      access_mode: accessMode,
+      allowed_email_domains:
+        accessMode === "sso" && effectiveDomains.length > 0 ? effectiveDomains : null,
       display_fields: null,
-      filters:
-        filterSubtypes.length > 0 || filterTagIds.length > 0
-          ? {
-              ...(filterSubtypes.length > 0 ? { subtypes: filterSubtypes } : {}),
-              ...(filterTagIds.length > 0 ? { tag_ids: filterTagIds } : {}),
-            }
-          : null,
+      filters: portalFiltersBody({
+        view,
+        cardFilters,
+        subtypes: filterSubtypes,
+        tagIds: filterTagIds,
+        approvalStatuses,
+      }),
       card_config: hasCardConfig
-        ? { ...(hasToggles ? { toggles } : {}), show_logo: showLogo }
+        ? {
+            ...(hasToggles ? { toggles } : {}),
+            ...(ppmConfig ? { ppm: ppmConfig } : {}),
+            ...(bpmConfig ? { bpm: bpmConfig } : {}),
+            show_logo: showLogo,
+          }
         : null,
     };
     try {
@@ -271,7 +444,7 @@ export default function WebPortalsAdmin() {
 
   const getTypeColor = (key: string) => {
     const ct = types.find((tp) => tp.key === key);
-    return ct?.color || "#666";
+    return ct?.color || theme.palette.grey[700];
   };
 
   return (
@@ -301,7 +474,7 @@ export default function WebPortalsAdmin() {
             <MaterialSymbol
               icon="language"
               size={48}
-              color="#ccc"
+              color={theme.palette.action.disabled}
             />
             <Typography variant="h6" color="text.secondary" sx={{ mt: 1 }}>
               {t("webPortals.noPortals")}
@@ -347,7 +520,7 @@ export default function WebPortalsAdmin() {
                   sx={{
                     height: 20,
                     fontSize: "0.65rem",
-                    bgcolor: `${getTypeColor(portal.card_type)}18`,
+                    bgcolor: alpha(getTypeColor(portal.card_type), 0.094),
                     color: getTypeColor(portal.card_type),
                     fontWeight: 600,
                   }}
@@ -374,7 +547,7 @@ export default function WebPortalsAdmin() {
                   color="text.secondary"
                   sx={{ mt: 0.5 }}
                 >
-                  {portal.description}
+                  <LinkifiedText text={portal.description} />
                 </Typography>
               )}
             </Box>
@@ -490,6 +663,77 @@ export default function WebPortalsAdmin() {
 
           <Divider sx={{ my: 3 }} />
 
+          {/* ── Section: Access protection ── */}
+          <Typography
+            variant="overline"
+            sx={{ display: "block", mb: 1.5, fontWeight: 700, color: "text.secondary", letterSpacing: 1 }}
+          >
+            {t("webPortals.access.title")}
+          </Typography>
+          <TextField
+            select
+            fullWidth
+            size="small"
+            label={t("webPortals.access.modeLabel")}
+            value={accessMode}
+            onChange={(e) => setAccessMode(e.target.value as "public" | "sso")}
+            helperText={
+              accessMode === "sso"
+                ? t("webPortals.access.ssoHint")
+                : t("webPortals.access.publicHint")
+            }
+          >
+            <MenuItem value="public">{t("webPortals.access.modePublic")}</MenuItem>
+            <MenuItem value="sso" disabled={!ssoEnabled}>
+              {t("webPortals.access.modeSso")}
+            </MenuItem>
+          </TextField>
+          {!ssoEnabled && (
+            <Typography
+              variant="caption"
+              color="text.secondary"
+              sx={{ display: "block", mt: 0.5 }}
+            >
+              {t("webPortals.access.ssoNotConfigured")}
+            </Typography>
+          )}
+          {accessMode === "sso" && (
+            <Box sx={{ mt: 2 }}>
+              <TextField
+                fullWidth
+                size="small"
+                label={t("webPortals.access.domainsLabel")}
+                placeholder={t("webPortals.access.domainsPlaceholder")}
+                value={domainInput}
+                onChange={(e) => setDomainInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === ",") {
+                    e.preventDefault();
+                    commitDomainInput(domainInput);
+                  }
+                }}
+                onBlur={() => domainInput.trim() && commitDomainInput(domainInput)}
+                helperText={t("webPortals.access.domainsHint")}
+              />
+              {allowedDomains.length > 0 && (
+                <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.75, mt: 1 }}>
+                  {allowedDomains.map((d) => (
+                    <Chip
+                      key={d}
+                      label={d}
+                      onDelete={() =>
+                        setAllowedDomains(allowedDomains.filter((x) => x !== d))
+                      }
+                      size="small"
+                    />
+                  ))}
+                </Box>
+              )}
+            </Box>
+          )}
+
+          <Divider sx={{ my: 3 }} />
+
           {/* ── Section: Data Source ── */}
           <Typography
             variant="overline"
@@ -500,15 +744,81 @@ export default function WebPortalsAdmin() {
           <TextField
             fullWidth
             select
+            label={t("webPortals.portalType")}
+            value={view}
+            onChange={(e) => {
+              const next = e.target.value as PortalView;
+              setView(next);
+              // Each board is pinned to one card type; the per-field toggles
+              // and filters below key off the card type, so reset them whenever
+              // the target changes.
+              setToggles({});
+              setFilterSubtypes([]);
+              setFilterTagIds([]);
+              setCardFilters(EMPTY_CARD_FILTERS);
+              if (next === "ppm_portfolio") setCardType("Initiative");
+              if (next === "process_navigator") setCardType("BusinessProcess");
+            }}
+            sx={{ mb: 2 }}
+            helperText={
+              view === "ppm_portfolio"
+                ? t("webPortals.portalTypePpmHelper")
+                : view === "process_navigator"
+                  ? t("webPortals.portalTypeBpmHelper")
+                  : t("webPortals.portalTypeCardsHelper")
+            }
+          >
+            <MenuItem value="cards">
+              <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+                <MaterialSymbol icon="grid_view" size={18} />
+                {t("webPortals.portalTypeCards")}
+              </Box>
+            </MenuItem>
+            <MenuItem value="ppm_portfolio" disabled={!ppmEnabled}>
+              <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+                <MaterialSymbol icon="view_timeline" size={18} />
+                {t("webPortals.portalTypePpm")}
+                {!ppmEnabled && (
+                  <Typography variant="caption" color="text.secondary">
+                    {t("webPortals.portalTypePpmDisabled")}
+                  </Typography>
+                )}
+              </Box>
+            </MenuItem>
+            <MenuItem value="process_navigator" disabled={!bpmEnabled}>
+              <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+                <MaterialSymbol icon="account_tree" size={18} />
+                {t("webPortals.portalTypeBpm")}
+                {!bpmEnabled && (
+                  <Typography variant="caption" color="text.secondary">
+                    {t("webPortals.portalTypeBpmDisabled")}
+                  </Typography>
+                )}
+              </Box>
+            </MenuItem>
+          </TextField>
+          <TextField
+            fullWidth
+            select
             label={t("common:labels.type")}
             value={cardType}
+            // Pinned for a board portal — kept visible but locked, because the
+            // subtype and tag pickers below still resolve against it.
+            disabled={view !== "cards"}
             onChange={(e) => {
               setCardType(e.target.value);
               setToggles({});
               setFilterSubtypes([]);
               setFilterTagIds([]);
+              setCardFilters(EMPTY_CARD_FILTERS);
             }}
-            helperText={t("webPortals.cardTypeHelper")}
+            helperText={
+              view === "ppm_portfolio"
+                ? t("webPortals.cardTypePinnedHelper")
+                : view === "process_navigator"
+                  ? t("webPortals.cardTypePinnedBpmHelper")
+                  : t("webPortals.cardTypeHelper")
+            }
           >
             {visibleTypes.map((ct) => (
               <MenuItem key={ct.key} value={ct.key}>
@@ -524,7 +834,43 @@ export default function WebPortalsAdmin() {
             ))}
           </TextField>
 
-          {selectedType?.subtypes && selectedType.subtypes.length > 0 && (
+          {view === "cards" && cardType && (
+            <Box sx={{ mt: 2 }}>
+              <CardFilterSection
+                label={t("webPortals.cardFilters")}
+                collapsed={cardFiltersCollapsed}
+                onToggle={() => setCardFiltersCollapsed((v) => !v)}
+                value={cardFilters}
+                onChange={setCardFilters}
+                relationOptions={relationOptions}
+                tagGroups={filterOptions?.tag_groups ?? EMPTY_TAG_GROUPS}
+                subtypeOptions={subtypeOptions}
+                fields={facetFields}
+                relSubtypes={relSubtypes}
+                onClearAll={() =>
+                  setCardFilters((prev) => ({
+                    ...EMPTY_CARD_FILTERS,
+                    includeDescendants: prev.includeDescendants,
+                  }))
+                }
+                disabledReason={filterOptionsLoading ? t("webPortals.cardFiltersLoading") : undefined}
+              />
+              <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.5 }}>
+                {t("webPortals.cardFiltersHelper")}
+              </Typography>
+              {editingPortal?.card_type === cardType &&
+                legacyTagsSpanGroups(
+                  editingPortal.filters as Record<string, unknown> | undefined,
+                  filterOptions?.tag_groups ?? EMPTY_TAG_GROUPS,
+                ) && (
+                  <Alert severity="info" sx={{ mt: 1 }}>
+                    {t("webPortals.legacyTagsWarning")}
+                  </Alert>
+                )}
+            </Box>
+          )}
+
+          {view !== "cards" && selectedType?.subtypes && selectedType.subtypes.length > 0 && (
             <TextField
               fullWidth
               select
@@ -549,7 +895,7 @@ export default function WebPortalsAdmin() {
             </TextField>
           )}
 
-          {cardType && tagGroups.length > 0 && (
+          {view !== "cards" && cardType && tagGroups.length > 0 && (
             <Box sx={{ mt: 2 }}>
               <TagPicker
                 groups={tagGroups}
@@ -565,7 +911,238 @@ export default function WebPortalsAdmin() {
             </Box>
           )}
 
-          {cardType && (
+          {view === "ppm_portfolio" && (
+            <>
+              <Divider sx={{ my: 3 }} />
+              <Typography
+                variant="overline"
+                sx={{
+                  display: "block",
+                  mb: 0.5,
+                  fontWeight: 700,
+                  color: "text.secondary",
+                  letterSpacing: 1,
+                }}
+              >
+                {t("webPortals.section.displayConfig")}
+              </Typography>
+              <Typography
+                variant="caption"
+                color="text.secondary"
+                sx={{ display: "block", mb: 1.5 }}
+              >
+                {t("webPortals.ppm.hint")}
+              </Typography>
+
+              {/* What the board opens on. Distinct from the subtype *filter*
+                  above, which decides which initiatives are published at all —
+                  this only picks the selection the visitor first sees. */}
+              <Box sx={{ display: "flex", gap: 2, flexWrap: "wrap", mb: 2 }}>
+                <TextField
+                  select
+                  size="small"
+                  label={t("webPortals.ppm.defaultGroupBy")}
+                  value={ppmGroupBy}
+                  onChange={(e) => setPpmGroupBy(e.target.value)}
+                  sx={{ minWidth: 220, flex: 1 }}
+                  helperText={t("webPortals.ppm.defaultGroupByHelper")}
+                >
+                  <ListSubheader>{t("ppm:groupByRelatedTypes")}</ListSubheader>
+                  {ppmGroupOptions.map((opt) => (
+                    <MenuItem key={opt.type_key} value={opt.type_key}>
+                      {typeLabel(
+                        types.find((tp) => tp.key === opt.type_key) ?? {
+                          key: opt.type_key,
+                          label: opt.type_label,
+                        },
+                      )}
+                    </MenuItem>
+                  ))}
+                  {/* One group per initiative of the subtype. A subtype the
+                      portal's own filter leaves out is never loaded, so the
+                      board would open with every row ungrouped: not offered. */}
+                  {!!selectedType?.subtypes?.length && (
+                    <ListSubheader>{t("ppm:groupBySubtypes")}</ListSubheader>
+                  )}
+                  {(selectedType?.subtypes || []).map((st) => {
+                    const unpublished =
+                      filterSubtypes.length > 0 && !filterSubtypes.includes(st.key);
+                    return (
+                      <MenuItem key={st.key} value={subtypeGroupBy(st.key)} disabled={unpublished}>
+                        {unpublished ? (
+                          <Tooltip describeChild title={t("webPortals.ppm.subtypeNotPublished")}>
+                            {/* A disabled item takes no pointer events; this span does,
+                                so the tooltip shows, and it swallows the click. */}
+                            <span
+                              style={{ pointerEvents: "auto" }}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              {stLabel(st)}
+                            </span>
+                          </Tooltip>
+                        ) : (
+                          stLabel(st)
+                        )}
+                      </MenuItem>
+                    );
+                  })}
+                </TextField>
+                <TextField
+                  select
+                  size="small"
+                  label={t("webPortals.ppm.defaultSubtype")}
+                  value={ppmSubtype}
+                  onChange={(e) => setPpmSubtype(e.target.value)}
+                  sx={{ minWidth: 220, flex: 1 }}
+                  helperText={t("webPortals.ppm.defaultSubtypeHelper")}
+                >
+                  <MenuItem value="">{t("common:all", "All")}</MenuItem>
+                  {(selectedType?.subtypes || []).map((st) => (
+                    <MenuItem key={st.key} value={st.key}>
+                      {stLabel(st)}
+                    </MenuItem>
+                  ))}
+                </TextField>
+              </Box>
+
+              <FormControlLabel
+                control={
+                  <Switch
+                    checked={ppmShowCosts}
+                    onChange={(e) => setPpmShowCosts(e.target.checked)}
+                  />
+                }
+                label={
+                  <Box>
+                    <Typography variant="body2">{t("webPortals.ppm.showCosts")}</Typography>
+                    <Typography variant="caption" color="text.secondary">
+                      {t("webPortals.ppm.showCostsHelper")}
+                    </Typography>
+                  </Box>
+                }
+                sx={{ display: "flex", alignItems: "flex-start", mb: 1 }}
+              />
+              <FormControlLabel
+                control={
+                  <Switch
+                    checked={ppmShowNarrative}
+                    onChange={(e) => setPpmShowNarrative(e.target.checked)}
+                  />
+                }
+                label={
+                  <Box>
+                    <Typography variant="body2">{t("webPortals.ppm.showNarrative")}</Typography>
+                    <Typography variant="caption" color="text.secondary">
+                      {t("webPortals.ppm.showNarrativeHelper")}
+                    </Typography>
+                  </Box>
+                }
+                sx={{ display: "flex", alignItems: "flex-start", mb: 1 }}
+              />
+              <FormControlLabel
+                control={
+                  <Switch
+                    checked={ppmShowPeople}
+                    onChange={(e) => setPpmShowPeople(e.target.checked)}
+                  />
+                }
+                label={
+                  <Box>
+                    <Typography variant="body2">{t("webPortals.ppm.showPeople")}</Typography>
+                    <Typography variant="caption" color="text.secondary">
+                      {t("webPortals.ppm.showPeopleHelper")}
+                    </Typography>
+                  </Box>
+                }
+                sx={{ display: "flex", alignItems: "flex-start" }}
+              />
+            </>
+          )}
+
+          {view === "process_navigator" && (
+            <>
+              <Divider sx={{ my: 3 }} />
+              <Typography
+                variant="overline"
+                sx={{
+                  display: "block",
+                  mb: 0.5,
+                  fontWeight: 700,
+                  color: "text.secondary",
+                  letterSpacing: 1,
+                }}
+              >
+                {t("webPortals.section.displayConfig")}
+              </Typography>
+              <Typography
+                variant="caption"
+                color="text.secondary"
+                sx={{ display: "block", mb: 1.5 }}
+              >
+                {t("webPortals.bpm.hint")}
+              </Typography>
+
+              {/* What the house opens on. Distinct from the subtype *filter*
+                  above, which decides which processes are published at all —
+                  this only picks what the visitor first sees, and nothing is
+                  remembered, so a reload returns here. */}
+              <Box sx={{ display: "flex", gap: 2, flexWrap: "wrap", mb: 2 }}>
+                <TextField
+                  select
+                  size="small"
+                  label={t("webPortals.bpm.defaultLevel")}
+                  value={bpmLevel}
+                  onChange={(e) => setBpmLevel(Number(e.target.value))}
+                  sx={{ minWidth: 220, flex: 1 }}
+                  helperText={t("webPortals.bpm.defaultLevelHelper")}
+                >
+                  {[1, 2, 3, 4, 5].map((lvl) => (
+                    <MenuItem key={lvl} value={lvl}>
+                      {lvl}
+                    </MenuItem>
+                  ))}
+                </TextField>
+                <TextField
+                  select
+                  size="small"
+                  label={t("webPortals.bpm.defaultOverlay")}
+                  value={bpmOverlay}
+                  onChange={(e) => setBpmOverlay(e.target.value)}
+                  sx={{ minWidth: 220, flex: 1 }}
+                  helperText={t("webPortals.bpm.defaultOverlayHelper")}
+                >
+                  <MenuItem value="processType">{t("webPortals.bpm.overlayType")}</MenuItem>
+                  <MenuItem value="maturity">{t("webPortals.bpm.overlayMaturity")}</MenuItem>
+                  <MenuItem value="automationLevel">
+                    {t("webPortals.bpm.overlayAutomation")}
+                  </MenuItem>
+                  <MenuItem value="riskLevel">{t("webPortals.bpm.overlayRisk")}</MenuItem>
+                </TextField>
+              </Box>
+
+              <FormControlLabel
+                control={
+                  <Switch
+                    checked={bpmShowElementLinks}
+                    onChange={(e) => setBpmShowElementLinks(e.target.checked)}
+                  />
+                }
+                label={
+                  <Box>
+                    <Typography variant="body2">
+                      {t("webPortals.bpm.showElementLinks")}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary">
+                      {t("webPortals.bpm.showElementLinksHelper")}
+                    </Typography>
+                  </Box>
+                }
+                sx={{ display: "flex", alignItems: "flex-start" }}
+              />
+            </>
+          )}
+
+          {cardType && view === "cards" && (
             <>
             <Divider sx={{ my: 3 }} />
 

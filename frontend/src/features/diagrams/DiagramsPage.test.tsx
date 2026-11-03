@@ -1,13 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "react-router";
 
 /* ── mocks ─────────────────────────────────────────────────────── */
 
 const mockNavigate = vi.fn();
-vi.mock("react-router-dom", async () => {
-  const actual = await vi.importActual("react-router-dom");
+vi.mock("react-router", async () => {
+  const actual = await vi.importActual("react-router");
   return { ...actual, useNavigate: () => mockNavigate };
 });
 vi.mock("@/api/client", () => ({
@@ -37,6 +37,9 @@ vi.mock("./AssignGroupsDialog", () => ({
 }));
 
 import { api } from "@/api/client";
+import { AuthProvider } from "@/hooks/AuthContext";
+import { alpha, createTheme } from "@mui/material/styles";
+import type { User } from "@/types";
 import DiagramsPage from "./DiagramsPage";
 
 const diagrams = [
@@ -80,11 +83,25 @@ function setupApi(diagramRows = diagrams) {
   });
 }
 
-function renderPage() {
+/** The page reads the signed-in user's permissions to decide whether to offer
+ *  the Share / embed action, so it needs an AuthProvider. Defaults to a user
+ *  WITHOUT `diagrams.publish` — publishing is an admin-only authority and the
+ *  rest of the page must behave identically for everyone else. */
+function renderPage(permissions: Record<string, boolean> = { "diagrams.view": true }) {
+  const user = {
+    id: "u1",
+    email: "u@example.com",
+    display_name: "Test User",
+    role: "member",
+    is_active: true,
+    permissions,
+  } as unknown as User;
   return render(
-    <MemoryRouter>
-      <DiagramsPage />
-    </MemoryRouter>,
+    <AuthProvider user={user} refreshUser={async () => {}}>
+      <MemoryRouter>
+        <DiagramsPage />
+      </MemoryRouter>
+    </AuthProvider>,
   );
 }
 
@@ -125,6 +142,37 @@ describe("DiagramsPage", () => {
     await waitFor(() => {
       expect(screen.getByText(/Ada Admin/)).toBeInTheDocument();
     });
+  });
+
+  it("brightens the star and menu buttons' white backing on hover", async () => {
+    renderPage();
+    await waitFor(() => expect(screen.getByText(/Ada Admin/)).toBeInTheDocument());
+    const rules = Array.from(document.querySelectorAll("style"))
+      .map((el) => el.textContent ?? "")
+      .join("");
+    const white = createTheme().palette.common.white;
+    const card = screen.getAllByText(/Ada Admin/)[0].closest(".MuiCard-root") as HTMLElement;
+    for (const icon of ["star", "more_vert"]) {
+      const btn = within(card).getByText(icon).closest("button")!;
+      const cls = Array.from(btn.classList).find((c) => c.startsWith("css-"));
+      expect(rules).toContain(`.${cls}:hover{background-color:${alpha(white, 0.95)};}`);
+    }
+  });
+
+  it("marks a diagram an AI agent created with the MCP chip, naming the author", async () => {
+    setupApi([
+      { ...diagrams[0], created_via: "mcp", created_at: "2025-06-01T10:00:00Z" },
+      { ...diagrams[1], created_via: "web" },
+    ]);
+    renderPage();
+    const chip = await screen.findByText("MCP");
+    const card = chip.closest(".MuiCard-root") as HTMLElement;
+    expect(within(card).getByText("Architecture Overview")).toBeInTheDocument();
+    expect(document.querySelectorAll("[data-origin]")).toHaveLength(1);
+    await userEvent.hover(chip);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "Created via MCP by Ada Admin on 2025-06-01T10:00:00Z",
+    );
   });
 
   it("shows empty state when no diagrams", async () => {
@@ -259,6 +307,36 @@ describe("DiagramsPage", () => {
     await waitFor(() => {
       expect(screen.getAllByText("Domain A").length).toBe(2);
     });
+  });
+
+  it("hides Share / embed from a user without diagrams.publish", async () => {
+    // Publishing exposes a diagram outside the instance — it must not appear
+    // for someone who can merely view or edit diagrams.
+    renderPage({ "diagrams.view": true, "diagrams.manage": true });
+    await waitFor(() => {
+      expect(screen.getByText("Architecture Overview")).toBeInTheDocument();
+    });
+
+    const moreButtons = screen
+      .getAllByRole("button")
+      .filter((b) => b.querySelector("span")?.textContent === "more_vert");
+    await userEvent.click(moreButtons[0]);
+
+    expect(screen.queryByText("Share / embed…")).not.toBeInTheDocument();
+  });
+
+  it("shows Share / embed to a user with diagrams.publish", async () => {
+    renderPage({ "diagrams.view": true, "diagrams.publish": true });
+    await waitFor(() => {
+      expect(screen.getByText("Architecture Overview")).toBeInTheDocument();
+    });
+
+    const moreButtons = screen
+      .getAllByRole("button")
+      .filter((b) => b.querySelector("span")?.textContent === "more_vert");
+    await userEvent.click(moreButtons[0]);
+
+    expect(screen.getByText("Share / embed…")).toBeInTheDocument();
   });
 
   it("opens delete dialog and deletes from the context menu", async () => {

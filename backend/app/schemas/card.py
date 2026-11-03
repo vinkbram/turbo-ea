@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from datetime import datetime
 from typing import Any, Literal
 
@@ -42,12 +43,31 @@ def _validate_jsonb_dict(v: dict | None, field_name: str) -> dict | None:
     return v
 
 
+def normalize_parent_id(value: str | None) -> str | None:
+    """A card's parent as the API takes it: empty means none, anything else a UUID.
+
+    The edit guards already read ``""`` as "no parent", and every handler then
+    fed the value to ``uuid.UUID`` unguarded, so ``""`` on an edit and any
+    malformed id answered 500 (fixed in 2.157.3). Returns the canonical
+    spelling, which every handler can parse.
+    """
+    if not value:
+        return None
+    try:
+        return str(uuid.UUID(value))
+    except ValueError:
+        raise ValueError("parent_id must be a UUID") from None
+
+
 class CardCreate(BaseModel):
     type: str
     subtype: str | None = None
     name: str
     description: str | None = None
     parent_id: str | None = None
+    # Label for this card's link to its parent, from the type's
+    # ``hierarchy_labels`` vocabulary (#1100). Refused when no parent is set.
+    parent_label: str | None = None
     lifecycle: dict | None = None
     attributes: dict | None = None
     external_id: str | None = None
@@ -59,6 +79,11 @@ class CardCreate(BaseModel):
     # store side-channel metadata on the JSONB column. Recommended for AI
     # agent writes (S5).
     strict_attributes: bool = False
+
+    @field_validator("parent_id")
+    @classmethod
+    def validate_parent_id(cls, v: str | None) -> str | None:
+        return normalize_parent_id(v)
 
     @field_validator("lifecycle")
     @classmethod
@@ -76,6 +101,9 @@ class CardUpdate(BaseModel):
     subtype: str | None = None
     description: str | None = None
     parent_id: str | None = None
+    # Omitted leaves the stored label alone (``exclude_unset``); an explicit
+    # ``null`` clears it. Clearing ``parent_id`` clears it either way.
+    parent_label: str | None = None
     lifecycle: dict | None = None
     attributes: dict | None = None
     status: str | None = None
@@ -83,6 +111,11 @@ class CardUpdate(BaseModel):
     alias: str | None = None
     # Same semantics as ``CardCreate.strict_attributes``.
     strict_attributes: bool = False
+
+    @field_validator("parent_id")
+    @classmethod
+    def validate_parent_id(cls, v: str | None) -> str | None:
+        return normalize_parent_id(v)
 
     @field_validator("lifecycle")
     @classmethod
@@ -131,18 +164,33 @@ class CardResponse(BaseModel):
     name: str
     description: str | None = None
     parent_id: str | None = None
+    parent_label: str | None = None
     lifecycle: dict | None = None
     attributes: dict | None = None
     status: str
     approval_status: str
     data_quality: float
     external_id: str | None = None
+    reference: str | None = None
     alias: str | None = None
     archived_at: datetime | None = None
     created_by: str | None = None
     updated_by: str | None = None
+    # The channel behind the create / the last change (``web``, ``mcp``,
+    # ``api``, ``ext``, ``system``); None for cards made before migration 157.
+    created_via: str | None = None
+    updated_via: str | None = None
+    # Display names of ``created_by`` / ``updated_by``. Filled only by
+    # ``GET /cards/{id}``; list rows resolve names through the client's user map.
+    created_by_name: str | None = None
+    updated_by_name: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    # When the card's custom logo was last written, or None when it has none —
+    # or when its type has logos switched off, so the client needs no rule of
+    # its own to fall back to the type icon. Doubles as the image URL's
+    # cache-buster.
+    logo_updated_at: datetime | None = None
     tags: list[TagRef] = []
     stakeholders: list[StakeholderRef] = []
 
@@ -154,6 +202,11 @@ class CardListResponse(BaseModel):
     total: int
     page: int
     page_size: int
+    # Only in `ids=` mode: requested ids that exist but are hidden from the
+    # caller by a card-type View deny. Lets a caller that already holds the id
+    # (a diagram cell) tell "hidden from me" from "deleted" — without it the
+    # diagram editor would offer to remove every hidden card from the canvas.
+    withheld_ids: list[str] = []
 
 
 class CardRelationSummaryEntry(BaseModel):
@@ -177,11 +230,94 @@ class CardRelationSummaryHierarchy(BaseModel):
     parent_id: str | None = None
     parent_name: str | None = None
     parent_type: str | None = None
+    # This card's own label for its link to that parent (#1100).
+    parent_label: str | None = None
 
 
 class CardRelationSummaryResponse(BaseModel):
     by_type: list[CardRelationSummaryEntry]
     hierarchy: CardRelationSummaryHierarchy
+
+
+class DescendantRelationSummaryEntry(BaseModel):
+    """One row of the descendant-relation summary — how many *additional*
+    distinct cards are reachable through this card's descendants for a given
+    relation type.
+
+    Powers the "+N in sub-items" chip on the Relations section. The count
+    excludes peers the card is already directly related to, so the chip only
+    ever advertises rows the user cannot already see in the list above it.
+    """
+
+    relation_type_key: str
+    # The card's side of the type. A self-referencing type yields two entries,
+    # one per side — the Relations section renders it as two groups.
+    direction: Literal["outgoing", "incoming"]
+    count: int
+
+
+class DescendantRelationVia(BaseModel):
+    """The descendant that actually owns the relation — the provenance chip."""
+
+    id: str
+    name: str
+    type: str
+
+
+class DescendantRelationRow(BaseModel):
+    """One rolled-up peer card, deduped across every descendant that links it."""
+
+    id: str
+    name: str
+    type: str
+    subtype: str | None = None
+    lifecycle: dict[str, str] = Field(default_factory=dict)
+    via: list[DescendantRelationVia]
+
+
+class DescendantRelationsResponse(BaseModel):
+    rows: list[DescendantRelationRow]
+    total: int
+    # Distinct sub-items contributing across the WHOLE result set, not just the
+    # current page — it powers the "N cards · via M sub-items" header, which
+    # would be misleading if it only counted the visible rows.
+    via_total: int = 0
+
+
+class DataQualityFactor(BaseModel):
+    """One slot of a card's data-quality score (#1334).
+
+    Metamodel only: a relation factor names its relation type and the other
+    end's card *type*, never another card.
+    """
+
+    kind: Literal["field", "description", "lifecycle", "relation", "tag_group", "stakeholders"]
+    # Field key, relation type key, tag group id, or the bucket name.
+    key: str
+    weight: float
+    filled: bool
+    # The score the card would reach with this slot filled too (unmet only).
+    score_if_filled: float | None = None
+    # How many points filling this slot adds to the score (unmet only).
+    gain: float | None = None
+    section: str | None = None
+    side: Literal["source", "target"] | None = None
+    other_type_key: str | None = None
+    label: str | None = None
+    name: str | None = None
+
+
+class DataQualityBreakdown(BaseModel):
+    """Why a card scores what it scores, factor by factor (#1334)."""
+
+    score: float
+    # The weighted ratio before the mandatory-field gate pins it to 0.
+    ungated_score: float
+    total_weight: float
+    filled_weight: float
+    # Keys of the empty required fields that hold the score at 0.
+    blocked_by_required: list[str]
+    factors: list[DataQualityFactor]
 
 
 class CardTypeCount(BaseModel):
@@ -251,6 +387,9 @@ class CardBulkArchiveRequest(BaseModel):
     card_ids: list[str] = Field(..., min_length=1, max_length=10000)
     child_strategy: ChildStrategy | None = None
     cascade_all_related: bool = False
+    # Free-text audit note recorded on each card.archived event (used by the
+    # MCP archive_cards tool; previously accepted-and-dropped — see #802 audit).
+    reason: str | None = Field(default=None, max_length=2000)
 
 
 CardBulkSkipReason = Literal["already_archived", "not_found"]
@@ -354,6 +493,7 @@ class CardBulkCreateItem(BaseModel):
     parent_id: str | None = None
     parent_path: list[str] | None = None
     parent_name: str | None = None
+    parent_label: str | None = None
     lifecycle: dict | None = None
     attributes: dict | None = None
     external_id: str | None = None

@@ -9,6 +9,7 @@
  */
 import { useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { DateField } from "@/components/DateField";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import Checkbox from "@mui/material/Checkbox";
@@ -26,12 +27,16 @@ import TextField from "@mui/material/TextField";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import ColumnFreezeToggle from "@/components/grid/ColumnFreezeToggle";
+import ColumnOrderSection, {
+  type ColumnOrderItem,
+} from "@/components/grid/ColumnOrderSection";
 
 // ──────────────────────────────────────────────────────────────────────────
 // Types
 // ──────────────────────────────────────────────────────────────────────────
 
-export type AuditOrigin = "mcp" | "web" | "api";
+export type AuditOrigin = "mcp" | "web" | "api" | "ext";
 export type AuditStatusKey = "committed" | "dry_run" | "open";
 
 export interface AuditLogFilters {
@@ -56,6 +61,7 @@ const ORIGINS: { id: AuditOrigin; labelKey: string }[] = [
   { id: "mcp", labelKey: "auditLog.origins.mcp" },
   { id: "web", labelKey: "auditLog.origins.web" },
   { id: "api", labelKey: "auditLog.origins.api" },
+  { id: "ext", labelKey: "auditLog.origins.ext" },
 ];
 
 const STATUSES: { id: AuditStatusKey; labelKey: string }[] = [
@@ -94,7 +100,16 @@ interface Props {
   onWidthChange: (w: number) => void;
   visibleColumns: Set<string>;
   onVisibleColumnsChange: (next: Set<string>) => void;
+  /** colIds frozen to the leading edge; the pin on each row toggles one. */
+  frozenColumns: Set<string>;
+  onToggleFrozen: (colId: string) => void;
   onResetColumns?: () => void;
+  /** Visible, movable columns in grid order — feeds the reorder section. */
+  columnOrderItems: ColumnOrderItem[];
+  /** The full stored colId order (may include hidden columns). */
+  columnOrder: string[];
+  onColumnOrderChange: (next: string[]) => void;
+  onResetColumnOrder?: () => void;
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -147,7 +162,13 @@ export default function AuditLogFilterSidebar({
   onWidthChange,
   visibleColumns,
   onVisibleColumnsChange,
+  frozenColumns,
+  onToggleFrozen,
   onResetColumns,
+  columnOrderItems,
+  columnOrder,
+  onColumnOrderChange,
+  onResetColumnOrder,
 }: Props) {
   const { t } = useTranslation("admin");
   const [tab, setTab] = useState<0 | 1>(0);
@@ -470,21 +491,17 @@ export default function AuditLogFilterSidebar({
               />
               <Collapse in={expandedSections.date}>
                 <Box sx={{ display: "flex", flexDirection: "column", gap: 1, my: 0.5 }}>
-                  <TextField
+                  <DateField
                     size="small"
-                    type="date"
                     label={t("auditLog.filters.dateFrom")}
                     value={filters.dateFrom}
-                    onChange={(e) => setField("dateFrom", e.target.value)}
-                    InputLabelProps={{ shrink: true }}
+                    onChange={(v) => setField("dateFrom", v)}
                   />
-                  <TextField
+                  <DateField
                     size="small"
-                    type="date"
                     label={t("auditLog.filters.dateTo")}
                     value={filters.dateTo}
-                    onChange={(e) => setField("dateTo", e.target.value)}
-                    InputLabelProps={{ shrink: true }}
+                    onChange={(v) => setField("dateTo", v)}
                   />
                 </Box>
               </Collapse>
@@ -492,6 +509,14 @@ export default function AuditLogFilterSidebar({
           ) : (
             /* ─────── Columns tab ─────── */
             <Box>
+              <ColumnOrderSection
+                items={columnOrderItems}
+                order={columnOrder}
+                frozen={frozenColumns}
+                onToggleFrozen={onToggleFrozen}
+                onReorder={onColumnOrderChange}
+                onReset={onResetColumnOrder}
+              />
               <Box
                 sx={{
                   display: "flex",
@@ -518,12 +543,15 @@ export default function AuditLogFilterSidebar({
                 {AUDIT_GRID_COLUMNS.map((c) => {
                   const locked = LOCKED_AUDIT_COLUMNS.has(c.id);
                   return (
+                    // The pin is a sibling of the row button, not a child:
+                    // a locked row disables its button, and a locked column
+                    // is exactly the one worth freezing.
+                    <Box key={c.id} sx={{ display: "flex", alignItems: "center" }}>
                     <ListItemButton
-                      key={c.id}
                       dense
                       disabled={locked}
                       onClick={() => toggleColumn(c.id)}
-                      sx={{ py: 0.25, px: 1, borderRadius: 1 }}
+                      sx={{ py: 0.25, px: 1, borderRadius: 1, flex: 1, minWidth: 0 }}
                     >
                       <ListItemIcon sx={{ minWidth: 28 }}>
                         <Checkbox
@@ -543,6 +571,11 @@ export default function AuditLogFilterSidebar({
                         }}
                       />
                     </ListItemButton>
+                    <ColumnFreezeToggle
+                      frozen={frozenColumns.has(c.id)}
+                      onToggle={() => onToggleFrozen(c.id)}
+                    />
+                    </Box>
                   );
                 })}
               </List>

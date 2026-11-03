@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef, useMemo } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
 import Button from "@mui/material/Button";
@@ -21,15 +21,24 @@ import AccordionDetails from "@mui/material/AccordionDetails";
 import Tooltip from "@mui/material/Tooltip";
 import Link from "@mui/material/Link";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import MaterialSymbol from "@/components/MaterialSymbol";
-import { useMetamodel } from "@/hooks/useMetamodel";
 import { useFileUploadsEnabled } from "@/hooks/useFileUploadsEnabled";
 import { useResourceTypes } from "@/hooks/useResourceTypes";
 import { fieldLabel } from "@/hooks/useResolveLabel";
-import { api } from "@/api/client";
-import CreateAdrDialog from "@/features/ea-delivery/CreateAdrDialog";
-import type { ArchitectureDecision, DiagramSummary, FileAttachment } from "@/types";
+import { api, ApiError } from "@/api/client";
+import { getUrlErrorMsg, isValidUrl } from "./cardDetailUtils";
+import {
+  ATTACHMENT_ACCEPT,
+  ATTACHMENT_MIME_ICONS,
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_MB,
+  extensionOf,
+  hasAcceptedExtension,
+  keepsStoredFormat,
+} from "@/lib/attachmentFormats";
+import type { DiagramSummary, FileAttachment } from "@/types";
+import { STATUS_COLORS } from "@/theme/tokens";
 
 interface DocumentLink {
   id: string;
@@ -48,20 +57,6 @@ interface SnowLink {
   last_synced_at: string | null;
 }
 
-const STATUS_COLORS: Record<string, "default" | "warning" | "success"> = {
-  draft: "default",
-  in_review: "warning",
-  signed: "success",
-};
-
-const MIME_ICONS: Record<string, string> = {
-  "application/pdf": "picture_as_pdf",
-  "image/png": "image",
-  "image/jpeg": "image",
-  "image/svg+xml": "image",
-  "text/plain": "description",
-};
-
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -71,22 +66,15 @@ function formatFileSize(bytes: number): string {
 // ── ResourcesTab ────────────────────────────────────────────────
 function ResourcesTab({
   fsId,
-  cardName,
-  cardType,
   canManageDocuments,
-  canManageAdrLinks,
   canManageDiagramLinks,
 }: {
   fsId: string;
-  cardName: string;
-  cardType: string;
   canManageDocuments: boolean;
-  canManageAdrLinks: boolean;
   canManageDiagramLinks: boolean;
 }) {
   const { t, i18n } = useTranslation(["cards", "common"]);
   const navigate = useNavigate();
-  const { types: metamodelTypes } = useMetamodel();
   const { fileUploadsEnabled } = useFileUploadsEnabled();
   const { linkTypes, fileCategories, byKindKey } = useResourceTypes();
   const locale = i18n.language;
@@ -113,38 +101,36 @@ function ResourcesTab({
     [byKindKey],
   );
 
-  const typeColorMap = useMemo(() => {
-    const map: Record<string, string> = {};
-    for (const mt of metamodelTypes) map[mt.key] = mt.color;
-    return map;
-  }, [metamodelTypes]);
-
-  const [adrs, setAdrs] = useState<ArchitectureDecision[]>([]);
   const [files, setFiles] = useState<FileAttachment[]>([]);
   const [docs, setDocs] = useState<DocumentLink[]>([]);
   const [snowLinks, setSnowLinks] = useState<SnowLink[]>([]);
   const [linkedDiagrams, setLinkedDiagrams] = useState<DiagramSummary[]>([]);
   const [error, setError] = useState("");
 
-  // ADR link dialog
-  const [linkAdrOpen, setLinkAdrOpen] = useState(false);
-  const [adrSearch, setAdrSearch] = useState("");
-  const [allAdrs, setAllAdrs] = useState<ArchitectureDecision[]>([]);
-
-  // ADR create dialog
-  const [createAdrOpen, setCreateAdrOpen] = useState(false);
-
-  // Document link dialog
-  const [addLinkOpen, setAddLinkOpen] = useState(false);
+  // Document link dialog — one dialog for Add and Edit; `editingDoc` says
+  // which. `linkError` is the server's own reason for a refusal, shown
+  // inside the dialog: the page-level Alert sits behind the modal (#1166).
+  const [linkDialogOpen, setLinkDialogOpen] = useState(false);
+  const [editingDoc, setEditingDoc] = useState<DocumentLink | null>(null);
   const [linkName, setLinkName] = useState("");
   const [linkUrl, setLinkUrl] = useState("");
   const [linkType, setLinkType] = useState("documentation");
+  const [linkError, setLinkError] = useState("");
 
-  // File upload dialog
+  // File upload dialog — also the Replace dialog: when `replaceTargetRef`
+  // names an attachment, the picked file goes into that entry instead of a
+  // new one (#1166).
   const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
   const [uploadCategory, setUploadCategory] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pendingFileRef = useRef<File | null>(null);
+  const replaceTargetRef = useRef<FileAttachment | null>(null);
+
+  // File edit dialog (name + category; the bytes stay — that is Replace).
+  const [editingFile, setEditingFile] = useState<FileAttachment | null>(null);
+  const [editFileName, setEditFileName] = useState("");
+  const [editFileCategory, setEditFileCategory] = useState("");
+  const [editFileError, setEditFileError] = useState("");
 
   // Diagram link dialog
   const [linkDiagramOpen, setLinkDiagramOpen] = useState(false);
@@ -159,13 +145,6 @@ function ResourcesTab({
       setLinkType(linkTypes[0].key);
     }
   }, [linkTypes, linkType]);
-
-  const loadAdrs = useCallback(() => {
-    api
-      .get<ArchitectureDecision[]>(`/adr/by-card/${fsId}`)
-      .then(setAdrs)
-      .catch(() => setError(t("resources.error.loadFailed")));
-  }, [fsId, t]);
 
   const loadFiles = useCallback(() => {
     api
@@ -199,75 +178,114 @@ function ResourcesTab({
   }, [fsId]);
 
   useEffect(() => {
-    loadAdrs();
     loadFiles();
     loadDocs();
     loadDiagrams();
     loadSnowLinks();
-  }, [loadAdrs, loadFiles, loadDocs, loadDiagrams, loadSnowLinks]);
-
-  // ── ADR Linking ──
-  const openLinkAdr = async () => {
-    setLinkAdrOpen(true);
-    setAdrSearch("");
-    try {
-      const all = await api.get<ArchitectureDecision[]>("/adr");
-      setAllAdrs(all);
-    } catch {
-      /* ignore */
-    }
-  };
-
-  const handleLinkAdr = async (adrId: string) => {
-    try {
-      await api.post(`/adr/${adrId}/cards`, { card_id: fsId });
-      loadAdrs();
-      setLinkAdrOpen(false);
-    } catch {
-      setError(t("resources.error.linkFailed"));
-    }
-  };
-
-  const handleUnlinkAdr = async (adrId: string) => {
-    if (!confirm(t("resources.confirmUnlinkAdr"))) return;
-    try {
-      await api.delete(`/adr/${adrId}/cards/${fsId}`);
-      loadAdrs();
-    } catch {
-      setError(t("resources.error.unlinkFailed"));
-    }
-  };
+  }, [loadFiles, loadDocs, loadDiagrams, loadSnowLinks]);
 
   // ── File Upload ──
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.size > 10 * 1024 * 1024) {
-      setError(t("resources.fileTooLarge", { size: 10 }));
+    // The backend proves the bytes match the extension; these two only save a
+    // round-trip on a file it is certain to refuse. `accept=` is not enforced
+    // on a drag-drop or an "All files" pick, so the name is checked here too.
+    if (!hasAcceptedExtension(file.name)) {
+      setError(t("resources.invalidType"));
+      replaceTargetRef.current = null;
+      return;
+    }
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      setError(t("resources.fileTooLarge", { size: MAX_ATTACHMENT_MB }));
+      replaceTargetRef.current = null;
       return;
     }
 
     pendingFileRef.current = file;
-    setUploadCategory("");
+    // A replace starts from the entry's current category; an upload from none.
+    setUploadCategory(replaceTargetRef.current?.category ?? "");
     setUploadDialogOpen(true);
     if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
+  const startReplaceFile = (f: FileAttachment) => {
+    replaceTargetRef.current = f;
+    fileInputRef.current?.click();
+  };
+
+  const closeUploadDialog = () => {
+    setUploadDialogOpen(false);
+    pendingFileRef.current = null;
+    replaceTargetRef.current = null;
   };
 
   const handleConfirmUpload = async () => {
     const file = pendingFileRef.current;
     if (!file) return;
+    const target = replaceTargetRef.current;
 
     try {
+      // A replace is a fresh upload into the same entry, so the category is
+      // sent the same way: whatever is selected, or nothing for "No category".
       const extraFields: Record<string, string> = {};
       if (uploadCategory) extraFields.category = uploadCategory;
-      await api.upload(`/cards/${fsId}/file-attachments`, file, "file", extraFields);
+      if (target) {
+        await api.upload(`/file-attachments/${target.id}/content`, file, "file", extraFields, {
+          method: "PUT",
+        });
+      } else {
+        await api.upload(`/cards/${fsId}/file-attachments`, file, "file", extraFields);
+      }
+      setError("");
       loadFiles();
-    } catch {
-      setError(t("resources.error.uploadFailed"));
+    } catch (err) {
+      // api.upload throws Error(detail); the detail names the real reason
+      // ("File content does not match its '.pdf' extension.") rather than a
+      // generic failure the user cannot act on.
+      const detail = err instanceof Error ? err.message : "";
+      setError(
+        detail || t(target ? "resources.error.replaceFailed" : "resources.error.uploadFailed"),
+      );
     }
-    pendingFileRef.current = null;
-    setUploadDialogOpen(false);
+    closeUploadDialog();
+  };
+
+  // ── File edit (name / category) ──
+  const openEditFile = (f: FileAttachment) => {
+    setEditingFile(f);
+    setEditFileName(f.name);
+    setEditFileCategory(f.category ?? "");
+    setEditFileError("");
+  };
+
+  const closeEditFile = () => {
+    setEditingFile(null);
+    setEditFileName("");
+    setEditFileCategory("");
+    setEditFileError("");
+  };
+
+  // The bytes are not re-uploaded on a rename, so the extension has to keep
+  // naming the stored format — the same rule the backend enforces.
+  const editFileExtOk = editingFile ? keepsStoredFormat(editFileName, editingFile) : true;
+  const canSaveFileEdit = Boolean(editFileName.trim()) && editFileExtOk;
+
+  const handleSaveFileEdit = async () => {
+    if (!editingFile || !canSaveFileEdit) return;
+    try {
+      await api.patch(`/file-attachments/${editingFile.id}`, {
+        name: editFileName.trim(),
+        category: editFileCategory,
+      });
+      closeEditFile();
+      loadFiles();
+    } catch (err) {
+      setEditFileError(
+        err instanceof ApiError ? err.message : t("resources.error.fileUpdateFailed"),
+      );
+    }
   };
 
   const handleDeleteFile = async (fileId: string) => {
@@ -292,21 +310,64 @@ function ResourcesTab({
   };
 
   // ── Document Links ──
-  const handleAddLink = async () => {
-    if (!linkName.trim()) return;
+  const resetLinkForm = () => {
+    setEditingDoc(null);
+    setLinkName("");
+    setLinkUrl("");
+    setLinkType("documentation");
+    setLinkError("");
+  };
+
+  const openAddLink = () => {
+    resetLinkForm();
+    setLinkDialogOpen(true);
+  };
+
+  const openEditLink = (doc: DocumentLink) => {
+    setEditingDoc(doc);
+    setLinkName(doc.name);
+    setLinkUrl(doc.url ?? "");
+    setLinkType(doc.type || "documentation");
+    setLinkError("");
+    setLinkDialogOpen(true);
+  };
+
+  // Cancel, Esc and the backdrop all drop whatever was typed — a half-typed
+  // link must not resurface the next time the dialog opens.
+  const closeLinkDialog = () => {
+    setLinkDialogOpen(false);
+    resetLinkForm();
+  };
+
+  // Same rule the backend applies (`DocumentCreate.validate_url_scheme`):
+  // http://, https:// or mailto:, empty allowed. Checked here so the reason
+  // is visible while typing rather than as a 422 after the click.
+  const linkUrlValid = isValidUrl(linkUrl);
+  const canSaveLink = Boolean(linkName.trim()) && linkUrlValid;
+
+  const handleSaveLink = async () => {
+    if (!canSaveLink) return;
+    const payload = {
+      name: linkName.trim(),
+      url: linkUrl.trim() || null,
+      type: linkType,
+    };
     try {
-      await api.post(`/cards/${fsId}/documents`, {
-        name: linkName,
-        url: linkUrl || null,
-        type: linkType,
-      });
-      setLinkName("");
-      setLinkUrl("");
-      setLinkType("documentation");
-      setAddLinkOpen(false);
+      if (editingDoc) {
+        await api.patch(`/documents/${editingDoc.id}`, payload);
+      } else {
+        await api.post(`/cards/${fsId}/documents`, payload);
+      }
+      closeLinkDialog();
       loadDocs();
-    } catch {
-      setError(t("resources.error.linkFailed"));
+    } catch (err) {
+      // An ApiError carries the backend's reason (e.g. the URL scheme it
+      // refused); a generic "Failed to link" gives the user nothing to fix.
+      setLinkError(
+        err instanceof ApiError
+          ? err.message
+          : t(editingDoc ? "resources.error.linkUpdateFailed" : "resources.error.linkFailed"),
+      );
     }
   };
 
@@ -355,14 +416,6 @@ function ResourcesTab({
       d.name.toLowerCase().includes(diagramSearch.toLowerCase()),
   );
 
-  const linkedAdrIds = new Set(adrs.map((a) => a.id));
-  const filteredAllAdrs = allAdrs.filter(
-    (a) =>
-      !linkedAdrIds.has(a.id) &&
-      (a.title.toLowerCase().includes(adrSearch.toLowerCase()) ||
-        a.reference_number.toLowerCase().includes(adrSearch.toLowerCase())),
-  );
-
   return (
     <Box>
       {error && (
@@ -370,109 +423,6 @@ function ResourcesTab({
           {error}
         </Alert>
       )}
-
-      {/* ── Architecture Decisions ── */}
-      <Accordion defaultExpanded>
-        <AccordionSummary
-          expandIcon={<MaterialSymbol icon="expand_more" size={20} />}
-        >
-          <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-            <MaterialSymbol icon="gavel" size={20} />
-            <Typography variant="subtitle1" fontWeight={600}>
-              {t("resources.architectureDecisions")}
-            </Typography>
-            <Chip label={adrs.length} size="small" />
-          </Box>
-        </AccordionSummary>
-        <AccordionDetails>
-          {canManageAdrLinks && (
-            <Box sx={{ display: "flex", justifyContent: "flex-end", gap: 1, mb: 1 }}>
-              <Button
-                size="small"
-                startIcon={<MaterialSymbol icon="add" size={18} />}
-                onClick={() => setCreateAdrOpen(true)}
-                sx={{ textTransform: "none" }}
-              >
-                {t("resources.createAdr")}
-              </Button>
-              <Button
-                size="small"
-                startIcon={<MaterialSymbol icon="link" size={18} />}
-                onClick={openLinkAdr}
-                sx={{ textTransform: "none" }}
-              >
-                {t("resources.linkAdr")}
-              </Button>
-            </Box>
-          )}
-          <List dense>
-            {adrs.map((adr) => (
-              <ListItem
-                key={adr.id}
-                secondaryAction={
-                  canManageAdrLinks ? (
-                    <Tooltip title={t("resources.unlinkAdr")}>
-                      <IconButton
-                        size="small"
-                        onClick={() => handleUnlinkAdr(adr.id)}
-                      >
-                        <MaterialSymbol icon="link_off" size={18} />
-                      </IconButton>
-                    </Tooltip>
-                  ) : undefined
-                }
-                sx={{ cursor: "pointer" }}
-                onClick={() => navigate(`/ea-delivery/adr/${adr.id}`)}
-              >
-                <ListItemText
-                  primary={
-                    <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
-                      <Typography
-                        variant="body2"
-                        fontWeight={600}
-                        color="text.secondary"
-                      >
-                        {adr.reference_number}
-                      </Typography>
-                      <Typography variant="body2">{adr.title}</Typography>
-                      <Chip
-                        label={adr.status.replace("_", " ")}
-                        size="small"
-                        color={STATUS_COLORS[adr.status] || "default"}
-                        sx={{ height: 20, fontSize: "0.7rem" }}
-                      />
-                      {(adr.linked_cards ?? []).map((lc) => (
-                        <Chip
-                          key={lc.id}
-                          label={lc.name}
-                          size="small"
-                          sx={{
-                            height: 20,
-                            fontSize: "0.7rem",
-                            maxWidth: 140,
-                            bgcolor: typeColorMap[lc.type] || "#9e9e9e",
-                            color: "#fff",
-                            "& .MuiChip-label": { px: 0.75 },
-                          }}
-                        />
-                      ))}
-                    </Box>
-                  }
-                />
-              </ListItem>
-            ))}
-            {adrs.length === 0 && (
-              <Typography
-                variant="body2"
-                color="text.secondary"
-                sx={{ py: 2, textAlign: "center" }}
-              >
-                {t("resources.emptyAdr")}
-              </Typography>
-            )}
-          </List>
-        </AccordionDetails>
-      </Accordion>
 
       {/* ── File Attachments ── */}
       {(fileUploadsEnabled || files.length > 0) && (
@@ -490,14 +440,19 @@ function ResourcesTab({
         </AccordionSummary>
         <AccordionDetails>
           {canManageDocuments && fileUploadsEnabled && (
+            <input
+              ref={fileInputRef}
+              type="file"
+              hidden
+              accept={ATTACHMENT_ACCEPT}
+              onChange={handleFileSelect}
+            />
+          )}
+          {canManageDocuments && fileUploadsEnabled && (
             <Box sx={{ display: "flex", justifyContent: "flex-end", mb: 1 }}>
-              <input
-                ref={fileInputRef}
-                type="file"
-                hidden
-                accept=".pdf,.docx,.xlsx,.pptx,.png,.jpg,.jpeg,.svg,.txt"
-                onChange={handleFileSelect}
-              />
+              <Typography variant="caption" color="text.secondary" sx={{ mr: 1 }}>
+                {t("resources.maxSize", { size: MAX_ATTACHMENT_MB })}
+              </Typography>
               <Button
                 size="small"
                 startIcon={<MaterialSymbol icon="upload" size={18} />}
@@ -522,6 +477,20 @@ function ResourcesTab({
                         <MaterialSymbol icon="download" size={18} />
                       </IconButton>
                     </Tooltip>
+                    {canManageDocuments && fileUploadsEnabled && (
+                      <Tooltip title={t("resources.replaceFile")}>
+                        <IconButton size="small" onClick={() => startReplaceFile(f)}>
+                          <MaterialSymbol icon="sync" size={18} />
+                        </IconButton>
+                      </Tooltip>
+                    )}
+                    {canManageDocuments && (
+                      <Tooltip title={t("resources.editFile")}>
+                        <IconButton size="small" onClick={() => openEditFile(f)}>
+                          <MaterialSymbol icon="edit" size={16} />
+                        </IconButton>
+                      </Tooltip>
+                    )}
                     {canManageDocuments && (
                       <Tooltip title={t("resources.deleteFile")}>
                         <IconButton
@@ -537,7 +506,7 @@ function ResourcesTab({
               >
                 <ListItemIcon sx={{ minWidth: 36 }}>
                   <MaterialSymbol
-                    icon={MIME_ICONS[f.mime_type] || "description"}
+                    icon={ATTACHMENT_MIME_ICONS[f.mime_type] || "description"}
                     size={20}
                   />
                 </ListItemIcon>
@@ -608,7 +577,7 @@ function ResourcesTab({
               <Button
                 size="small"
                 startIcon={<MaterialSymbol icon="add" size={18} />}
-                onClick={() => setAddLinkOpen(true)}
+                onClick={openAddLink}
                 sx={{ textTransform: "none" }}
               >
                 {t("resources.addLink")}
@@ -621,12 +590,24 @@ function ResourcesTab({
                 key={doc.id}
                 secondaryAction={
                   canManageDocuments ? (
-                    <IconButton
-                      size="small"
-                      onClick={() => handleDeleteLink(doc.id)}
-                    >
-                      <MaterialSymbol icon="close" size={16} />
-                    </IconButton>
+                    <Box>
+                      <Tooltip title={t("common:actions.edit")}>
+                        <IconButton
+                          size="small"
+                          onClick={() => openEditLink(doc)}
+                        >
+                          <MaterialSymbol icon="edit" size={16} />
+                        </IconButton>
+                      </Tooltip>
+                      <Tooltip title={t("common:actions.delete")}>
+                        <IconButton
+                          size="small"
+                          onClick={() => handleDeleteLink(doc.id)}
+                        >
+                          <MaterialSymbol icon="close" size={16} />
+                        </IconButton>
+                      </Tooltip>
+                    </Box>
                   ) : undefined
                 }
               >
@@ -753,7 +734,12 @@ function ResourcesTab({
                     <Tooltip title={t("resources.unlinkDiagram")}>
                       <IconButton
                         size="small"
-                        onClick={() => handleUnlinkDiagram(d.id)}
+                        onClick={(e) => {
+                          // The row itself navigates to the diagram; the
+                          // unlink click must not ride along with it (#1166).
+                          e.stopPropagation();
+                          handleUnlinkDiagram(d.id);
+                        }}
                       >
                         <MaterialSymbol icon="link_off" size={18} />
                       </IconButton>
@@ -806,7 +792,7 @@ function ResourcesTab({
                         justifyContent: "center",
                       }}
                     >
-                      <MaterialSymbol icon="schema" size={20} color="#999" />
+                      <MaterialSymbol icon="schema" size={20} color={STATUS_COLORS.neutral} />
                     </Box>
                   </ListItemIcon>
                 )}
@@ -893,88 +879,18 @@ function ResourcesTab({
         </DialogActions>
       </Dialog>
 
-      {/* ── Link ADR Dialog ── */}
-      <Dialog
-        open={linkAdrOpen}
-        onClose={() => setLinkAdrOpen(false)}
-        maxWidth="sm"
-        fullWidth
-      >
-        <DialogTitle>{t("resources.linkAdrDialog.title")}</DialogTitle>
-        <DialogContent>
-          <TextField
-            autoFocus
-            placeholder={t("resources.linkAdrDialog.search")}
-            fullWidth
-            size="small"
-            value={adrSearch}
-            onChange={(e) => setAdrSearch(e.target.value)}
-            sx={{ mt: 1, mb: 2 }}
-          />
-          <List dense>
-            {filteredAllAdrs.map((adr) => (
-              <ListItem
-                key={adr.id}
-                secondaryAction={
-                  <Button
-                    size="small"
-                    variant="outlined"
-                    onClick={() => handleLinkAdr(adr.id)}
-                    sx={{ textTransform: "none" }}
-                  >
-                    {t("resources.linkAdr")}
-                  </Button>
-                }
-              >
-                <ListItemText
-                  primary={
-                    <Box sx={{ display: "flex", gap: 1, alignItems: "center" }}>
-                      <Typography variant="body2" fontWeight={600}>
-                        {adr.reference_number}
-                      </Typography>
-                      <Typography variant="body2">{adr.title}</Typography>
-                    </Box>
-                  }
-                />
-              </ListItem>
-            ))}
-            {filteredAllAdrs.length === 0 && (
-              <Typography
-                variant="body2"
-                color="text.secondary"
-                sx={{ py: 2, textAlign: "center" }}
-              >
-                {t("resources.linkAdrDialog.empty")}
-              </Typography>
-            )}
-          </List>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setLinkAdrOpen(false)}>
-            {t("common:actions.cancel")}
-          </Button>
-        </DialogActions>
-      </Dialog>
-
-      {/* ── Create ADR Dialog ── */}
-      <CreateAdrDialog
-        open={createAdrOpen}
-        onClose={() => setCreateAdrOpen(false)}
-        onCreated={() => loadAdrs()}
-        preLinkedCards={[{ id: fsId, name: cardName, type: cardType }]}
-      />
-
       {/* ── Upload File Dialog ── */}
       <Dialog
         open={uploadDialogOpen && fileUploadsEnabled}
-        onClose={() => {
-          setUploadDialogOpen(false);
-          pendingFileRef.current = null;
-        }}
+        onClose={closeUploadDialog}
         maxWidth="xs"
         fullWidth
       >
-        <DialogTitle>{t("resources.uploadFileDialog.title")}</DialogTitle>
+        <DialogTitle>
+          {replaceTargetRef.current
+            ? t("resources.replaceFileDialog.title", { name: replaceTargetRef.current.name })
+            : t("resources.uploadFileDialog.title")}
+        </DialogTitle>
         <DialogContent>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
             {pendingFileRef.current?.name}
@@ -996,29 +912,80 @@ function ResourcesTab({
           </TextField>
         </DialogContent>
         <DialogActions>
-          <Button
-            onClick={() => {
-              setUploadDialogOpen(false);
-              pendingFileRef.current = null;
-            }}
-          >
-            {t("common:actions.cancel")}
-          </Button>
+          <Button onClick={closeUploadDialog}>{t("common:actions.cancel")}</Button>
           <Button variant="contained" onClick={handleConfirmUpload}>
-            {t("resources.uploadFile")}
+            {replaceTargetRef.current ? t("resources.replaceFile") : t("resources.uploadFile")}
           </Button>
         </DialogActions>
       </Dialog>
 
-      {/* ── Add Link Dialog ── */}
+      {/* ── Edit File Dialog (name + category) ── */}
+      <Dialog open={editingFile !== null} onClose={closeEditFile} maxWidth="xs" fullWidth>
+        <DialogTitle>{t("resources.editFileDialog.title")}</DialogTitle>
+        <DialogContent>
+          {editFileError && (
+            <Alert severity="error" sx={{ mb: 2 }} onClose={() => setEditFileError("")}>
+              {editFileError}
+            </Alert>
+          )}
+          <TextField
+            autoFocus
+            label={t("resources.editFileDialog.name")}
+            fullWidth
+            value={editFileName}
+            onChange={(e) => setEditFileName(e.target.value)}
+            error={!editFileExtOk}
+            helperText={
+              editFileExtOk || !editingFile
+                ? undefined
+                : t("resources.editFileDialog.keepExtension", {
+                    ext: extensionOf(editingFile.name),
+                  })
+            }
+            sx={{ mt: 1, mb: 2 }}
+          />
+          <TextField
+            select
+            label={t("resources.uploadFileDialog.category")}
+            fullWidth
+            size="small"
+            value={editFileCategory}
+            onChange={(e) => setEditFileCategory(e.target.value)}
+          >
+            <MenuItem value="">{t("resources.uploadFileDialog.noCategory")}</MenuItem>
+            {fileCategories.map((cat) => (
+              <MenuItem key={cat.key} value={cat.key}>
+                {fieldLabel(cat, locale)}
+              </MenuItem>
+            ))}
+          </TextField>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={closeEditFile}>{t("common:actions.cancel")}</Button>
+          <Button variant="contained" disabled={!canSaveFileEdit} onClick={handleSaveFileEdit}>
+            {t("common:actions.save")}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* ── Add / Edit Link Dialog ── */}
       <Dialog
-        open={addLinkOpen}
-        onClose={() => setAddLinkOpen(false)}
+        open={linkDialogOpen}
+        onClose={closeLinkDialog}
         maxWidth="sm"
         fullWidth
       >
-        <DialogTitle>{t("resources.addLinkDialog.title")}</DialogTitle>
+        <DialogTitle>
+          {editingDoc
+            ? t("resources.editLinkDialog.title")
+            : t("resources.addLinkDialog.title")}
+        </DialogTitle>
         <DialogContent>
+          {linkError && (
+            <Alert severity="error" sx={{ mb: 2 }} onClose={() => setLinkError("")}>
+              {linkError}
+            </Alert>
+          )}
           <TextField
             autoFocus
             label={t("resources.addLinkDialog.name")}
@@ -1048,18 +1015,20 @@ function ResourcesTab({
             value={linkUrl}
             onChange={(e) => setLinkUrl(e.target.value)}
             placeholder="https://..."
+            error={!linkUrlValid}
+            helperText={linkUrlValid ? undefined : getUrlErrorMsg(t)}
           />
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setAddLinkOpen(false)}>
+          <Button onClick={closeLinkDialog}>
             {t("common:actions.cancel")}
           </Button>
           <Button
             variant="contained"
-            disabled={!linkName.trim()}
-            onClick={handleAddLink}
+            disabled={!canSaveLink}
+            onClick={handleSaveLink}
           >
-            {t("common:actions.add")}
+            {editingDoc ? t("common:actions.save") : t("common:actions.add")}
           </Button>
         </DialogActions>
       </Dialog>

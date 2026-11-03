@@ -9,8 +9,14 @@ it ever hits the database.
 
 from __future__ import annotations
 
+import datetime as datetime_module
+import importlib.util
+from datetime import date
+from typing import Self
+
 import pytest
 
+import app.services.seed_demo as seed_demo_module
 from app.services.seed import RELATIONS as META_RELATIONS
 from app.services.seed import TYPES as META_TYPES
 from app.services.seed_demo import (
@@ -82,6 +88,68 @@ for _t in META_TYPES:
                 _select_options_by_field[compound] = {o["key"] for o in f["options"]}
 
 _rel_type_by_key: dict[str, dict] = {r["key"]: r for r in META_RELATIONS}
+
+# Every demo card, in one list — the same set the seeder inserts.
+_CARD_LISTS = (
+    "ORGANIZATIONS",
+    "BUSINESS_CAPABILITIES",
+    "BUSINESS_CONTEXTS",
+    "APPLICATIONS",
+    "IT_COMPONENTS",
+    "INTERFACES",
+    "DATA_OBJECTS",
+    "TECH_CATEGORIES",
+    "PROVIDERS",
+    "OBJECTIVES",
+    "INITIATIVES",
+    "PLATFORMS",
+)
+
+_ALL_DEMO_CARDS: list[dict] = [
+    card for name in _CARD_LISTS for card in getattr(seed_demo_module, name)
+]
+
+
+def _demo_cards_as_of(today: date) -> list[dict]:
+    """The demo cards as `seed_demo` builds them when seeded on `today`.
+
+    The lifecycle dates are computed from `date.today()` once, at import, so
+    the module is executed afresh under its own name with `datetime.date`
+    pinned for the duration of the import. The shared `seed_demo` module the
+    rest of this file imports is left untouched.
+    """
+
+    class _PinnedDate(date):
+        @classmethod
+        def today(cls) -> Self:
+            return cls(today.year, today.month, today.day)
+
+    spec = importlib.util.spec_from_file_location(
+        f"_seed_demo_as_of_{today:%Y%m%d}", seed_demo_module.__file__
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    real_date = datetime_module.date
+    datetime_module.date = _PinnedDate  # type: ignore[misc]
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        datetime_module.date = real_date  # type: ignore[misc]
+    return [card for name in _CARD_LISTS for card in getattr(module, name)]
+
+
+def _phases_running_backwards(cards: list[dict]) -> list[str]:
+    """plan -> phaseIn -> active -> phaseOut -> endOfLife must not decrease."""
+    phases = ["plan", "phaseIn", "active", "phaseOut", "endOfLife"]
+    broken = []
+    for c in cards:
+        lc = {k: v for k, v in (c.get("lifecycle") or {}).items() if v}
+        dated = [(p, lc[p]) for p in phases if p in lc]
+        for (p1, v1), (p2, v2) in zip(dated, dated[1:]):
+            if v2 < v1:
+                broken.append(f"{c['name']}: {p1}={v1} after {p2}={v2}")
+    return broken
+
 
 _rel_attr_options: dict[str, dict[str, set[str]]] = {}
 for _r in META_RELATIONS:
@@ -467,6 +535,32 @@ class TestExtraAdrsDemoData:
         actual = {a["reference_number"] for a in DEMO_ADRS_EXTRA}
         assert actual == expected, f"Expected {expected}, got {actual}"
 
+    def test_signatory_user_ids_distinct_and_persona_stable(self):
+        """Signatory user_ids must be unique within a document (they key the
+        UI's signer chips and the signed-by filter facet) and each persona
+        (display_name) must reuse the same id across all documents so the
+        signed-by facet dedups to one entry per persona."""
+        from app.services.seed_demo import DEMO_ADRS
+
+        persona_ids: dict[str, str] = {}
+        errors = []
+        for doc in DEMO_ADRS + DEMO_ADRS_EXTRA + DEMO_SOAWS:
+            ref = doc.get("reference_number") or doc.get("title")
+            sigs = doc.get("signatories", [])
+            ids = [s["user_id"] for s in sigs]
+            if len(ids) != len(set(ids)):
+                errors.append(f"{ref}: duplicate signatory user_ids {ids}")
+            for s in sigs:
+                if s["user_id"] == "demo-placeholder":
+                    errors.append(f"{ref}: signatory still uses demo-placeholder")
+                known = persona_ids.setdefault(s["display_name"], s["user_id"])
+                if known != s["user_id"]:
+                    errors.append(
+                        f"{ref}: persona '{s['display_name']}' has id "
+                        f"{s['user_id']!r}, expected {known!r}"
+                    )
+        assert not errors, "\n".join(errors)
+
 
 # ===========================================================================
 # Tests — extras demo data (seed_demo_extras.py)
@@ -762,3 +856,307 @@ class TestExtrasDemoData:
                     f"{sorted(extra)} that the {rt} component doesn't read"
                 )
         assert not errors, "\n".join(errors)
+
+
+class TestSalesGrowthStory:
+    """The demo's time-travel story stays a story.
+
+    The Dependencies report's time travel only demonstrates anything if the
+    landscape around a card actually changes as the slider moves. The sales
+    growth objective is the dataset's showcase for that, so pin the property
+    the demo depends on — cards leaving *behind* today and arriving *ahead* of
+    it — rather than the individual cards, which are free to be rewritten.
+    """
+
+    @staticmethod
+    def _neighbourhood() -> set[str]:
+        """Refs one hop from the objective, plus a second hop through them."""
+        target = _id("obj_sales_growth")
+        by_id = {c["id"]: c for c in _ALL_DEMO_CARDS}
+        first = set()
+        for r in DEMO_RELATIONS:
+            if r["source_id"] == target:
+                first.add(r["target_id"])
+            elif r["target_id"] == target:
+                first.add(r["source_id"])
+        second = set(first)
+        for r in DEMO_RELATIONS:
+            if r["source_id"] in first:
+                second.add(r["target_id"])
+            elif r["target_id"] in first:
+                second.add(r["source_id"])
+        return {i for i in second if i in by_id}
+
+    def test_objective_exists(self):
+        names = {o["name"] for o in OBJECTIVES}
+        assert "Increase Sales by 25%" in names
+
+    def test_objective_pulls_in_initiatives_and_capabilities(self):
+        by_id = {c["id"]: c for c in _ALL_DEMO_CARDS}
+        types = {by_id[i]["type"] for i in self._neighbourhood()}
+        # Every layer the story claims to span must actually be reachable.
+        for expected in ("Initiative", "BusinessCapability", "Application", "Organization"):
+            assert expected in types, f"{expected} missing from the sales objective's neighbourhood"
+
+    def test_landscape_changes_in_both_directions(self):
+        today = date.today().isoformat()
+        by_id = {c["id"]: c for c in _ALL_DEMO_CARDS}
+        retired_before_today = []
+        live_after_today = []
+        for ref_id in self._neighbourhood():
+            lc = by_id[ref_id].get("lifecycle") or {}
+            eol = lc.get("endOfLife")
+            active = lc.get("active")
+            if eol and eol < today:
+                retired_before_today.append(by_id[ref_id]["name"])
+            if active and active > today:
+                live_after_today.append(by_id[ref_id]["name"])
+        assert retired_before_today, (
+            "No card around the sales objective retires in the past — "
+            "travelling backwards shows nothing"
+        )
+        assert live_after_today, (
+            "No card around the sales objective goes live in the future — "
+            "travelling forwards shows nothing"
+        )
+
+
+class TestMacroCapabilities:
+    """The Macro tier sits above L1 and is what the depth relaxation is for.
+
+    `_check_hierarchy_depth` allows six levels instead of five for a
+    macro-rooted chain and `_sync_capability_level` pins a Macro rather than
+    recomputing it — but both detect a macro by walking to the ROOT of the
+    chain and reading `capabilityLevel` there. Every assertion below protects
+    one of the assumptions that walk makes.
+    """
+
+    @staticmethod
+    def _caps() -> list[dict]:
+        return [c for c in _ALL_DEMO_CARDS if c["type"] == "BusinessCapability"]
+
+    @staticmethod
+    def _level(card: dict) -> str | None:
+        return (card.get("attributes") or {}).get("capabilityLevel")
+
+    def test_macros_exist_and_are_roots(self):
+        macros = [c for c in self._caps() if self._level(c) == "Macro"]
+        assert macros, "no Macro capabilities — the tier cannot be seen in the demo"
+        parented = [c["name"] for c in macros if c.get("parent_id")]
+        assert not parented, (
+            f"a Macro must be the root of its chain, or the macro-aware depth and "
+            f"level maths never see it: {parented}"
+        )
+
+    def test_every_l1_hangs_off_a_macro(self):
+        by_id = {c["id"]: c for c in self._caps()}
+        orphans, wrong = [], []
+        for cap in self._caps():
+            if self._level(cap) != "L1":
+                continue
+            parent_id = cap.get("parent_id")
+            if not parent_id:
+                orphans.append(cap["name"])
+            elif self._level(by_id.get(parent_id, {})) != "Macro":
+                wrong.append(cap["name"])
+        assert not orphans, f"L1 capabilities with no macro above them: {orphans}"
+        assert not wrong, f"L1 capabilities whose parent is not a Macro: {wrong}"
+
+    def test_no_chain_exceeds_the_macro_depth_limit(self):
+        """Six levels, matching `_check_hierarchy_depth`'s macro allowance."""
+        by_id = {c["id"]: c for c in self._caps()}
+
+        def depth(card: dict) -> int:
+            seen, d = {card["id"]}, 1
+            while card.get("parent_id") in by_id:
+                card = by_id[card["parent_id"]]
+                assert card["id"] not in seen, "capability hierarchy has a cycle"
+                seen.add(card["id"])
+                d += 1
+            return d
+
+        deepest = max((depth(c), c["name"]) for c in self._caps())
+        assert deepest[0] <= 6, f"'{deepest[1]}' sits at depth {deepest[0]}, over the limit of 6"
+
+    def test_macros_carry_no_catalogue_id(self):
+        """`catalogueId` marks a capability imported FROM the bundled catalogue.
+
+        These are NexaTech's own, and the key is not declared on the
+        BusinessCapability schema — so setting it would also fail
+        `test_all_attribute_keys_valid`.
+        """
+        tagged = [
+            c["name"]
+            for c in self._caps()
+            if self._level(c) == "Macro" and (c.get("attributes") or {}).get("catalogueId")
+        ]
+        assert not tagged, f"hand-authored macros must not claim catalogue provenance: {tagged}"
+
+
+class TestCapabilityHinge:
+    """The capability layer is what makes a Dependencies centre worth opening.
+
+    A capability is the only card type that reaches strategy in one direction
+    and applications in the other — the metamodel has no Objective→Application
+    relation — so it is the card a user centres on to see a transformation whole.
+    That only works if the wiring is there; it once was not (11 of 78
+    capabilities reached both an objective and an application), which made most
+    of the demo a dead end.
+    """
+
+    @staticmethod
+    def _neighbour_types() -> dict:
+        by_id = {c["id"]: c for c in _ALL_DEMO_CARDS}
+        adj: dict = {}
+        for r in DEMO_RELATIONS:
+            adj.setdefault(r["source_id"], set()).add(r["target_id"])
+            adj.setdefault(r["target_id"], set()).add(r["source_id"])
+        return {
+            c["id"]: {by_id[n]["type"] for n in adj.get(c["id"], ()) if n in by_id}
+            for c in _ALL_DEMO_CARDS
+        }
+
+    def test_capabilities_bridge_objectives_and_applications(self):
+        types_by_id = self._neighbour_types()
+        caps = [c for c in _ALL_DEMO_CARDS if c["type"] == "BusinessCapability"]
+        hinges = [c for c in caps if {"Objective", "Application"} <= types_by_id[c["id"]]]
+        assert len(hinges) >= 30, (
+            f"only {len(hinges)} of {len(caps)} capabilities reach both an objective "
+            "and an application — centring on one shows a dead end"
+        )
+
+    def test_no_capability_arrives_after_the_application_leading_it(self):
+        """The canvas shows a capability and the app that implements it side by
+        side, so the capability arriving second reads as a data error. Nothing
+        catches the emptier version of this — a capability with no application
+        at all, which is how "Customer Relationship Management" ended up going
+        live in 2029 at a company that has run a CRM since 2017 — so the CRM
+        applications now lead it and this pins the ordering.
+        """
+        by_id = {c["id"]: c for c in _ALL_DEMO_CARDS}
+        today = date.today().isoformat()
+        late = []
+        for r in DEMO_RELATIONS:
+            if r["type"] != "relAppToBC":
+                continue
+            if (r.get("attributes") or {}).get("supportType") != "leading":
+                continue
+            app, cap = by_id.get(r["source_id"]), by_id.get(r["target_id"])
+            if not app or not cap:
+                continue
+            app_live = (app.get("lifecycle") or {}).get("active")
+            cap_live = (cap.get("lifecycle") or {}).get("active")
+            # Only against an app that is ALREADY live: a capability may well
+            # predate a future application built to lead it.
+            if app_live and cap_live and app_live <= today and cap_live > app_live:
+                late.append(f"{cap['name']} ({cap_live}) after {app['name']} ({app_live})")
+        assert not late, f"capabilities arriving after the app leading them: {late}"
+
+    def test_every_application_supports_a_capability(self):
+        cap_ids = {c["id"] for c in _ALL_DEMO_CARDS if c["type"] == "BusinessCapability"}
+        supported = {r["source_id"] for r in DEMO_RELATIONS if r["target_id"] in cap_ids}
+        orphans = [a["name"] for a in APPLICATIONS if a["id"] not in supported]
+        assert not orphans, f"applications supporting no capability: {orphans}"
+
+
+class TestDemoLifecycles:
+    """Lifecycle dates are what the Dependencies timeline actually reads."""
+
+    def test_no_card_dies_before_it_lives(self):
+        """A card retired at or before its own start draws a mark on a day
+        nothing happened — the invariant `cardsChangingBetween` encodes on the
+        client. Several lifecycles here are derived, so pin it on the data too.
+        """
+        broken = [
+            (c["name"], c["lifecycle"])
+            for c in _ALL_DEMO_CARDS
+            if (c.get("lifecycle") or {}).get("endOfLife")
+            and (c.get("lifecycle") or {}).get("active")
+            and c["lifecycle"]["endOfLife"] <= c["lifecycle"]["active"]
+        ]
+        assert not broken, f"cards retiring at or before their start: {broken}"
+
+    def test_nothing_ends_without_having_been_active(self):
+        """A card with an end and no start retires on the timeline having never
+        gone live: the retirement mark has no arrival mark to answer it, and the
+        card's own lifecycle bar starts nowhere. Four initiatives carried only a
+        plan date and were stamped with an endOfLife derived from their end
+        date, which is exactly this.
+        """
+        broken = [
+            (c["type"], c["name"], c["lifecycle"])
+            for c in _ALL_DEMO_CARDS
+            for lc in [c.get("lifecycle") or {}]
+            if (lc.get("endOfLife") or lc.get("phaseOut")) and not lc.get("active")
+        ]
+        assert not broken, f"cards that end without ever being active: {broken}"
+
+    def test_lifecycle_phases_run_forwards(self):
+        """plan -> phaseIn -> active -> phaseOut -> endOfLife, non-decreasing.
+
+        Catches the class of bug where a lifecycle mixes the two date helpers:
+        `_in_months(6)` overtakes `_in_years(1)` every second half of the year,
+        so the data was correct in spring and backwards in autumn depending
+        only on the day the demo happened to be seeded.
+        """
+        broken = _phases_running_backwards(_ALL_DEMO_CARDS)
+        assert not broken, f"lifecycles running backwards: {broken}"
+
+    @pytest.mark.parametrize("month, day", [(1, 1), (12, 31)], ids=["jan-1", "dec-31"])
+    def test_lifecycle_phases_run_forwards_whatever_the_seed_day(self, month, day):
+        """The same ordering, checked as if the demo were seeded on the first and
+        the last day of the year, so CI catches a mixed lifecycle on any day.
+
+        The test above only sees the day CI happens to run: Partner Extranet's
+        `phaseOut: _in_months(3)` passed `endOfLife: _in_years(1)` on 4 October
+        and the suite went red with no change to the seed. Those two days are
+        enough. Within a calendar year an `_in_years` date is fixed while an
+        `_in_months` date only moves forward, so a pair of them can only be out
+        of order on a run of days that starts on 1 January or ends on
+        31 December.
+        """
+        seeded_on = date(date.today().year, month, day)
+        broken = _phases_running_backwards(_demo_cards_as_of(seeded_on))
+        assert not broken, f"seeded on {seeded_on}, lifecycles running backwards: {broken}"
+
+    def test_it_components_do_not_all_retire_on_one_day(self):
+        """They used to share a single hard-coded end date, which drew one
+        enormous mark on the timeline — and a literal that would go stale."""
+        ends = [
+            (c.get("lifecycle") or {}).get("endOfLife")
+            for c in IT_COMPONENTS
+            if (c.get("lifecycle") or {}).get("endOfLife")
+        ]
+        assert len(set(ends)) >= 5, f"IT component end dates cluster on {set(ends)}"
+
+    def test_it_components_do_not_all_go_live_on_one_day(self):
+        """The mirror of the retirement spread. 28 components shared a single
+        hard-coded go-live date, which the timeline draws as ONE mark — and a
+        mark standing for 28 cards swallows any arrival merged into it, so a
+        date set by hand on a nearby card looks as though it were never marked.
+        """
+        actives = [
+            (c.get("lifecycle") or {}).get("active")
+            for c in IT_COMPONENTS
+            if (c.get("lifecycle") or {}).get("active")
+        ]
+        assert len(set(actives)) >= 5, f"IT component go-live dates cluster on {set(actives)}"
+
+    def test_enough_of_the_landscape_can_retire(self):
+        """Time travel needs something to remove. Two thirds of the demo used
+        to carry no lifecycle at all."""
+        retiring = [c for c in _ALL_DEMO_CARDS if (c.get("lifecycle") or {}).get("endOfLife")]
+        dated = [c for c in _ALL_DEMO_CARDS if any((c.get("lifecycle") or {}).values())]
+        assert len(retiring) >= 50, f"only {len(retiring)} cards ever retire"
+        assert len(dated) >= 140, f"only {len(dated)} cards carry any lifecycle date"
+
+    def test_every_relation_points_at_a_real_card(self):
+        """A mistyped ref mints a fresh UUID silently and only FK-fails at
+        insert time, long after the tests have passed."""
+        known = {c["id"] for c in _ALL_DEMO_CARDS}
+        dangling = [
+            r["type"]
+            for r in DEMO_RELATIONS
+            if r["source_id"] not in known or r["target_id"] not in known
+        ]
+        assert not dangling, f"relations pointing at no card: {sorted(set(dangling))}"

@@ -51,7 +51,12 @@ export function useCardSearch({ types, search, enabled, pageSize = 1000 }: Optio
 
   const fetchPage = useCallback(
     async (pageNum: number, append: boolean) => {
-      if (inflight.current) return;
+      // Only a duplicate scroll-sentinel `loadMore` may be dropped. Dropping a
+      // *filter* change was a bug: the request was discarded and never retried,
+      // so the picker kept showing results for the query the user had already
+      // replaced. A fresh page-1 request supersedes instead — the token check
+      // below discards whichever response loses.
+      if (append && inflight.current) return;
       inflight.current = true;
       const token = ++requestToken.current;
       setLoading(true);
@@ -81,8 +86,12 @@ export function useCardSearch({ types, search, enabled, pageSize = 1000 }: Optio
           setTotal(0);
         }
       } finally {
-        if (token === requestToken.current) setLoading(false);
-        inflight.current = false;
+        // Only the winner owns the flags — a superseded request settling first
+        // must not report "idle" while the current one is still running.
+        if (token === requestToken.current) {
+          setLoading(false);
+          inflight.current = false;
+        }
       }
     },
     [typeKey, trimmedSearch, pageSize],
@@ -112,4 +121,59 @@ export function useCardSearch({ types, search, enabled, pageSize = 1000 }: Optio
   }, [enabled, loading, hasMore, page, fetchPage]);
 
   return { items, total, loading, hasMore, loadMore };
+}
+
+/** Keep paging until at least this many pickable rows are on offer. */
+const FILL_MIN_VISIBLE = 20;
+/** Hard stop, so an exclude-everything case can't walk the whole catalogue. */
+const FILL_PAGE_CAP = 10;
+
+/**
+ * Keep fetching pages while client-side exclusions leave too few rows to pick
+ * from (discussion #918).
+ *
+ * Callers hide cards *after* paging — already-linked cards, ancestors, self —
+ * so excluded rows consume page slots: a card already linked to 200 of 223
+ * Organizations pulls back a full page and shows almost nothing. Returns true
+ * while it is still walking pages, so the caller can say "loading" rather than
+ * "no results".
+ *
+ * Inert when nothing is excluded: a page that reports `hasMore` always yields
+ * at least `pageSize` rows, so the condition never holds.
+ */
+export function useFillVisible({
+  enabled,
+  loading,
+  hasMore,
+  visible,
+  pageSize,
+  loadMore,
+  resetKey,
+}: {
+  enabled: boolean;
+  loading: boolean;
+  hasMore: boolean;
+  /** Rows actually on offer after the caller's own filtering. */
+  visible: number;
+  pageSize: number;
+  loadMore: () => void;
+  /** Changing this restarts the page budget (a new query deserves a fresh one). */
+  resetKey: unknown;
+}): boolean {
+  const minVisible = Math.min(FILL_MIN_VISIBLE, pageSize);
+  const pagesFetched = useRef(0);
+
+  useEffect(() => {
+    pagesFetched.current = 0;
+  }, [resetKey, enabled]);
+
+  useEffect(() => {
+    if (!enabled || loading || !hasMore) return;
+    if (visible >= minVisible) return;
+    if (pagesFetched.current >= FILL_PAGE_CAP) return;
+    pagesFetched.current += 1;
+    loadMore();
+  }, [enabled, loading, hasMore, visible, minVisible, loadMore]);
+
+  return visible < minVisible && hasMore && pagesFetched.current < FILL_PAGE_CAP;
 }

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class DiagramSave(BaseModel):
@@ -19,7 +19,18 @@ class ElementUpdate(BaseModel):
     application_id: str | None = None
     data_object_id: str | None = None
     it_component_id: str | None = None
+    # The BusinessProcess the step links to. Refused on a data artefact, and
+    # never the process itself.
+    business_process_id: str | None = None
+    # Full replacement set for the step's M:N Organization links.
+    organization_ids: list[str] | None = None
     custom_fields: dict | None = None
+
+
+class MessageFlowUpdate(BaseModel):
+    """Set (or clear, with ``null``) the Interface card a message flow realises."""
+
+    interface_id: str | None = None
 
 
 class ProcessAssessmentCreate(BaseModel):
@@ -59,3 +70,15 @@ class ProcessFlowVersionUpdate(BaseModel):
 
     bpmn_xml: str | None = None
     svg_thumbnail: str | None = None
+
+
+class ProcessFlowVersionWithdraw(BaseModel):
+    """Withdraw (unpublish) a published process flow.
+
+    The reason is mandatory and is stored verbatim on the version: a withdrawal
+    without a recorded justification is not auditable. ``min_length`` only stops
+    an empty submission — the endpoint additionally rejects whitespace-only
+    input, mirroring the risk-acceptance rationale check in ``risks.py``.
+    """
+
+    reason: str = Field(min_length=10, max_length=2000)

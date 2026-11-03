@@ -19,7 +19,12 @@ import Tooltip from "@mui/material/Tooltip";
 import FormControlLabel from "@mui/material/FormControlLabel";
 import Switch from "@mui/material/Switch";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import ColumnFreezeToggle from "@/components/grid/ColumnFreezeToggle";
+import ColumnOrderSection, {
+  type ColumnOrderItem,
+} from "@/components/grid/ColumnOrderSection";
 import type { AppRole } from "@/types";
+import { STATUS_COLORS, WARNING_STRONG_COLOR, brand } from "@/theme/tokens";
 
 export type UserStatusFilter = "active" | "invited" | "inactive";
 
@@ -39,19 +44,37 @@ export const EMPTY_USER_FILTERS: UserFilters = {
   invited: false,
 };
 
+/**
+ * `key` drives visibility (what the prefs store); `colId` is the grid's own
+ * id for the same column and drives freezing. They differ for three columns,
+ * so never use one where the other is meant.
+ */
 export const USER_COLUMNS = [
-  { key: "name", icon: "person", tKey: "users.columns.name" as const },
-  { key: "email", icon: "mail", tKey: "users.columns.email" as const },
-  { key: "role", icon: "shield", tKey: "users.columns.role" as const },
-  { key: "auth", icon: "vpn_key", tKey: "users.columns.auth" as const },
-  { key: "status", icon: "check_circle", tKey: "users.columns.status" as const },
-  { key: "last_login", icon: "schedule", tKey: "users.columns.lastLogin" as const },
-  { key: "created_at", icon: "event", tKey: "users.columns.createdAt" as const },
-  { key: "locale", icon: "language", tKey: "users.columns.locale" as const },
-  { key: "pending_setup", icon: "hourglass_top", tKey: "users.columns.pendingSetup" as const },
+  { key: "name", colId: "display_name", icon: "person", tKey: "users.columns.name" as const },
+  { key: "email", colId: "email", icon: "mail", tKey: "users.columns.email" as const },
+  { key: "role", colId: "role", icon: "shield", tKey: "users.columns.role" as const },
+  { key: "auth", colId: "auth_provider", icon: "vpn_key", tKey: "users.columns.auth" as const },
+  { key: "status", colId: "is_active", icon: "check_circle", tKey: "users.columns.status" as const },
+  {
+    key: "last_login",
+    colId: "last_login",
+    icon: "schedule",
+    tKey: "users.columns.lastLogin" as const,
+  },
+  {
+    key: "created_at",
+    colId: "created_at",
+    icon: "event",
+    tKey: "users.columns.createdAt" as const,
+  },
+  { key: "locale", colId: "locale", icon: "language", tKey: "users.columns.locale" as const },
+  {
+    key: "pending_setup",
+    colId: "pending_setup",
+    icon: "hourglass_top",
+    tKey: "users.columns.pendingSetup" as const,
+  },
 ];
-
-export const USER_COLUMN_KEYS = USER_COLUMNS.map((c) => c.key);
 
 export const DEFAULT_USER_COLUMNS = new Set<string>([
   "name",
@@ -68,14 +91,14 @@ const MIN_WIDTH = 220;
 const MAX_WIDTH = 500;
 
 const STATUS_OPTIONS: { key: UserStatusFilter; tKey: string; color: string }[] = [
-  { key: "active", tKey: "users.status.active", color: "#4caf50" },
-  { key: "invited", tKey: "users.status.invited", color: "#ed6c02" },
-  { key: "inactive", tKey: "users.status.disabled", color: "#9e9e9e" },
+  { key: "active", tKey: "users.status.active", color: STATUS_COLORS.success },
+  { key: "invited", tKey: "users.status.invited", color: WARNING_STRONG_COLOR },
+  { key: "inactive", tKey: "users.status.disabled", color: STATUS_COLORS.neutral },
 ];
 
 const AUTH_OPTIONS: { key: "local" | "sso"; tKey: string; color: string }[] = [
-  { key: "local", tKey: "users.auth.local", color: "#607d8b" },
-  { key: "sso", tKey: "users.auth.sso", color: "#1976d2" },
+  { key: "local", tKey: "users.auth.local", color: "grey.600" },
+  { key: "sso", tKey: "users.auth.sso", color: brand.primary },
 ];
 
 interface Props {
@@ -88,7 +111,16 @@ interface Props {
   onWidthChange: (w: number) => void;
   selectedColumns: Set<string>;
   onSelectedColumnsChange: (cols: Set<string>) => void;
+  /** Grid colIds frozen to the leading edge; the pin on each row toggles one. */
+  frozenColumns: Set<string>;
+  onToggleFrozen: (colId: string) => void;
   onResetColumns?: () => void;
+  /** Visible, movable columns in grid order — feeds the reorder section. */
+  columnOrderItems: ColumnOrderItem[];
+  /** The full stored colId order (may include hidden columns). */
+  columnOrder: string[];
+  onColumnOrderChange: (next: string[]) => void;
+  onResetColumnOrder?: () => void;
 }
 
 export default function UsersFilterSidebar({
@@ -101,7 +133,13 @@ export default function UsersFilterSidebar({
   onWidthChange,
   selectedColumns,
   onSelectedColumnsChange,
+  frozenColumns,
+  onToggleFrozen,
   onResetColumns,
+  columnOrderItems,
+  columnOrder,
+  onColumnOrderChange,
+  onResetColumnOrder,
 }: Props) {
   const { t } = useTranslation(["admin", "common"]);
   const [tab, setTab] = useState(0);
@@ -411,7 +449,7 @@ export default function UsersFilterSidebar({
                       variant={filters.statuses.includes(s.key) ? "filled" : "outlined"}
                       sx={
                         filters.statuses.includes(s.key)
-                          ? { bgcolor: s.color, color: "#fff", borderColor: s.color }
+                          ? { bgcolor: s.color, color: "common.white", borderColor: s.color }
                           : { borderColor: s.color, color: s.color }
                       }
                     />
@@ -438,7 +476,7 @@ export default function UsersFilterSidebar({
                       variant={filters.authMethods.includes(a.key) ? "filled" : "outlined"}
                       sx={
                         filters.authMethods.includes(a.key)
-                          ? { bgcolor: a.color, color: "#fff", borderColor: a.color }
+                          ? { bgcolor: a.color, color: "common.white", borderColor: a.color }
                           : { borderColor: a.color, color: a.color }
                       }
                     />
@@ -496,17 +534,28 @@ export default function UsersFilterSidebar({
           ) : (
             /* ====================== COLUMNS TAB ====================== */
             <>
+              <ColumnOrderSection
+                items={columnOrderItems}
+                order={columnOrder}
+                frozen={frozenColumns}
+                onToggleFrozen={onToggleFrozen}
+                onReorder={onColumnOrderChange}
+                onReset={onResetColumnOrder}
+              />
               <List dense disablePadding>
                 {USER_COLUMNS.map((c) => {
                   const locked = LOCKED_USER_COLUMN_KEYS.has(c.key);
                   const checked = selectedColumns.has(c.key) || locked;
                   return (
+                    // The pin is a sibling of the row button, never a child:
+                    // a locked row disables its button (which would swallow
+                    // the click), and a locked column is worth freezing.
+                    <Box key={c.key} sx={{ display: "flex", alignItems: "center" }}>
                     <ListItemButton
-                      key={c.key}
                       dense
                       onClick={() => toggleColumn(c.key)}
                       disabled={locked}
-                      sx={{ py: 0.25, px: 1, borderRadius: 1 }}
+                      sx={{ py: 0.25, px: 1, borderRadius: 1, flex: 1, minWidth: 0 }}
                     >
                       <ListItemIcon sx={{ minWidth: 32 }}>
                         <Checkbox
@@ -527,6 +576,11 @@ export default function UsersFilterSidebar({
                         }}
                       />
                     </ListItemButton>
+                    <ColumnFreezeToggle
+                      frozen={frozenColumns.has(c.colId)}
+                      onToggle={() => onToggleFrozen(c.colId)}
+                    />
+                    </Box>
                   );
                 })}
               </List>

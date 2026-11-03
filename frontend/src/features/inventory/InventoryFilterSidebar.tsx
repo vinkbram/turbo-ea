@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { Fragment, useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
@@ -30,20 +30,49 @@ import FormControlLabel from "@mui/material/FormControlLabel";
 import Switch from "@mui/material/Switch";
 import Autocomplete from "@mui/material/Autocomplete";
 import MaterialSymbol from "@/components/MaterialSymbol";
-import { useTypeLabel, useSubtypeLabel, useFieldLabel, useOptionLabel } from "@/hooks/useResolveLabel";
+import { expandSides, sideKey } from "@/lib/relationSort";
+import { groupCardTypesByCategory } from "@/lib/cardTypeOrder";
+import { useCardTypeCategories } from "@/hooks/useCardTypeCategories";
+import ColumnFreezeToggle from "@/components/grid/ColumnFreezeToggle";
+import ColumnOrderSection, {
+  type ColumnOrderItem,
+} from "@/components/grid/ColumnOrderSection";
+import { useTypeLabel, useSubtypeLabel, useFieldLabel, useOptionLabel, useRelationLabel } from "@/hooks/useResolveLabel";
 import { api } from "@/api/client";
+import { readableTextColor } from "@/lib/color";
+import {
+  DATA_QUALITY_BANDS,
+  normalizeDataQualityFilter,
+  type DataQualityBand,
+} from "@/lib/dataQualityBands";
 import type {
   CardType,
   Bookmark,
   ColumnLayoutItem,
   FieldDef,
+  RelatedCardRef,
   RelationType,
+  StakeholderRoleOption,
   TagGroup,
   User,
 } from "@/types";
 
 /* ------------------------------------------------------------------ */
 /*  Types                                                              */
+import { ORIGIN_META } from "@/components/originMeta";
+import {
+  APPROVAL_STATUS_COLORS,
+  CATEGORICAL_COLORS,
+  LIFECYCLE_PHASE_COLORS,
+  brand,
+} from "@/theme/tokens";
+import {
+  EOL_STATUSES,
+  EOL_STATUS_COLORS,
+  EOL_STATUS_LABEL_KEYS,
+  isEolType,
+} from "@/lib/eol";
+
 /* ------------------------------------------------------------------ */
 
 export interface Filters {
@@ -51,7 +80,10 @@ export interface Filters {
   search: string;
   subtypes: string[];
   lifecyclePhases: string[];
-  dataQualityMin: number | null;
+  /** Selected quality bands (OR'd). Replaces the old `dataQualityMin`
+   * threshold — see `dataQualityBands.ts` for why, and for the migration
+   * every persisted read path has to run through. */
+  dataQualityBands: DataQualityBand[];
   approvalStatuses: string[];
   showArchived: boolean;
   attributes: Record<string, string | string[]>; // select fields → string[], text/number → string
@@ -62,6 +94,35 @@ export interface Filters {
   // is wired up — kept as a string union so we can add more scopes (creator,
   // both, …) without changing every call site.
   mineScope: "stakeholder" | null;
+  /** Cards with no relation in either direction. Server-evaluated: the client
+   * only ever holds the relations of the type it is currently displaying. */
+  orphanedOnly: boolean;
+  /** Cards untouched for 90+ days — same cutoff as the report's Stale tile. */
+  staleOnly: boolean;
+  /**
+   * Resolved end-of-life statuses to keep (`eol` / `approaching` /
+   * `supported` / `unknown`, plus `EMPTY_VALUE` for cards with nothing
+   * recorded). Client-side over the statuses `GET /eol/card-status` resolved
+   * for the selected type, exactly like `lifecyclePhases`. The `EMPTY_VALUE`
+   * pill is what answers "which of these has nobody recorded an end of life
+   * for?" — there is no separate scope for it.
+   */
+  eolStatuses: string[];
+  /**
+   * Hierarchy link types to keep — `cards.parent_label` keys, plus
+   * `EMPTY_VALUE` for children whose link carries no type. Client-side over the
+   * loaded page like `subtypes`, since `GET /cards` has no `parent_label`
+   * param. Only meaningful for a single hierarchical type, which is exactly
+   * what `hierarchyLabelColumnApplies` already gates the column on.
+   */
+  linkTypes: string[];
+  /**
+   * Channels the cards were created through (`created_via`: `web`, `mcp`,
+   * `api`, `ext`, `system`). Exactly one selected goes to the server as
+   * `GET /cards?created_via=`; several are applied client-side over the
+   * loaded page. Optional: views and prefs saved before the facet carry none.
+   */
+  origins?: string[];
 }
 
 interface Props {
@@ -73,9 +134,27 @@ interface Props {
   width: number;
   onWidthChange: (w: number) => void;
   relevantRelTypes?: RelationType[];
-  relationsMap?: Map<string, Map<string, string[]>>;
+  /**
+   * Every relation type touching the selected type, *without* the per-related-type
+   * dedup `relevantRelTypes` applies for columns. Relation facets are keyed by
+   * relation type, so they must come from this list or cards related only through
+   * a second relation type on the same card-type pair become unfilterable.
+   */
+  allRelevantRelTypes?: RelationType[];
+  // Stakeholder roles of the single selected type — one togglable
+  // "Stakeholders: <role>" column each.
+  stakeholderRoles?: StakeholderRoleOption[];
+  relationsMap?: Map<string, Map<string, RelatedCardRef[]>>;
   tagGroups?: TagGroup[];
   canArchive?: boolean;
+  /** Whether the End of life facet applies to what is on screen — i.e. a
+   * single EOL-capable type is selected and the user may read EOL data. Same
+   * "applies to what is in view" shape as `logoColumnApplies`. */
+  showEolFacet?: boolean;
+  /** Whether the Link type facet applies to what is on screen — gated on the
+   * same `hierarchyLabelColumnApplies` as its column, so the two appear and
+   * disappear together. */
+  showLinkTypeFacet?: boolean;
   canShareBookmarks?: boolean;
   canOdataBookmarks?: boolean;
   currentUserId?: string;
@@ -85,6 +164,15 @@ interface Props {
   onResetColumns?: () => void;
   // Current grid column layout (order/width/pinning), captured by InventoryPage.
   // Saved into a view's `column_state`; applied back via `onApplyColumnState`.
+  /** Grid colIds frozen to the leading edge; the pin on each row toggles one. */
+  frozenColumns: Set<string>;
+  onToggleFrozen: (colId: string) => void;
+  /** Visible, movable columns in grid order — feeds the reorder section. */
+  columnOrderItems: ColumnOrderItem[];
+  /** The full stored colId order (may include hidden columns). */
+  columnOrder: string[];
+  onColumnOrderChange: (next: string[]) => void;
+  onResetColumnOrder?: () => void;
   columnState?: ColumnLayoutItem[];
   onApplyColumnState?: (state: ColumnLayoutItem[] | null) => void;
   // The grid's current AG Grid column-filter model (a layer separate from these
@@ -93,27 +181,36 @@ interface Props {
   // Applies a column-filter model to the grid (or clears with null). Invoked on
   // "Clear all" (null) and when applying a saved view (the view's model).
   onApplyColumnFilters?: (model: Record<string, unknown> | null) => void;
+  // Active group-by axis (wire format) — saved into a view's filters payload
+  // and restored on apply, like the sidebar filters themselves.
+  groupBy?: string | null;
+  onGroupByChange?: (groupBy: string | null) => void;
 }
 
-const APPROVAL_STATUS_OPTIONS = [
-  { key: "DRAFT", tKey: "common:status.draft" as const, color: "#9e9e9e" },
-  { key: "APPROVED", tKey: "common:status.approved" as const, color: "#4caf50" },
-  { key: "BROKEN", tKey: "common:status.broken" as const, color: "#ff9800" },
-  { key: "REJECTED", tKey: "common:status.rejected" as const, color: "#f44336" },
+export const APPROVAL_STATUS_OPTIONS = [
+  { key: "DRAFT", tKey: "common:status.draft" as const, color: APPROVAL_STATUS_COLORS.DRAFT },
+  { key: "APPROVED", tKey: "common:status.approved" as const, color: APPROVAL_STATUS_COLORS.APPROVED },
+  { key: "BROKEN", tKey: "common:status.broken" as const, color: APPROVAL_STATUS_COLORS.BROKEN },
+  { key: "REJECTED", tKey: "common:status.rejected" as const, color: APPROVAL_STATUS_COLORS.REJECTED },
 ];
 
-const LIFECYCLE_PHASES = [
-  { key: "plan", tKey: "common:lifecycle.plan" as const, color: "#90a4ae" },
-  { key: "phaseIn", tKey: "common:lifecycle.phaseIn" as const, color: "#42a5f5" },
-  { key: "active", tKey: "common:lifecycle.active" as const, color: "#66bb6a" },
-  { key: "phaseOut", tKey: "common:lifecycle.phaseOut" as const, color: "#ffa726" },
-  { key: "endOfLife", tKey: "common:lifecycle.endOfLife" as const, color: "#ef5350" },
+/** The Origin facet's options: every channel a card can be created through,
+ *  web included (the chip itself never marks web — the facet must offer it so
+ *  "only what people made by hand" is one click). */
+export const ORIGIN_OPTIONS: { key: string; icon: string; color: string }[] = [
+  { key: "web", icon: "language", color: CATEGORICAL_COLORS[2] },
+  { key: "mcp", ...ORIGIN_META.mcp },
+  { key: "api", ...ORIGIN_META.api },
+  { key: "ext", ...ORIGIN_META.ext },
+  { key: "system", ...ORIGIN_META.system },
 ];
 
-const DATA_QUALITY_THRESHOLDS = [
-  { key: 80, tKey: "filter.dataQualityGood" as const, color: "#4caf50" },
-  { key: 50, tKey: "filter.dataQualityMedium" as const, color: "#ff9800" },
-  { key: 0, tKey: "filter.dataQualityPoor" as const, color: "#f44336" },
+export const LIFECYCLE_PHASES = [
+  { key: "plan", tKey: "common:lifecycle.plan" as const, color: LIFECYCLE_PHASE_COLORS.plan },
+  { key: "phaseIn", tKey: "common:lifecycle.phaseIn" as const, color: LIFECYCLE_PHASE_COLORS.phaseIn },
+  { key: "active", tKey: "common:lifecycle.active" as const, color: LIFECYCLE_PHASE_COLORS.active },
+  { key: "phaseOut", tKey: "common:lifecycle.phaseOut" as const, color: LIFECYCLE_PHASE_COLORS.phaseOut },
+  { key: "endOfLife", tKey: "common:lifecycle.endOfLife" as const, color: LIFECYCLE_PHASE_COLORS.endOfLife },
 ];
 
 const MIN_WIDTH = 220;
@@ -133,13 +230,102 @@ export const EMPTY_VALUE = "__empty__";
 export const tagEmptyToken = (groupId: string) => `${EMPTY_VALUE}:${groupId}`;
 
 /**
- * Flatten a card's tags to a plain searchable string (tag names joined).
- * Used as the AG Grid `filterValueGetter` for the Tags column: the cell value
- * is a `TagRef[]`, and AG Grid's default text filter would otherwise stringify
- * it to "[object Object]" and never match a typed tag name (issue #728).
+ * Flatten a card's tags to a plain string (tag names joined) — the text the
+ * Tags column's chips spell out.
+ *
+ * Used twice on that column, for the same underlying reason: as its
+ * `filterValueGetter`, because the cell value is a `TagRef[]` and AG Grid's
+ * default text filter would stringify it to "[object Object]" and never match
+ * a typed tag name (issue #728); and as its `valueFormatter`, because
+ * "Export current view" would otherwise write that same "[object Object]" into
+ * the workbook (issue #887).
  */
 export function tagsToFilterText(tags?: { name: string }[]): string {
   return (tags || []).map((t) => t.name).join(", ");
+}
+
+/**
+ * Promote scalar attribute-filter values on select fields to single-element
+ * arrays. URL deep-links (`?attr_<key>=<value>`) seed scalars because they are
+ * parsed before the metamodel loads, but the sidebar's select filter renders
+ * (and highlights) arrays only, and the client matcher compares arrays by
+ * exact option key rather than the loose "contains" scalar branch.
+ *
+ * A yes/no field goes the other way: its sidebar control is a single Any / Yes /
+ * No select, which renders a scalar. A one-value array (a report's Yes facet
+ * carried as `attr_<key>=true`, or a saved view) becomes that scalar; two or
+ * more values cannot be shown by that control, so the key is dropped — the
+ * filter degrades to more rows, never to zero. Returns the SAME object
+ * reference when nothing changed, so callers can setState safely.
+ */
+export function normalizeSelectAttributeFilters(
+  attributes: Filters["attributes"],
+  fields: FieldDef[],
+): Filters["attributes"] {
+  let changed = false;
+  const next: Filters["attributes"] = { ...attributes };
+  for (const field of fields) {
+    const value = next[field.key];
+    if (field.type === "boolean") {
+      if (!Array.isArray(value)) continue;
+      if (value.length === 1) next[field.key] = value[0];
+      else delete next[field.key];
+      changed = true;
+      continue;
+    }
+    if (field.type !== "single_select" && field.type !== "multiple_select") continue;
+    if (typeof value === "string" && value !== "") {
+      next[field.key] = [value];
+      changed = true;
+    }
+  }
+  return changed ? next : attributes;
+}
+
+/**
+ * Translate relation-filter keys to the RELATION-TYPE-KEY vocabulary the
+ * inventory uses everywhere (sidebar dropdowns, the client matcher, and
+ * `relationsMap` are all keyed by e.g. `relAppToProvider`). Deep links emit
+ * `rel_<relatedCardTypeKey>` (`rel_Provider`) because the report thinks in
+ * related card types — an untranslated entry matches nothing and silently
+ * empties the grid. Rules: a key that already is a relation-type key is kept;
+ * a related-card-type key that maps to exactly ONE relation type moves its
+ * names under it, merging with any existing values; a key mapping to SEVERAL
+ * relation types is KEPT AS THE CARD-TYPE KEY, because the matcher resolves it
+ * as the union across them — collapsing to the first would silently filter by
+ * one relationship when the report meant "related to this card type at all",
+ * and spreading it across the group would AND them. An unresolvable key is
+ * DROPPED — a deep link may degrade to showing more items, never to an
+ * inexplicable zero. Returns the SAME object reference when nothing changed,
+ * so callers can setState safely.
+ */
+export function normalizeRelationFilterKeys(
+  relations: Filters["relations"],
+  relationTypeKeys: ReadonlySet<string>,
+  cardTypeToRelTypes: ReadonlyMap<string, string[]>,
+): Filters["relations"] {
+  let changed = false;
+  const next: Filters["relations"] = {};
+  for (const [key, names] of Object.entries(relations || {})) {
+    if (relationTypeKeys.has(key)) {
+      next[key] = [...new Set([...(next[key] ?? []), ...names])];
+      continue;
+    }
+    const mapped = cardTypeToRelTypes.get(key);
+    if (mapped && mapped.length > 1) {
+      // Several relation types reach this card type — keep the card-type key
+      // and let the matcher union across them.
+      next[key] = [...new Set([...(next[key] ?? []), ...names])];
+      continue;
+    }
+    changed = true;
+    if (mapped && mapped.length === 1) {
+      const target = mapped[0];
+      next[target] = [...new Set([...(next[target] ?? []), ...names])];
+    }
+    // else: unresolvable — drop.
+  }
+  return changed ? next : relations;
 }
 
 /** True when a card value should count as "empty" for filtering purposes. */
@@ -155,17 +341,26 @@ export function valueIsEmpty(actual: unknown): boolean {
 /**
  * Compute the next filter state when a card type is toggled on/off.
  *
- * Subtypes, custom attributes, and relationship filters are all type-specific
- * — they only make sense for the currently selected type(s) and their UI is
- * hidden once the selection no longer applies. They must therefore be reset on
- * every type change, otherwise a stale (and now-invisible) filter keeps being
- * applied client-side and silently empties the result list. See issue #686.
+ * Subtypes, custom attributes, relationship filters and the end-of-life
+ * statuses are all type-specific — they only make sense for the currently
+ * selected type(s) and their UI is hidden once the selection no longer
+ * applies. They must therefore be reset on every type change, otherwise a
+ * stale (and now-invisible) filter keeps being applied client-side and
+ * silently empties the result list. See issue #686.
  */
 export function filtersAfterTypeToggle(filters: Filters, key: string): Filters {
   const next = filters.types.includes(key)
     ? filters.types.filter((t) => t !== key)
     : [...filters.types, key];
-  return { ...filters, types: next, subtypes: [], attributes: {}, relations: {} };
+  return {
+    ...filters,
+    types: next,
+    subtypes: [],
+    attributes: {},
+    relations: {},
+    eolStatuses: [],
+    linkTypes: [],
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -213,9 +408,13 @@ export default function InventoryFilterSidebar({
   width,
   onWidthChange,
   relevantRelTypes = [],
+  allRelevantRelTypes = [],
+  stakeholderRoles = [],
   relationsMap,
   tagGroups = [],
   canArchive = false,
+  showEolFacet = false,
+  showLinkTypeFacet = false,
   canShareBookmarks = false,
   canOdataBookmarks = false,
   currentUserId,
@@ -223,13 +422,25 @@ export default function InventoryFilterSidebar({
   onSelectedColumnsChange,
   defaultColumns,
   onResetColumns,
+  frozenColumns,
+  onToggleFrozen,
+  columnOrderItems,
+  columnOrder,
+  onColumnOrderChange,
+  onResetColumnOrder,
   columnState,
   onApplyColumnState,
   columnFilterModel,
   onApplyColumnFilters,
+  groupBy = null,
+  onGroupByChange,
 }: Props) {
-  const { t } = useTranslation(["inventory", "common"]);
+  const { t, i18n } = useTranslation(["inventory", "common"]);
+  // EOL status labels live in the reports namespace — the EOL report owns
+  // them, and a second copy here is how the two drift apart.
+  const { t: tReports } = useTranslation("reports");
   const typeLabel = useTypeLabel();
+  const relLabel = useRelationLabel();
   const stLabel = useSubtypeLabel();
   const fieldLabel = useFieldLabel();
   const optLabel = useOptionLabel();
@@ -250,8 +461,11 @@ export default function InventoryFilterSidebar({
     search: true,
     subtypes: false,
     lifecycle: false,
+    eol: false,
+    linkType: false,
     dataQuality: false,
     approvalStatus: false,
+    origin: false,
     attributes: false,
     relationships: false,
     tags: false,
@@ -284,11 +498,33 @@ export default function InventoryFilterSidebar({
     loadBookmarks();
   }, [loadBookmarks]);
 
+  // Card types bucketed by EA layer — see `lib/cardTypeOrder.ts`. The API
+  // orders by `sort_order` alone, which only looks layered because the seed
+  // numbers the built-in types that way; a type added later would otherwise
+  // sit at the bottom of the list whatever layer it belongs to.
+  const { categories } = useCardTypeCategories();
+  const typeGroups = useMemo(
+    () => groupCardTypesByCategory(types, { locale: i18n.language, categories }),
+    [types, i18n.language, categories],
+  );
+  // A lone layer heading names nothing the section header does not — and on an
+  // instance where no type has a layer it would read as "Uncategorized" over
+  // the whole list, implying a categorised part that does not exist.
+  const showTypeGroupHeaders = typeGroups.length > 1;
+
   // Derive subtype options from selected type
   const subtypeOptions = useMemo(() => {
     if (filters.types.length !== 1) return [];
     const t = types.find((t) => t.key === filters.types[0]);
     return t?.subtypes ?? [];
+  }, [types, filters.types]);
+
+  // The link-type vocabulary of the one selected type — same single-type rule
+  // as `subtypeOptions`, and the same one `hierarchyLabelColumnApplies` uses.
+  const linkTypeOptions = useMemo(() => {
+    if (filters.types.length !== 1) return [];
+    const t = types.find((t) => t.key === filters.types[0]);
+    return t?.hierarchy_labels ?? [];
   }, [types, filters.types]);
 
   // Derive attribute filter fields from selected types (all field types)
@@ -321,11 +557,32 @@ export default function InventoryFilterSidebar({
     onFiltersChange({ ...filters, subtypes: next });
   };
 
+  const toggleLinkType = (key: string) => {
+    const current = filters.linkTypes ?? [];
+    const next = current.includes(key)
+      ? current.filter((k) => k !== key)
+      : [...current, key];
+    onFiltersChange({ ...filters, linkTypes: next });
+  };
+
   const toggleLifecyclePhase = (key: string) => {
     const next = filters.lifecyclePhases.includes(key)
       ? filters.lifecyclePhases.filter((p) => p !== key)
       : [...filters.lifecyclePhases, key];
     onFiltersChange({ ...filters, lifecyclePhases: next });
+  };
+
+  const toggleEolStatus = (key: string) => {
+    const next = filters.eolStatuses.includes(key)
+      ? filters.eolStatuses.filter((p) => p !== key)
+      : [...filters.eolStatuses, key];
+    onFiltersChange({ ...filters, eolStatuses: next });
+  };
+
+  const toggleOrigin = (key: string) => {
+    const current = filters.origins ?? [];
+    const next = current.includes(key) ? current.filter((o) => o !== key) : [...current, key];
+    onFiltersChange({ ...filters, origins: next });
   };
 
   const toggleApprovalStatus = (key: string) => {
@@ -350,39 +607,70 @@ export default function InventoryFilterSidebar({
     onFiltersChange({ ...filters, relations: next });
   };
 
+  // Relation facets are per relation type (never deduped by related card type), so
+  // each of several relation types sharing a card-type pair gets its own filter row.
+  const filterRelTypes = allRelevantRelTypes.length > 0 ? allRelevantRelTypes : relevantRelTypes;
+  // …and per SIDE: a self-referencing type ("has site" / "is site of") is two
+  // facets, each reading its own index (`<key>__out` / `<key>__in`), because
+  // "which end am I" is true at both ends when read off the type alone.
+  const selectedTypeKey = filters.types.length === 1 ? filters.types[0] : "";
+  const filterSides = useMemo(
+    () => expandSides(filterRelTypes, selectedTypeKey),
+    [filterRelTypes, selectedTypeKey],
+  );
+
+  // How many relation types in this list reach the same related card type — a
+  // count above 1 means the plain type label is ambiguous and needs its verb.
+  const relTypeCountByOtherKey = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const { rt, isSource } of filterSides) {
+      const otherKey = isSource ? rt.target_type_key : rt.source_type_key;
+      counts.set(otherKey, (counts.get(otherKey) || 0) + 1);
+    }
+    return counts;
+  }, [filterSides]);
+
   // Compute unique related names per relation type for filter dropdowns
   const relFilterOptions = useMemo(() => {
-    if (!relationsMap || relevantRelTypes.length === 0) return new Map<string, string[]>();
+    if (!relationsMap || filterRelTypes.length === 0) return new Map<string, string[]>();
     const result = new Map<string, string[]>();
-    for (const rt of relevantRelTypes) {
-      const index = relationsMap.get(rt.key);
+    for (const { rt, isSource } of filterSides) {
+      const facetKey = sideKey(rt, isSource);
+      const index = relationsMap.get(facetKey);
       if (!index) continue;
       const names = new Set<string>();
+      // Facets filter on the related card's name, not its id — two cards
+      // sharing a name collapse into one option, as they always have.
       for (const arr of index.values()) {
-        for (const name of arr) names.add(name);
+        for (const ref of arr) names.add(ref.name);
       }
       if (names.size > 0) {
-        result.set(rt.key, Array.from(names).sort());
+        result.set(facetKey, Array.from(names).sort());
       }
     }
     return result;
-  }, [relationsMap, relevantRelTypes]);
+  }, [relationsMap, filterSides]);
 
   const clearAll = () =>
-    onFiltersChange({ types: [], search: "", subtypes: [], lifecyclePhases: [], dataQualityMin: null, approvalStatuses: [], showArchived: false, attributes: {}, relations: {}, tagIds: [], mineScope: null });
+    onFiltersChange({ types: [], search: "", subtypes: [], lifecyclePhases: [], dataQualityBands: [], approvalStatuses: [], showArchived: false, attributes: {}, relations: {}, tagIds: [], mineScope: null, orphanedOnly: false, staleOnly: false, eolStatuses: [], linkTypes: [], origins: [] });
 
   const activeCount =
     filters.types.length +
     (filters.search ? 1 : 0) +
     filters.subtypes.length +
     filters.lifecyclePhases.length +
-    (filters.dataQualityMin !== null ? 1 : 0) +
+    filters.dataQualityBands.length +
     filters.approvalStatuses.length +
     (filters.showArchived ? 1 : 0) +
     Object.keys(filters.attributes).length +
     Object.keys(filters.relations || {}).length +
     (filters.tagIds?.length ?? 0) +
-    (filters.mineScope ? 1 : 0);
+    (filters.mineScope ? 1 : 0) +
+    (filters.orphanedOnly ? 1 : 0) +
+    (filters.staleOnly ? 1 : 0) +
+    filters.eolStatuses.length +
+    (filters.linkTypes?.length ?? 0) +
+    (filters.origins?.length ?? 0);
 
   // Check if columns differ from default
   const columnsChanged = useMemo(() => {
@@ -430,13 +718,21 @@ export default function InventoryFilterSidebar({
         search: filters.search,
         subtypes: filters.subtypes,
         lifecyclePhases: filters.lifecyclePhases,
-        dataQualityMin: filters.dataQualityMin,
+        dataQualityBands: filters.dataQualityBands,
         approvalStatuses: filters.approvalStatuses,
         showArchived: filters.showArchived,
+        orphanedOnly: filters.orphanedOnly,
+        staleOnly: filters.staleOnly,
+        eolStatuses: filters.eolStatuses,
+        linkTypes: filters.linkTypes,
+        origins: filters.origins ?? [],
         attributes: filters.attributes,
         relations: filters.relations,
         tagIds: filters.tagIds,
         mineScope: filters.mineScope,
+        // Not a Filters field — rides inside the free-form JSONB payload so a
+        // saved view restores its grouping (older views simply restore null).
+        groupBy,
       },
       columns: Array.from(selectedColumns),
       column_state: columnState ?? null,
@@ -465,15 +761,26 @@ export default function InventoryFilterSidebar({
         search: f.search || "",
         subtypes: f.subtypes || [],
         lifecyclePhases: f.lifecyclePhases || [],
-        dataQualityMin: f.dataQualityMin ?? null,
+        // Views saved before bands existed carry a `dataQualityMin` threshold.
+        dataQualityBands: normalizeDataQualityFilter(f),
         approvalStatuses: f.approvalStatuses || [],
         showArchived: f.showArchived || false,
+        orphanedOnly: f.orphanedOnly || false,
+        staleOnly: f.staleOnly || false,
+        eolStatuses: f.eolStatuses || [],
+        linkTypes: f.linkTypes || [],
+        origins: f.origins || [],
         attributes: f.attributes || {},
         relations: f.relations || {},
         tagIds: f.tagIds || [],
         mineScope: f.mineScope ?? null,
       });
     }
+    // Restore the view's grouping (views saved before the feature carry none).
+    onGroupByChange?.(
+      ((f as { groupBy?: string | null } | undefined)?.groupBy as string | null | undefined) ??
+        null,
+    );
     // Restore saved columns if present
     const bmColumns = (bm as unknown as Record<string, unknown>).columns as string[] | undefined;
     if (bmColumns && Array.isArray(bmColumns)) {
@@ -740,6 +1047,7 @@ export default function InventoryFilterSidebar({
                 />
               </Box>
 
+
               {/* Card Types */}
               <SectionHeader
                 label={t("filter.types")}
@@ -750,34 +1058,59 @@ export default function InventoryFilterSidebar({
               />
               <Collapse in={expandedSections.types}>
                 <List dense disablePadding sx={{ mb: 1 }}>
-                  {types
-                    .filter((t) => !t.is_hidden)
-                    .map((t) => (
-                      <ListItemButton
-                        key={t.key}
-                        dense
-                        onClick={() => toggleType(t.key)}
-                        sx={{ py: 0.25, px: 1, borderRadius: 1 }}
-                      >
-                        <ListItemIcon sx={{ minWidth: 32 }}>
-                          <Checkbox
-                            size="small"
-                            checked={filters.types.includes(t.key)}
-                            disableRipple
-                            sx={{ p: 0 }}
-                          />
-                        </ListItemIcon>
-                        <MaterialSymbol icon={t.icon} size={16} color={t.color} />
-                        <ListItemText
-                          primary={typeLabel(t)}
-                          primaryTypographyProps={{
-                            fontSize: 14,
-                            ml: 0.75,
-                            noWrap: true,
+                  {typeGroups.map((group) => (
+                    <Fragment key={group.key}>
+                      {showTypeGroupHeaders && (
+                        // A layer name is database free text and is translated
+                        // nowhere in the app, so it renders raw — only the
+                        // no-layer bucket needs a key of our own.
+                        <ListSubheader
+                          disableSticky
+                          disableGutters
+                          sx={{
+                            px: 1,
+                            pt: 1,
+                            pb: 0.25,
+                            lineHeight: 1.4,
+                            fontSize: 11,
+                            fontWeight: 600,
+                            letterSpacing: 0.4,
+                            textTransform: "uppercase",
+                            color: "text.secondary",
+                            bgcolor: "transparent",
                           }}
-                        />
-                      </ListItemButton>
-                    ))}
+                        >
+                          {group.label ?? t("filter.typesUncategorized")}
+                        </ListSubheader>
+                      )}
+                      {group.types.map((t) => (
+                        <ListItemButton
+                          key={t.key}
+                          dense
+                          onClick={() => toggleType(t.key)}
+                          sx={{ py: 0.25, px: 1, borderRadius: 1 }}
+                        >
+                          <ListItemIcon sx={{ minWidth: 32 }}>
+                            <Checkbox
+                              size="small"
+                              checked={filters.types.includes(t.key)}
+                              disableRipple
+                              sx={{ p: 0 }}
+                            />
+                          </ListItemIcon>
+                          <MaterialSymbol icon={t.icon} size={16} color={t.color} />
+                          <ListItemText
+                            primary={typeLabel(t)}
+                            primaryTypographyProps={{
+                              fontSize: 14,
+                              ml: 0.75,
+                              noWrap: true,
+                            }}
+                          />
+                        </ListItemButton>
+                      ))}
+                    </Fragment>
+                  ))}
                 </List>
               </Collapse>
 
@@ -832,11 +1165,43 @@ export default function InventoryFilterSidebar({
                       variant={filters.approvalStatuses.includes(s.key) ? "filled" : "outlined"}
                       sx={
                         filters.approvalStatuses.includes(s.key)
-                          ? { bgcolor: s.color, color: "#fff", borderColor: s.color }
+                          ? { bgcolor: s.color, color: "common.white", borderColor: s.color }
                           : { borderColor: s.color, color: s.color }
                       }
                     />
                   ))}
+                </Box>
+              </Collapse>
+
+              {/* Origin — the channel each card was created through */}
+              <SectionHeader
+                label={t("filter.origin")}
+                icon="smart_toy"
+                expanded={expandedSections.origin}
+                onToggle={() => toggleSection("origin")}
+                count={filters.origins?.length ?? 0}
+              />
+              <Collapse in={expandedSections.origin}>
+                <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5, mb: 2, px: 0.5 }}>
+                  {ORIGIN_OPTIONS.map((o) => {
+                    const selected = (filters.origins ?? []).includes(o.key);
+                    return (
+                      <Chip
+                        key={o.key}
+                        label={t(`common:origin.${o.key}`)}
+                        size="small"
+                        icon={<MaterialSymbol icon={o.icon} size={14} color={selected ? "inherit" : o.color} />}
+                        onClick={() => toggleOrigin(o.key)}
+                        variant={selected ? "filled" : "outlined"}
+                        data-origin-option={o.key}
+                        sx={
+                          selected
+                            ? { bgcolor: o.color, color: "common.white", borderColor: o.color }
+                            : { borderColor: o.color, color: o.color }
+                        }
+                      />
+                    );
+                  })}
                 </Box>
               </Collapse>
 
@@ -859,7 +1224,7 @@ export default function InventoryFilterSidebar({
                       variant={filters.lifecyclePhases.includes(p.key) ? "filled" : "outlined"}
                       sx={
                         filters.lifecyclePhases.includes(p.key)
-                          ? { bgcolor: p.color, color: "#fff", borderColor: p.color }
+                          ? { bgcolor: p.color, color: "common.white", borderColor: p.color }
                           : { borderColor: p.color, color: p.color }
                       }
                     />
@@ -872,30 +1237,129 @@ export default function InventoryFilterSidebar({
                 </Box>
               </Collapse>
 
+              {/* End of life — only for the types that can carry it. The
+                  statuses come from the same backend classifier the EOL
+                  report uses, so a component reading "Approaching" here reads
+                  the same there. "(empty)" is how you list the cards nobody
+                  has recorded an end of life for. */}
+              {showEolFacet && (
+                <>
+                  <SectionHeader
+                    label={t("filter.eol")}
+                    icon="update"
+                    expanded={expandedSections.eol}
+                    onToggle={() => toggleSection("eol")}
+                    count={filters.eolStatuses.length}
+                  />
+                  <Collapse in={expandedSections.eol}>
+                    <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5, mb: 2, px: 0.5 }}>
+                      {EOL_STATUSES.map((key) => {
+                        const color = EOL_STATUS_COLORS[key];
+                        const selected = filters.eolStatuses.includes(key);
+                        return (
+                          <Chip
+                            key={key}
+                            label={tReports(EOL_STATUS_LABEL_KEYS[key])}
+                            size="small"
+                            onClick={() => toggleEolStatus(key)}
+                            variant={selected ? "filled" : "outlined"}
+                            sx={
+                              selected
+                                ? { bgcolor: color, color: "common.white", borderColor: color }
+                                : { borderColor: color, color }
+                            }
+                          />
+                        );
+                      })}
+                      <EmptyChip
+                        label={t("filter.emptyValue")}
+                        selected={filters.eolStatuses.includes(EMPTY_VALUE)}
+                        onClick={() => toggleEolStatus(EMPTY_VALUE)}
+                      />
+                    </Box>
+                  </Collapse>
+                </>
+              )}
+
+              {/* Link type — the parent→child link's qualifier (#1100). Sits
+                  beside End of life because both are single-type facets over a
+                  value the grid also shows as a column, and both offer
+                  "(empty)" to find the rows nobody has filled in. */}
+              {showLinkTypeFacet && linkTypeOptions.length > 0 && (
+                <>
+                  <SectionHeader
+                    label={t("filter.linkType")}
+                    icon="link"
+                    expanded={expandedSections.linkType}
+                    onToggle={() => toggleSection("linkType")}
+                    count={filters.linkTypes?.length ?? 0}
+                  />
+                  <Collapse in={expandedSections.linkType}>
+                    <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5, mb: 2, px: 0.5 }}>
+                      {linkTypeOptions.map((o) => {
+                        const color = o.color || undefined;
+                        const selected = (filters.linkTypes ?? []).includes(o.key);
+                        return (
+                          <Chip
+                            key={o.key}
+                            label={optLabel(o)}
+                            size="small"
+                            onClick={() => toggleLinkType(o.key)}
+                            variant={selected ? "filled" : "outlined"}
+                            sx={
+                              color
+                                ? selected
+                                  ? { bgcolor: color, color: "common.white", borderColor: color }
+                                  : { borderColor: color, color }
+                                : undefined
+                            }
+                          />
+                        );
+                      })}
+                      <EmptyChip
+                        label={t("filter.emptyValue")}
+                        selected={(filters.linkTypes ?? []).includes(EMPTY_VALUE)}
+                        onClick={() => toggleLinkType(EMPTY_VALUE)}
+                      />
+                    </Box>
+                  </Collapse>
+                </>
+              )}
+
               {/* Data Quality */}
               <SectionHeader
                 label={t("filter.dataQuality")}
                 icon="bar_chart"
                 expanded={expandedSections.dataQuality}
                 onToggle={() => toggleSection("dataQuality")}
-                count={filters.dataQualityMin !== null ? 1 : 0}
+                count={filters.dataQualityBands.length}
               />
               <Collapse in={expandedSections.dataQuality}>
                 <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5, mb: 2, px: 0.5 }}>
-                  {DATA_QUALITY_THRESHOLDS.map((dq) => (
-                    <Chip
-                      key={dq.key}
-                      label={t(dq.tKey)}
-                      size="small"
-                      onClick={() => onFiltersChange({ ...filters, dataQualityMin: filters.dataQualityMin === dq.key ? null : dq.key })}
-                      variant={filters.dataQualityMin === dq.key ? "filled" : "outlined"}
-                      sx={
-                        filters.dataQualityMin === dq.key
-                          ? { bgcolor: dq.color, color: "#fff", borderColor: dq.color }
-                          : { borderColor: dq.color, color: dq.color }
-                      }
-                    />
-                  ))}
+                  {DATA_QUALITY_BANDS.map((dq) => {
+                    const selected = filters.dataQualityBands.includes(dq.key);
+                    return (
+                      <Chip
+                        key={dq.key}
+                        label={t(dq.tKey)}
+                        size="small"
+                        onClick={() =>
+                          onFiltersChange({
+                            ...filters,
+                            dataQualityBands: selected
+                              ? filters.dataQualityBands.filter((b) => b !== dq.key)
+                              : [...filters.dataQualityBands, dq.key],
+                          })
+                        }
+                        variant={selected ? "filled" : "outlined"}
+                        sx={
+                          selected
+                            ? { bgcolor: dq.color, color: "common.white", borderColor: dq.color }
+                            : { borderColor: dq.color, color: dq.color }
+                        }
+                      />
+                    );
+                  })}
                 </Box>
               </Collapse>
 
@@ -943,7 +1407,7 @@ export default function InventoryFilterSidebar({
                                           sx={{
                                             height: 20, fontSize: 12,
                                             ...(isEmpty ? { fontStyle: "italic" } : {}),
-                                            ...(opt?.color ? { bgcolor: opt.color, color: "#fff" } : {}),
+                                            ...(opt?.color ? { bgcolor: opt.color, color: readableTextColor(opt.color) } : {}),
                                           }}
                                           onDelete={() => setAttr(field.key, selected.filter((s) => s !== v))}
                                           onMouseDown={(e) => e.stopPropagation()}
@@ -1015,11 +1479,19 @@ export default function InventoryFilterSidebar({
                                 <MenuItem value=""><em>{t("filter.any")}</em></MenuItem>
                                 <MenuItem value="true">{t("common:labels.yes")}</MenuItem>
                                 <MenuItem value="false">{t("common:labels.no")}</MenuItem>
+                                {/* A report's "Not set" facet lands as attr_<key>=__empty__. */}
+                                <MenuItem value={EMPTY_VALUE}>
+                                  <em>{t("common:labels.empty")}</em>
+                                </MenuItem>
                               </Select>
                             </FormControl>
                           );
                         }
-                        if (field.type === "number" || field.type === "cost") {
+                        if (
+                          field.type === "number" ||
+                          field.type === "cost" ||
+                          field.type === "percentage"
+                        ) {
                           return (
                             <TextField
                               key={field.key}
@@ -1047,7 +1519,7 @@ export default function InventoryFilterSidebar({
                             value={(filters.attributes[field.key] as string) || ""}
                             onChange={(e) => setAttr(field.key, e.target.value)}
                             sx={{ "& .MuiInputBase-input": { fontSize: 14 } }}
-                            InputLabelProps={{ shrink: field.type === "date" ? true : undefined, sx: { fontSize: 14 } }}
+                            InputLabelProps={{ sx: { fontSize: 14 } }}
                           />
                         );
                       })}
@@ -1068,27 +1540,33 @@ export default function InventoryFilterSidebar({
                   />
                   <Collapse in={expandedSections.relationships}>
                     <Box sx={{ display: "flex", flexDirection: "column", gap: 1.5, mb: 2, px: 0.5 }}>
-                      {relevantRelTypes.map((rt) => {
-                        const options = relFilterOptions.get(rt.key);
+                      {filterSides.map(({ rt, isSource }) => {
+                        const facetKey = sideKey(rt, isSource);
+                        const options = relFilterOptions.get(facetKey);
                         if (!options || options.length === 0) return null;
-                        const isSource = rt.source_type_key === (filters.types.length === 1 ? filters.types[0] : "");
                         const otherTypeKey = isSource ? rt.target_type_key : rt.source_type_key;
                         const otherType = types.find((t) => t.key === otherTypeKey);
-                        const label = otherType ? typeLabel(otherType) : otherTypeKey;
-                        const selected = (filters.relations || {})[rt.key] || [];
-                        const searchKey = `rel_${rt.key}`;
+                        const baseLabel = otherType ? typeLabel(otherType) : otherTypeKey;
+                        // Several relation types can reach the same card type; the
+                        // verb is what tells their filter rows apart.
+                        const label =
+                          (relTypeCountByOtherKey.get(otherTypeKey) || 0) > 1
+                            ? `${baseLabel} · ${isSource ? relLabel(rt) : relLabel(rt, true)}`
+                            : baseLabel;
+                        const selected = (filters.relations || {})[facetKey] || [];
+                        const searchKey = `rel_${facetKey}`;
                         const searchTerm = (dropdownSearch[searchKey] || "").toLowerCase();
                         const filteredOpts = searchTerm
                           ? options.filter((n) => n.toLowerCase().includes(searchTerm))
                           : options;
                         return (
-                          <FormControl key={rt.key} size="small" fullWidth>
+                          <FormControl key={facetKey} size="small" fullWidth>
                             <InputLabel sx={{ fontSize: 14 }}>{label}</InputLabel>
                             <Select
                               multiple
                               value={selected}
                               label={label}
-                              onChange={(e) => setRelFilter(rt.key, e.target.value as string[])}
+                              onChange={(e) => setRelFilter(facetKey, e.target.value as string[])}
                               onClose={() => setDropdownSearch((s) => ({ ...s, [searchKey]: "" }))}
                               sx={{ fontSize: 14 }}
                               MenuProps={{ autoFocus: false, PaperProps: { sx: { maxHeight: 300 } } }}
@@ -1100,7 +1578,7 @@ export default function InventoryFilterSidebar({
                                       label={v === EMPTY_VALUE ? t("filter.emptyValue") : v}
                                       size="small"
                                       sx={{ height: 20, fontSize: 12, ...(v === EMPTY_VALUE ? { fontStyle: "italic" } : {}) }}
-                                      onDelete={() => setRelFilter(rt.key, selected.filter((s) => s !== v))}
+                                      onDelete={() => setRelFilter(facetKey, selected.filter((s) => s !== v))}
                                       onMouseDown={(e) => e.stopPropagation()}
                                     />
                                   ))}
@@ -1229,7 +1707,7 @@ export default function InventoryFilterSidebar({
                                             height: 20,
                                             fontSize: 12,
                                             ...(isEmpty ? { fontStyle: "italic" } : {}),
-                                            ...(tag?.color ? { bgcolor: tag.color, color: "#fff" } : {}),
+                                            ...(tag?.color ? { bgcolor: tag.color, color: readableTextColor(tag.color) } : {}),
                                           }}
                                           onDelete={() =>
                                             setGroupSelection(
@@ -1307,6 +1785,55 @@ export default function InventoryFilterSidebar({
                 );
               })()}
 
+              {/* Health scopes — the inventory side of the Data Quality
+                  report's Orphaned and Stale tiles. Server-evaluated, and
+                  grouped with the other whole-list scopes rather than with
+                  the value facets above. */}
+              {(
+                [
+                  {
+                    key: "orphanedOnly",
+                    icon: "link_off",
+                    label: "filter.orphanedOnly",
+                    hint: "filter.orphanedOnlyHint",
+                  },
+                  {
+                    key: "staleOnly",
+                    icon: "update_disabled",
+                    label: "filter.staleOnly",
+                    hint: "filter.staleOnlyHint",
+                  },
+                ] as const
+              ).map((scope) => (
+                <Box key={scope.key} sx={{ px: 0.5, mb: 1 }}>
+                  <FormControlLabel
+                    control={
+                      <Switch
+                        size="small"
+                        checked={filters[scope.key]}
+                        onChange={(e) =>
+                          onFiltersChange({ ...filters, [scope.key]: e.target.checked })
+                        }
+                      />
+                    }
+                    label={
+                      <Tooltip title={t(scope.hint) as string}>
+                        <Box sx={{ display: "flex", alignItems: "center", gap: 0.75 }}>
+                          <MaterialSymbol icon={scope.icon} size={16} />
+                          <Typography variant="body2" fontSize={13}>
+                            {t(scope.label)}
+                          </Typography>
+                        </Box>
+                      </Tooltip>
+                    }
+                    // Cancels FormControlLabel's default -11px, which would
+                    // otherwise pull these two left of the Show-archived row
+                    // they sit directly above.
+                    sx={{ ml: 0 }}
+                  />
+                </Box>
+              ))}
+
               {/* Include Archived toggle */}
               {canArchive && (
                 <Box sx={{ px: 0.5, mb: 1 }}>
@@ -1360,7 +1887,14 @@ export default function InventoryFilterSidebar({
               selectedColumns={selectedColumns}
               onSelectedColumnsChange={onSelectedColumnsChange}
               relevantRelTypes={relevantRelTypes}
+              stakeholderRoles={stakeholderRoles}
               onResetColumns={onResetColumns}
+              frozenColumns={frozenColumns}
+              onToggleFrozen={onToggleFrozen}
+              columnOrderItems={columnOrderItems}
+              columnOrder={columnOrder}
+              onColumnOrderChange={onColumnOrderChange}
+              onResetColumnOrder={onResetColumnOrder}
               columnsChanged={columnsChanged}
               t={t}
             />
@@ -1490,7 +2024,7 @@ export default function InventoryFilterSidebar({
         fullWidth
       >
         <DialogTitle sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-          <MaterialSymbol icon={editingBookmark ? "edit" : "bookmark_add"} size={22} color="#1976d2" />
+          <MaterialSymbol icon={editingBookmark ? "edit" : "bookmark_add"} size={22} color={brand.primary} />
           {editingBookmark ? t("views.editView") : t("views.saveCurrentView")}
         </DialogTitle>
         <DialogContent sx={{ display: "flex", flexDirection: "column", gap: 2, pt: "8px !important" }}>
@@ -1787,7 +2321,7 @@ function BookmarkListItem({
               {bm.name}
             </Typography>
             {visIcon && <MaterialSymbol icon={visIcon} size={13} />}
-            {bm.odata_enabled && <MaterialSymbol icon="cloud" size={13} color="#1976d2" />}
+            {bm.odata_enabled && <MaterialSymbol icon="cloud" size={13} color={brand.primary} />}
           </Box>
         }
         secondary={
@@ -1831,6 +2365,8 @@ const METADATA_COLUMNS = [
   { key: "meta_updated_at", icon: "update", tKey: "columns.updatedAt" as const },
   { key: "meta_created_by", icon: "person_add", tKey: "columns.createdBy" as const },
   { key: "meta_updated_by", icon: "person", tKey: "columns.updatedBy" as const },
+  { key: "meta_created_via", icon: "smart_toy", tKey: "columns.createdVia" as const },
+  { key: "meta_updated_via", icon: "edit_note", tKey: "columns.updatedVia" as const },
 ];
 
 // Default-visible "core" columns that are always rendered by the grid unless
@@ -1841,16 +2377,89 @@ const METADATA_COLUMNS = [
 export const CORE_COLUMNS = [
   { key: "core_type", icon: "category", tKey: "common:labels.type" as const },
   { key: "core_name", icon: "label", tKey: "common:labels.name" as const },
+  // Off by default (`optIn`), and offered only for types that allow logos —
+  // see LOGO_COLUMN_KEY below.
+  { key: "core_logo", icon: "image", tKey: "columns.logo" as const, optIn: true },
+  { key: "core_reference", icon: "tag", tKey: "columns.id" as const },
+  // The card's other name. Off by default (`optIn`) because most landscapes
+  // carry none: a column of empty cells for everybody is a worse default than
+  // one the people who use aliases switch on (#1108).
+  { key: "core_alias", icon: "badge", tKey: "common:labels.alias" as const, optIn: true },
+  { key: "core_parent", icon: "account_tree", tKey: "columns.parent" as const },
+  // Offered only for a single hierarchical type that has a link-label
+  // vocabulary — see HIERARCHY_LABEL_COLUMN_KEY below.
+  { key: "core_parent_label", icon: "link", tKey: "columns.parentLabel" as const },
   { key: "core_path", icon: "account_tree", tKey: "columns.path" as const },
   { key: "core_description", icon: "description", tKey: "common:labels.description" as const },
   { key: "core_subtype", icon: "subdirectory_arrow_right", tKey: "common:labels.subtype" as const },
   { key: "core_lifecycle", icon: "timeline", tKey: "columns.lifecycle" as const },
+  // Offered only for the types that can carry an end of life — see
+  // EOL_COLUMN_KEY below.
+  { key: "core_eol", icon: "update", tKey: "columns.eol" as const },
   { key: "core_approval_status", icon: "verified", tKey: "columns.approvalStatus" as const },
   { key: "core_data_quality", icon: "donut_small", tKey: "columns.dataQuality" as const },
   { key: "core_tags", icon: "sell", tKey: "columns.tags" as const },
 ];
 
-export const CORE_COLUMN_KEYS = CORE_COLUMNS.map((c) => c.key);
+// The core columns a freshly-selected type (or a "Reset columns") turns on.
+// `optIn` columns are deliberately excluded: the Logo column makes every row
+// taller, so it is a choice the user makes rather than one made for them.
+export const CORE_COLUMN_KEYS = CORE_COLUMNS.filter((c) => !c.optIn).map((c) => c.key);
+
+export const LOGO_COLUMN_KEY = "core_logo";
+
+export const EOL_COLUMN_KEY = "core_eol";
+
+export const HIERARCHY_LABEL_COLUMN_KEY = "core_parent_label";
+
+/**
+ * Whether the hierarchy link-label column applies to what is on screen (#1100).
+ *
+ * Requires **exactly one** selected type, unlike the logo column: the
+ * vocabulary is per card type, so a mixed grid would render two unrelated
+ * colour schemes under one header and the cell editor would have no single list
+ * to offer. A type with an empty vocabulary has nothing to show either.
+ */
+export function hierarchyLabelColumnApplies(
+  types: CardType[],
+  selectedTypeKeys: string[],
+): boolean {
+  if (selectedTypeKeys.length !== 1) return false;
+  const ct = types.find((t) => t.key === selectedTypeKeys[0]);
+  return !!ct?.has_hierarchy && (ct.hierarchy_labels?.length ?? 0) > 0;
+}
+
+/**
+ * Whether the End of life column and facet apply to what is on screen.
+ *
+ * Unlike the logo column this is not a per-type flag in the metamodel: EOL is
+ * not a metamodel concept at all, so the eligible types are the fixed pair in
+ * `@/lib/eol`. It takes **exactly one** selected type rather than "any type in
+ * view can carry one", because the statuses come from a per-type endpoint:
+ * offering the column with no type filter would render a column that is
+ * always empty, which is the checkbox-that-does-nothing this function exists
+ * to prevent. The whole-inventory question ("what has no EOL at all?") is the
+ * Missing EOL scope instead, which is server-evaluated across both types.
+ */
+export function eolColumnApplies(selectedTypeKeys: string[]): boolean {
+  return selectedTypeKeys.length === 1 && isEolType(selectedTypeKeys[0]);
+}
+
+/**
+ * Whether the Logo column applies to what is on screen — i.e. whether any of
+ * the card types in view can carry a logo at all.
+ *
+ * Shared by the column picker (which offers the column) and the grid (which
+ * builds it), so the two can never disagree about when it exists. With no type
+ * filter the grid shows everything, so any logo-bearing type qualifies.
+ */
+export function logoColumnApplies(types: CardType[], selectedTypeKeys: string[]): boolean {
+  const inView =
+    selectedTypeKeys.length > 0
+      ? types.filter((ct) => selectedTypeKeys.includes(ct.key))
+      : types;
+  return inView.some((ct) => ct.allow_card_logo);
+}
 
 // Columns that must always be visible — deselecting them broke the inventory
 // in subtle ways (no way to identify rows, broken keyboard navigation, etc.).
@@ -1866,8 +2475,15 @@ function ColumnsTab({
   selectedColumns,
   onSelectedColumnsChange,
   relevantRelTypes,
+  stakeholderRoles,
   onResetColumns,
   columnsChanged,
+  frozenColumns,
+  onToggleFrozen,
+  columnOrderItems,
+  columnOrder,
+  onColumnOrderChange,
+  onResetColumnOrder,
   t,
 }: {
   types: CardType[];
@@ -1875,8 +2491,15 @@ function ColumnsTab({
   selectedColumns: Set<string>;
   onSelectedColumnsChange: (cols: Set<string>) => void;
   relevantRelTypes: RelationType[];
+  stakeholderRoles: StakeholderRoleOption[];
   onResetColumns?: () => void;
   columnsChanged?: boolean;
+  frozenColumns: Set<string>;
+  onToggleFrozen: (colId: string) => void;
+  columnOrderItems: ColumnOrderItem[];
+  columnOrder: string[];
+  onColumnOrderChange: (next: string[]) => void;
+  onResetColumnOrder?: () => void;
   t: (key: string, opts?: Record<string, unknown>) => string;
 }) {
   const typeLabel = useTypeLabel();
@@ -1887,10 +2510,25 @@ function ColumnsTab({
     metadata: true,
     attributes: true,
     relations: true,
+    stakeholders: true,
   });
 
   const toggleSection = (key: string) =>
     setExpandedSections((prev) => ({ ...prev, [key]: !prev[key] }));
+
+  // Every column row carries a freeze pin. It is a *sibling* of the row
+  // button, not a child: locked rows render the button `disabled`, which
+  // would swallow the click, and a locked column (Type, Name) is exactly the
+  // one worth freezing.
+  const withPin = (colKey: string, row: React.ReactNode) => (
+    <Box key={colKey} sx={{ display: "flex", alignItems: "center" }}>
+      <Box sx={{ flex: 1, minWidth: 0 }}>{row}</Box>
+      <ColumnFreezeToggle
+        frozen={frozenColumns.has(colKey)}
+        onToggle={() => onToggleFrozen(colKey)}
+      />
+    </Box>
+  );
 
   const toggleColumn = (key: string) => {
     if (LOCKED_COLUMN_KEYS.has(key)) return;
@@ -1961,8 +2599,21 @@ function ColumnsTab({
     filters.types.length === 1
       ? types.find((ct) => ct.key === filters.types[0])?.subtypes?.length ?? 0
       : 0;
+  // Logos exist per card type, so the column is only offered when a type in
+  // view can actually carry one.
+  const logoAvailable = logoColumnApplies(types, filters.types);
   const filteredCore = CORE_COLUMNS.filter((c) => {
     if (c.key === "core_subtype" && !singleTypeWithSubtypes) return false;
+    if (c.key === LOGO_COLUMN_KEY && !logoAvailable) return false;
+    // Same rule the grid uses to build it — offering a column the grid will
+    // not render is a checkbox that does nothing.
+    if (c.key === EOL_COLUMN_KEY && !eolColumnApplies(filters.types)) return false;
+    if (
+      c.key === HIERARCHY_LABEL_COLUMN_KEY &&
+      !hierarchyLabelColumnApplies(types, filters.types)
+    ) {
+      return false;
+    }
     if (searchQuery && !t(c.tKey).toLowerCase().includes(lowerSearch)) return false;
     return true;
   });
@@ -1994,17 +2645,36 @@ function ColumnsTab({
     return `rel_${isSource ? rt.target_type_key : rt.source_type_key}`;
   });
 
+  const filteredStakeholderRoles = stakeholderRoles.filter(
+    (r) => !searchQuery || typeLabel(r).toLowerCase().includes(lowerSearch),
+  );
+  const stakeholderKeys = filteredStakeholderRoles.map((r) => `stakeholder_${r.key}`);
+
   const allMetaChecked = metaKeys.length > 0 && metaKeys.every((k) => selectedColumns.has(k));
   const someMetaChecked = metaKeys.some((k) => selectedColumns.has(k));
   const allAttrChecked = attrKeys.length > 0 && attrKeys.every((k) => selectedColumns.has(k));
   const someAttrChecked = attrKeys.some((k) => selectedColumns.has(k));
   const allRelChecked = relKeys.length > 0 && relKeys.every((k) => selectedColumns.has(k));
   const someRelChecked = relKeys.some((k) => selectedColumns.has(k));
+  const allStakeholdersChecked =
+    stakeholderKeys.length > 0 && stakeholderKeys.every((k) => selectedColumns.has(k));
+  const someStakeholdersChecked = stakeholderKeys.some((k) => selectedColumns.has(k));
 
   const totalSelected = selectedColumns.size;
 
   return (
     <>
+      {/* Reorder — deliberately above (and outside) the search box:
+          reordering a filtered list by index is not sound. */}
+      <ColumnOrderSection
+        items={columnOrderItems}
+        order={columnOrder}
+        frozen={frozenColumns}
+        onToggleFrozen={onToggleFrozen}
+        onReorder={onColumnOrderChange}
+        onReset={onResetColumnOrder}
+      />
+
       {/* Search */}
       <TextField
         size="small"
@@ -2136,16 +2806,15 @@ function ColumnsTab({
                     />
                   </ListItemButton>
                 );
-                return locked ? (
-                  <Tooltip
-                    key={c.key}
-                    title={t("columns.alwaysVisible")}
-                    placement="right"
-                  >
-                    <span>{row}</span>
-                  </Tooltip>
-                ) : (
-                  row
+                return withPin(
+                  c.key,
+                  locked ? (
+                    <Tooltip title={t("columns.alwaysVisible")} placement="right">
+                      <span>{row}</span>
+                    </Tooltip>
+                  ) : (
+                    row
+                  ),
                 );
               })}
             </List>
@@ -2186,9 +2855,9 @@ function ColumnsTab({
                   }
                 />
               </ListItemButton>
-              {filteredMeta.map((m) => (
+              {filteredMeta.map((m) => withPin(
+                m.key,
                 <ListItemButton
-                  key={m.key}
                   sx={{ py: 0.25, px: 0.5, borderRadius: 1 }}
                   onClick={() => toggleColumn(m.key)}
                 >
@@ -2205,7 +2874,7 @@ function ColumnsTab({
                       </Typography>
                     }
                   />
-                </ListItemButton>
+                </ListItemButton>,
               ))}
             </List>
           </Collapse>
@@ -2245,9 +2914,9 @@ function ColumnsTab({
                   }
                 />
               </ListItemButton>
-              {filteredAttrs.map((f) => (
+              {filteredAttrs.map((f) => withPin(
+                `attr_${f.key}`,
                 <ListItemButton
-                  key={f.key}
                   sx={{ py: 0.25, px: 0.5, borderRadius: 1 }}
                   onClick={() => toggleColumn(`attr_${f.key}`)}
                 >
@@ -2261,7 +2930,7 @@ function ColumnsTab({
                       </Typography>
                     }
                   />
-                </ListItemButton>
+                </ListItemButton>,
               ))}
             </List>
           </Collapse>
@@ -2311,9 +2980,9 @@ function ColumnsTab({
                   : otherKey;
                 const colKey = `rel_${otherKey}`;
 
-                return (
+                return withPin(
+                  colKey,
                   <ListItemButton
-                    key={colKey}
                     sx={{ py: 0.25, px: 0.5, borderRadius: 1 }}
                     onClick={() => toggleColumn(colKey)}
                   >
@@ -2332,7 +3001,69 @@ function ColumnsTab({
                         </Typography>
                       }
                     />
-                  </ListItemButton>
+                  </ListItemButton>,
+                );
+              })}
+            </List>
+          </Collapse>
+        </>
+      )}
+
+      {/* Stakeholder columns section — one per role of the selected type */}
+      {filteredStakeholderRoles.length > 0 && (
+        <>
+          <SectionHeader
+            label={t("columns.stakeholders")}
+            icon="group"
+            expanded={expandedSections.stakeholders}
+            onToggle={() => toggleSection("stakeholders")}
+            count={stakeholderKeys.filter((k) => selectedColumns.has(k)).length}
+          />
+          <Collapse in={expandedSections.stakeholders}>
+            <List dense disablePadding sx={{ mb: 1 }}>
+              {/* Select all stakeholder roles */}
+              <ListItemButton
+                sx={{ py: 0.25, px: 0.5, borderRadius: 1 }}
+                onClick={() => toggleAll(stakeholderKeys, !allStakeholdersChecked)}
+              >
+                <ListItemIcon sx={{ minWidth: 28 }}>
+                  <Checkbox
+                    size="small"
+                    checked={allStakeholdersChecked}
+                    indeterminate={someStakeholdersChecked && !allStakeholdersChecked}
+                    sx={{ p: 0 }}
+                  />
+                </ListItemIcon>
+                <ListItemText
+                  primary={
+                    <Typography variant="body2" fontSize={13} fontWeight={500} fontStyle="italic">
+                      {t("columns.selectAll")}
+                    </Typography>
+                  }
+                />
+              </ListItemButton>
+              {filteredStakeholderRoles.map((role) => {
+                const colKey = `stakeholder_${role.key}`;
+                return withPin(
+                  colKey,
+                  <ListItemButton
+                    sx={{ py: 0.25, px: 0.5, borderRadius: 1 }}
+                    onClick={() => toggleColumn(colKey)}
+                  >
+                    <ListItemIcon sx={{ minWidth: 28 }}>
+                      <Checkbox size="small" checked={selectedColumns.has(colKey)} sx={{ p: 0 }} />
+                    </ListItemIcon>
+                    <ListItemIcon sx={{ minWidth: 24 }}>
+                      <MaterialSymbol icon="person" size={16} />
+                    </ListItemIcon>
+                    <ListItemText
+                      primary={
+                        <Typography variant="body2" fontSize={13}>
+                          {typeLabel(role)}
+                        </Typography>
+                      }
+                    />
+                  </ListItemButton>,
                 );
               })}
             </List>

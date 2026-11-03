@@ -51,7 +51,7 @@ To change the host port, set `HOST_PORT` in `.env` (default `8920`). Direct HTTP
 
 ## Step 3: Load demo data (optional)
 
-Turbo EA can start empty (just the built-in metamodel) or with the **NexaTech Industries** demo dataset, which is ideal for evaluation, training, and exploring features.
+Turbo EA can start empty (just the built-in metamodel) or with the **NexaTech Industries** demo dataset, which is ideal for evaluation, training, and exploring features. It ships with product logos on applications and IT components, three published web portals (an application catalogue, a delivery portfolio and the process house), a published diagram, grouped and starred diagrams, and a capability map that starts at the macro tier.
 
 Set the seed flag in `.env` **before the first startup**:
 
@@ -71,6 +71,12 @@ Then `docker compose up -d` (if you've already started, see "Reset and re-seed" 
 | `RESET_DB` | `false` | Drop all tables and re-create from scratch on startup |
 
 `SEED_DEMO=true` already includes BPM and PPM data — you do not need to set the subset flags separately.
+
+!!! note "Demo data is seeded once"
+    Each seeder runs **once per install** and records that it has. Deleting demo
+    content — an example diagram, a demo survey — is permanent: it will not come
+    back on the next restart, even with `SEED_DEMO=true` still set. To get the
+    demo dataset back, reset the database (see *Reset and re-seed* below).
 
 ### Demo admin account
 
@@ -165,7 +171,32 @@ TLS_HOST_PORT=443
 
 Place `cert.pem` and `key.pem` in `./certs/` (the directory is mounted read-only into the nginx container). The image derives `server_name` and the forwarded scheme from `TURBO_EA_PUBLIC_URL`, serves both HTTP and HTTPS, and redirects HTTP to HTTPS automatically.
 
-For setups behind an existing reverse proxy (Caddy, Traefik, Cloudflare Tunnel), leave `TURBO_EA_TLS_ENABLED=false` and let the proxy handle TLS.
+For setups behind an existing reverse proxy (Caddy, Traefik, Cloudflare Tunnel), leave `TURBO_EA_TLS_ENABLED=false` and let the proxy handle TLS. If that proxy also authenticates your users (Azure App Service EasyAuth, oauth2-proxy, Authelia), Turbo EA can accept that identity directly with no OIDC client at all — see [Reverse proxy authentication](../admin/sso.md#reverse-proxy-authentication).
+
+## Network exposure
+
+Turbo EA holds a map of your entire IT landscape (applications, vendors, costs and risks), so run it as an internal application. It needs no inbound access from the internet, and its optional outbound calls (the Extension Store, the daily check for a newer release, an AI provider) leave through your normal egress.
+
+- **Keep it off the open internet.** Publish it on your private network, or behind an internal load balancer or ingress, rather than on a public address.
+- **Let only approved corporate devices in.** Reach it through your VPN or a zero-trust access gateway (for example Cloudflare Access in front of a Cloudflare Tunnel, Microsoft Entra Private Access or Zscaler Private Access), and require a compliant, managed device in your identity provider's conditional-access policy.
+- **Keep single sign-on.** Network restrictions add to [SSO](../admin/sso.md) and roles; they do not replace them.
+- **Review who signs in.** The [Audit log](../admin/audit-log.md) records every sign-in, failed attempt and lockout with the client's IP address — the trail an insider-threat or compromised-account review starts from. Behind a load balancer or an ingress, set `NGINX_TRUSTED_PROXIES` on the edge nginx (and keep the backend's `TRUST_PROXY_HEADERS` on) so it records each user's address rather than the load balancer's — see [Client IP address](../admin/audit-log.md#client-ip-address).
+
+A few features exist to reach people outside that boundary: a [published diagram](../guide/diagrams.md) embedded in an external site, a public [web portal](../admin/web-portals.md), and an AI assistant that connects to the [MCP server](../admin/mcp.md) from its vendor's cloud. Each of them needs a route to Turbo EA, so enable them deliberately: keep them on the internal network where you can, and otherwise expose only what they need.
+
+Most cloud examples in [Kubernetes & Cloud](../admin/kubernetes.md) and every template in [Managed container services](../admin/managed-containers.md) publish a public endpoint so that a first deployment can be reached. Both pages explain how to make it private before production.
+
+## Allowing diagram embedding (optional)
+
+A [published diagram](../guide/diagrams.md#sharing-a-diagram-outside-turbo-ea) can be embedded in another site — a Confluence page, an intranet portal — but only if you name that site first. By default no external site may place Turbo EA in a frame at all.
+
+```dotenv
+TURBO_EA_EMBED_ALLOWED_ORIGINS=https://yourcompany.atlassian.net
+```
+
+Comma-separate several origins. Restart the stack for the change to take effect.
+
+This applies **only** to the published-diagram pages. The application itself — including the diagram editor — stays un-framable regardless, and published links keep working when opened directly even with this unset.
 
 ## Pinning a version
 
@@ -180,6 +211,9 @@ Released versions are tagged `:<full-version>`, `:<major>.<minor>`, `:<major>`, 
 ## Use an existing PostgreSQL
 
 If you already run a managed or shared PostgreSQL instance, point the backend at it and skip the bundled `db` service.
+
+!!! tip "Running on Kubernetes?"
+    The [Helm chart](../admin/kubernetes.md) installs Turbo EA on EKS, AKS, GKE or any cluster against exactly this kind of external PostgreSQL, and the same page walks through each cloud. Without a cluster, the [managed container services](../admin/managed-containers.md) page covers Azure Container Apps, Cloud Run and ECS Fargate.
 
 Create the database and user on your existing server:
 
@@ -199,6 +233,32 @@ POSTGRES_PASSWORD=your-password
 ```
 
 Then start as usual: `docker compose up -d`. The bundled `db` service is still defined in `docker-compose.yml`; you can either let it run idle or stop it explicitly.
+
+### Connection budget
+
+The backend runs as a single process and opens **up to `DB_POOL_SIZE + DB_MAX_OVERFLOW` connections — 30 by default**. The bundled `db` service allows 100, so the defaults never cause trouble there. A managed instance on a low-cost plan often caps the database well below 30, and Postgres then answers:
+
+```
+too many connections for database "turboea"
+```
+
+Check your limits before switching:
+
+```sql
+SELECT datname, datconnlimit FROM pg_database WHERE datname = 'turboea';
+SELECT rolname, rolconnlimit FROM pg_roles    WHERE rolname = 'turboea';
+SHOW max_connections;
+```
+
+A `datconnlimit` or `rolconnlimit` of `-1` means "no specific limit"; anything lower than 30 needs either a raised cap or a smaller pool:
+
+```dotenv
+DB_POOL_SIZE=8
+DB_MAX_OVERFLOW=2
+DB_POOL_TIMEOUT=30
+```
+
+A smaller pool means fewer requests are served concurrently, not lost requests: once the pool is full, a request waits up to `DB_POOL_TIMEOUT` seconds for a free connection. Leave a few connections spare for backups and your own `psql` sessions.
 
 ## Verifying images
 

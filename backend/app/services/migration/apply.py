@@ -1,24 +1,34 @@
 """Source-neutral migration apply pipeline.
 
 Walks the :class:`StagedRecord` rows produced by
-:mod:`app.services.migration.staging` in dependency order:
+:mod:`app.services.migration.staging` in dependency order, one pass per
+``entity_kind``:
 
-1. Custom metamodel types / fields / relation types — must exist
-   before any card or relation referencing them lands.
-2. Users — referenced by subscriptions in pass 10.
-3. Cards in topological parent-first order — populates the identity
-   map so relation endpoints can resolve.
-4. Tag groups, then tags — must come before card_tag joins.
-5. Card-tag join rows.
-6. Relations — endpoints resolved against the now-fresh identity map.
-7. Subscriptions — Stakeholder rows that reference users + cards from
-   earlier passes.
-8. Documents and comments.
+1. ``metamodel_type``, 2. ``metamodel_field``, 3. ``metamodel_relation_type``
+   — custom metamodel must exist before any card or relation referencing
+   it lands.
+4. ``user`` — referenced by subscriptions and comments below.
+5. ``card`` — topological parent-first order; populates the identity map
+   so relation endpoints can resolve.
+6. ``tag_group``, 7. ``tag`` — must come before the card-tag joins.
+8. ``card_tag``.
+9. ``relation`` — endpoints resolved against the now-fresh identity map,
+   stored in the relation type's direction.
+10. ``subscription`` — Stakeholder rows referencing users + cards from
+    earlier passes.
+11. ``document``, 12. ``comment`` — matched on the identity map (the
+    source's own id) with a natural-key fallback, so a re-import of an
+    updated export updates or skips them instead of duplicating.
 
-Each pass runs inside its own ``SAVEPOINT``: one failing entity does
-not poison the rest of the import. Errors are captured back onto the
-``staged_records.error_message`` column so the admin can see exactly
-what failed without reading server logs.
+Every pass catches per-row exceptions so one entity the pipeline cannot
+place (an unresolved target, an unknown action) does not poison the
+rest of the import: the error is captured onto
+``staged_records.error_message`` and the migration lands ``failed`` with
+the count, so the admin can see exactly what failed without reading
+server logs. There are no savepoints: the whole apply is one
+transaction the job commits at the end, so a *database* error (a
+violated constraint) aborts that transaction and the job records the
+migration as failed with nothing applied.
 
 The pipeline is source-agnostic — it walks rows by ``entity_kind`` and
 ``action`` and never touches the adapter (mappings were already
@@ -32,7 +42,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -46,6 +56,9 @@ from app.models.relation_type import RelationType
 from app.models.stakeholder import Stakeholder
 from app.models.tag import CardTag, Tag, TagGroup
 from app.models.user import User
+from app.services import card_type_categories
+from app.services.event_bus import event_bus
+from app.services.relation_orientation import orient_endpoints
 
 logger = logging.getLogger(__name__)
 
@@ -276,7 +289,6 @@ async def _apply_single_card(
 
     if staged.action == "create":
         card = Card(
-            id=uuid.uuid4(),
             type=payload["type"],
             subtype=payload.get("subtype"),
             name=payload["name"],
@@ -294,6 +306,21 @@ async def _apply_single_card(
         db.add(card)
         await db.flush()
         staged.target_id = card.id
+        # A migration apply writes cards, so it moves their Modified date — it
+        # owes the History tab an entry like any other write path (#995).
+        await event_bus.publish(
+            "card.created",
+            {
+                "id": str(card.id),
+                "type": card.type,
+                "name": card.name,
+                "source": "migration",
+                "source_type": staged.source_type,
+            },
+            db=db,
+            card_id=card.id,
+            user_id=user.id,
+        )
     elif staged.action == "update":
         if staged.target_id is None:
             raise ValueError(f"update staged row {staged.id} has no target_id")
@@ -303,6 +330,20 @@ async def _apply_single_card(
         if existing_card is None:
             raise ValueError(f"target card {staged.target_id} no longer exists")
         card = existing_card
+        # Snapshot before the merge so the History entry below can say what
+        # actually moved. `staged.diff` is unusable for this: it is computed at
+        # staging time, before `_remap_attributes` rewrites native source column
+        # names to metamodel field keys, and it nests per attribute key rather
+        # than carrying the whole-blob old/new the History tab renders.
+        before = {
+            "name": card.name,
+            "description": card.description,
+            "subtype": card.subtype,
+            "lifecycle": dict(card.lifecycle or {}),
+            "attributes": dict(card.attributes or {}),
+            "external_id": card.external_id,
+            "parent_id": str(card.parent_id) if card.parent_id else None,
+        }
         # Apply diff'd fields back onto the existing card. Attributes
         # the import doesn't know about are intentionally **not** wiped
         # — merge instead of replace.
@@ -320,7 +361,37 @@ async def _apply_single_card(
             card.external_id = payload["external_id"]
         if parent_id is not None:
             card.parent_id = parent_id
-        card.updated_by = user.id
+
+        after = {
+            "name": card.name,
+            "description": card.description,
+            "subtype": card.subtype,
+            "lifecycle": dict(card.lifecycle or {}),
+            "attributes": dict(card.attributes or {}),
+            "external_id": card.external_id,
+            "parent_id": str(card.parent_id) if card.parent_id else None,
+        }
+        changes = {
+            field: {"old": before[field], "new": after[field]}
+            for field in before
+            if before[field] != after[field]
+        }
+        # Re-applying a snapshot that changes nothing must leave the card
+        # entirely alone — `updated_by` alone is enough to re-date it.
+        if changes:
+            card.updated_by = user.id
+            await event_bus.publish(
+                "card.updated",
+                {
+                    "id": str(card.id),
+                    "source": "migration",
+                    "source_type": staged.source_type,
+                    "changes": changes,
+                },
+                db=db,
+                card_id=card.id,
+                user_id=user.id,
+            )
     else:
         raise ValueError(f"unknown action {staged.action!r}")
 
@@ -377,7 +448,6 @@ async def _upsert_identity_map(
     if existing is None:
         db.add(
             IdentityMap(
-                id=uuid.uuid4(),
                 source_id=staged.source_id,
                 source_type=staged.source_type,
                 entity_kind="card",
@@ -422,15 +492,13 @@ def _topo_sort(rows: list[StagedRecord]) -> list[StagedRecord]:
     # Subsequent rounds: drain until empty or stalled.
     while pending:
         next_pending: list[StagedRecord] = []
-        progress = False
         for r in pending:
             if r.parent_source_id in placed:
                 out.append(r)
                 placed.add(r.source_id)
-                progress = True
             else:
                 next_pending.append(r)
-        if not progress:
+        if len(next_pending) == len(pending):  # nothing placed this round
             logger.warning(
                 "migration apply: cycle detected in card parent chain, "
                 "appending %d rows in arrival order",
@@ -603,15 +671,12 @@ async def _apply_card_tag_pass(
                 staged.error_message = "Endpoint not resolved (card or tag missing)"
                 continue
             # Idempotent — don't double-insert.
-            existing = (
+            linked = (
                 await db.execute(
-                    select(CardTag).where(
-                        CardTag.card_id == card_uuid,
-                        CardTag.tag_id == tag_uuid,
-                    )
+                    select(exists().where(CardTag.card_id == card_uuid, CardTag.tag_id == tag_uuid))
                 )
-            ).first()
-            if existing is not None:
+            ).scalar()
+            if linked:
                 counts["skipped"] += 1
                 staged.status = "applied"
                 continue
@@ -672,17 +737,39 @@ async def _apply_relation_pass(
                 staged.error_message = "Endpoint card not resolved in identity map"
                 continue
             if staged.action == "create":
-                rel = Relation(
-                    id=uuid.uuid4(),
-                    type=payload["tea_type"],
-                    source_id=src_uuid,
-                    target_id=tgt_uuid,
-                    attributes=payload.get("attributes") or {},
+                # The source platform's from/to is its own convention; store
+                # the relation the way the Turbo EA type runs (#1140), and
+                # reuse the row when that turned it onto one already present.
+                src_uuid, tgt_uuid = await orient_endpoints(
+                    db, payload["tea_type"], src_uuid, tgt_uuid
                 )
-                db.add(rel)
-                await db.flush()
-                staged.target_id = rel.id
-                counts["created"] += 1
+                present = (
+                    await db.execute(
+                        select(Relation).where(
+                            Relation.type == payload["tea_type"],
+                            Relation.source_id == src_uuid,
+                            Relation.target_id == tgt_uuid,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if present is not None:
+                    present.attributes = {
+                        **(present.attributes or {}),
+                        **(payload.get("attributes") or {}),
+                    }
+                    staged.target_id = present.id
+                    counts["updated"] += 1
+                else:
+                    rel = Relation(
+                        type=payload["tea_type"],
+                        source_id=src_uuid,
+                        target_id=tgt_uuid,
+                        attributes=payload.get("attributes") or {},
+                    )
+                    db.add(rel)
+                    await db.flush()
+                    staged.target_id = rel.id
+                    counts["created"] += 1
             elif staged.action == "update":
                 if staged.target_id is None:
                     raise ValueError("update relation has no cached target_id")
@@ -753,7 +840,6 @@ async def _upsert_identity_map_kind(
     if existing is None:
         db.add(
             IdentityMap(
-                id=uuid.uuid4(),
                 source_id=staged.source_id,
                 source_type=staged.source_type,
                 entity_kind=entity_kind,
@@ -828,11 +914,13 @@ async def _apply_metamodel_type_pass(
                 built_in=False,
                 has_hierarchy=True,
                 has_successors=True,
-                fields_schema=[],
-                subtypes=[{"key": s, "label": s} for s in subtypes] if subtypes else [],
+                subtypes=[{"key": s, "label": s} for s in subtypes],
             )
             db.add(new_type)
             await db.flush()
+            # The route refuses a category the registry lacks; adopt this one
+            # so the imported type stays editable.
+            await card_type_categories.ensure_categories(db, [new_type.category])
             staged.target_id = new_type.id
             staged.status = "applied"
             counts["created"] += 1
@@ -914,7 +1002,16 @@ async def _apply_metamodel_field_pass(
                 }
                 schema.append(imported_section)
             field_key = payload["field_key"]
-            if any((f.get("key") == field_key) for f in (imported_section.get("fields") or [])):
+            # A key already on the type — in any section, not only the
+            # imported one — is the same attribute slot; adding it again
+            # would give the type two fields reading one value.
+            if any(
+                f.get("key") == field_key
+                for sec in schema
+                if isinstance(sec, dict)
+                for f in (sec.get("fields") or [])
+                if isinstance(f, dict)
+            ):
                 counts["skipped"] += 1
                 staged.status = "applied"
                 continue
@@ -1000,8 +1097,7 @@ async def _apply_metamodel_relation_type_pass(
                 label=payload.get("label") or key,
                 reverse_label=payload.get("label") or key,
                 source_type_key=src,
-                target_type_key=tgt,
-                cardinality="n:m",
+                target_type_key=tgt,  # cardinality takes its default, "n:m"
                 attributes_schema=payload.get("attributes_schema") or [],
                 built_in=False,
             )
@@ -1043,6 +1139,12 @@ async def _apply_user_pass(
         .all()
     )
     for staged in rows:
+        if staged.action == "conflict":
+            # A malformed address the staging step flagged for the admin
+            # is never a user to create.
+            counts["conflicts"] += 1
+            staged.status = "applied"
+            continue
         try:
             if staged.action == "skip":
                 # User already exists — populate identity map and move on.
@@ -1056,9 +1158,8 @@ async def _apply_user_pass(
                 id=uuid.uuid4(),
                 email=email,
                 display_name=payload.get("display_name") or email,
-                role="member",
                 is_active=False,  # deactivated until admin activates
-                auth_provider="local",
+                # role and auth_provider take their defaults: "member", "local"
             )
             db.add(new_user)
             await db.flush()
@@ -1189,19 +1290,32 @@ async def _apply_document_pass(
                 staged.status = "applied"
                 staged.error_message = "Card not resolved in identity map"
                 continue
+            existing_doc = await _find_existing_document(db, staged, card_uuid, payload.get("url"))
+            if existing_doc is not None:
+                # Re-import: the same link is already on the card. Take a
+                # renamed title along; never add a second copy.
+                if payload.get("name") and existing_doc.name != payload["name"]:
+                    existing_doc.name = payload["name"]
+                    counts["updated"] += 1
+                else:
+                    counts["skipped"] += 1
+                staged.target_id = existing_doc.id
+                staged.status = "applied"
+                await _upsert_identity_map_kind(db, staged, "document")
+                continue
             doc = Document(
                 id=uuid.uuid4(),
                 card_id=card_uuid,
                 name=payload["name"],
                 url=payload.get("url"),
-                type="link",
-                created_by=user.id,
+                created_by=user.id,  # type takes its default, "link"
             )
             db.add(doc)
             await db.flush()
             staged.target_id = doc.id
             staged.status = "applied"
             counts["created"] += 1
+            await _upsert_identity_map_kind(db, staged, "document")
         except Exception as exc:  # noqa: BLE001
             logger.exception("migration apply: document %s failed", staged.source_id)
             counts["errors"] += 1
@@ -1209,6 +1323,64 @@ async def _apply_document_pass(
             staged.error_message = str(exc)[:1000]
     await db.flush()
     return counts
+
+
+async def _find_existing_document(
+    db: AsyncSession,
+    staged: StagedRecord,
+    card_uuid: uuid.UUID,
+    url: str | None,
+) -> Document | None:
+    """The Document an earlier import landed for this staged row, if any.
+
+    The identity map (the source's own document id) is the primary key;
+    the card + URL pair is the fallback for an identity map that was
+    wiped, mirroring the ``external_id`` fallback cards get.
+    """
+    target = await _identity_lookup(db, staged.source_id, "document", staged.source_type)
+    if target is not None:
+        doc = (await db.execute(select(Document).where(Document.id == target))).scalar_one_or_none()
+        if doc is not None:
+            return doc
+    if not url:
+        return None
+    return (
+        await db.execute(
+            select(Document)
+            .where(Document.card_id == card_uuid, Document.url == url)
+            .order_by(Document.created_at.asc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+
+async def _find_existing_comment(
+    db: AsyncSession,
+    staged: StagedRecord,
+    card_uuid: uuid.UUID,
+    author_uuid: uuid.UUID,
+    body: str,
+) -> Comment | None:
+    """The Comment an earlier import landed for this staged row, if any —
+    the identity map first, then the same author saying the same thing
+    on the same card."""
+    target = await _identity_lookup(db, staged.source_id, "comment", staged.source_type)
+    if target is not None:
+        row = (await db.execute(select(Comment).where(Comment.id == target))).scalar_one_or_none()
+        if row is not None:
+            return row
+    return (
+        await db.execute(
+            select(Comment)
+            .where(
+                Comment.card_id == card_uuid,
+                Comment.user_id == author_uuid,
+                Comment.content == body,
+            )
+            .order_by(Comment.created_at.asc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
 
 
 # ---------------------------------------------------------------------------
@@ -1258,17 +1430,35 @@ async def _apply_comment_pass(
                 staged.status = "applied"
                 staged.error_message = "Author not resolved — comment skipped"
                 continue
-            db.add(
-                Comment(
-                    id=uuid.uuid4(),
-                    card_id=card_uuid,
-                    user_id=author_uuid,
-                    content=payload["body"],
-                    parent_id=None,  # threading intentionally flattened
-                )
+            existing_comment = await _find_existing_comment(
+                db, staged, card_uuid, author_uuid, payload["body"]
             )
+            if existing_comment is not None:
+                # Re-import: the source's own comment id matched (or the
+                # same author said the same thing on the same card). An
+                # edited body is carried over; a second copy is never added.
+                if existing_comment.content != payload["body"]:
+                    existing_comment.content = payload["body"]
+                    counts["updated"] += 1
+                else:
+                    counts["skipped"] += 1
+                staged.target_id = existing_comment.id
+                staged.status = "applied"
+                await _upsert_identity_map_kind(db, staged, "comment")
+                continue
+            comment = Comment(
+                id=uuid.uuid4(),
+                card_id=card_uuid,
+                user_id=author_uuid,
+                content=payload["body"],
+                # No parent_id: threading is intentionally flattened.
+            )
+            db.add(comment)
+            await db.flush()
+            staged.target_id = comment.id
             staged.status = "applied"
             counts["created"] += 1
+            await _upsert_identity_map_kind(db, staged, "comment")
         except Exception as exc:  # noqa: BLE001
             logger.exception("migration apply: comment %s failed", staged.source_id)
             counts["errors"] += 1

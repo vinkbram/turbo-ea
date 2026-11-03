@@ -1,7 +1,9 @@
 import { useState } from "react";
+import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Paper from "@mui/material/Paper";
 import Typography from "@mui/material/Typography";
+import LinkifiedText from "@/components/LinkifiedText";
 import Button from "@mui/material/Button";
 import IconButton from "@mui/material/IconButton";
 import Divider from "@mui/material/Divider";
@@ -9,13 +11,14 @@ import { useTranslation } from "react-i18next";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { api } from "@/api/client";
 import { useDateFormat } from "@/hooks/useDateFormat";
+import { RAG_COLORS, STATUS_COLORS } from "@/theme/tokens";
 import StatusReportDialog from "./StatusReportDialog";
 import type { PpmStatusReport } from "@/types";
 
-const RAG_COLORS: Record<string, string> = {
-  onTrack: "#2e7d32",
-  atRisk: "#ed6c02",
-  offTrack: "#d32f2f",
+const HEALTH_DOT_COLORS: Record<string, string> = {
+  onTrack: RAG_COLORS.green,
+  atRisk: RAG_COLORS.amber,
+  offTrack: RAG_COLORS.red,
 };
 
 interface Props {
@@ -31,9 +34,17 @@ export default function PpmReportsTab({ initiativeId, reports, onRefresh }: Prop
     open: boolean;
     report?: PpmStatusReport;
   }>({ open: false });
+  // A failed delete, shown above the reports.
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const handleDelete = async (reportId: string) => {
-    await api.delete(`/ppm/reports/${reportId}`);
+    setDeleteError(null);
+    try {
+      await api.delete(`/ppm/reports/${reportId}`);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : t("common:errors.generic"));
+      return;
+    }
     onRefresh();
   };
 
@@ -50,46 +61,79 @@ export default function PpmReportsTab({ initiativeId, reports, onRefresh }: Prop
         </Button>
       </Box>
 
+      {deleteError && (
+        // Stryker disable next-line ObjectLiteral: spacing is presentation
+        <Alert severity="error" sx={{ mb: 2 }} onClose={() => setDeleteError(null)}>
+          {deleteError}
+        </Alert>
+      )}
+
       {reports.length === 0 ? (
-        <Paper sx={{ p: 4, textAlign: "center" }}>
+        <Paper sx={{ p: { xs: 3, sm: 4 }, textAlign: "center" }}>
           <Typography color="text.secondary">{t("noReportsYet")}</Typography>
         </Paper>
       ) : (
         reports.map((report) => (
-          <Paper key={report.id} sx={{ p: 3, mb: 2 }}>
+          <Paper key={report.id} sx={{ p: { xs: 2, sm: 3 }, mb: 2 }}>
             {/* Header */}
             <Box
               display="flex"
               justifyContent="space-between"
               alignItems="center"
+              flexWrap="wrap"
+              gap={1}
               mb={2}
             >
-              <Box display="flex" alignItems="center" gap={2}>
+              {/* Own flex/minWidth/wrap: as a single unshrinkable flex item this
+                  block ignored the parent's wrap and pushed the actions off. */}
+              <Box
+                display="flex"
+                alignItems="center"
+                gap={{ xs: 1, sm: 2 }}
+                flexWrap="wrap"
+                sx={{ flex: 1, minWidth: 0, rowGap: 0.75 }}
+              >
                 <Typography variant="subtitle1" fontWeight={600}>
                   {formatDate(report.report_date)}
                 </Typography>
-                <Box display="flex" gap={0.75}>
+                <Box display="flex" gap={1.5} flexWrap="wrap">
                   {(
                     [
                       ["schedule_health", t("health_schedule")],
                       ["cost_health", t("health_cost")],
                       ["scope_health", t("health_scope")],
                     ] as const
-                  ).map(([key, label]) => (
-                    <Box
-                      key={key}
-                      sx={{
-                        width: 16,
-                        height: 16,
-                        borderRadius: "50%",
-                        bgcolor:
-                          RAG_COLORS[
-                            report[key as keyof PpmStatusReport] as string
-                          ] || "#bdbdbd",
-                      }}
-                      title={label}
-                    />
-                  ))}
+                  ).map(([key, label]) => {
+                    const value = report[key as keyof PpmStatusReport] as
+                      | string
+                      | undefined;
+                    const statusLabel = value
+                      ? t(`health_${value}`, { defaultValue: value })
+                      : t("health_noReport");
+                    return (
+                      <Box
+                        key={key}
+                        display="flex"
+                        alignItems="center"
+                        gap={0.5}
+                      >
+                        <Box
+                          sx={{
+                            width: 12,
+                            height: 12,
+                            borderRadius: "50%",
+                            flexShrink: 0,
+                            // Stryker disable next-line StringLiteral: no health is keyed by the empty string, nor by any other filler
+          bgcolor: HEALTH_DOT_COLORS[value || ""] || STATUS_COLORS.neutral,
+                          }}
+                          title={statusLabel}
+                        />
+                        <Typography variant="caption" color="text.secondary">
+                          {label}
+                        </Typography>
+                      </Box>
+                    );
+                  })}
                 </Box>
                 {report.reporter && (
                   <Typography variant="caption" color="text.secondary">
@@ -97,15 +141,17 @@ export default function PpmReportsTab({ initiativeId, reports, onRefresh }: Prop
                   </Typography>
                 )}
               </Box>
-              <Box>
+              <Box sx={{ flexShrink: 0 }}>
                 <IconButton
                   size="small"
+                  aria-label={t("editReport")}
                   onClick={() => setReportDialog({ open: true, report })}
                 >
                   <MaterialSymbol icon="edit" size={18} />
                 </IconButton>
                 <IconButton
                   size="small"
+                  aria-label={t("deleteReport")}
                   onClick={() => handleDelete(report.id)}
                 >
                   <MaterialSymbol icon="delete" size={18} />
@@ -125,8 +171,8 @@ export default function PpmReportsTab({ initiativeId, reports, onRefresh }: Prop
                 >
                   {t("summary")}
                 </Typography>
-                <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>
-                  {report.summary}
+                <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                  <LinkifiedText text={report.summary} />
                 </Typography>
               </Box>
             )}
@@ -145,8 +191,8 @@ export default function PpmReportsTab({ initiativeId, reports, onRefresh }: Prop
                 >
                   {t("accomplishments")}
                 </Typography>
-                <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>
-                  {report.accomplishments}
+                <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                  <LinkifiedText text={report.accomplishments} />
                 </Typography>
               </Box>
             )}
@@ -162,8 +208,8 @@ export default function PpmReportsTab({ initiativeId, reports, onRefresh }: Prop
                 >
                   {t("nextSteps")}
                 </Typography>
-                <Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>
-                  {report.next_steps}
+                <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                  <LinkifiedText text={report.next_steps} />
                 </Typography>
               </Box>
             )}

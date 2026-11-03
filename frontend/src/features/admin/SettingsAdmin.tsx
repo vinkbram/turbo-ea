@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useRef, Suspense, lazy } from "react";
 import { useTranslation } from "react-i18next";
-import { useSearchParams } from "react-router-dom";
+import { useSearchParams } from "react-router";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
 import Paper from "@mui/material/Paper";
@@ -19,6 +19,7 @@ import Tabs from "@mui/material/Tabs";
 import Tab from "@mui/material/Tab";
 import Checkbox from "@mui/material/Checkbox";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import { usePageSection } from "@/hooks/usePageTitle";
 import { api } from "@/api/client";
 import { useCurrency } from "@/hooks/useCurrency";
 import { currencySymbolOverride } from "@/lib/currency";
@@ -32,6 +33,7 @@ import {
 import { invalidateAppTitle, DEFAULT_APP_TITLE } from "@/hooks/useAppTitle";
 import { invalidateGrcEnabled } from "@/hooks/useGrcEnabled";
 import { invalidateSponsorButtonEnabled } from "@/hooks/useSponsorButtonEnabled";
+import { invalidateGamificationEnabled } from "@/hooks/useGamificationEnabled";
 import SponsorshipDialog from "@/components/SponsorshipDialog";
 import { brand } from "@/theme";
 import { invalidateFileUploadsEnabled } from "@/hooks/useFileUploadsEnabled";
@@ -39,19 +41,28 @@ import {
   invalidateArchiveRetentionDays,
   DEFAULT_ARCHIVE_RETENTION_DAYS,
 } from "@/hooks/useArchiveRetentionDays";
+import {
+  DEFAULT_AUDIT_LOG_RETENTION_DAYS,
+  MAX_AUDIT_LOG_RETENTION_DAYS,
+  invalidateAuditLogRetentionDays,
+} from "@/hooks/useAuditLogRetentionDays";
 import { invalidateLoginBranding } from "@/hooks/useLoginBranding";
+import { useNavbarStyle } from "@/hooks/useNavbarStyle";
+import NavbarStyleCard from "./NavbarStyleCard";
 import { useMetamodel } from "@/hooks/useMetamodel";
 import { useEnabledLocales } from "@/hooks/useEnabledLocales";
 import { SUPPORTED_LOCALES, LOCALE_LABELS, type SupportedLocale } from "@/i18n";
+import { useTheme } from "@mui/material/styles";
 
 const AuthAdmin = lazy(() => import("./AuthAdmin"));
 const EolAdmin = lazy(() => import("./EolAdmin"));
 const WebPortalsAdmin = lazy(() => import("./WebPortalsAdmin"));
-const ServiceNowAdmin = lazy(() => import("./ServiceNowAdmin"));
+const IntegrationsHub = lazy(() => import("./IntegrationsHub"));
 const AiAdmin = lazy(() => import("./AiAdmin"));
 const TurboLensAdmin = lazy(() => import("./TurboLensAdmin"));
 const MigrationHub = lazy(() => import("./MigrationHub"));
 const AuditLogAdmin = lazy(() => import("./AuditLogAdmin"));
+const ResourcesAdmin = lazy(() => import("./ResourcesAdmin"));
 
 const TAB_KEYS = [
   "general",
@@ -59,11 +70,19 @@ const TAB_KEYS = [
   "ai",
   "eol",
   "web-portals",
-  "servicenow",
+  "integrations",
   "turbolens",
   "migration",
   "audit-log",
+  "resources",
 ];
+
+// Legacy tab keys that bookmarks / redirects may still carry, mapped to the
+// tab that replaced them. `?tab=servicenow` predates the Integrations hub
+// (ServiceNow is its first sub-tab), so it must keep resolving.
+const LEGACY_TAB_ALIASES: Record<string, string> = {
+  servicenow: "integrations",
+};
 
 function TabLoader() {
   return (
@@ -85,7 +104,7 @@ const CURRENCY_CODES = [
   "USD", "EUR", "GBP", "CHF", "JPY", "CNY", "CAD", "AUD", "SEK", "NOK", "DKK",
   "PLN", "INR", "BRL", "KRW", "SGD", "HKD", "ZAR", "MXN", "TRY", "IDR", "THB",
   "MYR", "PHP", "VND", "NZD", "TWD", "AED", "SAR", "ILS", "QAR", "CZK", "HUF",
-  "RON", "RUB", "UAH", "ARS", "CLP", "COP", "EGP", "NGN", "PKR", "BDT",
+  "RON", "RUB", "UAH", "KZT", "ARS", "CLP", "COP", "EGP", "NGN", "PKR", "BDT",
 ];
 
 /** Localized "Name (symbol)" label for a currency code in the given locale. */
@@ -134,6 +153,33 @@ interface EmailSettings {
   configured: boolean;
 }
 
+/** The subset of `/settings/bootstrap` this page reads. */
+interface GeneralSettingsBootstrap {
+  currency: string;
+  date_format: string;
+  app_title: string;
+  bpm_enabled: boolean;
+  bpm_require_separate_approver: boolean;
+  ppm_enabled: boolean;
+  grc_enabled: boolean;
+  sponsor_button_enabled: boolean;
+  /** Absent on a backend older than the gamified data quality option. */
+  gamification_enabled?: boolean;
+  update_check_enabled: boolean;
+  announce_upgrades_enabled: boolean;
+  extension_notices_enabled: boolean;
+  file_uploads_enabled: boolean;
+  enabled_locales: string[];
+  fiscal_year_start: number;
+  archive_retention_days: number;
+  /** Absent on a backend older than the security & admin log. */
+  audit_log_retention_days?: number;
+  login_tagline: string;
+  login_tagline_hidden: boolean;
+  login_help_text: string;
+  login_help_link: string;
+}
+
 interface LogoInfo {
   has_custom_logo: boolean;
   mime_type: string;
@@ -164,6 +210,7 @@ function SectionHeader({ children }: { children: React.ReactNode }) {
 }
 
 function GeneralTab() {
+  const theme = useTheme();
   const { t, i18n } = useTranslation(["admin", "common"]);
   const currencyOptions = useMemo(
     () => CURRENCY_CODES.map((code) => ({ code, label: currencyOptionLabel(code, i18n.language) })),
@@ -174,6 +221,7 @@ function GeneralTab() {
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState("");
   const [snack, setSnack] = useState("");
+  const navbarStyle = useNavbarStyle();
 
   // Logo state
   const [hasCustomLogo, setHasCustomLogo] = useState(false);
@@ -209,6 +257,8 @@ function GeneralTab() {
   // BPM toggle state
   const [bpmEnabled, setBpmEnabled] = useState(true);
   const [savingBpm, setSavingBpm] = useState(false);
+  const [requireSeparateApprover, setRequireSeparateApprover] = useState(false);
+  const [savingSeparateApprover, setSavingSeparateApprover] = useState(false);
 
   // PPM toggle state
   const [ppmEnabled, setPpmEnabled] = useState(false);
@@ -221,6 +271,15 @@ function GeneralTab() {
   // Sponsor button toggle state (gates the avatar-menu button only)
   const [sponsorButtonEnabled, setSponsorButtonEnabled] = useState(true);
   const [savingSponsorButton, setSavingSponsorButton] = useState(false);
+  // Gamified data quality (off by default)
+  const [gamificationEnabled, setGamificationEnabled] = useState(false);
+  const [savingGamification, setSavingGamification] = useState(false);
+  const [updateCheckEnabled, setUpdateCheckEnabled] = useState(true);
+  const [savingUpdateCheck, setSavingUpdateCheck] = useState(false);
+  const [announceUpgrades, setAnnounceUpgrades] = useState(true);
+  const [savingAnnounceUpgrades, setSavingAnnounceUpgrades] = useState(false);
+  const [extensionNotices, setExtensionNotices] = useState(true);
+  const [savingExtensionNotices, setSavingExtensionNotices] = useState(false);
   const [sponsorDialogOpen, setSponsorDialogOpen] = useState(false);
 
   // File uploads toggle state
@@ -239,6 +298,15 @@ function GeneralTab() {
     String(DEFAULT_ARCHIVE_RETENTION_DAYS),
   );
   const [savingArchiveRetention, setSavingArchiveRetention] = useState(false);
+
+  // Security & admin log retention (days; 0 = keep indefinitely)
+  const [auditRetentionDays, setAuditRetentionDays] = useState<number>(
+    DEFAULT_AUDIT_LOG_RETENTION_DAYS,
+  );
+  const [auditRetentionInput, setAuditRetentionInput] = useState<string>(
+    String(DEFAULT_AUDIT_LOG_RETENTION_DAYS),
+  );
+  const [savingAuditRetention, setSavingAuditRetention] = useState(false);
 
   // Enabled locales state
   const { enabledLocales: cachedLocales, invalidateEnabledLocales } = useEnabledLocales();
@@ -275,29 +343,19 @@ function GeneralTab() {
   }, [cachedLocales]);
 
   useEffect(() => {
+    // One aggregated read instead of the twelve per-setting GETs this page used
+    // to fire. `/settings/bootstrap` already returns every scalar below from a
+    // single query against the singleton row; twelve separate calls meant
+    // twelve round-trips *and* twelve reads of that row. Called directly rather
+    // than via `primeBootstrap()`, which memoises for the session — this page
+    // must see values fresh after an admin edit.
     Promise.all([
+      api.get<GeneralSettingsBootstrap>("/settings/bootstrap"),
       api.get<EmailSettings>("/settings/email"),
       api.get<LogoInfo>("/settings/logo/info"),
       api.get<FaviconInfo>("/settings/favicon/info"),
-      api.get<{ currency: string }>("/settings/currency"),
-      api.get<{ enabled: boolean }>("/settings/bpm-enabled"),
-      api.get<{ locales: string[] }>("/settings/enabled-locales"),
-      api.get<{ enabled: boolean }>("/settings/ppm-enabled"),
-      api.get<{ month: number }>("/settings/fiscal-year-start"),
-      api.get<{ days: number }>("/settings/archive-retention-days"),
-      api.get<{ app_title: string }>("/settings/app-title"),
-      api.get<{ date_format: string }>("/settings/date-format"),
-      api.get<{ enabled: boolean }>("/settings/grc-enabled"),
-      api.get<{ enabled: boolean }>("/settings/file-uploads-enabled"),
-      api.get<{
-        login_tagline: string;
-        login_tagline_hidden: boolean;
-        login_help_text: string;
-        login_help_link: string;
-      }>("/settings/login-branding"),
-      api.get<{ enabled: boolean }>("/settings/sponsor-button-enabled"),
     ])
-      .then(([emailData, logoData, faviconData, currencyData, bpmData, localesData, ppmData, fiscalData, archiveRetentionData, appTitleData, dateFormatData, grcData, fileUploadsData, loginBrandingData, sponsorButtonData]) => {
+      .then(([general, emailData, logoData, faviconData]) => {
         setEmailMethod(emailData.method ?? "smtp_basic");
         setSmtpHost(emailData.smtp_host);
         setSmtpPort(emailData.smtp_port);
@@ -317,29 +375,39 @@ function GeneralTab() {
         setConfigured(emailData.configured);
         setHasCustomLogo(logoData.has_custom_logo);
         setHasCustomFavicon(faviconData.has_custom_favicon);
-        setSelectedCurrency(currencyData.currency);
-        setBpmEnabled(bpmData.enabled);
-        setPpmEnabled(ppmData.enabled);
-        setGrcEnabled(grcData.enabled);
-        setSponsorButtonEnabled(sponsorButtonData.enabled);
-        setFileUploadsEnabled(fileUploadsData.enabled);
-        setFiscalYearStart(fiscalData.month);
-        setArchiveRetentionDays(archiveRetentionData.days);
-        setArchiveRetentionInput(String(archiveRetentionData.days));
-        setAppTitle(appTitleData.app_title || DEFAULT_APP_TITLE);
-        const fmt = (DATE_FORMAT_OPTIONS as string[]).includes(dateFormatData.date_format)
-          ? (dateFormatData.date_format as DateFormatKey)
+        setSelectedCurrency(general.currency);
+        setBpmEnabled(general.bpm_enabled);
+        setRequireSeparateApprover(Boolean(general.bpm_require_separate_approver));
+        setPpmEnabled(general.ppm_enabled);
+        setGrcEnabled(general.grc_enabled);
+        setSponsorButtonEnabled(general.sponsor_button_enabled);
+        setGamificationEnabled(general.gamification_enabled === true);
+        setUpdateCheckEnabled(general.update_check_enabled);
+        setAnnounceUpgrades(general.announce_upgrades_enabled);
+        setExtensionNotices(general.extension_notices_enabled);
+        setFileUploadsEnabled(general.file_uploads_enabled);
+        setFiscalYearStart(general.fiscal_year_start);
+        setArchiveRetentionDays(general.archive_retention_days);
+        setArchiveRetentionInput(String(general.archive_retention_days));
+        if (typeof general.audit_log_retention_days === "number") {
+          setAuditRetentionDays(general.audit_log_retention_days);
+          setAuditRetentionInput(String(general.audit_log_retention_days));
+        }
+        setAppTitle(general.app_title || DEFAULT_APP_TITLE);
+        const fmt = (DATE_FORMAT_OPTIONS as string[]).includes(general.date_format)
+          ? (general.date_format as DateFormatKey)
           : DEFAULT_DATE_FORMAT;
         setCurrentDateFormat(fmt);
         setSelectedDateFormat(fmt);
-        const validLocales = (localesData.locales || []).filter((l: string): l is SupportedLocale =>
-          (SUPPORTED_LOCALES as readonly string[]).includes(l),
+        const validLocales = (general.enabled_locales || []).filter(
+          (l: string): l is SupportedLocale =>
+            (SUPPORTED_LOCALES as readonly string[]).includes(l),
         );
         if (validLocales.length > 0) setEnabledLocales(validLocales);
-        setLoginTagline(loginBrandingData.login_tagline || "");
-        setLoginTaglineHidden(Boolean(loginBrandingData.login_tagline_hidden));
-        setLoginHelpText(loginBrandingData.login_help_text || "");
-        setLoginHelpLink(loginBrandingData.login_help_link || "");
+        setLoginTagline(general.login_tagline || "");
+        setLoginTaglineHidden(Boolean(general.login_tagline_hidden));
+        setLoginHelpText(general.login_help_text || "");
+        setLoginHelpLink(general.login_help_link || "");
       })
       .catch((e) => setError(e instanceof Error ? e.message : t("common:errors.generic")))
       .finally(() => setLoading(false));
@@ -489,6 +557,20 @@ function GeneralTab() {
     }
   };
 
+  const handleSeparateApproverToggle = async (enabled: boolean) => {
+    setSavingSeparateApprover(true);
+    setError("");
+    try {
+      await api.patch("/settings/bpm-separate-approver", { enabled });
+      setRequireSeparateApprover(enabled);
+      setSnack(t("settings.bpm.separateApproverSaved"));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t("common:errors.generic"));
+    } finally {
+      setSavingSeparateApprover(false);
+    }
+  };
+
   const handlePpmToggle = async (enabled: boolean) => {
     setSavingPpm(true);
     setError("");
@@ -534,6 +616,79 @@ function GeneralTab() {
       setError(e instanceof Error ? e.message : t("common:errors.generic"));
     } finally {
       setSavingSponsorButton(false);
+    }
+  };
+
+  const handleGamificationToggle = async (enabled: boolean) => {
+    setSavingGamification(true);
+    setError("");
+    try {
+      await api.patch("/settings/gamification-enabled", { enabled });
+      setGamificationEnabled(enabled);
+      invalidateGamificationEnabled(enabled);
+      setSnack(
+        enabled
+          ? t("settings.gamification.enabledSuccess")
+          : t("settings.gamification.disabledSuccess"),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t("common:errors.generic"));
+    } finally {
+      setSavingGamification(false);
+    }
+  };
+
+  const handleUpdateCheckToggle = async (enabled: boolean) => {
+    setSavingUpdateCheck(true);
+    setError("");
+    try {
+      await api.patch("/settings/update-check-enabled", { enabled });
+      setUpdateCheckEnabled(enabled);
+      setSnack(
+        enabled
+          ? t("settings.updateCheck.enabledSuccess")
+          : t("settings.updateCheck.disabledSuccess"),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t("common:errors.generic"));
+    } finally {
+      setSavingUpdateCheck(false);
+    }
+  };
+
+  const handleAnnounceUpgradesToggle = async (enabled: boolean) => {
+    setSavingAnnounceUpgrades(true);
+    setError("");
+    try {
+      await api.patch("/settings/announce-upgrades-enabled", { enabled });
+      setAnnounceUpgrades(enabled);
+      setSnack(
+        enabled
+          ? t("settings.announceUpgrades.enabledSuccess")
+          : t("settings.announceUpgrades.disabledSuccess"),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t("common:errors.generic"));
+    } finally {
+      setSavingAnnounceUpgrades(false);
+    }
+  };
+
+  const handleExtensionNoticesToggle = async (enabled: boolean) => {
+    setSavingExtensionNotices(true);
+    setError("");
+    try {
+      await api.patch("/settings/extension-notices-enabled", { enabled });
+      setExtensionNotices(enabled);
+      setSnack(
+        enabled
+          ? t("settings.extensionNotices.enabledSuccess")
+          : t("settings.extensionNotices.disabledSuccess"),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t("common:errors.generic"));
+    } finally {
+      setSavingExtensionNotices(false);
     }
   };
 
@@ -590,6 +745,31 @@ function GeneralTab() {
       setError(e instanceof Error ? e.message : t("common:errors.generic"));
     } finally {
       setSavingArchiveRetention(false);
+    }
+  };
+
+  const handleAuditRetentionSave = async () => {
+    const parsed = Number(auditRetentionInput);
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > MAX_AUDIT_LOG_RETENTION_DAYS) {
+      setError(
+        t("settings.dataManagement.auditRetention.rangeError", {
+          max: MAX_AUDIT_LOG_RETENTION_DAYS,
+        }),
+      );
+      return;
+    }
+    setSavingAuditRetention(true);
+    setError("");
+    try {
+      await api.patch("/settings/audit-log-retention-days", { days: parsed });
+      setAuditRetentionDays(parsed);
+      setAuditRetentionInput(String(parsed));
+      invalidateAuditLogRetentionDays(parsed);
+      setSnack(t("settings.dataManagement.auditRetention.savedSuccess"));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t("common:errors.generic"));
+    } finally {
+      setSavingAuditRetention(false);
     }
   };
 
@@ -722,7 +902,7 @@ function GeneralTab() {
       {/* App title Settings */}
       <Paper sx={{ p: 3, mb: 3 }}>
         <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
-          <MaterialSymbol icon="badge" size={22} color="#555" />
+          <MaterialSymbol icon="badge" size={22} color={theme.palette.text.secondary} />
           <Typography variant="h6" fontWeight={600}>
             {t("settings.appTitle.title")}
           </Typography>
@@ -761,7 +941,7 @@ function GeneralTab() {
       {/* Logo Settings */}
       <Paper sx={{ p: 3, mb: 3 }}>
         <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
-          <MaterialSymbol icon="image" size={22} color="#555" />
+          <MaterialSymbol icon="image" size={22} color={theme.palette.text.secondary} />
           <Typography variant="h6" fontWeight={600}>
             {t("settings.logo.title")}
           </Typography>
@@ -794,7 +974,8 @@ function GeneralTab() {
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
-              bgcolor: "#1a1a2e",
+              // Preview the logo on the configured navbar background.
+              bgcolor: navbarStyle.bg,
               p: 1,
             }}
           >
@@ -845,10 +1026,13 @@ function GeneralTab() {
         </Box>
       </Paper>
 
+      {/* Navbar style */}
+      <NavbarStyleCard onSaved={setSnack} onError={setError} />
+
       {/* Favicon Settings */}
       <Paper sx={{ p: 3, mb: 3 }}>
         <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
-          <MaterialSymbol icon="star" size={22} color="#555" />
+          <MaterialSymbol icon="star" size={22} color={theme.palette.text.secondary} />
           <Typography variant="h6" fontWeight={600}>
             {t("settings.favicon.title")}
           </Typography>
@@ -935,7 +1119,7 @@ function GeneralTab() {
       {/* Login Page Branding */}
       <Paper sx={{ p: 3, mb: 3 }}>
         <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
-          <MaterialSymbol icon="login" size={22} color="#555" />
+          <MaterialSymbol icon="login" size={22} color={theme.palette.text.secondary} />
           <Typography variant="h6" fontWeight={600}>
             {t("settings.loginBranding.title")}
           </Typography>
@@ -1011,7 +1195,7 @@ function GeneralTab() {
       {/* Currency Settings */}
       <Paper sx={{ p: 3, mb: 3 }}>
         <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
-          <MaterialSymbol icon="payments" size={22} color="#555" />
+          <MaterialSymbol icon="payments" size={22} color={theme.palette.text.secondary} />
           <Typography variant="h6" fontWeight={600}>
             {t("settings.currency.title")}
           </Typography>
@@ -1057,7 +1241,7 @@ function GeneralTab() {
       {/* Date Format Settings */}
       <Paper sx={{ p: 3, mb: 3 }}>
         <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
-          <MaterialSymbol icon="calendar_today" size={22} color="#555" />
+          <MaterialSymbol icon="calendar_today" size={22} color={theme.palette.text.secondary} />
           <Typography variant="h6" fontWeight={600}>
             {t("settings.dateFormat.title")}
           </Typography>
@@ -1106,10 +1290,41 @@ function GeneralTab() {
         </Box>
       </Paper>
 
+      {/* Fiscal Year Start */}
+      <Paper sx={{ p: 3, mb: 3 }}>
+        <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
+          <MaterialSymbol icon="calendar_month" size={22} color={theme.palette.text.secondary} />
+          <Typography variant="h6" fontWeight={600}>
+            {t("settings.fiscal.title")}
+          </Typography>
+        </Box>
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+          {t("settings.fiscal.description")}
+        </Typography>
+        <TextField
+          select
+          size="small"
+          label={t("settings.fiscal.startMonth")}
+          value={fiscalYearStart}
+          onChange={(e) => handleFiscalYearSave(Number(e.target.value))}
+          disabled={savingFiscal}
+          sx={{ minWidth: 220 }}
+        >
+          {Array.from({ length: 12 }, (_, i) => {
+            const d = new Date(2000, i, 1);
+            return (
+              <MenuItem key={i + 1} value={i + 1}>
+                {d.toLocaleString(undefined, { month: "long" })} ({i + 1})
+              </MenuItem>
+            );
+          })}
+        </TextField>
+      </Paper>
+
       {/* Enabled Languages */}
       <Paper sx={{ p: 3, mb: 3 }}>
         <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
-          <MaterialSymbol icon="translate" size={22} color="#555" />
+          <MaterialSymbol icon="translate" size={22} color={theme.palette.text.secondary} />
           <Typography variant="h6" fontWeight={600}>
             {t("settings.locales.title")}
           </Typography>
@@ -1152,41 +1367,10 @@ function GeneralTab() {
         </Button>
       </Paper>
 
-      {/* Fiscal Year Start */}
-      <Paper sx={{ p: 3, mb: 3 }}>
-        <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
-          <MaterialSymbol icon="calendar_month" size={22} color="#555" />
-          <Typography variant="h6" fontWeight={600}>
-            {t("settings.fiscal.title")}
-          </Typography>
-        </Box>
-        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-          {t("settings.fiscal.description")}
-        </Typography>
-        <TextField
-          select
-          size="small"
-          label={t("settings.fiscal.startMonth")}
-          value={fiscalYearStart}
-          onChange={(e) => handleFiscalYearSave(Number(e.target.value))}
-          disabled={savingFiscal}
-          sx={{ minWidth: 220 }}
-        >
-          {Array.from({ length: 12 }, (_, i) => {
-            const d = new Date(2000, i, 1);
-            return (
-              <MenuItem key={i + 1} value={i + 1}>
-                {d.toLocaleString(undefined, { month: "long" })} ({i + 1})
-              </MenuItem>
-            );
-          })}
-        </TextField>
-      </Paper>
-
       {/* File Uploads Toggle */}
       <Paper sx={{ p: 3, mb: 3 }}>
         <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
-          <MaterialSymbol icon="attach_file" size={22} color="#555" />
+          <MaterialSymbol icon="attach_file" size={22} color={theme.palette.text.secondary} />
           <Typography variant="h6" fontWeight={600}>
             {t("settings.fileUploads.title")}
           </Typography>
@@ -1226,7 +1410,7 @@ function GeneralTab() {
       {/* Archived-card retention */}
       <Paper sx={{ p: 3, mb: 3 }}>
         <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
-          <MaterialSymbol icon="auto_delete" size={22} color="#555" />
+          <MaterialSymbol icon="auto_delete" size={22} color={theme.palette.text.secondary} />
           <Typography variant="h6" fontWeight={600}>
             {t("settings.dataManagement.title")}
           </Typography>
@@ -1282,13 +1466,74 @@ function GeneralTab() {
         </Box>
       </Paper>
 
+      {/* Security & admin log retention */}
+      <Paper sx={{ p: 3, mb: 3 }}>
+        <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
+          <Box component="span" sx={{ display: "inline-flex", color: "text.secondary" }}>
+            <MaterialSymbol icon="admin_panel_settings" size={22} />
+          </Box>
+          <Typography variant="h6" fontWeight={600}>
+            {t("settings.dataManagement.auditRetention.title")}
+          </Typography>
+          <Chip
+            label={
+              auditRetentionDays === 0
+                ? t("settings.dataManagement.indefiniteChip")
+                : t("settings.dataManagement.daysChip", { count: auditRetentionDays })
+            }
+            size="small"
+            color={auditRetentionDays === 0 ? "warning" : "default"}
+            sx={{ ml: 1 }}
+          />
+        </Box>
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+          {t("settings.dataManagement.auditRetention.description")}
+        </Typography>
+        <FormControlLabel
+          control={
+            <Switch
+              checked={auditRetentionInput.trim() === "0"}
+              onChange={(e) =>
+                setAuditRetentionInput(
+                  e.target.checked ? "0" : String(DEFAULT_AUDIT_LOG_RETENTION_DAYS),
+                )
+              }
+              disabled={savingAuditRetention}
+            />
+          }
+          label={t("settings.dataManagement.auditRetention.keepIndefinitely")}
+        />
+        <Box sx={{ display: "flex", alignItems: "flex-start", gap: 2, mt: 1 }}>
+          <TextField
+            type="number"
+            size="small"
+            label={t("settings.dataManagement.auditRetention.retentionDays")}
+            value={auditRetentionInput}
+            onChange={(e) => setAuditRetentionInput(e.target.value)}
+            disabled={savingAuditRetention || auditRetentionInput.trim() === "0"}
+            inputProps={{ min: 0, max: MAX_AUDIT_LOG_RETENTION_DAYS }}
+            helperText={t("settings.dataManagement.auditRetention.retentionHelp")}
+            sx={{ minWidth: 220 }}
+          />
+          <Button
+            variant="contained"
+            startIcon={<MaterialSymbol icon="save" size={18} />}
+            sx={{ textTransform: "none", mt: 0.25 }}
+            onClick={handleAuditRetentionSave}
+            disabled={savingAuditRetention || auditRetentionInput === String(auditRetentionDays)}
+          >
+            {savingAuditRetention ? t("common:labels.loading") : t("common:actions.save")}
+          </Button>
+        </Box>
+      </Paper>
+
       {/* ── Modules ───────────────────────────────────────────────── */}
       <SectionHeader>{t("settings.section.modules")}</SectionHeader>
 
       {/* BPM Module Toggle */}
       <Paper sx={{ p: 3, mb: 3 }}>
         <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
-          <MaterialSymbol icon="route" size={22} color="#555" />
+          <MaterialSymbol icon="route" size={22} color={theme.palette.text.secondary} />
           <Typography variant="h6" fontWeight={600}>
             {t("settings.bpm.title")}
           </Typography>
@@ -1312,12 +1557,31 @@ function GeneralTab() {
           }
           label={bpmEnabled ? t("settings.bpm.visible") : t("settings.bpm.hidden")}
         />
+
+        {/* Segregation of duties for process-flow approvals (discussion #916).
+            Lives in the BPM block because that is the module it governs. Off by
+            default: turning it on is an explicit organisational choice, not a
+            prerequisite for the audit trail, which is recorded either way. */}
+        <Divider sx={{ my: 2 }} />
+        <FormControlLabel
+          control={
+            <Switch
+              checked={requireSeparateApprover}
+              onChange={(e) => handleSeparateApproverToggle(e.target.checked)}
+              disabled={savingSeparateApprover || !bpmEnabled}
+            />
+          }
+          label={t("settings.bpm.separateApprover")}
+        />
+        <Typography variant="caption" color="text.secondary" display="block">
+          {t("settings.bpm.separateApproverHint")}
+        </Typography>
       </Paper>
 
       {/* PPM Module Toggle */}
       <Paper sx={{ p: 3, mb: 3 }}>
         <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
-          <MaterialSymbol icon="assignment" size={22} color="#555" />
+          <MaterialSymbol icon="assignment" size={22} color={theme.palette.text.secondary} />
           <Typography variant="h6" fontWeight={600}>
             {t("settings.ppm.title")}
           </Typography>
@@ -1346,7 +1610,7 @@ function GeneralTab() {
       {/* GRC Module Toggle */}
       <Paper sx={{ p: 3, mb: 3 }}>
         <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
-          <MaterialSymbol icon="policy" size={22} color="#555" />
+          <MaterialSymbol icon="policy" size={22} color={theme.palette.text.secondary} />
           <Typography variant="h6" fontWeight={600}>
             {t("settings.grc.title")}
           </Typography>
@@ -1372,10 +1636,96 @@ function GeneralTab() {
         />
       </Paper>
 
+      {/* Update check toggle */}
+      <Paper sx={{ p: 3, mb: 3 }}>
+        <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
+          <MaterialSymbol icon="system_update_alt" size={22} color={theme.palette.text.secondary} />
+          <Typography variant="h6" fontWeight={600}>
+            {t("settings.updateCheck.title")}
+          </Typography>
+          <Chip
+            label={
+              updateCheckEnabled
+                ? t("settings.updateCheck.enabled")
+                : t("settings.updateCheck.disabled")
+            }
+            size="small"
+            color={updateCheckEnabled ? "success" : "default"}
+            sx={{ ml: 1 }}
+          />
+        </Box>
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+          {t("settings.updateCheck.description")}
+        </Typography>
+        <FormControlLabel
+          sx={{ display: "flex" }}
+          control={
+            <Switch
+              checked={updateCheckEnabled}
+              onChange={(e) => handleUpdateCheckToggle(e.target.checked)}
+              disabled={savingUpdateCheck}
+            />
+          }
+          label={
+            updateCheckEnabled
+              ? t("settings.updateCheck.on")
+              : t("settings.updateCheck.off")
+          }
+        />
+
+        <Divider sx={{ my: 2 }} />
+
+        <Typography variant="subtitle2" fontWeight={600} sx={{ mb: 0.5 }}>
+          {t("settings.announceUpgrades.title")}
+        </Typography>
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+          {t("settings.announceUpgrades.description")}
+        </Typography>
+        <FormControlLabel
+          sx={{ display: "flex" }}
+          control={
+            <Switch
+              checked={announceUpgrades}
+              onChange={(e) => handleAnnounceUpgradesToggle(e.target.checked)}
+              disabled={savingAnnounceUpgrades}
+            />
+          }
+          label={
+            announceUpgrades
+              ? t("settings.announceUpgrades.on")
+              : t("settings.announceUpgrades.off")
+          }
+        />
+
+        <Divider sx={{ my: 2 }} />
+
+        <Typography variant="subtitle2" fontWeight={600} sx={{ mb: 0.5 }}>
+          {t("settings.extensionNotices.title")}
+        </Typography>
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+          {t("settings.extensionNotices.description")}
+        </Typography>
+        <FormControlLabel
+          sx={{ display: "flex" }}
+          control={
+            <Switch
+              checked={extensionNotices}
+              onChange={(e) => handleExtensionNoticesToggle(e.target.checked)}
+              disabled={savingExtensionNotices}
+            />
+          }
+          label={
+            extensionNotices
+              ? t("settings.extensionNotices.on")
+              : t("settings.extensionNotices.off")
+          }
+        />
+      </Paper>
+
       {/* Sponsor Button Toggle */}
       <Paper sx={{ p: 3, mb: 3 }}>
         <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
-          <MaterialSymbol icon="volunteer_activism" size={22} color="#555" />
+          <MaterialSymbol icon="volunteer_activism" size={22} color={theme.palette.text.secondary} />
           <Typography variant="h6" fontWeight={600}>
             {t("settings.sponsorButton.title")}
           </Typography>
@@ -1399,7 +1749,7 @@ function GeneralTab() {
           sx={{
             mb: 2,
             background: `linear-gradient(135deg, ${brand.sponsorFrom}, ${brand.sponsorTo})`,
-            color: "#fff",
+            color: "common.white",
             textTransform: "none",
             "&:hover": {
               background: `linear-gradient(135deg, ${brand.sponsorFrom}, ${brand.sponsorTo})`,
@@ -1431,13 +1781,53 @@ function GeneralTab() {
       </Paper>
       <SponsorshipDialog open={sponsorDialogOpen} onClose={() => setSponsorDialogOpen(false)} />
 
+      {/* Gamified data quality toggle */}
+      <Paper sx={{ p: 3, mb: 3 }}>
+        <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
+          <Box component="span" sx={{ display: "inline-flex", color: "text.secondary" }}>
+            <MaterialSymbol icon="celebration" size={22} />
+          </Box>
+          <Typography variant="h6" fontWeight={600}>
+            {t("settings.gamification.title")}
+          </Typography>
+          <Chip
+            label={
+              gamificationEnabled
+                ? t("settings.gamification.enabled")
+                : t("settings.gamification.disabled")
+            }
+            size="small"
+            color={gamificationEnabled ? "success" : "default"}
+            sx={{ ml: 1 }}
+          />
+        </Box>
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+          {t("settings.gamification.description")}
+        </Typography>
+        <FormControlLabel
+          sx={{ display: "flex" }}
+          control={
+            <Switch
+              checked={gamificationEnabled}
+              onChange={(e) => handleGamificationToggle(e.target.checked)}
+              disabled={savingGamification}
+            />
+          }
+          label={
+            gamificationEnabled
+              ? t("settings.gamification.on")
+              : t("settings.gamification.off")
+          }
+        />
+      </Paper>
+
       {/* ── Email ─────────────────────────────────────────────────── */}
       <SectionHeader>{t("settings.section.email")}</SectionHeader>
 
       {/* Email delivery settings (SMTP / SMTP OAuth / Microsoft Graph) */}
       <Paper sx={{ p: 3, mb: 3 }}>
         <Box sx={{ display: "flex", alignItems: "center", mb: 2, gap: 1 }}>
-          <MaterialSymbol icon="mail" size={22} color="#555" />
+          <MaterialSymbol icon="mail" size={22} color={theme.palette.text.secondary} />
           <Typography variant="h6" fontWeight={600}>
             {t("settings.email.title")}
           </Typography>
@@ -1717,7 +2107,8 @@ function GeneralTab() {
 export default function SettingsAdmin() {
   const { t } = useTranslation(["admin", "common"]);
   const [params, setParams] = useSearchParams();
-  const tabKey = params.get("tab") || "general";
+  const rawTabKey = params.get("tab") || "general";
+  const tabKey = LEGACY_TAB_ALIASES[rawTabKey] ?? rawTabKey;
   const tabIndex = Math.max(0, TAB_KEYS.indexOf(tabKey));
 
   const TAB_LABELS = [
@@ -1726,11 +2117,15 @@ export default function SettingsAdmin() {
     t("settings.tabs.ai"),
     t("settings.tabs.eol"),
     t("settings.tabs.webPortals"),
-    t("settings.tabs.servicenow"),
+    t("settings.tabs.integrations", "Integrations"),
     t("settings.tabs.turbolens"),
     t("settings.tabs.migration"),
     t("settings.tabs.auditLog", "Audit log"),
+    t("settings.tabs.resources"),
   ];
+
+  // «Settings · Integrations» — the route supplies «Settings».
+  usePageSection(TAB_LABELS[tabIndex]);
 
   const handleTabChange = (_: React.SyntheticEvent, newIndex: number) => {
     const newTab = TAB_KEYS[newIndex];
@@ -1744,7 +2139,7 @@ export default function SettingsAdmin() {
   return (
     <Box>
       <Box sx={{ display: "flex", alignItems: "center", mb: 3, gap: 1 }}>
-        <MaterialSymbol icon="settings" size={28} color="#1976d2" />
+        <MaterialSymbol icon="settings" size={28} color={brand.primary} />
         <Typography variant="h5" fontWeight={700}>
           {t("settings.title")}
         </Typography>
@@ -1785,7 +2180,7 @@ export default function SettingsAdmin() {
       )}
       {tabIndex === 5 && (
         <Suspense fallback={<TabLoader />}>
-          <ServiceNowAdmin />
+          <IntegrationsHub />
         </Suspense>
       )}
       {tabIndex === 6 && (
@@ -1801,6 +2196,11 @@ export default function SettingsAdmin() {
       {tabIndex === 8 && (
         <Suspense fallback={<TabLoader />}>
           <AuditLogAdmin />
+        </Suspense>
+      )}
+      {tabIndex === 9 && (
+        <Suspense fallback={<TabLoader />}>
+          <ResourcesAdmin />
         </Suspense>
       )}
     </Box>

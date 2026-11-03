@@ -88,6 +88,8 @@ Example: `feature/add-csv-import-validation`, `fix/stakeholder-permission-check`
 - Check existing [issues](../../issues) and [discussions](../../discussions) to avoid duplicate work.
 - For larger changes, open a discussion or issue first to get feedback on the approach.
 - Read `CLAUDE.md` for codebase conventions — it is the single source of truth for architecture decisions and coding standards.
+- Area-specific conventions live in path-scoped files under `.claude/rules/` (Claude Code loads each when a matching file is touched); read the one for the area you are changing.
+- Reference tables — environment variables, database schema, metamodel defaults, RBAC registry, security runtime — are in [`dev/ARCHITECTURE.md`](dev/ARCHITECTURE.md).
 
 ### While You Code
 
@@ -125,6 +127,12 @@ cd frontend
 npm run lint
 npm run build
 
+# Browser smoke suite (if you changed the diagram editor, the BPMN modeler,
+# the PPM Gantt, the dependency view or the metamodel graph). Needs a backend
+# with the demo data on :8000 — `SEED_DEMO=true make dev-backend` in another
+# terminal — and fetches the DrawIO build the image ships on first run.
+make e2e
+
 # Docs (if you changed anything in docs/ or mkdocs.yml)
 pip install -r requirements-docs.txt
 mkdocs build --strict
@@ -132,7 +140,39 @@ mkdocs build --strict
 # OpenAPI spec (if you changed any backend route, schema, or VERSION)
 python scripts/dump_openapi.py
 git diff --stat docs/api/openapi.json   # commit this if it changed
+
+# Mutation gate on what you changed (the PR's three Mutation Tests jobs).
+# The backend part needs the test database: ./scripts/test.sh starts one.
+make mutation-diff
 ```
+
+### Mutation testing
+
+Line coverage tells you a test *ran* a line. Mutation testing tells you a
+test would *notice the line being wrong*: the tool makes small changes to the
+code (`<` becomes `<=`, a condition becomes `True`, a value becomes `None`)
+and a test suite earns a point only when one of its tests fails. A test with
+no assertion covers code and kills nothing.
+
+Every pull request is checked on the lines it adds or changes, by mutmut for
+the backend and the MCP server and by StrykerJS for the frontend. The job
+summary lists each surviving mutant as a small diff. For each one, in this
+order:
+
+1. **Add the assertion it exposes.** Almost always the right answer.
+2. **Delete the code it proves dead**, if no behaviour depends on it.
+3. **Suppress it with a reason**, only when the mutant is genuinely
+   equivalent (it cannot change behaviour): `# pragma: no mutate, <reason>`
+   in Python (a comma, not a colon, after `no mutate`) or
+   `// Stryker disable next-line <Mutator>: <reason>` in TypeScript. List it
+   in the PR's Test Plan.
+
+The rest of the codebase is measured by the nightly mutation run, which
+keeps the **Mutation survivors (nightly)** issue up to date. A PR that only
+adds tests to kill survivors from that list is welcome on its own; raise the
+module's floor in `scripts/mutation/floors.toml` in the same PR. The full
+guide, including how to read a result and run one module, is
+[`scripts/mutation/README.md`](scripts/mutation/README.md).
 
 ---
 
@@ -173,6 +213,16 @@ The dump script imports `app.main:app` and calls `app.openapi()` — it does not
 ### i18n Convention
 
 Files use a **suffix-based** naming scheme: `page.md` is English (default), `page.es.md` is Spanish, `page.de.md` is German, etc. Untranslated pages fall back to English automatically.
+
+#### Translating with `/translate`
+
+Author English only — the `en/*.json` locale files, the English `label`s in `backend/app/services/seed.py`, the English doc page and the `en` screenshot filename — and let the `/translate` Claude Code skill fill the nine other locales before you open the PR. The skill runs on a Sonnet subagent (`.claude/agents/translator.md`) and drives `scripts/i18n/check_locales.py`, which you can also run by hand:
+
+- `python scripts/i18n/check_locales.py report [--base origin/main] [--json]` — every gap per locale: missing keys (nested-aware), placeholder mismatches, empty values, values equal to English among the keys this branch changed (*suspect*, non-fatal), doc pages with no or stale siblings and screenshot entries missing a translated filename (both non-fatal). Exits 1 on a missing key or a placeholder mismatch.
+- `python scripts/i18n/check_locales.py todo <locale> --out <file.json>` — the keys that locale still needs, as `{"<namespace>:<key>": "<English value>"}`.
+- `python scripts/i18n/check_locales.py apply <locale> <file.json>` — inserts the translated values at the English key position, keeping the file's layout; refuses an empty value, a placeholder mismatch, an unescaped ASCII `"` and, in French, « carte » used for a card.
+
+If `frontend/src/i18n/i18n.test.ts` or `backend/tests/services/test_i18n_seed.py` still fails afterwards, run `report` again: a key nested under a namespace the test only checks at top level, or a seed `translations` dict missing a locale, is the usual cause.
 
 ### Editing Existing Pages
 
@@ -371,16 +421,51 @@ to `main` via **Settings > Branches > Branch protection rules**:
 | Rule | Setting | Why |
 |------|---------|-----|
 | **Require pull request reviews** | 1 approval minimum | Prevents unreviewed code from landing |
-| **Require status checks to pass** | Backend Lint, Backend Tests, Frontend Lint, Frontend Build, Frontend Tests, Docs Build | Prevents broken code or docs from merging |
+| **Require status checks to pass** | Backend Lint, Backend Unit Tests, Backend Integration Tests, Backend Mutation Tests, Backend Security Scan, Frontend Lint, Frontend Build, Frontend Tests, Frontend Mutation Tests, Frontend E2E, Frontend Security Scan, MCP Server Tests, MCP Mutation Tests, Secret Scan, Docs Build | Prevents broken code, docs, a vulnerable dependency or a leaked credential from merging |
 | **Require branches to be up to date** | Enabled | Ensures CI ran against the latest `main` |
 | **Require conversation resolution** | Enabled | Review comments must be addressed |
 | **Restrict force pushes** | Block everyone | Protects commit history |
 | **Restrict deletions** | Block everyone | Prevents accidental branch deletion |
 
-Security scanning jobs (`Backend Security Scan`, `Frontend Security Scan`) are
-intentionally **not** required status checks — they run with `continue-on-error`
-so that existing vulnerability findings don't block all PRs. Once findings are
-triaged and resolved, promote them to required checks.
+`Backend Integration Tests` and `Frontend Tests` are aggregate jobs: the two
+suites run as shard jobs on parallel runners (`Backend Integration Tests
+(shard k/4)`, `Frontend Tests (shard k/3)`), and the aggregate combines their
+coverage, enforces the floors and the diff gate, and fails whenever a shard
+failed — so only the aggregate names belong in the rule above; the shard jobs
+need no protection rule of their own.
+
+`Frontend Tests` also lists `Frontend E2E` in its `needs`, to merge the browser
+suite's coverage into the diff gate, the merged-lines floor and the README badge
+when that job passed. It does not fail when `Frontend E2E` fails or is skipped —
+that job is its own required check — and `Frontend E2E` now runs on every pull
+request that touches `frontend/**`, not only on the paths of the widgets it
+drives. The merge is anchored on the unit report (the browser suite can cover a
+line Vitest lists, never add one), so the merged figure cannot exceed what the
+unit suite measures plus what the browser suite genuinely drove.
+
+The three mutation jobs (`Backend Mutation Tests`, `Frontend Mutation Tests`,
+`MCP Mutation Tests`) are pull-request-only and run whenever their suite
+changes: each mutates the code the PR touched and fails when fewer than the
+`[diff]` floor in `scripts/mutation/floors.toml` of the mutants on changed
+lines are killed. The existing code is measured by the separate
+`mutation-nightly.yml` workflow, which is not a status check: it reports
+through its job summary and the **Mutation survivors (nightly)** issue. See
+[Mutation testing](#mutation-testing) below.
+
+The three security jobs **block**: `Backend Security Scan` (pip-audit) and
+`Frontend Security Scan` (audit-ci) fail on any open advisory in a production
+dependency, and `Secret Scan` (gitleaks) fails on a credential anywhere in the
+commit range. They ran as informational (`continue-on-error`) until 2.154.0;
+they no longer do. An advisory with no upstream fix is allowlisted with a
+dated rationale — `.github/audit-ci.jsonc` for npm, the `--ignore-vuln`
+comment in `ci.yml` for pip — and a false positive of the secret scan is
+allowlisted by exact value in `.gitleaks.toml`. The full picture is in
+[`.github/SECURITY_PIPELINE.md`](.github/SECURITY_PIPELINE.md).
+
+Also enable, under **Settings > Code security**, GitHub's own **secret
+scanning** with **push protection**. It is a repository setting rather than
+a workflow, so this file cannot turn it on, and it is the only layer that
+stops a secret *before* it is pushed rather than failing the PR afterwards.
 
 ---
 

@@ -281,6 +281,478 @@ class TestSponsorButtonEnabledSettings:
 
 
 # -------------------------------------------------------------------
+# GET /settings/gamification-enabled + PATCH /settings/gamification-enabled
+# -------------------------------------------------------------------
+
+
+class TestGamificationEnabledSettings:
+    async def test_gamification_defaults_to_disabled_in_bootstrap(self, client, db, settings_env):
+        resp = await client.get("/api/v1/settings/bootstrap")
+        assert resp.status_code == 200
+        assert resp.json()["gamification_enabled"] is False
+
+    async def test_get_gamification_enabled_defaults_to_false(self, client, db, settings_env):
+        member = settings_env["member"]
+        resp = await client.get(
+            "/api/v1/settings/gamification-enabled", headers=auth_headers(member)
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"enabled": False}
+
+    async def test_get_gamification_enabled_requires_auth(self, client, db, settings_env):
+        resp = await client.get("/api/v1/settings/gamification-enabled")
+        assert resp.status_code == 401
+
+    async def test_admin_can_toggle_gamification(self, client, db, settings_env):
+        admin = settings_env["admin"]
+
+        resp = await client.patch(
+            "/api/v1/settings/gamification-enabled",
+            json={"enabled": True},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        assert resp.json()["ok"] is True
+
+        get_resp = await client.get(
+            "/api/v1/settings/gamification-enabled", headers=auth_headers(admin)
+        )
+        assert get_resp.json()["enabled"] is True
+        boot = await client.get("/api/v1/settings/bootstrap")
+        assert boot.json()["gamification_enabled"] is True
+
+        resp2 = await client.patch(
+            "/api/v1/settings/gamification-enabled",
+            json={"enabled": False},
+            headers=auth_headers(admin),
+        )
+        assert resp2.status_code == 200
+
+        get_resp2 = await client.get(
+            "/api/v1/settings/gamification-enabled", headers=auth_headers(admin)
+        )
+        assert get_resp2.json()["enabled"] is False
+        boot2 = await client.get("/api/v1/settings/bootstrap")
+        assert boot2.json()["gamification_enabled"] is False
+
+    async def test_member_cannot_toggle_gamification(self, client, db, settings_env):
+        member = settings_env["member"]
+        resp = await client.patch(
+            "/api/v1/settings/gamification-enabled",
+            json={"enabled": True},
+            headers=auth_headers(member),
+        )
+        assert resp.status_code == 403
+
+        admin = settings_env["admin"]
+        get_resp = await client.get(
+            "/api/v1/settings/gamification-enabled", headers=auth_headers(admin)
+        )
+        assert get_resp.json()["enabled"] is False
+
+    async def test_gamification_payload_must_be_a_boolean(self, client, db, settings_env):
+        admin = settings_env["admin"]
+        resp = await client.patch(
+            "/api/v1/settings/gamification-enabled",
+            json={"enabled": "sometimes"},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 422
+
+
+# -------------------------------------------------------------------
+# PATCH /settings/update-check-enabled
+# -------------------------------------------------------------------
+
+
+class TestUpdateCheckEnabledSettings:
+    async def test_update_check_defaults_to_enabled(self, client, db, settings_env):
+        admin = settings_env["admin"]
+        resp = await client.get("/api/v1/settings/bootstrap", headers=auth_headers(admin))
+        assert resp.status_code == 200
+        assert resp.json()["update_check_enabled"] is True
+
+    async def test_admin_can_toggle_update_check(self, client, db, settings_env):
+        admin = settings_env["admin"]
+
+        resp = await client.patch(
+            "/api/v1/settings/update-check-enabled",
+            json={"enabled": False},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        assert resp.json()["ok"] is True
+
+        get_resp = await client.get("/api/v1/settings/bootstrap", headers=auth_headers(admin))
+        assert get_resp.json()["update_check_enabled"] is False
+
+        resp2 = await client.patch(
+            "/api/v1/settings/update-check-enabled",
+            json={"enabled": True},
+            headers=auth_headers(admin),
+        )
+        assert resp2.status_code == 200
+
+        get_resp2 = await client.get("/api/v1/settings/bootstrap", headers=auth_headers(admin))
+        assert get_resp2.json()["update_check_enabled"] is True
+
+    async def test_member_cannot_toggle_update_check(self, client, db, settings_env):
+        member = settings_env["member"]
+        resp = await client.patch(
+            "/api/v1/settings/update-check-enabled",
+            json={"enabled": False},
+            headers=auth_headers(member),
+        )
+        assert resp.status_code == 403
+
+    async def test_extension_notices_default_to_enabled(self, client, db, settings_env):
+        admin = settings_env["admin"]
+        resp = await client.get("/api/v1/settings/bootstrap", headers=auth_headers(admin))
+        assert resp.status_code == 200
+        assert resp.json()["extension_notices_enabled"] is True
+
+    async def test_admin_can_toggle_extension_notices(self, client, db, settings_env):
+        admin = settings_env["admin"]
+
+        resp = await client.patch(
+            "/api/v1/settings/extension-notices-enabled",
+            json={"enabled": False},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        assert resp.json()["ok"] is True
+
+        get_resp = await client.get("/api/v1/settings/bootstrap", headers=auth_headers(admin))
+        assert get_resp.json()["extension_notices_enabled"] is False
+
+        resp2 = await client.patch(
+            "/api/v1/settings/extension-notices-enabled",
+            json={"enabled": True},
+            headers=auth_headers(admin),
+        )
+        assert resp2.status_code == 200
+
+        get_resp2 = await client.get("/api/v1/settings/bootstrap", headers=auth_headers(admin))
+        assert get_resp2.json()["extension_notices_enabled"] is True
+
+    async def test_member_cannot_toggle_extension_notices(self, client, db, settings_env):
+        member = settings_env["member"]
+        resp = await client.patch(
+            "/api/v1/settings/extension-notices-enabled",
+            json={"enabled": False},
+            headers=auth_headers(member),
+        )
+        assert resp.status_code == 403
+
+    async def test_update_status_serves_the_cached_release_notes(self, client, db, settings_env):
+        from app.services.update_check import ReleaseInfo, record_result
+
+        await record_result(
+            db,
+            release=ReleaseInfo(
+                version="99.0.0",
+                url="https://github.com/vincentmakes/turbo-ea/releases/tag/v99.0.0",
+                notes="### Added\n- Something new",
+            ),
+            error=None,
+        )
+        await db.commit()
+
+        resp = await client.get(
+            "/api/v1/settings/update-status", headers=auth_headers(settings_env["admin"])
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["latest_version"] == "99.0.0"
+        assert body["release_notes"] == "### Added\n- Something new"
+        assert body["update_available"] is True
+        assert body["checked_at"]
+
+    async def test_update_status_is_empty_before_the_first_check(self, client, db, settings_env):
+        resp = await client.get(
+            "/api/v1/settings/update-status", headers=auth_headers(settings_env["admin"])
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["latest_version"] is None
+        assert body["release_notes"] == ""
+        assert body["update_available"] is False
+
+    async def test_member_cannot_read_update_status(self, client, db, settings_env):
+        """Same gate as the notification: a non-admin learns nothing here."""
+        resp = await client.get(
+            "/api/v1/settings/update-status", headers=auth_headers(settings_env["member"])
+        )
+        assert resp.status_code == 403
+
+    async def test_store_status_serves_the_cached_probe_result(self, client, db, settings_env):
+        """The Store tab's window onto an otherwise entirely silent daily job."""
+        from app.services.extension_store_check import record_result
+
+        await record_result(
+            db,
+            items=[{"key": "a", "name": "Acme", "version": "1.0.0"}],
+            error=None,
+        )
+        await db.commit()
+
+        resp = await client.get(
+            "/api/v1/settings/extension-store-status", headers=auth_headers(settings_env["admin"])
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["seeded"] is True
+        assert body["known_count"] == 1
+        assert body["error"] is None
+        assert body["checked_at"]
+        assert body["enabled"] is True
+
+    async def test_store_status_is_empty_before_the_first_check(self, client, db, settings_env):
+        resp = await client.get(
+            "/api/v1/settings/extension-store-status", headers=auth_headers(settings_env["admin"])
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["checked_at"] is None
+        assert body["seeded"] is False
+        assert body["known_count"] == 0
+
+    async def test_store_status_surfaces_a_failing_fetch(self, client, db, settings_env):
+        """Without this, "no notification arrived" and "the fetch has been
+        refused for a fortnight" look identical from the admin UI."""
+        from app.services.extension_store_check import record_result
+
+        await record_result(db, items=None, error="Store refused the request (HTTP 403)")
+        await db.commit()
+
+        resp = await client.get(
+            "/api/v1/settings/extension-store-status", headers=auth_headers(settings_env["admin"])
+        )
+        assert resp.json()["error"] == "Store refused the request (HTTP 403)"
+
+    async def test_member_cannot_read_store_status(self, client, db, settings_env):
+        resp = await client.get(
+            "/api/v1/settings/extension-store-status", headers=auth_headers(settings_env["member"])
+        )
+        assert resp.status_code == 403
+
+    async def test_manual_store_check_makes_no_request_when_notices_are_off(
+        self, client, db, settings_env
+    ):
+        """Off means off — the toggle governs the outbound traffic, not just
+        the bell, so the on-demand path must honour it too."""
+        from app.services.extensions import store_catalog
+
+        admin = settings_env["admin"]
+        await client.patch(
+            "/api/v1/settings/extension-notices-enabled",
+            json={"enabled": False},
+            headers=auth_headers(admin),
+        )
+
+        called = False
+
+        async def _never(_base_url):
+            nonlocal called
+            called = True
+            return [], None
+
+        original = store_catalog.fetch_store_catalog_safe
+        store_catalog.fetch_store_catalog_safe = _never
+        try:
+            resp = await client.post(
+                "/api/v1/settings/extension-store-check", headers=auth_headers(admin)
+            )
+        finally:
+            store_catalog.fetch_store_catalog_safe = original
+
+        assert resp.status_code == 200
+        assert resp.json()["disabled"] is True
+        assert called is False
+
+    async def test_manual_store_check_reports_what_it_found(self, client, db, settings_env):
+        from app.services.extensions import store_catalog
+
+        async def _catalogue(_base_url):
+            return [{"key": "a", "name": "Acme", "version": "1.0.0"}], None
+
+        original = store_catalog.fetch_store_catalog_safe
+        store_catalog.fetch_store_catalog_safe = _catalogue
+        try:
+            resp = await client.post(
+                "/api/v1/settings/extension-store-check",
+                headers=auth_headers(settings_env["admin"]),
+            )
+        finally:
+            store_catalog.fetch_store_catalog_safe = original
+
+        assert resp.status_code == 200
+        body = resp.json()
+        # The very first successful fetch seeds silently, by design.
+        assert body["new"] == 0
+        assert body["updates"] == 0
+        assert body["error"] is None
+        assert body["checked_at"]
+
+    async def test_member_cannot_trigger_a_store_check(self, client, db, settings_env):
+        resp = await client.post(
+            "/api/v1/settings/extension-store-check", headers=auth_headers(settings_env["member"])
+        )
+        assert resp.status_code == 403
+
+
+# -------------------------------------------------------------------
+# GET /settings/whats-new + PATCH /settings/announce-upgrades-enabled
+# -------------------------------------------------------------------
+
+
+class TestWhatsNewSettings:
+    async def test_any_authenticated_user_can_read_whats_new(self, client, db, settings_env):
+        """Deliberately *not* admin-gated, unlike /update-status: every user is
+        notified when the app is updated, so every user must be able to read
+        what changed."""
+        for who in ("admin", "member", "viewer"):
+            resp = await client.get(
+                "/api/v1/settings/whats-new", headers=auth_headers(settings_env[who])
+            )
+            assert resp.status_code == 200, who
+            body = resp.json()
+            assert body["version"]
+            assert "notes" in body
+
+    async def test_whats_new_requires_authentication(self, client, db, settings_env):
+        resp = await client.get("/api/v1/settings/whats-new")
+        assert resp.status_code == 401
+
+    async def test_announcements_default_to_enabled(self, client, db, settings_env):
+        resp = await client.get(
+            "/api/v1/settings/bootstrap", headers=auth_headers(settings_env["admin"])
+        )
+        assert resp.json()["announce_upgrades_enabled"] is True
+
+    async def test_admin_can_toggle_announcements(self, client, db, settings_env):
+        admin = settings_env["admin"]
+
+        resp = await client.patch(
+            "/api/v1/settings/announce-upgrades-enabled",
+            json={"enabled": False},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+
+        boot = await client.get("/api/v1/settings/bootstrap", headers=auth_headers(admin))
+        assert boot.json()["announce_upgrades_enabled"] is False
+
+    async def test_member_cannot_toggle_announcements(self, client, db, settings_env):
+        resp = await client.patch(
+            "/api/v1/settings/announce-upgrades-enabled",
+            json={"enabled": False},
+            headers=auth_headers(settings_env["member"]),
+        )
+        assert resp.status_code == 403
+
+
+# -------------------------------------------------------------------
+# GET /settings/release-notes
+# -------------------------------------------------------------------
+
+
+class TestReleaseNotesSettings:
+    """Notes for one *named* version, which is what a notification announced.
+
+    /whats-new answers "the most recent upgrade" — correct for the newest
+    notification and wrong for every older one still in the bell.
+    """
+
+    async def test_any_authenticated_user_can_read_changelog_notes(self, client, db, settings_env):
+        """Same posture as /whats-new — everyone is told about an upgrade."""
+        for who in ("admin", "member", "viewer"):
+            resp = await client.get(
+                "/api/v1/settings/release-notes?version=2.60.0",
+                headers=auth_headers(settings_env[who]),
+            )
+            assert resp.status_code == 200, who
+            body = resp.json()
+            assert body["version"] == "2.60.0"
+            assert body["source"] == "changelog"
+            # The bundled changelog really does describe 2.60.0.
+            assert "2.60.0" in body["notes"]
+
+    async def test_an_old_version_does_not_return_the_newest_notes(self, client, db, settings_env):
+        """The regression: clicking a stale notice showed the latest release."""
+        resp = await client.get(
+            "/api/v1/settings/release-notes?version=2.60.0&from_version=2.59.0",
+            headers=auth_headers(settings_env["member"]),
+        )
+        assert resp.status_code == 200
+        notes = resp.json()["notes"]
+        assert "## 2.60.0" in notes
+        assert "## 2.61.1" not in notes
+
+    async def test_without_a_version_it_falls_back_to_the_latest_span(
+        self, client, db, settings_env
+    ):
+        resp = await client.get(
+            "/api/v1/settings/release-notes", headers=auth_headers(settings_env["member"])
+        )
+        assert resp.status_code == 200
+        assert resp.json()["version"]
+
+    async def test_a_member_is_not_served_the_cached_github_body(self, client, db, settings_env):
+        """The cache is admin-only on /update-status; it stays so here."""
+        from app.services.update_check import ReleaseInfo, record_result
+
+        await record_result(
+            db,
+            release=ReleaseInfo(
+                version="99.0.0",
+                url="https://github.com/vincentmakes/turbo-ea/releases/tag/v99.0.0",
+                notes="### Added\n- Something unreleased",
+            ),
+            error=None,
+        )
+        await db.commit()
+
+        member = await client.get(
+            "/api/v1/settings/release-notes?version=99.0.0",
+            headers=auth_headers(settings_env["member"]),
+        )
+        assert member.status_code == 200
+        assert member.json()["notes"] == ""
+        assert member.json()["source"] == "none"
+
+        admin = await client.get(
+            "/api/v1/settings/release-notes?version=99.0.0",
+            headers=auth_headers(settings_env["admin"]),
+        )
+        assert admin.status_code == 200
+        assert "Something unreleased" in admin.json()["notes"]
+        assert admin.json()["source"] == "github"
+        assert admin.json()["is_installed"] is False
+
+    async def test_an_unknown_version_yields_an_empty_state(self, client, db, settings_env):
+        resp = await client.get(
+            "/api/v1/settings/release-notes?version=0.0.1",
+            headers=auth_headers(settings_env["admin"]),
+        )
+        assert resp.status_code == 200
+        assert resp.json()["notes"] == ""
+        assert resp.json()["source"] == "none"
+
+    @pytest.mark.parametrize("bad", ["banana", "2.61.0;DROP", "../../etc/passwd", ""])
+    async def test_a_malformed_version_is_rejected(self, client, db, settings_env, bad):
+        resp = await client.get(
+            f"/api/v1/settings/release-notes?version={bad}",
+            headers=auth_headers(settings_env["admin"]),
+        )
+        assert resp.status_code == 422
+
+    async def test_release_notes_require_authentication(self, client, db, settings_env):
+        resp = await client.get("/api/v1/settings/release-notes?version=2.60.0")
+        assert resp.status_code == 401
+
+
+# -------------------------------------------------------------------
 # GET /settings/file-uploads-enabled + PATCH /settings/file-uploads-enabled
 # -------------------------------------------------------------------
 
@@ -432,11 +904,14 @@ class TestBootstrapSettings:
         assert data["currency"] == "USD"
         assert data["date_format"] == "DD MMM YYYY"
         assert data["app_title"] == "Turbo EA"
+        assert data["navbar_bg"] == "#1a1a2e"
+        assert data["navbar_fg"] == "#ffffff"
         assert data["bpm_enabled"] is True
         assert data["ppm_enabled"] is False
         assert data["turbolens_enabled"] is True
         assert data["grc_enabled"] is True
         assert data["sponsor_button_enabled"] is True
+        assert data["gamification_enabled"] is False
         assert data["file_uploads_enabled"] is True
         assert "en" in data["enabled_locales"]
         assert data["fiscal_year_start"] == 1
@@ -476,6 +951,72 @@ class TestBootstrapSettings:
         """Used during boot, before the user has a token — must not require auth."""
         resp = await client.get("/api/v1/settings/bootstrap")
         assert resp.status_code == 200
+
+
+# -------------------------------------------------------------------
+# GET /settings/navbar-style + PATCH /settings/navbar-style
+# -------------------------------------------------------------------
+
+
+class TestNavbarStyleSettings:
+    async def test_get_default_navbar_style(self, client, db, settings_env):
+        """Navbar style endpoint is public (no auth required)."""
+        resp = await client.get("/api/v1/settings/navbar-style")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["navbar_bg"] == "#1a1a2e"
+        assert data["navbar_fg"] == "#ffffff"
+
+    async def test_admin_can_set_navbar_style(self, client, db, settings_env):
+        admin = settings_env["admin"]
+        resp = await client.patch(
+            "/api/v1/settings/navbar-style",
+            json={"navbar_bg": "#1B5E20", "navbar_fg": "#FFFFFF"},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        # Response echoes the saved (lowercased) values
+        data = resp.json()
+        assert data["navbar_bg"] == "#1b5e20"
+        assert data["navbar_fg"] == "#ffffff"
+
+        # Persisted and visible via GET + bootstrap
+        get_resp = await client.get("/api/v1/settings/navbar-style")
+        assert get_resp.json()["navbar_bg"] == "#1b5e20"
+        boot_resp = await client.get("/api/v1/settings/bootstrap")
+        assert boot_resp.json()["navbar_bg"] == "#1b5e20"
+        assert boot_resp.json()["navbar_fg"] == "#ffffff"
+
+    @pytest.mark.parametrize(
+        "bad_value",
+        ["red", "#12345", "#1234567", "#12345g", "", "1a1a2e"],
+    )
+    async def test_invalid_hex_rejected(self, client, db, settings_env, bad_value):
+        admin = settings_env["admin"]
+        resp = await client.patch(
+            "/api/v1/settings/navbar-style",
+            json={"navbar_bg": bad_value, "navbar_fg": "#ffffff"},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 422
+
+    async def test_member_cannot_set_navbar_style(self, client, db, settings_env):
+        member = settings_env["member"]
+        resp = await client.patch(
+            "/api/v1/settings/navbar-style",
+            json={"navbar_bg": "#212121", "navbar_fg": "#ffffff"},
+            headers=auth_headers(member),
+        )
+        assert resp.status_code == 403
+
+    async def test_viewer_cannot_set_navbar_style(self, client, db, settings_env):
+        viewer = settings_env["viewer"]
+        resp = await client.patch(
+            "/api/v1/settings/navbar-style",
+            json={"navbar_bg": "#212121", "navbar_fg": "#ffffff"},
+            headers=auth_headers(viewer),
+        )
+        assert resp.status_code == 403
 
 
 # -------------------------------------------------------------------
@@ -712,3 +1253,217 @@ class TestAISettingsAzure:
             headers=auth_headers(member),
         )
         assert resp.status_code == 403
+
+
+# -------------------------------------------------------------------
+# PATCH /settings/ai + POST /settings/ai/test — Amazon Bedrock (#1120)
+# -------------------------------------------------------------------
+
+
+class TestAISettingsBedrock:
+    """Bedrock keeps the AWS region in providerUrl and needs no API key."""
+
+    @staticmethod
+    def _payload(**overrides):
+        body = {
+            "enabled": True,
+            "provider_type": "bedrock",
+            "provider_url": "eu-central-1",
+            "api_key": "",
+            "model": "eu.anthropic.claude-sonnet-4-20250514-v1:0",
+            "enabled_types": ["Application"],
+            "portfolio_insights_enabled": False,
+        }
+        body.update(overrides)
+        return body
+
+    async def test_saves_without_an_api_key(self, client, db, settings_env):
+        """The IAM role of the container is the default credential source."""
+        admin = settings_env["admin"]
+        resp = await client.patch(
+            "/api/v1/settings/ai", json=self._payload(), headers=auth_headers(admin)
+        )
+        assert resp.status_code == 200
+
+        got = await client.get("/api/v1/settings/ai", headers=auth_headers(admin))
+        data = got.json()
+        assert data["provider_type"] == "bedrock"
+        assert data["provider_url"] == "eu-central-1"
+        assert data["api_key"] == ""
+        assert data["model"] == "eu.anthropic.claude-sonnet-4-20250514-v1:0"
+        # api_version belongs to Azure only
+        assert data["api_version"] == ""
+
+    async def test_region_is_required(self, client, db, settings_env):
+        admin = settings_env["admin"]
+        resp = await client.patch(
+            "/api/v1/settings/ai",
+            json=self._payload(provider_url=""),
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 400
+        assert "region" in resp.json()["detail"].lower()
+
+    async def test_a_url_is_not_a_region(self, client, db, settings_env):
+        admin = settings_env["admin"]
+        resp = await client.patch(
+            "/api/v1/settings/ai",
+            json=self._payload(provider_url="https://bedrock.eu-central-1.amazonaws.com"),
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 400
+
+    async def test_malformed_credentials_are_refused(self, client, db, settings_env):
+        admin = settings_env["admin"]
+        resp = await client.patch(
+            "/api/v1/settings/ai",
+            json=self._payload(api_key="sk-not-an-aws-key-pair"),
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 400
+        assert "ACCESS_KEY_ID" in resp.json()["detail"]
+
+    async def test_explicit_credentials_are_stored_encrypted(self, client, db, settings_env):
+        admin = settings_env["admin"]
+        resp = await client.patch(
+            "/api/v1/settings/ai",
+            json=self._payload(api_key="AKIAEXAMPLE:secret"),
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+
+        got = await client.get("/api/v1/settings/ai", headers=auth_headers(admin))
+        assert got.json()["api_key"] == "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022"
+
+    async def test_bedrock_is_a_valid_provider_type(self, client, db, settings_env):
+        admin = settings_env["admin"]
+        resp = await client.patch(
+            "/api/v1/settings/ai", json=self._payload(), headers=auth_headers(admin)
+        )
+        assert resp.status_code == 200
+
+    async def test_member_cannot_save_bedrock_settings(self, client, db, settings_env):
+        member = settings_env["member"]
+        resp = await client.patch(
+            "/api/v1/settings/ai", json=self._payload(), headers=auth_headers(member)
+        )
+        assert resp.status_code == 403
+
+    async def test_connection_test_does_not_demand_an_api_key(
+        self, client, db, settings_env, monkeypatch
+    ):
+        """Unlike the other commercial providers, Bedrock may have no key at all."""
+        from app.services import ai_service
+
+        admin = settings_env["admin"]
+        await client.patch("/api/v1/settings/ai", json=self._payload(), headers=auth_headers(admin))
+
+        seen = {}
+
+        async def fake_check(**kwargs):
+            seen.update(kwargs)
+            return {
+                "ok": True,
+                "available_models": ["eu.anthropic.claude-sonnet-4"],
+                "model_found": True,
+            }
+
+        monkeypatch.setattr(ai_service, "check_provider_connection", fake_check)
+
+        resp = await client.post("/api/v1/settings/ai/test", headers=auth_headers(admin))
+        assert resp.status_code == 200
+        assert resp.json()["model_found"] is True
+        assert seen["provider_type"] == "bedrock"
+        assert seen["api_key"] == ""
+        assert seen["provider_url"] == "eu-central-1"
+
+    async def test_connection_test_without_a_region_is_rejected(
+        self, client, db, settings_env, monkeypatch
+    ):
+        from app.services import ai_service
+
+        admin = settings_env["admin"]
+        # Save a valid config first, then blank the region directly — the PATCH
+        # guard would refuse it, so this covers a row written before the guard.
+        await client.patch("/api/v1/settings/ai", json=self._payload(), headers=auth_headers(admin))
+        from sqlalchemy import select
+
+        from app.models.app_settings import AppSettings
+
+        row = (await db.execute(select(AppSettings))).scalar_one()
+        general = dict(row.general_settings or {})
+        general["ai"] = {**general["ai"], "providerUrl": ""}
+        row.general_settings = general
+        await db.commit()
+
+        async def fail(**kwargs):
+            raise AssertionError("must not reach the provider without a region")
+
+        monkeypatch.setattr(ai_service, "check_provider_connection", fail)
+
+        resp = await client.post("/api/v1/settings/ai/test", headers=auth_headers(admin))
+        assert resp.status_code == 400
+        assert "region" in resp.json()["detail"].lower()
+
+
+# ---------------------------------------------------------------
+# Branding blobs must not ride along on every settings read
+# ---------------------------------------------------------------
+
+
+class TestBrandingBlobsAreDeferred:
+    """`custom_logo` / `custom_favicon` are up to 5 MB each and sit on the same
+    singleton row as every scalar setting.
+
+    With ~40 `select(AppSettings)` call sites — one per settings endpoint —
+    loading them eagerly meant reading a currency code pulled both binaries out
+    of Postgres, and the Admin → Settings General tab did that 15 times over.
+    They are deferred; only the serving endpoints and the workspace exporter
+    ask for the bytes.
+    """
+
+    def test_columns_are_deferred_on_the_mapper(self):
+        from sqlalchemy import inspect as sa_inspect
+
+        from app.models.app_settings import AppSettings
+
+        mapper = sa_inspect(AppSettings)
+        assert mapper.attrs["custom_logo"].deferred is True
+        assert mapper.attrs["custom_favicon"].deferred is True
+        # The mime columns stay eager — they are tiny and read on every boot.
+        assert mapper.attrs["custom_logo_mime"].deferred is False
+        assert mapper.attrs["custom_favicon_mime"].deferred is False
+
+    def test_info_endpoints_do_not_materialise_the_blob(self):
+        """They need a yes/no, so the presence check belongs in SQL."""
+        import inspect as py_inspect
+
+        from app.api.v1 import settings as settings_module
+
+        for func in (settings_module.get_logo_info, settings_module.get_favicon_info):
+            src = py_inspect.getsource(func)
+            assert "is_not(None)" in src, f"{func.__name__} should test presence in SQL"
+            assert "select(AppSettings)" not in src, (
+                f"{func.__name__} must not load the ORM row — that fetches the blob "
+                "only to call bool() on it."
+            )
+
+    def test_serving_endpoints_select_columns_directly(self):
+        import inspect as py_inspect
+
+        from app.api.v1 import settings as settings_module
+
+        logo_src = py_inspect.getsource(settings_module.get_logo)
+        favicon_src = py_inspect.getsource(settings_module.get_favicon)
+        assert "select(AppSettings.custom_logo" in logo_src
+        assert "select(AppSettings.custom_favicon" in favicon_src
+
+    def test_workspace_exporter_undefers_them(self):
+        """The bundle ships the branding as assets, so it does want the bytes."""
+        import inspect as py_inspect
+
+        from app.services.workspace_io import exporter
+
+        src = py_inspect.getsource(exporter.build_bundle)
+        assert "undefer(AppSettings.custom_logo)" in src
+        assert "undefer(AppSettings.custom_favicon)" in src

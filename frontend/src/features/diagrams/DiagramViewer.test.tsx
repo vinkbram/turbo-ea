@@ -1,0 +1,242 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router";
+
+/* ── mocks ─────────────────────────────────────────────────────── */
+
+// Keep `isAbortError` / `ApiError` real: `useAbortableEffect` imports the
+// former from this module, and these tests exercise the error path.
+vi.mock("@/api/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/api/client")>()),
+  api: { get: vi.fn() },
+}));
+vi.mock("@/hooks/useMetamodel", () => ({
+  useMetamodel: () => ({
+    types: [
+      {
+        key: "Application",
+        label: "Application",
+        icon: "apps",
+        color: "#0f7eb5",
+        fields_schema: [
+          {
+            section: "Main",
+            fields: [
+              {
+                key: "criticality",
+                label: "Criticality",
+                type: "single_select",
+                options: [
+                  { key: "high", label: "Highly critical", color: "#ff0000" },
+                  { key: "low", label: "Barely critical", color: "#00ff00" },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    relationTypes: [],
+    loading: false,
+  }),
+}));
+// Drags in the whole cards feature; the viewer only mounts it closed.
+vi.mock("@/components/CardDetailSidePanel", () => ({ default: () => null }));
+// jsdom never fires `Image.onload`, so the real composer would hang. Partial:
+// `drawio-shapes` reads the module's pure helpers when it paints the style.
+vi.mock("./cardLogoImage", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./cardLogoImage")>()),
+  composeCardLogoImage: vi.fn(async () => "data:image/png;base64,AAA"),
+}));
+
+import { api, ApiError } from "@/api/client";
+import { AuthProvider } from "@/hooks/AuthContext";
+import { CARD_IDS_CHUNK } from "@/api/cardsByIds";
+import type { User } from "@/types";
+import DiagramViewer from "./DiagramViewer";
+import { composeCardLogoImage } from "./cardLogoImage";
+import { DEFAULT_LAYER_COLOR } from "@/theme/tokens";
+
+const mockGet = vi.mocked(api.get);
+
+const admin = { id: "u1", email: "a@x", display_name: "Admin", permissions: { "*": true } } as unknown as User;
+
+function cardCell(cardId: string): string {
+  return (
+    `<object label="${cardId}" cardId="${cardId}" cardType="Application" id="c-${cardId}">` +
+    `<mxCell style="rounded=1;fillColor=#0f7eb5" vertex="1" parent="1">` +
+    `<mxGeometry x="0" y="0" width="180" height="50" as="geometry"/>` +
+    `</mxCell></object>`
+  );
+}
+
+function diagramXml(cardIds: string[]): string {
+  return (
+    `<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>` +
+    cardIds.map(cardCell).join("") +
+    `</root></mxGraphModel>`
+  );
+}
+
+function diagram(cardIds: string[]) {
+  return { id: "d1", name: "Big Landscape", type: "free", data: { xml: diagramXml(cardIds) } };
+}
+
+function idsOf(path: string): string[] {
+  return decodeURIComponent(path.slice("/cards?ids=".length)).split(",");
+}
+
+function renderViewer() {
+  return render(
+    <AuthProvider user={admin} refreshUser={async () => {}}>
+      <MemoryRouter initialEntries={["/diagrams/d1"]}>
+        <Routes>
+          <Route path="/diagrams/:id" element={<DiagramViewer />} />
+        </Routes>
+      </MemoryRouter>
+    </AuthProvider>,
+  );
+}
+
+const iframe = () => document.querySelector("iframe");
+
+/* ── tests ─────────────────────────────────────────────────────── */
+
+describe("DiagramViewer", () => {
+  beforeEach(() => {
+    mockGet.mockReset();
+  });
+
+  it("still renders the diagram when the card lookup fails (#1093)", async () => {
+    // The lookup only decorates the canvas with logos. A 414 from the proxy on
+    // a big diagram used to be reported as a missing diagram.
+    const d = diagram(["card-1"]);
+    mockGet.mockImplementation(async (path: string) => {
+      if (path === "/diagrams/d1") return d;
+      if (path.startsWith("/cards?ids=")) throw new ApiError("HTTP 414", 414, null);
+      throw new Error(`unexpected path ${path}`);
+    });
+    renderViewer();
+    await waitFor(() => expect(iframe()).not.toBeNull());
+    expect(screen.getByText("Big Landscape")).toBeInTheDocument();
+    expect(screen.queryByText("Diagram not found")).not.toBeInTheDocument();
+    // Exactly the stored document, logos and all left as they were.
+    expect(iframe()!.getAttribute("src")).toContain(encodeURIComponent(d.data.xml));
+  });
+
+  it("shows not-found only when the diagram itself cannot be loaded", async () => {
+    mockGet.mockImplementation(async () => {
+      throw new ApiError("HTTP 404", 404, null);
+    });
+    renderViewer();
+    await waitFor(() =>
+      expect(screen.getByText("Diagram not found")).toBeInTheDocument(),
+    );
+    expect(iframe()).toBeNull();
+  });
+
+  it("looks the cards up in batches that fit one request line", async () => {
+    const ids = Array.from({ length: CARD_IDS_CHUNK + 50 }, (_, i) => `card-${i}`);
+    mockGet.mockImplementation(async (path: string) => {
+      if (path === "/diagrams/d1") return diagram(ids);
+      if (path.startsWith("/cards?ids=")) {
+        return { items: idsOf(path).map((id) => ({ id, name: id, type: "Application" })) };
+      }
+      throw new Error(`unexpected path ${path}`);
+    });
+    renderViewer();
+    await waitFor(() => expect(iframe()).not.toBeNull());
+    const cardCalls = mockGet.mock.calls.filter((c) =>
+      (c[0] as string).startsWith("/cards?ids="),
+    );
+    expect(cardCalls).toHaveLength(2);
+    for (const c of cardCalls) {
+      expect(idsOf(c[0] as string).length).toBeLessThanOrEqual(CARD_IDS_CHUNK);
+      expect(c[1]).toHaveProperty("signal");
+    }
+  });
+
+  it("paints a card's logo into the document it hands DrawIO", async () => {
+    const d = diagram(["card-1"]);
+    mockGet.mockImplementation(async (path: string) => {
+      if (path === "/diagrams/d1") return d;
+      if (path.startsWith("/cards?ids=")) {
+        return {
+          items: [
+            { id: "card-1", name: "card-1", type: "Application", logo_updated_at: "2026-01-01" },
+          ],
+        };
+      }
+      throw new Error(`unexpected path ${path}`);
+    });
+    renderViewer();
+    await waitFor(() => expect(iframe()).not.toBeNull());
+    const src = decodeURIComponent(iframe()!.getAttribute("src")!.split("#R")[1]);
+    expect(src).toContain("data:image/png;base64,AAA");
+    expect(src).not.toBe(d.data.xml);
+  });
+
+  it("composes each logo on its type's colour, the default layer colour for an unknown type", async () => {
+    vi.mocked(composeCardLogoImage).mockClear();
+    mockGet.mockImplementation(async (path: string) => {
+      if (path === "/diagrams/d1") return diagram(["card-1", "card-2"]);
+      if (path.startsWith("/cards?ids=")) {
+        return {
+          items: [
+            { id: "card-1", name: "A", type: "Application", logo_updated_at: "2026-01-01" },
+            { id: "card-2", name: "B", type: "Mystery", logo_updated_at: "2026-01-01" },
+          ],
+        };
+      }
+      throw new Error(`unexpected path ${path}`);
+    });
+    renderViewer();
+    await waitFor(() => expect(iframe()).not.toBeNull());
+    const calls = vi.mocked(composeCardLogoImage).mock.calls.map((c) => c.slice(1));
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        ["apps", "#0f7eb5", 180, 50],
+        [undefined, DEFAULT_LAYER_COLOR, 180, 50],
+      ]),
+    );
+    expect(calls).toHaveLength(2);
+  });
+
+  describe("colour legend", () => {
+    function mockWithView(view: unknown, items: unknown[]) {
+      const d = { ...diagram(["card-1", "card-2"]), data: { ...diagram(["card-1", "card-2"]).data, view } };
+      mockGet.mockImplementation(async (path: string) => {
+        if (path === "/diagrams/d1") return d;
+        if (path.startsWith("/cards?ids=")) return { items };
+        throw new Error(`unexpected path ${path}`);
+      });
+    }
+
+    it("shows the saved colour-by legend, read-only", async () => {
+      mockWithView({ kind: "card_fields", fields: { Application: "criticality" } }, [
+        { id: "card-1", name: "A", type: "Application", attributes: { criticality: "high" } },
+        { id: "card-2", name: "B", type: "Application", attributes: {} },
+      ]);
+      renderViewer();
+      await waitFor(() => expect(screen.getByText("Application · Criticality")).toBeInTheDocument());
+      expect(screen.getByText("Highly critical")).toBeInTheDocument();
+      expect(screen.getByText("Barely critical")).toBeInTheDocument();
+      // card-2 has no value, so the "no value" swatch belongs in the key.
+      expect(screen.getByText("No value")).toBeInTheDocument();
+      expect(screen.getByText("1 cell colored")).toBeInTheDocument();
+      // The viewer cannot change the view, so it offers no reset.
+      expect(screen.queryByRole("button", { name: "Reset to card colors" })).toBeNull();
+      // One card lookup feeds both the logos and the legend.
+      expect(mockGet.mock.calls.filter((c) => (c[0] as string).startsWith("/cards?ids="))).toHaveLength(1);
+    });
+
+    it("shows no legend when the diagram is coloured by card type", async () => {
+      mockWithView({ kind: "card_type" }, [
+        { id: "card-1", name: "A", type: "Application", attributes: { criticality: "high" } },
+      ]);
+      renderViewer();
+      await waitFor(() => expect(iframe()).not.toBeNull());
+      expect(screen.queryByText("Highly critical")).toBeNull();
+    });
+  });
+});

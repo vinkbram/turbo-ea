@@ -47,6 +47,8 @@ The four MUI status hues. Wired into `palette.success/warning/error/info`, so `<
 | `STATUS_COLORS.info` | `#2196f3` | Informational, neutral feedback |
 | `STATUS_COLORS.neutral` | `#9e9e9e` | Draft, not set, archived |
 
+`WARNING_STRONG_COLOR` (`#ed6c02`, orange 800 — MUI's *default* `warning.main`, not wired into the app theme) is the warning drawn as a small icon or dot: a pending signature, an invited user, an at-risk project, a medium TurboLens finding. `STATUS_COLORS.warning` is too faint on white for a glyph (2.2:1); `RAG_COLORS.amber` (`#f57c00`) is the status-report amber, a different role.
+
 ### 2.3 Approval Status
 
 | Token | Hex |
@@ -129,6 +131,32 @@ Section spacing is `mb: 2`. Inline element gap is `gap: 1` or `gap: 1.5`.
 
 Default page header is `<Typography variant="h5">`. Use `variant="h6"` for in-card headers, `variant="subtitle2"` for tile labels.
 
+### 2.10 Lifecycle Phases
+
+One palette wherever a phase is drawn as a colour (card Lifecycle section, LDV phase dot, Lifecycle report, inventory phase filter and group-by, web portal lifecycle bar). Darker Material steps so a phase told apart by colour alone clears 3:1 on both papers.
+
+| Token | Hex |
+| --- | --- |
+| `LIFECYCLE_PHASE_COLORS.plan` | `#9e9e9e` |
+| `LIFECYCLE_PHASE_COLORS.phaseIn` | `#1976d2` |
+| `LIFECYCLE_PHASE_COLORS.active` | `#2e7d32` |
+| `LIFECYCLE_PHASE_COLORS.phaseOut` | `#ed6c02` |
+| `LIFECYCLE_PHASE_COLORS.endOfLife` | `#d32f2f` |
+
+### 2.11 Feature Palettes
+
+| Token | Use |
+| --- | --- |
+| `STATUS_CHIP_COLORS.{success,warning,error}` | A soft status chip: `fill` (Material 50) + `text` (800–900) — portal approval and data-quality chips |
+| `ROLE_COLOR_PRESETS` | The twelve swatches the role editor offers; `[0]` is a new role's colour |
+| `FIELD_TYPE_COLORS` | The field-type chip in the card-layout editor; `other` for a type without its own hue |
+| `PPM_GANTT_COLORS.{status}` | PPM Gantt bars per task status: `bar`, `progress`, `barSelected`, `progressSelected` |
+| `HEATMAP_RAMP.{light,dark}` | Ten discrete steps for a grid of counts (Matrix report). Continuous heatmaps use `CHART_SEQUENTIAL` |
+| `SURFACE_SHADOW.sticky` / `.hover` | Hairline under a pinned bar; lift of a clickable card under the pointer |
+| `THIRD_PARTY_BRAND.{microsoft,google,okta}` | The SSO providers' logo colours on the login page's sign-in button. The colour is the brand (data, like `ROLE_COLOR_PRESETS`): never re-tuned, never reused for anything else |
+| `MEDAL_COLORS.{gold,silver,bronze}` | Ranking tiers in TurboLens (gap-analysis product ranks, Dashboard quality tiers): `fill` for the medal (border, bar, icon), `text` for its label. The colours are the convention, like a brand: never re-tuned, never reused for a status |
+| `DELIVERABLE_COLORS.{soaw,adr,diagram}` | The accent per EA Delivery deliverable kind (initiative deliverable sections, New-artefact menu, SoAW header). Role aliases: orange 900, the info blue, the Application type colour |
+
 ---
 
 ## 3. Layout Patterns
@@ -158,7 +186,7 @@ Default page header is `<Typography variant="h5">`. Use `variant="h6"` for in-ca
 | --- | --- |
 | KPI / metric tile | `<MetricCard/>` (already a styled `Paper variant="outlined"`) |
 | Generic surface | `<Card>` (configured to default to `variant="outlined"`) |
-| Drag-and-drop card | `<Paper elevation={1}>` with hover elevation |
+| Drag-and-drop card | `<Paper elevation={1}>` with hover elevation. An **outlined** `<Card>` that becomes movable in an arrange mode (the homepage dashboards' customize mode) keeps its border and takes the `CARD_SHADOW` tokens instead: `soft` at rest (it can be picked up), `lifted` while dragged (it is in hand) |
 
 Do **not** mix `<Paper elevation={…}>` and `<Card>` in the same surface family — pick one.
 
@@ -194,6 +222,37 @@ Always include `startIcon={<MaterialSymbol icon="…" size={iconSize.sm} />}` ra
 - `size="small"` is reserved for **dense toolbars** and inline cell editors — not for dialog forms.
 - Stack fields with `<Stack spacing={2}>` or `<Box display="flex" flexDirection="column" gap={2}>`.
 
+**Field labels are static.** The theme (`buildTheme`, `src/theme/index.ts`) floats every `InputLabel`
+(`shrink`) and keeps every outlined notch open (`OutlinedInput.notched`), so a label always sits on the
+field's border — empty or filled, focused or not — and the outline never has to re-open after mount.
+The rules that follow from that, each of which shipped as a bug before it was written down:
+
+- **Never pin `shrink` / `notched` per field**, and never derive a label position from field state
+  (`shrink={value !== ""}`). The theme is the single owner; `src/theme/staticLabels.test.tsx` fails the
+  build on any per-field pin. The one sanctioned opt-out is a literal `slotProps={{ inputLabel: { shrink: false } }}`
+  with a comment saying why.
+- **A hand-composed `<FormControl><InputLabel>…<Select>` / `<OutlinedInput>` still passes `label`** — the
+  outline's `<legend>` is sized by that text, so a missing `label` draws the border through the floated label.
+- **`placeholder` is the affordance for "what goes here"**, not the label: with static labels the placeholder
+  is visible on an empty field, so write it as a hint (`e.g. acme/platform`), never as a repeat of the label.
+- `displayEmpty` on a `Select` is fine on its own now — the "All / None" placeholder renders under a label
+  that is already on the border.
+
+Why: MUI opens the notch by switching the `<legend>` from `max-width: 0.01px` to `100%`, and WebKit
+(Safari, iOS) does not re-lay out a percentage `max-width` on a legend inside a fieldset in some flex
+layouts — the multiline input root and a `Stack` parent. Any label that floated *after* mount (a value
+arriving from the server, the first keystroke, a focus) therefore rendered with the border through it
+([mui/material-ui#44988](https://github.com/mui/material-ui/issues/44988),
+[#46891](https://github.com/mui/material-ui/issues/46891); fix PR #48566 unmerged). With nothing left to
+transition, the bug has nothing to act on. Extensions inherit this through core's `ThemeProvider`.
+
+**Mandatory (required) metamodel fields** follow one pattern everywhere (reference: card detail + Create Card dialog):
+
+- **Edit contexts** mark them with MUI's own asterisk via the `required` prop on the control (`TextField required`, `FormControl required`) — never a hand-rolled `*` string inside an input label.
+- **Read contexts** pair a `error.main`-colored asterisk next to the field label with a `Tooltip` carrying `common:labels.required` (state is never color alone — §5), and an *empty* mandatory value renders as an outlined `Chip color="warning"` labeled with the same key instead of the em-dash.
+- **Enforcement** is edit-time, not create-time: creation may leave mandatory fields empty; saving a section is blocked (`validation:requiredEmpty` as the field's `error`/`helperText`, Save disabled) while a visible mandatory field in it is empty. The backend independently rejects clearing a filled required field, so surface `err.message` from a failed write rather than duplicating the rule client-side.
+- Boolean and read-only (calculated) fields are exempt — use `isEnforcedRequiredField` / `isEmptyAttrValue` / `missingRequiredFields` from `cardDetailUtils.tsx`, never a local re-implementation, so all surfaces (and the backend's data-quality zero-gate) agree on what counts as empty.
+
 ### 3.6 Tables & Grids
 
 | Use | Component |
@@ -202,6 +261,132 @@ Always include `startIcon={<MaterialSymbol icon="…" size={iconSize.sm} />}` ra
 | Small lists (≤ 30 rows), simple layouts | MUI `<Table>` |
 
 For MUI tables, table headers use `bgcolor: "action.hover"` for subtle distinction.
+
+**A long list of line items is grouped, subtotalled and totalled in the same
+table.** When a MUI table lists financial or similar lines that belong to
+periods or categories (the PPM Budget & Costs tab is the reference,
+`features/ppm/PpmCostTab.tsx`), use one level of grouping and no more: a header
+row per group on `bgcolor: "action.hover"` carrying a toggle `IconButton` with
+`aria-expanded` and a translated `aria-label`, the group label, a line count and
+the group's subtotals in `fontWeight: 700`; the lines beneath it rendered only
+while the group is open (a conditional render, not `Collapse` inside a table,
+which needs a `colSpan` wrapper and breaks column alignment); and a single
+grand-total row in a `TableFooter` on `bgcolor: "action.selected"`. Put each
+category in its own column (CapEx | OpEx | Total) rather than one Amount column
+plus a category chip, so the category is read by position and each column sums
+vertically. Numbers are right-aligned with `fontVariantNumeric: "tabular-nums"`.
+Open only the group the reader needs first (the current fiscal year) and open the
+group a saved line lands in, or the result of the save is hidden. Do not add a
+second level of subtotals inside a group, and do not make the footer sticky on a
+container that has no height limit, where `position: sticky` does nothing.
+
+**Every AG Grid gets column freeze.** Users must be able to pin a column to the
+leading edge so it stays readable while scrolling sideways. AG Grid Community
+renders pinned columns but ships no UI to pin one, so the affordance lives in
+`useColumnFreeze` (`src/components/grid/useColumnFreeze.ts`) and is wired into
+each grid in three lines:
+
+```tsx
+const columnFreeze = useColumnFreeze(gridRef, { frozen, onFrozenChange });
+const defaultColDef = useMemo(() => ({ …, headerComponentParams: columnFreeze.headerComponentParams }), [columnFreeze.headerComponentParams]);
+<Box ref={columnFreeze.containerRef} sx={{ …, ...columnFreeze.sx }}>
+  <AgGridReact … selectionColumnDef={columnFreeze.selectionColumnDef} />   // grids with row selection
+```
+
+`selectionColumnDef` pins the checkbox column. Without it a frozen column renders to the *left* of the checkboxes — AG Grid draws the entire pinned region ahead of everything unpinned, and the selection column's `lockPosition: "left"` only orders it within its own region.
+
+The hook feeds the *stock* header component a template with two extra pins
+(freeze on hover, unfreeze while frozen) — never hand-roll a `headerComponent`
+for this, as that loses sorting, the sort indicator, and the filter button.
+Persist the frozen colIds as **their own pref** and stamp them on with
+`applyFrozen()` — on every grid, including one that also stores a full
+`getColumnState()` snapshot. A snapshot is the wrong owner: its restore stops
+re-applying once the user drags or resizes a column, so a freeze made after
+that is saved and never restored. Strip `pinned` from the restored snapshot so
+the two can't fight. A frozen column is a per-user preference and must survive
+a reload like column visibility and width do. The same `frozenColumns` / `toggleFrozen` feed the
+per-row pin in the page's Columns tab (§3.11).
+
+**Every AG Grid gets column reordering.** Order is a per-user preference too,
+and dragging a column header is not a discoverable or touch-usable way to set
+it. It lives in `useColumnOrder` (`src/components/grid/useColumnOrder.ts`) and
+flows through **colDef array order**, exactly the way `pinned` flows through
+`applyFrozen()`:
+
+```tsx
+const columnOrder = useColumnOrder(gridRef, { order, onOrderChange });
+const cols = useMemo(() => columnOrder.applyOrder(columnFreeze.applyFrozen(withHide)), [...]);
+<AgGridReact onDragStopped={() => { columnOrder.syncFromGrid(); columnFreeze.syncFrozenFromGrid(); }} />
+```
+
+`applyOrder()` is the **single owner** of order. Never set `maintainColumnOrder`
+— it makes AG Grid ignore a colDefs order, which masks the preference entirely.
+If the page also persists a `getColumnState()` snapshot, restore it with
+`applyOrder: false`: that snapshot owns width and sort only, the same way it
+already stopped owning `hide` and `pinned`. Persist the colIds as their own
+`columnOrder` pref beside `frozenColumns`, and seed it from the snapshot's
+positions so an existing user's arrangement carries over.
+
+A stored id is never pruned just because its column is off screen — a page
+whose columns arrive late (Inventory's attribute and relation columns land only
+once the metamodel resolves) would otherwise lose every position on mount.
+`suppressMovable` / `lockPosition` columns keep their natural index and never
+join the permutation: those flags stop the *user* dragging a column, not a
+colDefs reorder from moving it. Pair `syncFromGrid` with
+`columnFreeze.syncFrozenFromGrid` on one `onDragStopped` — the same drag can
+move a column *and* pin it, and `onDragStopped` also fires for resizes, so both
+syncs no-op when nothing changed.
+
+**Grid edit mode gets a drag-fill handle.** Setting the same value on twenty
+rows must not be twenty double-click-type-tab cycles. AG Grid ships the
+gesture as `enableFillHandle`, but that lives in the Enterprise Range Selection
+module, so it is re-implemented in `useDragFill`
+(`src/components/grid/useDragFill.tsx`) — the same posture as column freeze.
+Wiring is three lines plus two render slots:
+
+```tsx
+const dragFill = useDragFill(gridRef, {
+  containerRef: columnFreeze.containerRef,   // borrowed, never minted here
+  enabled: () => gridEditMode,
+  isFillable: pageIsFillable,
+  onFill: handleGridFill,
+});
+<Box ref={columnFreeze.containerRef} sx={{ …, ...dragFill.sx }}>
+  <AgGridReact … {...dragFill.gridProps} />
+  {dragFill.overlay}                          // inside the wrapper
+</Box>
+{dragFill.dialog}                             // after it
+```
+
+Unlike freeze and reorder this is **edit-mode**-scoped, not grid-scoped: a grid
+with no editable cells shows no handle, so today only Inventory wires it. Four
+rules the module exists to hold, each of which has a cheap way to get wrong:
+
+- **One wrapper ref, minted by `useColumnFreeze`.** `useCellContextMenu` adds
+  React pointer handlers to that same element; `useDragFill` adds *none* — every
+  handler lives on the handle it renders, and the handle's `pointerdown`
+  `stopPropagation()`s so the cell menu's long-press never even arms. Hooks stay
+  clear of each other by construction, not by spread order.
+- **A hook never claims a `gridProps` key another hook already owns.**
+  `useRowGrouping` returns `onModelUpdated`; a second hook returning it would
+  silently win in a later spread and break grouping. `useDragFill` returns
+  `onCellFocused` alone and subscribes to everything else through
+  `api.addEventListener`, which is additive.
+- **The fill is write-then-reload, never optimistic.** It persists each row and
+  re-reads once at the end — it must not call `node.setDataValue()`, which would
+  re-fire `onCellValueChanged` and write every row twice, and it never touches a
+  `valueSetter`, which is what keeps it clear of the in-place-mutation stale-value
+  trap.
+- **Position is measured and written to `.style`, never React state** —
+  repositioning runs on every scroll frame. Use plain `left`/`top` from
+  `getBoundingClientRect()` deltas: AG Grid's `enableRtl` already mirrors the
+  rects, so a logical inset would mirror a second time (same trap §3.11 records
+  for drag handles).
+
+The anchor is the **focused** cell, not a hovered one, so the affordance is
+reachable by tap on touch; the handle is `role="button"` with a translated
+`aria-label` and a keyboard path (Enter/arrows/Enter) per §5, and its hit area
+grows under `@media (pointer: coarse)` while the dot stays small.
 
 ### 3.7 Status Representation
 
@@ -222,10 +407,18 @@ Always render status through one of these:
 | --- | --- |
 | Page-level load | `<CircularProgress/>` centered in a `min-height` Box |
 | Inline / top-of-section progress | `<LinearProgress/>` |
+| A value out of 100 (a `percentage` field, the data-quality score) | `<PercentBar/>` (`components/PercentBar.tsx`) — the bar + `NN%` pair; pass `color` only when the number is a verdict (data quality's band colour), never for a plain quantity |
+| Editing a value out of 100 | `<PercentageInput/>` (`components/PercentageInput.tsx`) — 5 % slider beside a free number box, 0–100 |
 | Empty list | Centered `<Typography variant="body2" color="text.secondary">` |
 | Recoverable error | `<Alert severity="error">` |
 
 Skeleton loaders are not used today — that's a deliberate choice. If introduced, add a section here.
+
+**Control-driven surfaces** (a grid or chart whose data reloads when a picker, tab or search box changes) have three additional rules — see the request-hook conventions in `CLAUDE.md` for the mechanics:
+
+- **The loading indicator starts when the control changes, not when the request does.** If the input is debounced, the debounce window is part of the loading state. A surface that looks settled while it is still showing the previous query's rows reads as a wrong answer, not a pending one.
+- **A failed fetch renders an `<Alert severity="error">`, never an endless spinner.** Keep the previous data behind the alert where there is any; blanking the view loses the user's context for no benefit.
+- **Don't blank to a spinner on every picker change when the previous render is still meaningful.** The exception is a view whose labels are drawn from the *current* selection while the body comes from the response — a matrix, a cross-tab — where showing the previous payload under the new headers is worse than a spinner, because nothing on screen signals the mismatch.
 
 ### 3.9 Icons
 
@@ -241,7 +434,7 @@ The **Layered Dependency View (LDV)** is Turbo EA's house notation for showing d
 - The **Card Detail** dependency section (the immediate neighbourhood of one card)
 - The **TurboLens Architect** target architecture (existing + proposed cards)
 
-It is implemented by `C4DiagramView` and `c4Layout` (file names retained for backwards compatibility — the public name of the view is **Layered Dependency View**).
+It is implemented by `LayeredDependencyView` and `layeredDependencyLayout` (card-detail wrapper: `LayeredDependencySection`). The one remaining `c4` identifier is the toggle-button / saved-report `chartMode` value `"c4"`, kept so existing saved reports keep resolving — leave it alone, and don't reintroduce `C4*` names elsewhere.
 
 **Grouping — the four EA layers, fixed order**
 
@@ -258,11 +451,12 @@ Layer order is invariant. Layer color = `LAYER_COLORS[layer]` from `theme/tokens
 
 | Property | Convention |
 | --- | --- |
-| Shape | Rounded rectangle, 200 × 72 px (`C4_NODE_W`, `C4_NODE_H` in `c4Layout.ts`) |
+| Shape | Rounded rectangle, 200 × 72 px (`LDV_NODE_W`, `LDV_NODE_H` in `layeredDependencyLayout.ts`) |
 | Color | Card type color from the metamodel (`CARD_TYPE_COLORS` / type record) |
 | Label | Card name (top, semibold) + card-type label (bottom, italic) |
+| Type icon | The metamodel icon, 16 px in the type color, top-left — moved beside the lifecycle dot when a logo takes that corner. Class `ldv-type-icon`, which image export strips (the glyph is a font ligature `html-to-image` cannot embed) |
 | Border — existing | 1.5 px solid, type color |
-| Border — proposed | 2 px dashed, type color, plus a green **NEW** badge top-right |
+| Border — proposed | 2 px dashed, type color, plus a green **NEW** badge top-left |
 | Hover | Connected nodes stay full opacity; unconnected nodes dim to 0.35 |
 
 **Edges**
@@ -272,8 +466,9 @@ Layer order is invariant. Layer color = `LAYER_COLORS[layer]` from `theme/tokens
 | Routing | Smooth-step (curved, orthogonal) |
 | Direction | Always source → target as defined in the metamodel `relation_type` |
 | Label | Forward label of the relation type (e.g. *uses*, *supports*, *runs on*) |
-| Style — idle | 1.5 px dashed (5 / 3 px) |
-| Style — hovered | 2 px solid, label background gains opacity |
+| Style — idle | 1.2 px, dash pattern from the **Line style** view option — solid, dotted (`1 4`, round cap), dashed (`5 3`, the default) or long dash (`12 5`). Presets only: line style is meaningful vocabulary in ArchiMate/UML/C4, so the set stays short and named. See `ldvLineStyle.ts` |
+| Style — hovered | 2 px solid, label background gains opacity — solid whichever idle style is set, so the highlight reads the same |
+| Style — severed | 2 px error colour, `3 3` dashed. A *state* (an endpoint retires at the viewed date), so it overrides both hover and the chosen idle style |
 | Cross-layer | Mirrored top/bottom handles so the line stays orthogonal |
 
 **Layout**
@@ -290,6 +485,15 @@ The view ships with a top-bar toolbar and is directly manipulable:
 - **Export** renders the whole graph (not just the visible viewport) to **PNG** or **SVG** via `html-to-image` + `getViewportForBounds`.
 - **Background** cycles dots → grid → none. Default is **dots**.
 - **Card display** menu: toggle the type label, toggle a lifecycle-status dot (`getCurrentPhase`), toggle **hierarchy markers** (a small chevron on a card that has a parent / children not currently on the diagram — purely informational, computed from `parent_id` + a consumer-supplied `hasChildren` flag, and disappears once the parent/child is revealed), and pick extra attribute fields. The first two chosen fields render on the card body; the full set (plus type and lifecycle) appears in the card's hover tooltip. Settings persist to `localStorage` (`tea.ldv.display.*`). Note the split of concerns: the **top-bar Card display menu controls what's drawn on cards**; the **bottom-left toolbar controls exploration** (Highlight / Expand / Reveal parent / Reveal children).
+- **Card types** menu (the funnel, left of Card display): which card types the view draws at all — scope, as distinct from what a card *says* (Card display) and how things are *drawn* (View options). One row per type ON the canvas, in metamodel order, each with the type's own glyph in its own colour and its card count; untick to hide. The list is built from the graph **before** the filter, so a hidden type stays listed with the count that ticking it would restore, and the button's badge counts only hidden types actually present. The centred card is never hidden, whatever its type (`filterHiddenTypes`), and the empty state carries its own **Show all** — the toolbar is not rendered there, so without it a reader who hid everything would have no way back. Persisted as `hiddenTypeKeys`.
+- **Aggregate relations** (View options, first row of the Relations group): a *level*, not a switch — **Off / By layer / By card type / By subtype** ([#1117](https://github.com/vincentmakes/turbo-ea/discussions/1117) asks for "card domain, card type, subtype etc."). Above Off, the cards are clustered into **`ldvCluster`** boxes headed with the group's glyph, label and count, and **two boxes are joined by exactly ONE line**, merged on the unordered pair of endpoints and carrying `data.count`. Six rules are load-bearing:
+  - **The four layer lanes are dropped while aggregating** — the one place in the view where they are not drawn. A lane fixes a box's row from its cards' layer, before anything is known about what the box connects to, so boxes that talk to each other land at opposite ends and their connectors run the height of the canvas and back; the same 17 lines then read as a thicket. Freed, one `layoutGroup` pass over the virtual graph puts connected boxes side by side (measured on the demo landscape: total line length down ~21%). Layer identity is not lost — it is what **By layer** groups on, and every box carries its card type's colour and glyph. This is the documented exception to "don't reorder the four layers" below, and it applies to aggregate mode only.
+  - **The centred card is never clustered** — it is the subject of the diagram, and boxing it would merge away the very lines the reader came for. TurboLens passes no `centerId`, so everything is clustered there.
+  - **Relations between two cards of one box stay individual lines** inside it; merging them would draw a connector from a box to itself.
+  - **One line per pair, whatever the types or directions** — a pair joined by three verbs drawn as three lines is the dense picture the reader turned this on to escape ([#1117](https://github.com/vincentmakes/turbo-ea/discussions/1117)). The verb survives on the line only while it stands for a single relation type (naming one of several would be a claim about the others); the count is always there, the tooltip names every verb behind it, and relations running both ways get an arrowhead at each end.
+  - **A connector must read as ONE line, or the merge is invisible.** The data rule above held on the demo landscape from the first cut and the screenshot still showed bundles, because four rendering choices each turned one line into what looks like several: (1) dagre was fed the pairs alphabetically (`lo → hi`), so the centred card had nine connectors on one side and two of them shared a handle slot — two lines leaving the same point of a card *is* a duplicate to the eye; the virtual edges are now oriented the way they are drawn (`forward`), so what points into the centre ranks above it and what it points to ranks below, and `spreadOverflow` moves the sixth-plus connector on a side to the left/right handles before staggering `pathOffset`; (2) a 1.2 px dotted idle stroke is what the eye reads as "several thin lines", so a connector is always **solid** with a width of `1.6 + min(2.8, log2(count))` px; (3) the count was 10 px text in the verb's bracket, so it is now a filled **pill** in the line's colour, with the verb beside it only while the line stands for a single relation type; (4) the card router's 12 px clearance and 12 px corridor separation are right for 1 px lines between cards and wrong beside a 400 px box, where two connectors 12 px apart along its edge read as one bundle — `routeLdvEdges` takes a `ChannelSpacing` (`ldvChannels.ts`) and aggregate mode passes `CONNECTOR_CLEARANCE` / `CONNECTOR_SEP` (28 / 22), with dagre's `ranksep` / `nodesep` derived from the same two numbers so a gap has room for the lines that will run through it. Boxes and the centred card stay obstacles: routing "around nothing" was tried and put lines straight through the centre card, which read as two lines between the boxes either side of it. `ldvAggregate.test.ts` runs every level over the demo fixture and pins pair uniqueness, conservation (`Σ count` + inside lines = relations) and that no two connectors of one node share both a handle and a `pathOffset`.
+  - **A box is laid out and routed as a virtual card** — `layoutGroup` inside a lane, `alignLanesX` across lanes, `routeLdvEdges` for every line. Those engines take a `SizeLookup` (`ldvHandles.ts`) and ask each node how big it is instead of assuming 200×80; omit it and every node is a card, exactly as before. A second router was tried first and is the thing to avoid: it meant a second set of rules for ports, obstruction and label placement, and two sets drift. Two size-dependent traps the card case hid, both of which shipped as overlapping boxes: `transposeRow` swaps two x positions outright, which only preserves separation between equally wide nodes, and `alignLanesX` bucketed rows by top-edge y, which puts two boxes of different heights on one rank into different rows and so never keeps them apart.
+  The count rides on `data.count`, never inside `relLabel` — the label's 24-char cap would eat it, and hiding the verbs must still leave the count. **A box drags like a lane**: `buildDisplayNodes` flips `draggable` on for `ldvCluster` exactly as for `ldvGroup`, its cards ride along as its React Flow children (clamped by `extent: "parent"`), the connectors degrade to smoothstep when their stored bends go stale, and positions are not persisted — the same bargain the lanes strike. **Create diagram works while aggregating, with a caveat said first** (`LdvExportAggregatedDialog`, shown before the name prompt): the export (`collectDiagramInputs`, `ldvDiagramExport.ts`, a pure function over the LIVE nodes so a dragged box exports where it was put) turns each box into a DrawIO swimlane container (`DiagramGroupInput`) with its cards as real mxGraph children at their RELATIVE positions, stamped `groupChild="1"` — the third container-child marker `isContainerChild` accepts, so the editor's fixed-height, capped-detail-rows, never-a-paste and detach rules all apply to them and the cards stay fully live (`cardId` on every one; perspectives, logos and sync walk the flat cell map). Each merged connector becomes a **decoration** edge (`DiagramConnectorInput`): a bare `<mxCell>` with no `<object>`, no `relationType`, no `relationId`, no `pending`, so `scanDiagramItems` falls through every branch, the stale check never sees it and deleting it asks nothing; its label carries the count and `relationEdgeStyle({ weight })` thickens the stroke and boxes the label. Lines drawn inside a box export as ordinary relation lines. A line standing for N relations cannot be re-linked later, which is exactly what the dialog says. Anything resolving a node's absolute position must walk the whole parent chain (`absolutePosition`), not one level.
 - **Bottom-left `Controls` are split into two groups** by a divider rule: a **view group** (**Fullscreen**, then zoom +/-, **Re-center**, **Reset view**) and an **exploration group** (Highlight / Expand / Reveal parent / Reveal children). Reset and Fullscreen live here, not in the top bar. The whole panel is hand-ordered: default zoom + fitView are disabled (`showZoom={false} showFitView={false}`) and every button is a custom `ControlButton`, so Fullscreen can sit first and the fitView frame icon (too like Fullscreen) is swapped for a map-pin. The divider is a full-width inline-styled `<div>` — a filled light-grey band with thin top/bottom rules (an earlier bare 1px line with margins let the canvas show through and read as a glitch).
   - **Fullscreen** (`fullscreen` / `fullscreen_exit`, first button): toggles fullscreen on the view container.
   - **Re-center** (`location_on` map-pin): custom `fitView()` button — the stock frame icon read too much like the Fullscreen button.
@@ -319,12 +523,104 @@ These are presentation/interaction concerns layered in the component — they do
 ✅ Do
 - Use the same view component everywhere a dependency graph is shown — consistency across Card Detail, Reports, and TurboLens is the whole point.
 - Mark proposed/uncommitted cards with the dashed border + **NEW** badge so users can distinguish them at a glance.
-- Use the relation type's `forward_label` for edges. If the relation has no label, fall back to the type key.
+- Use the relation type's `forward_label` for edges. If the relation has no label, fall back to the type key. This is §3.13's rule applied to an edge — the verb, always.
 
 ❌ Don't
-- Don't introduce a fifth layer or reorder the four. Layer identity is part of the standard.
+- Don't introduce a fifth layer or reorder the four. Layer identity is part of the standard. The single exception is aggregate mode, which drops the lanes entirely so the boxes can be placed by what they connect to (see **Aggregate relations** above); it is not a licence to reorder them anywhere else.
 - Don't reuse this view for runtime / deployment / sequence diagrams — it is a *dependency* view of the EA metamodel, not a behavioural diagram.
-- Don't substitute another graph library (vis.js, Cytoscape, mermaid) for the Layered Dependency View. Mermaid is still fine for one-off illustrative diagrams (e.g. ArchitectureDiagram in TurboLens reports), but the canonical interactive dependency view is React Flow + `c4Layout`.
+- Don't substitute another graph library (vis.js, Cytoscape, mermaid) for the Layered Dependency View. Mermaid is still fine for one-off illustrative diagrams (e.g. ArchitectureDiagram in TurboLens reports), but the canonical interactive dependency view is React Flow + `layeredDependencyLayout`.
+
+### 3.11 Grid Filter Sidebar
+
+> For the collapsible filter block in a *report toolbar* (rather than a grid sidebar), see §3.12 — it mirrors this section's header vocabulary.
+
+Every AG Grid page that filters server-side uses the same left-hand sidebar. The reference implementation is the **Inventory** sidebar (`features/inventory/InventoryFilterSidebar.tsx`); `AuditLogFilterSidebar`, `RiskFilterSidebar` and `ResourcesFilterSidebar` follow it. Reuse the shape — a sidebar that only *works* like the inventory but doesn't *look* like it is a bug.
+
+**Structure** — collapsed rail (44 px, chevron + active-filter count chip) · tabbed header (**Filters** / **Columns**, each with an 8 px primary dot when it has changes) · scrollable body of collapsible sections · 4 px drag resize handle (`MIN_WIDTH` 220 / `MAX_WIDTH` 480).
+
+**Every section header carries a glyph and a count.** Never a bare label:
+
+```tsx
+<SectionHeader
+  label={t("filter.types")}
+  icon="category"          // section glyph, size 16 — required
+  expanded={expandedSections.types}
+  onToggle={() => toggleSection("types")}
+  count={filters.types.length}   // primary Chip, height 18, hidden when 0
+/>
+```
+
+**Options are never plain checkbox rows.** Each row must carry the visual identity the entity has everywhere else in the app:
+
+| Option kind | Rendering |
+| --- | --- |
+| Card type | Checkbox + `<MaterialSymbol icon={type.icon} size={16} color={type.color}/>` + label resolved via `useTypeLabel()` |
+| Resource type / tag / other icon-bearing metamodel entity | Checkbox + its own `icon` (fall back to a sensible default, never nothing) |
+| Select option with a colour but no icon | Checkbox + a 10 px `borderRadius: "50%"` dot in that colour |
+| Mutually-exclusive state (approval, lifecycle, archived, severity) | A wrapped row of selectable `<Chip>`s — filled `bgcolor: color, color: "#fff"` when selected, outlined `borderColor/color: color` when not |
+| "No value" / empty | Italic `EmptyChip` (`text.secondary`, `fontStyle: "italic"`) |
+
+Take colours from `theme/tokens.ts` (`STATUS_COLORS`, `SEVERITY_COLORS`, `LAYER_COLORS`, …) or the entity's own `color` — never a fresh hex.
+
+**Search fields** get a `search` start adornment and, once non-empty, a `close` end-adornment button that clears them.
+
+**The Columns tab** mirrors the Filters tab, plus:
+
+- **A "Column order" section at the very top, collapsed by default** — `<ColumnOrderSection>` (`src/components/grid/ColumnOrderSection.tsx`), fed by the page's `columnOrder.orderedIds` / `applyOrder` (§3.6). It lists only the **visible** columns, and frozen ones first in their own `role="group"` block: pinning does not move a column in the grid's logical order, but AG Grid draws the whole pinned region ahead of everything unpinned, so a single flat list would disagree with the table and dragging a frozen row would produce no visible change at all. A drop across that boundary is a no-op — the freeze pin on each row is the way out, which is why the row is `[drag handle][label][ColumnFreezeToggle]` as flex siblings. Build the `items` from the **page's own column defs**, never from a static catalogue: that is what stops the id spaces drifting (Users stores visibility under `key` but the grid uses `colId`) and what covers columns no catalogue lists (Inventory's `core_status` exists only while archived cards are shown). The section deliberately does **not** participate in the tab's search box — reordering a filtered list by index is not sound.
+- The handle carries `{...attributes} {...listeners}` and **`touchAction: "none"`** — without it the browser claims a touch drag as a scroll and cancels it, so the feature is dead on a phone. Put the drag transform in an inline `style`, never `sx`: `stylis-plugin-rtl` flips X translations in emotion-processed CSS. Pass translated `accessibility.announcements` (dnd-kit's defaults are hardcoded English) and an `accessibility.container` inside the section, because the mobile filter Drawer is a MUI `Modal` and `aria-hidden`s the rest of `document.body` where dnd-kit would otherwise put its live region.
+- One `<MaterialSymbol>` per column in a second `<ListItemIcon>` (`minWidth: 24`) — the column picker is a list of glyph + label, not bare text.
+- An italic **Select all** row with an `indeterminate` checkbox.
+- A selected-count caption and a **Reset** button with a `restart_alt` icon.
+- Locked columns render checked + `disabled`, wrapped in a `<Tooltip placement="right">` explaining why, with `"&.Mui-disabled": { opacity: 0.7 }` so they stay readable.
+- **A freeze pin on every row** — `<ColumnFreezeToggle frozen onToggle/>` (`src/components/grid/ColumnFreezeToggle.tsx`), fed by the page's `columnFreeze.frozenColumns` / `toggleFrozen` (§3.6). It is the discoverable twin of the pin on the column header, and it must be a **sibling** of the `ListItemButton` inside a `Box sx={{ display: "flex" }}` — never a child, because a locked row disables its button and would swallow the pin's click, and a locked column is exactly the one worth freezing. Rows built with the shared `FilterCheckboxList` get it by passing `frozen` / `onToggleFrozen` on the item.
+
+**Filter/column state is persisted** under a `turboea.<page>.prefs` localStorage key through a defensive loader that validates every field and falls back to defaults — a malformed or stale entry must never break the page. Column visibility, `frozenColumns` and `columnOrder` each get their own field.
+
+✅ Do
+- Give each new section a glyph and a count, even when the section holds a single control.
+- Keep the sidebar fully controlled: it receives `filters` / `visibleColumns` / `frozenColumns` and their setters, plus pre-built option lists. It fetches nothing itself.
+
+❌ Don't
+- Don't ship a section header without an icon, or an option row that is just a checkbox and text.
+- Don't filter client-side over the fetched page when the grid pages server-side — that narrows one page, not the result set.
+
+---
+
+### 3.12 Report Toolbar Filters
+
+A report's filter block is the tallest thing in its toolbar, so it collapses. Use
+`features/reports/ReportFilterSection.tsx` — never hand-roll the header again (Portfolio
+and Capability Map had duplicated it near-verbatim before it was extracted).
+
+✅ Do
+- Render it inside the report's existing `toolbar={<>…</>}` fragment, so the block stays
+  inside `.report-toolbar` — print CSS hides that class wholesale, which is what keeps
+  filter controls out of every PDF. Filter *information* reaches print through
+  `printParams`, not the DOM.
+- Keep it **expanded by default** and persist the collapse as `filtersCollapsed` in the
+  report's saved-report config (the five-edit convention: `useState(false)` → restore with
+  `if (cfg.filtersCollapsed != null)` → `getConfig()` → persist dep array → `handleReset`).
+  The `!= null` guard is what lets a stored `false` survive.
+- Pass `count` — the **same integer the report puts in its print params** (both reports
+  already compute `activeFilterCount`), so a collapsed section on screen and the printed
+  header can never disagree. It counts what the section *contains*; a search box that lives
+  in another toolbar row is not part of it.
+- Let the header be a real button. The component gives you `aria-expanded`, `aria-controls`,
+  a `role="region"` body and a focus ring for free — the vocabulary of §3.11's
+  `FilterSectionHeader` (chevron → glyph → label → primary count chip) with the button
+  semantics that one lacks.
+
+❌ Don't
+- Don't nest the clear-all chip inside the toggle button. It is a **sibling** — a deletable
+  chip inside a `<button>` is a second tab stop inside the first and needs `stopPropagation`
+  on click *and* keydown to avoid toggling the section. Same reasoning as the freeze pin in
+  §3.11's `FilterCheckboxList`.
+- Don't add `unmountOnExit`: MUI's `Collapse` already applies `visibility: hidden`, so hidden
+  controls leave the tab order, and `aria-controls` must keep resolving.
+- Don't drop `width: "100%"` from the wrapper — it is what keeps the block on its own line in
+  the wrapping flex toolbar, so collapsing never reflows the rows above it.
+- Don't force-expand when a conditionally-rendered block reappears. A stored collapse is the
+  user's preference; an effect there fights it on every toggle.
 
 ---
 
@@ -368,12 +664,202 @@ Every user-visible string must use a translation key. See `CLAUDE.md` for the fu
 4. If it's a status hue, also wire it into the MUI palette in `src/theme/index.ts`.
 5. Confirm WCAG AA contrast against `#ffffff` and the dark `#1e1e1e` paper.
 
+### 3.13 Naming a Relation Type in the UI
+
+A relation type is named by its **verb**, read from the side under view —
+`useRelationLabel()` / `relationLabel(rt, locale, reverse)` (`hooks/useResolveLabel.ts`),
+with `reverse=true` when the card under view sits at the target end. That holds anywhere the
+type appears **alongside other relation types**: the inventory's filter facets and mass-edit
+picker, `RelationCellPopover` sections, card detail's Relations groups, the Survey Builder's
+relation list and the survey forms downstream of it, portals (admin and viewer), the
+calculation token catalogue, the Portfolio / Capability Map / Matrix report facets and
+legends, the diagram relation picker, and §3.10's edge labels.
+
+The reason is **parallel structure**, not taste: those lists are heterogeneous, and a verb is
+the only part of speech every relation type has. Swap one row to a noun and it reads as a
+different kind of thing than its neighbours — you cannot turn *uses* into a noun to match it.
+The model is Jira's inward/outward link labels, which our `label` / `reverse_label` pair
+mirrors exactly.
+
+**The one sanctioned exception is card detail's Lineage section**
+(`features/cards/sections/SuccessorsSection.tsx`), which heads its two sub-lists
+**Predecessors** and **Successors** (`cards:successors.*`). It earns the nouns because it is
+a *dedicated* section holding one relation type: there is nothing to be non-parallel with, the
+headings name two collections of cards rather than enumerating types, and the nouns are the
+domain vocabulary EA practitioners bring from LeanIX. Lineage is excluded from six lists so it
+cannot appear twice — card-detail Relations, Add Relations dialog, Descendant relations
+drawer, Metamodel admin Relations tab, Metamodel graph, Type detail drawer
+(`lib/successorRelation.ts`). It is **not** excluded anywhere else, which is exactly why the
+verb has to work in a mixed list.
+
+✅ Do
+- Resolve the verb per **row/side**, never from the type's static `source_type_key ===
+  cardTypeKey` test — that is true at both ends of a self-referencing type.
+- Lead with the related **card type** and use the verb as a disambiguator where the surface
+  already does (inventory facets: `Application · succeeds`).
+
+❌ Don't
+- Don't map a relation type to a noun in a list of relation types, however well the noun reads
+  on its own. A survey row labelled *Successors* beside one labelled *uses* was #1091's
+  second-guess fix and was reverted for this reason.
+- Don't invent a second name for a relation type in one surface. If a verb reads badly, fix it
+  in the metamodel — the verb is admin-editable and there is one definition.
+
+### 3.14 Free Text and Links
+
+A description, a comment, a note, a status report, a survey message — anything a person
+typed — is rendered read-only through **`LinkifiedText`** (`components/LinkifiedText.tsx`),
+which turns every `http://` / `https://` address into an MUI `Link` that opens in a new tab
+(`target="_blank" rel="noopener noreferrer"`, `underline="hover"`, `wordBreak: "break-all"`).
+It renders a **fragment** — text nodes and links, never a wrapper — so the call site keeps
+its own `Typography` / `<li>` / `Alert` (variant, colour, `pre-wrap`, `noWrap`) and the swap
+is one line: `{text}` → `<LinkifiedText text={text} />`. The tokenizer is the pure
+`splitLinks` in `lib/linkify.ts`; it never produces HTML, so there is no injection surface.
+
+Stored **rich text** (ADR and SoAW sections, a portal's card description) goes through
+**`sanitizeRichHtml`** (`lib/richHtml.ts`) — never a bare `DOMPurify.sanitize`, which drops
+`target` and leaves every anchor same-tab. The wrapper autolinks bare URLs in text nodes,
+sanitises last so stored and generated anchors share one policy, stamps `target`/`rel` on
+every anchor whose href is `http`, `https` or `mailto`, and strips any other href. It runs on
+a private DOMPurify instance so the SVG-thumbnail sanitisers never inherit the hook.
+
+Detection in prose is **`http(s)://` only** — no bare `www.`, no bare e-mails — the same
+allowlist the `url` field type enforces, chosen for zero false positives. `mailto:` is
+accepted as an *href* (a `url`-typed value, a stored anchor) but never detected in text.
+
+✅ Do
+- Route every read-only rendering of user text through `LinkifiedText`, including AG Grid
+  cells (`InventoryPage`'s `linkifiedCell`) and `ListItemText` primaries.
+- Render a `url`-typed value as ONE whole link (its scheme may be `mailto:`), not through the
+  tokenizer.
+- Guard a native row-click handler with `closest("a")`: AG Grid's `onRowClicked` fires before
+  React's `stopPropagation` can run, and `preventDefault` would cancel the link itself.
+
+❌ Don't
+- Don't linkify a truncated or line-clamped preview (a 100-character notification teaser, a
+  nowrap grid summary): a cut URL is a broken link. The full text is one click away.
+- Don't linkify model-generated text (TurboLens summaries): a URL the model emitted is not one
+  the user chose to share.
+- Don't pin `underline` or `color` on a `MuiLink` theme default to get this look — the
+  component carries its own; ~30 unrelated bare `<Link>`s would change.
+
+### 3.15 A Clickable Card Name in a List Row
+
+A card name that opens the card — card detail's Hierarchy children, Relations rows and
+Lineage lists — renders through **`ClickableCardName`** (`components/ClickableCardName.tsx`).
+It draws the type icon (or a type-colour dot) as a **sibling** of the name and puts the
+hover underline on the name span alone, so the icon and the gap are never underlined. The
+whole row stays the click target. Pass **`to`** (`/cards/<id>`) and the row is a real router
+link — an `<a href>` — so middle-click, Ctrl/Cmd-click and the browser's "Open in new tab"
+work, while a plain left click still navigates in-app; `onClick` is then only a side effect
+(close a drawer) and is skipped on modified clicks (`isModifiedClick`, `lib/modifiedClick.ts`).
+Without `to`, `onClick` is the whole action. Each of the three sections used
+to carry its own wrapper `Box` with `"&:hover": { textDecoration: "underline" }` holding
+icon and name together — that is the drift this exists to end.
+
+✅ Do
+- Reach for `ClickableCardName` for any new list row whose name opens a card; pass `icon`
+  + `iconColor` for a typed row, `dotColor` where the row is a relation.
+- Open a card through a link (`to`, or `Chip component={RouterLink} to=… clickable`), never
+  through `onClick={() => navigate(…)}` alone: a `div` with a click handler cannot be
+  middle-clicked or opened in a new tab (#1335). A link's side effect skips modified clicks.
+
+❌ Don't
+- Don't put a hover underline on a flex wrapper that also holds an icon or a chip.
+- Don't nest a link inside a link, or a button inside one: an `<a>` may not hold another
+  `<a>`, and a chip inside a row link is a second control a keyboard user cannot tell from
+  the row. Where a row also opens other cards (the sub-items drawer's `via` chips), the name
+  is one link and each chip is its own link beside it (`Chip component={RouterLink}`), on a
+  plain `ListItem` rather than a whole-row button.
+- Don't swap it for a whole-row `ListItemButton` to "fix" the underline: the background wash
+  is for rows that are entirely the control (search results), not for a row that also
+  carries an unlink button, a link-type chip or links of its own.
+
+### 3.16 Motion
+
+Motion is feedback, never decoration, and nothing may depend on it to be understood. The
+reference implementation is TurboRPG mode, gamified data quality
+(`features/cards/gamification/`), which an administrator turns on in Settings → General →
+Modules. The data quality ring (`DataQualityPill`) and the sticky score bar's figure — a
+small outlined chip-button with a trailing chevron, tooltip **Raise score** — open one
+breakdown; the docked side panel and its small-screen drawer
+(`DataQualityBreakdownHost`) both show the one `DataQualityBreakdownContent` over
+`useDataQualityBreakdown`; never fork a second copy.
+
+A breakdown row jumps to where its slot is filled and asks that section to **open for
+editing** (`CardDetailContent`'s `editOn(anchor)`, the Stakeholders tab's `addOn`): one
+request object per jump, carrying its nonce and what to edit (`fieldKey`, `tagGroupId`,
+`relation`). A section acts on it through `useEditRequest(request, canAct, act)`
+(`hooks/useEditRequest.ts`): once per request, never again after a remount (a Card-tab
+section remounts when the user returns to the tab), and **deferred until `canAct`** — the
+user's edit rights plus whatever loads after mount (the tag groups, the relation list and
+types). A field is focused through its edit wrapper's `data-field-key`
+(`focusFieldControl`). No request, or no edit rights, leaves the jump an expand-and-scroll.
+
+- **Durations** (Material 3 range): 100–200 ms for state changes (a pop is 300 ms with its
+  overshoot, the impact flash 180 ms), **500 ms** for fills (`FILL_MS`), **650 ms** for a
+  flight (`FLIGHT_MS`), and at most **1.2 s** for a celebration (`CONFETTI_MS`). The
+  constants live in `gamification/scoreGain.ts`; reuse them.
+- **Easing tokens**: `EASE_DECELERATE` (`cubic-bezier(0, 0, 0, 1)`) for fills and anything
+  that arrives; `EASE_OVERSHOOT` (`cubic-bezier(0.34, 1.56, 0.64, 1)`) for a pop only —
+  never on a bar or a number, which must land exactly on the value.
+- **Animate `transform` and `opacity` only.** A bar grows with `transform: scaleX(...)` from
+  its start edge, a ring pulses with `scale` + `opacity`; never `width`, `height`, `top`,
+  `left` or `box-shadow`, which relayout or repaint every frame.
+- **Glow rule**: a glow is a **static** `box-shadow` on its own element whose `opacity` is
+  what animates (`dq-impact-glow`) — the shadow is painted once and the fade stays on the
+  compositor. Never animate the shadow itself.
+- **Flights** (something travelling from where the user acted to where the value lives, as
+  `GainFlight` carries a gain from the saved section to the score): portal a
+  `position: fixed`, `pointer-events: none` element into `document.body`, measure both ends
+  once on mount with `getBoundingClientRect()`, and move it with the **Web Animations API**
+  (`el.animate(keyframes, { duration, easing, fill: "forwards" })`) along a quadratic arc
+  sampled into keyframes (`flightKeyframes`), `transform` + `opacity` only. Keep the duration
+  **fixed** (`FLIGHT_MS`) — the arc and the distance scale, the timing does not — and let the
+  landing (`onfinish`) be the moment the destination reacts, so the effect reads as cause
+  and impact. Guard for a missing `Element.prototype.animate` with a timer of the same
+  length, and skip the flight (react at once) when either end is missing or motion is
+  reduced. A destination that is itself in transition must not be measured mid-way: a
+  `Slide`-in bar hands its box over from `onEntered` and takes it back on `onExit`
+  (`StickyScoreBar`'s `onFigureRef`), and the flight waits a short, fixed `TARGET_WAIT_MS`
+  for a box that is not there yet before it gives up. Trailing copies run the same
+  keyframes with a delay and `fill: "both"`.
+- **Keyframes are a CSS string injected once** into a `<style>` element (`DQ_MOTION_CSS` /
+  `injectDqMotionStyles`, the pattern of `TIMELINE_PULSE_KEYFRAMES`), and run through class
+  names (`dq-pop`, `dq-float`, …). To replay a CSS animation without remounting, alternate
+  two identical keyframes (`dq-pop` / `dq-pop-alt`).
+- **Every animation respects `prefers-reduced-motion`**: the keyframes and the classes that
+  play them sit inside `@media (prefers-reduced-motion: no-preference)`, a
+  `@media (prefers-reduced-motion: reduce)` block switches them off, and components read
+  `useReducedMotion()` to render the static fallback (instant values, a static chip, no
+  particles).
+- **Announce, don't only show**: a change that animates is also told once through an
+  `aria-live="polite"` region.
+
+✅ Do
+- Celebrate gains only. A loss caused by the user's own edit may be shown as its toned-down
+  mirror (points leaving: a drain, a count-down, a brief dim, an error-coloured "−X%"),
+  never with a flash, a pop, particles or a caption; a reset or a failed save updates the
+  value without movement.
+- Keep celebrations rare and earned (milestones), behind the admin toggle, and remove their
+  DOM when they finish (`setTimeout` cleared on unmount).
+- Share the moving part between the places that show the same value (`ScoreBar` in the pill
+  and the sticky bar), so they always move the same way.
+
+❌ Don't
+- Don't add a motion library; CSS keyframes and transitions cover it.
+- Don't hardcode colours in keyframes or particles — take them from `@/theme/tokens`
+  (`STATUS_COLORS`, `brand`) or the band colour (`bandColor`).
+- Don't loop an animation or start one the user did not cause.
+
 ---
 
 ## 8. Related Files
 
 - [`src/theme/tokens.ts`](./src/theme/tokens.ts) — design tokens
 - [`src/theme/index.ts`](./src/theme/index.ts) — `buildTheme()` and re-exports
+- [`src/components/LinkifiedText.tsx`](./src/components/LinkifiedText.tsx) — free text with clickable addresses (§3.14)
+- [`src/lib/richHtml.ts`](./src/lib/richHtml.ts) — the one sanitiser for stored rich text (§3.14)
 - [`src/components/MaterialSymbol.tsx`](./src/components/MaterialSymbol.tsx)
 - [`src/features/reports/MetricCard.tsx`](./src/features/reports/MetricCard.tsx)
 - [`src/features/reports/ReportShell.tsx`](./src/features/reports/ReportShell.tsx)

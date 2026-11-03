@@ -51,7 +51,7 @@ For at ændre værtsporten skal du angive `HOST_PORT` i `.env` (standard `8920`)
 
 ## Trin 3: Indlæs demodata (valgfrit)
 
-Turbo EA kan starte tom (kun den indbyggede metamodel) eller med datasættet **NexaTech Industries**-demo, som er ideelt til evaluering, træning og udforskning af funktioner.
+Turbo EA kan starte tom (kun den indbyggede metamodel) eller med datasættet **NexaTech Industries**-demo, som er ideelt til evaluering, træning og udforskning af funktioner. Det indeholder produktlogoer på applikationer og IT-komponenter, tre publicerede webportaler (et applikationskatalog, en leveranceportefølje og proceshuset), et publiceret diagram, grupperede og markerede diagrammer samt et kapabilitetskort, der starter på makroniveau.
 
 Angiv seed-flaget i `.env` **før den første opstart**:
 
@@ -71,6 +71,13 @@ Kør derefter `docker compose up -d` (hvis du allerede er startet, se "Nulstil o
 | `RESET_DB` | `false` | Slet alle tabeller og genopret fra bunden ved opstart |
 
 `SEED_DEMO=true` inkluderer allerede BPM- og PPM-data — du behøver ikke angive delmængde-flagene separat.
+
+!!! note "Demodata indlæses kun én gang"
+    Hver seeder kører **én gang pr. installation** og registrerer det. Sletter du
+    demoindhold — et eksempeldiagram, en demoundersøgelse — er det permanent: det
+    kommer ikke tilbage ved næste genstart, heller ikke selvom `SEED_DEMO=true`
+    stadig er sat. Nulstil databasen for at få demodatasættet tilbage (se
+    *Nulstil og genindlæs* nedenfor).
 
 ### Demoadministratorkonto
 
@@ -167,6 +174,31 @@ Placér `cert.pem` og `key.pem` i `./certs/` (mappen monteres skrivebeskyttet i 
 
 For opsætninger bag en eksisterende reverse proxy (Caddy, Traefik, Cloudflare Tunnel), lad `TURBO_EA_TLS_ENABLED=false` stå, og lad proxyen håndtere TLS.
 
+## Netværkseksponering
+
+Turbo EA rummer et kort over hele dit IT-landskab (applikationer, leverandører, omkostninger og risici), så kør det som en intern applikation. Det har ikke brug for indgående adgang fra internettet, og dets valgfrie udgående kald (Udvidelsesbutikken, det daglige tjek for en nyere version, en AI-udbyder) går ud via din normale udgående forbindelse.
+
+- **Hold det væk fra det åbne internet.** Udgiv det på dit private netværk eller bag en intern load balancer eller ingress i stedet for på en offentlig adresse.
+- **Giv kun godkendte virksomhedsenheder adgang.** Tilgå det via din VPN eller en zero trust-adgangsgateway (for eksempel Cloudflare Access foran en Cloudflare Tunnel, Microsoft Entra Private Access eller Zscaler Private Access), og kræv en administreret, kompatibel enhed i din identitetsudbyders politik for betinget adgang.
+- **Behold single sign-on.** Netværksbegrænsninger supplerer [SSO](../admin/sso.md) og roller; de erstatter dem ikke.
+- **Hold øje med, hvem der logger på.** [Revisionsloggen](../admin/audit-log.md) registrerer hvert login, mislykket forsøg og spærring med klientens IP-adresse — det spor, en gennemgang af insidertrusler eller kompromitterede konti begynder med. Bag en load balancer eller en ingress skal du sætte `NGINX_TRUSTED_PROXIES` på edge-nginx'en (og lade `TRUST_PROXY_HEADERS` være slået til i backend), så den registrerer hver brugers adresse i stedet for load balancerens — se [Klientens IP-adresse](../admin/audit-log.md#client-ip-address).
+
+Nogle funktioner findes netop for at nå personer uden for den grænse: et [publiceret diagram](../guide/diagrams.md), der er indlejret på et eksternt websted, en offentlig [webportal](../admin/web-portals.md) og en AI-assistent, der forbinder til [MCP-serveren](../admin/mcp.md) fra sin leverandørs cloud. Hver af dem kræver en vej til Turbo EA, så slå dem bevidst til: hold dem på det interne netværk, hvor du kan, og eksponér ellers kun det, de har brug for.
+
+De fleste cloud-eksempler i [Kubernetes og cloud](../admin/kubernetes.md) og alle skabeloner i [Administrerede containertjenester](../admin/managed-containers.md) udgiver et offentligt endpoint, så en første udrulning kan nås. Begge sider forklarer, hvordan du gør det privat før produktion.
+
+## Tillad indlejring af diagrammer (valgfrit)
+
+Et [udgivet diagram](../guide/diagrams.md) kan indlejres på et andet websted — en Confluence-side, en intranetportal — men kun hvis du navngiver det websted først. Som standard må intet eksternt websted overhovedet placere Turbo EA i en ramme.
+
+```dotenv
+TURBO_EA_EMBED_ALLOWED_ORIGINS=https://dinvirksomhed.atlassian.net
+```
+
+Adskil flere oprindelser med komma. Genstart stakken, for at ændringen træder i kraft.
+
+Dette gælder **kun** siderne med udgivne diagrammer. Selve applikationen — inklusive diagrameditoren — kan under alle omstændigheder ikke indlejres, og udgivne links virker fortsat, når de åbnes direkte, også uden denne indstilling.
+
 ## Fastlås en version
 
 `docker compose pull` defaulter til `:latest`. For at fastlåse til en specifik udgivelse i produktion skal du angive `TURBO_EA_TAG`:
@@ -180,6 +212,9 @@ Udgivne versioner tagges `:<full-version>`, `:<major>.<minor>`, `:<major>` og `:
 ## Brug en eksisterende PostgreSQL
 
 Hvis du allerede kører en administreret eller delt PostgreSQL-instans, så peg backenden på den og spring den medfølgende `db`-tjeneste over.
+
+!!! tip "Kører du på Kubernetes?"
+    [Helm-chartet](../admin/kubernetes.md) installerer Turbo EA på EKS, AKS, GKE eller enhver anden klynge mod netop sådan en ekstern PostgreSQL; samme side gennemgår hver cloud. Uden en klynge dækker siden [Administrerede containertjenester](../admin/managed-containers.md) Azure Container Apps, Cloud Run og ECS Fargate.
 
 Opret databasen og brugeren på din eksisterende server:
 
@@ -199,6 +234,32 @@ POSTGRES_PASSWORD=your-password
 ```
 
 Start derefter som sædvanligt: `docker compose up -d`. Den medfølgende `db`-tjeneste er stadig defineret i `docker-compose.yml`; du kan enten lade den køre tomt eller stoppe den eksplicit.
+
+### Forbindelsesbudget
+
+Backend'en kører som én enkelt proces og åbner **op til `DB_POOL_SIZE + DB_MAX_OVERFLOW` forbindelser — 30 som standard**. Den medfølgende `db`-tjeneste tillader 100, så standardværdierne giver aldrig problemer der. En hostet instans på et billigt abonnement begrænser ofte databasen til langt under 30, og PostgreSQL svarer så:
+
+```
+too many connections for database "turboea"
+```
+
+Kontrollér dine grænser, før du skifter:
+
+```sql
+SELECT datname, datconnlimit FROM pg_database WHERE datname = 'turboea';
+SELECT rolname, rolconnlimit FROM pg_roles    WHERE rolname = 'turboea';
+SHOW max_connections;
+```
+
+`-1` i `datconnlimit` eller `rolconnlimit` betyder «ingen specifik grænse»; alt under 30 kræver enten en hævet grænse eller en mindre pool:
+
+```dotenv
+DB_POOL_SIZE=8
+DB_MAX_OVERFLOW=2
+DB_POOL_TIMEOUT=30
+```
+
+En mindre pool betyder færre samtidigt betjente forespørgsler, ikke tabte forespørgsler: når poolen er fuld, venter en forespørgsel op til `DB_POOL_TIMEOUT` sekunder på en ledig forbindelse. Efterlad et par forbindelser til backup og dine egne `psql`-sessioner.
 
 ## Verificering af images
 

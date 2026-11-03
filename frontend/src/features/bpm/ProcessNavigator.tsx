@@ -10,11 +10,19 @@ import {
   useMemo,
   useCallback,
   useRef,
+  lazy,
+  Suspense,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router";
 import Box from "@mui/material/Box";
+import { alpha, useTheme, type Theme } from "@mui/material/styles";
 import Typography from "@mui/material/Typography";
+import LinkifiedText from "@/components/LinkifiedText";
+import ElementTypeChip from "./ElementTypeChip";
+import { elementTypeInfo } from "./elementTypes";
+import { calledProcessPath } from "./calledProcess";
+import { useLinkTypeColors } from "./useLinkTypeColors";
 import TextField from "@mui/material/TextField";
 import InputAdornment from "@mui/material/InputAdornment";
 import Chip from "@mui/material/Chip";
@@ -41,87 +49,99 @@ import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Skeleton from "@mui/material/Skeleton";
 import Autocomplete from "@mui/material/Autocomplete";
 import Checkbox from "@mui/material/Checkbox";
+import Dialog from "@mui/material/Dialog";
+import DialogContent from "@mui/material/DialogContent";
+import AppBar from "@mui/material/AppBar";
+import Toolbar from "@mui/material/Toolbar";
+import Button from "@mui/material/Button";
+import Alert from "@mui/material/Alert";
 import DOMPurify from "dompurify";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import ApprovalStatusBadge from "@/components/ApprovalStatusBadge";
+import ColumnCountPicker from "@/components/ColumnCountPicker";
+import {
+  columnGridProps,
+  nestedColumns,
+  nestedGridProps,
+  DEFAULT_COLUMNS,
+  type ColumnCount,
+} from "@/components/cardColumns";
 import { api } from "@/api/client";
+import { failureMessage, wordFailure } from "@/lib/failureMessage";
 import { useMetamodel } from "@/hooks/useMetamodel";
+import { useCardSubtypeLabel } from "@/hooks/useCardSubtypeLabel";
 import { useSubtypeLabel } from "@/hooks/useResolveLabel";
 import { useAuth } from "@/hooks/useAuth";
+import { formatDateWith, getCachedDateFormat } from "@/hooks/useDateFormat";
+import { getPhaseLabels } from "@/lib/lifecyclePhases";
+import { useProcessTypeOptions } from "./useProcessTypeOptions";
+import {
+  FULL_CAPABILITIES,
+  ProcessNavigatorProvider,
+  useNavigatorCapabilities,
+  useNavigatorMeta,
+  useNavigatorSource,
+} from "./ProcessNavigatorContext";
+import type {
+  NavigatorCapabilities,
+  NavigatorMeta,
+  NavigatorStep,
+  ProcessFlowPayload,
+  ProcessNavigatorSource,
+} from "./ProcessNavigatorContext";
+import type { ProcessElement, ProcessFlowVersion } from "@/types";
+import { readableTextColor } from "@/lib/color";
+import {
+  BPM_AUTOMATED_STEP_TINT,
+  BPM_CALLED_PROCESS_COLOR,
+  EOL_WARNING_COLOR,
+  BPM_FLOW_ACCENT_COLOR,
+  CARD_TYPE_COLORS,
+} from "@/theme/tokens";
+import {
+  ATTR_COLORS,
+  DEFAULT_LEVEL,
+  UNSET_COLOR,
+  buildTree,
+  filterTreeByOrgs,
+  findNode,
+  flatCollect,
+  getCardColor,
+  getMaxLevel,
+  groupByLane,
+  groupHouseRows,
+  legendItems,
+  loadOpeningConfig,
+  matchingIds,
+  matrixCell,
+  moveRow,
+  nameMatches,
+  nameOrId,
+  orderRows,
+  readOpeningState,
+  reorderSiblings,
+  stateToParams,
+  STORAGE_KEY,
+  zoomInto,
+  type ColorOverlay,
+  type ProcItem,
+  type ProcNode,
+  type RefItem,
+  type ViewMode,
+} from "./processNavigatorState";
 
-/* ================================================================== */
-/*  Types                                                              */
-/* ================================================================== */
-
-interface AppData {
-  id: string;
-  name: string;
-  subtype?: string;
-  attributes?: Record<string, unknown>;
-  lifecycle?: Record<string, string>;
-  rel_attributes?: Record<string, unknown>;
-}
-
-interface DataObjRef {
-  id: string;
-  name: string;
-}
-
-interface ProcItem {
-  id: string;
-  name: string;
-  subtype?: string;
-  parent_id: string | null;
-  attributes?: Record<string, unknown>;
-  lifecycle?: Record<string, string>;
-  app_count: number;
-  total_cost: number;
-  apps: AppData[];
-  data_objects: DataObjRef[];
-  org_ids: string[];
-  ctx_ids: string[];
-  has_diagram?: boolean;
-  element_count?: number;
-}
-
-interface RefItem {
-  id: string;
-  name: string;
-}
-
-interface ProcNode extends ProcItem {
-  children: ProcNode[];
-  level: number;
-  deepAppCount: number;
-  deepCost: number;
-  deepUniqueApps: Map<string, AppData>;
-  deepDataObjects: Map<string, DataObjRef>;
-}
-
-interface ProcessElementData {
-  id: string;
-  process_id: string;
-  bpmn_element_id?: string;
-  element_type: string;
-  name: string;
-  documentation?: string;
-  lane_name?: string;
-  is_automated: boolean;
-  sequence_order: number;
-  application_id?: string;
-  application_name?: string;
-  data_object_id?: string;
-  data_object_name?: string;
-  it_component_id?: string;
-  it_component_name?: string;
-  custom_fields?: Record<string, unknown>;
-}
-
-type ColorOverlay = "processType" | "maturity" | "automationLevel" | "riskLevel";
-type ViewMode = "house" | "matrix" | "dependencies";
+const LazyBpmnViewer = lazy(() => import("./BpmnViewer"));
 
 /* ================================================================== */
 /*  Constants                                                          */
 /* ================================================================== */
+
+/** A translucent wash over a card-coloured header, in the header's own text colour: white on a
+ *  dark header, black on a pale one (`readableTextColor`), so the drag handle, the "+N" chip and
+ *  the hover washes stay visible whatever colour an admin picks. */
+function textWash(headerColor: string, opacity: number): string {
+  return alpha(readableTextColor(headerColor), opacity);
+}
 
 const OVERLAY_OPTIONS: { key: ColorOverlay; labelKey: string; icon: string }[] = [
   { key: "processType", labelKey: "navigator.overlayType", icon: "category" },
@@ -130,189 +150,6 @@ const OVERLAY_OPTIONS: { key: ColorOverlay; labelKey: string; icon: string }[] =
   { key: "riskLevel", labelKey: "navigator.overlayRisk", icon: "warning" },
 ];
 
-// Exported for the issue #762 regression test (key parity with the seeded
-// automationLevel options); it is a plain constant, not a component.
-// eslint-disable-next-line react-refresh/only-export-components
-export const ATTR_COLORS: Record<string, Record<string, { label: string; color: string }>> = {
-  processType: {
-    core: { label: "Core", color: "#1565c0" },
-    support: { label: "Support", color: "#7b1fa2" },
-    management: { label: "Management", color: "#00695c" },
-  },
-  maturity: {
-    initial: { label: "1-Initial", color: "#d32f2f" },
-    managed: { label: "2-Managed", color: "#f57c00" },
-    defined: { label: "3-Defined", color: "#fbc02d" },
-    measured: { label: "4-Measured", color: "#66bb6a" },
-    optimized: { label: "5-Optimized", color: "#2e7d32" },
-  },
-  automationLevel: {
-    manual: { label: "Manual", color: "#d32f2f" },
-    partiallyAutomated: { label: "Partial", color: "#f57c00" },
-    fullyAutomated: { label: "Fully Auto", color: "#2e7d32" },
-  },
-  riskLevel: {
-    low: { label: "Low", color: "#66bb6a" },
-    medium: { label: "Medium", color: "#fbc02d" },
-    high: { label: "High", color: "#f57c00" },
-    critical: { label: "Critical", color: "#d32f2f" },
-  },
-};
-
-const PROCESS_TYPE_ROW_LABEL_KEYS: Record<string, string> = {
-  management: "navigator.managementProcesses",
-  core: "navigator.coreProcesses",
-  support: "navigator.supportProcesses",
-};
-const PROCESS_TYPE_ROW_COLORS: Record<string, string> = {
-  management: "#00695c",
-  core: "#1565c0",
-  support: "#7b1fa2",
-};
-
-const ELEMENT_TYPE_ICONS: Record<string, { icon: string; color: string }> = {
-  task: { icon: "check_box", color: "#1976d2" },
-  userTask: { icon: "person", color: "#1976d2" },
-  serviceTask: { icon: "settings", color: "#7b1fa2" },
-  scriptTask: { icon: "code", color: "#00695c" },
-  businessRuleTask: { icon: "rule", color: "#e65100" },
-  sendTask: { icon: "send", color: "#0097a7" },
-  receiveTask: { icon: "call_received", color: "#0097a7" },
-  manualTask: { icon: "back_hand", color: "#795548" },
-  callActivity: { icon: "call_split", color: "#512da8" },
-  subProcess: { icon: "account_tree", color: "#512da8" },
-  exclusiveGateway: { icon: "call_split", color: "#f57c00" },
-  parallelGateway: { icon: "add", color: "#f57c00" },
-  inclusiveGateway: { icon: "radio_button_checked", color: "#f57c00" },
-  eventBasedGateway: { icon: "bolt", color: "#f57c00" },
-  startEvent: { icon: "play_circle", color: "#2e7d32" },
-  endEvent: { icon: "stop_circle", color: "#c62828" },
-  intermediateThrowEvent: { icon: "send", color: "#f57c00" },
-  intermediateCatchEvent: { icon: "call_received", color: "#f57c00" },
-  boundaryEvent: { icon: "adjust", color: "#e65100" },
-  dataObjectReference: { icon: "description", color: "#774fcc" },
-  dataStoreReference: { icon: "database", color: "#774fcc" },
-};
-
-/* ================================================================== */
-/*  Tree builder                                                       */
-/* ================================================================== */
-
-function buildTree(items: ProcItem[]): ProcNode[] {
-  const nodeMap = new Map<string, ProcNode>();
-  for (const item of items) {
-    nodeMap.set(item.id, {
-      ...item,
-      children: [],
-      level: 0,
-      deepAppCount: 0,
-      deepCost: 0,
-      deepUniqueApps: new Map(),
-      deepDataObjects: new Map(),
-    });
-  }
-
-  const roots: ProcNode[] = [];
-  for (const node of nodeMap.values()) {
-    if (node.parent_id && nodeMap.has(node.parent_id)) {
-      nodeMap.get(node.parent_id)!.children.push(node);
-    } else {
-      roots.push(node);
-    }
-  }
-
-  function sortNodes(a: ProcNode, b: ProcNode) {
-    const oa = (a.attributes?.sortOrder as number) ?? 999;
-    const ob = (b.attributes?.sortOrder as number) ?? 999;
-    if (oa !== ob) return oa - ob;
-    return a.name.localeCompare(b.name);
-  }
-  function setLevel(nodes: ProcNode[], lvl: number) {
-    for (const n of nodes) {
-      n.level = lvl;
-      n.children.sort(sortNodes);
-      setLevel(n.children, lvl + 1);
-    }
-  }
-  roots.sort(sortNodes);
-  setLevel(roots, 1);
-
-  function propagate(n: ProcNode) {
-    const appMap = new Map<string, AppData>();
-    const doMap = new Map<string, DataObjRef>();
-    for (const a of n.apps) appMap.set(a.id, a);
-    for (const d of n.data_objects) doMap.set(d.id, d);
-    for (const ch of n.children) {
-      propagate(ch);
-      for (const [id, a] of ch.deepUniqueApps) appMap.set(id, a);
-      for (const [id, d] of ch.deepDataObjects) doMap.set(id, d);
-    }
-    n.deepUniqueApps = appMap;
-    n.deepDataObjects = doMap;
-    n.deepAppCount = appMap.size;
-    n.deepCost = 0;
-    for (const app of appMap.values()) {
-      const attrs = app.attributes || {};
-      n.deepCost += (attrs.costTotalAnnual as number) || (attrs.totalAnnualCost as number) || 0;
-    }
-  }
-  for (const r of roots) propagate(r);
-
-  return roots;
-}
-
-function getMaxLevel(nodes: ProcNode[]): number {
-  let mx = 0;
-  function walk(ns: ProcNode[]) {
-    for (const n of ns) {
-      mx = Math.max(mx, n.level);
-      walk(n.children);
-    }
-  }
-  walk(nodes);
-  return mx;
-}
-
-function findNode(nodes: ProcNode[], id: string): ProcNode | null {
-  for (const n of nodes) {
-    if (n.id === id) return n;
-    const found = findNode(n.children, id);
-    if (found) return found;
-  }
-  return null;
-}
-
-function getAncestors(nodes: ProcNode[], id: string): ProcNode[] {
-  function search(ns: ProcNode[], path: ProcNode[]): ProcNode[] | null {
-    for (const n of ns) {
-      const cur = [...path, n];
-      if (n.id === id) return cur;
-      const found = search(n.children, cur);
-      if (found) return found;
-    }
-    return null;
-  }
-  return search(nodes, []) ?? [];
-}
-
-function flatCollect(nodes: ProcNode[]): ProcNode[] {
-  const result: ProcNode[] = [];
-  function walk(ns: ProcNode[]) {
-    for (const n of ns) {
-      result.push(n);
-      walk(n.children);
-    }
-  }
-  walk(nodes);
-  return result;
-}
-
-function getCardColor(node: ProcNode, overlay: ColorOverlay): string {
-  const val = (node.attributes || {})[overlay] as string | undefined;
-  if (!val) return "#bdbdbd";
-  return ATTR_COLORS[overlay]?.[val]?.color ?? "#bdbdbd";
-}
-
 /* ================================================================== */
 /*  Process House Card                                                 */
 /* ================================================================== */
@@ -320,45 +157,58 @@ function getCardColor(node: ProcNode, overlay: ColorOverlay): string {
 function HouseCard({
   node,
   displayLevel,
+  columns,
+  depth = 1,
   overlay,
   search,
   isAdmin,
   rowType,
+  inProcessRow,
   onOpen,
   onDrill,
+  onViewFlow,
   dragRef,
   onDragDrop,
 }: {
   node: ProcNode;
   displayLevel: number;
+  /** The toolbar's top-level pick; the children grid tapers from it. */
+  columns: ColumnCount;
+  /** 1-based depth of THIS card, relative to the rendered root. Zooming
+   *  re-roots the tree without re-levelling its nodes, so this is tracked
+   *  separately from `node.level`. */
+  depth?: number;
   overlay: ColorOverlay;
   search: string;
   isAdmin?: boolean;
   rowType?: string;
+  /** True when rowType is a process-type row key (not a parent card UUID). */
+  inProcessRow?: boolean;
   onOpen: (n: ProcNode) => void;
   onDrill: (id: string) => void;
+  onViewFlow: (n: ProcNode) => void;
   dragRef?: React.MutableRefObject<{ id: string; rowType: string } | null>;
   onDragDrop?: (dragId: string, dropId: string, rowType: string) => void;
 }) {
   const { t } = useTranslation(["bpm", "common"]);
   const stLabel = useSubtypeLabel();
-  const { getType } = useMetamodel();
-  const color = getCardColor(node, overlay);
+  const meta = useNavigatorMeta();
+  const caps = useNavigatorCapabilities();
+  const { resolve: resolveProcessType } = meta.processTypes;
+  const color = getCardColor(node, overlay, resolveProcessType);
   const isLeaf = node.level >= displayLevel || node.children.length === 0;
   const childCount = node.children.length;
   const hasElements = (node.element_count ?? 0) > 0;
   const hasDiagram = node.has_diagram ?? false;
-  const bpType = getType("BusinessProcess");
-  const stDef = node.subtype ? bpType?.subtypes?.find((s) => s.key === node.subtype) : undefined;
+  const stDef = node.subtype ? meta.subtypes.find((s) => s.key === node.subtype) : undefined;
   const subtypeLabel = stDef ? stLabel(stDef) : null;
 
   // Search highlight
-  const matchesSearch =
-    !search || node.name.toLowerCase().includes(search.toLowerCase());
+  const matchesSearch = nameMatches(node.name, search);
   const opacity = search && !matchesSearch ? 0.3 : 1;
 
-  // A card is nested if rowType is a parent UUID (not a process-type row name)
-  const isNested = rowType ? !["management", "core", "support"].includes(rowType) : false;
+  // A card is nested if rowType is a parent UUID (not a process-type row key)
+  const isNested = rowType ? !inProcessRow : false;
   const canDrag = isAdmin && dragRef && onDragDrop && rowType;
   const dragHandleActive = useRef(false);
   const [hovered, setHovered] = useState(false);
@@ -420,7 +270,7 @@ function HouseCard({
             py: 0.75,
             minHeight: 38,
             bgcolor: color,
-            color: "#fff",
+            color: readableTextColor(color),
             display: "flex",
             alignItems: "center",
             gap: 0.5,
@@ -442,8 +292,9 @@ function HouseCard({
                 borderRadius: 0.5,
                 zIndex: 2,
                 position: "relative",
-                bgcolor: "rgba(255,255,255,0.25)",
-                "&:hover": { opacity: 1, bgcolor: "rgba(255,255,255,0.5)" },
+                bgcolor: textWash(color, 0.25),
+                // Stryker disable next-line ObjectLiteral: hover styling; jsdom computes no :hover
+                "&:hover": { opacity: 1, bgcolor: textWash(color, 0.5) },
                 "&:active": { cursor: "grabbing" },
               }}
               onClick={(e) => e.stopPropagation()}
@@ -487,7 +338,7 @@ function HouseCard({
               {subtypeLabel}
             </Typography>
           )}
-          {node.deepAppCount > 0 && (
+          {caps.showRollups && node.deepAppCount > 0 && (
             <Tooltip title={t("navigator.applicationCount", { count: node.deepAppCount })}>
               <Chip
                 size="small"
@@ -508,9 +359,33 @@ function HouseCard({
             </Tooltip>
           )}
           {hasDiagram && (
-            <Tooltip title={t("navigator.hasBpmnDiagram")}>
-              <Box sx={{ display: "flex", alignItems: "center", flexShrink: 0 }}>
-                <MaterialSymbol icon="schema" size={14} color="#7b1fa2" />
+            <Tooltip title={t("navigator.viewFlow")}>
+              <Box
+                role="button"
+                tabIndex={0}
+                aria-label={t("navigator.viewFlow")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onViewFlow(node);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onViewFlow(node);
+                  }
+                }}
+                sx={{
+                  display: "flex",
+                  alignItems: "center",
+                  flexShrink: 0,
+                  cursor: "pointer",
+                  borderRadius: 1,
+                  p: 0.25,
+                  "&:hover": { bgcolor: "action.hover" },
+                }}
+              >
+                <MaterialSymbol icon="schema" size={14} color={BPM_FLOW_ACCENT_COLOR} />
               </Box>
             </Tooltip>
           )}
@@ -529,7 +404,7 @@ function HouseCard({
                   fontSize: "0.65rem",
                   fontWeight: 700,
                   bgcolor: color,
-                  color: "#fff",
+                  color: readableTextColor(color),
                   cursor: "pointer",
                   flexShrink: 0,
                   "&:hover": { opacity: 0.85 },
@@ -590,7 +465,7 @@ function HouseCard({
           px: 1.5,
           py: 0.75,
           bgcolor: color,
-          color: "#fff",
+          color: readableTextColor(color),
           display: "flex",
           flexDirection: "column",
           gap: 0.5,
@@ -621,8 +496,9 @@ function HouseCard({
                 borderRadius: 0.5,
                 zIndex: 2,
                 position: "relative",
-                bgcolor: "rgba(255,255,255,0.25)",
-                "&:hover": { opacity: 1, bgcolor: "rgba(255,255,255,0.5)" },
+                bgcolor: textWash(color, 0.25),
+                // Stryker disable next-line ObjectLiteral: hover styling; jsdom computes no :hover
+                "&:hover": { opacity: 1, bgcolor: textWash(color, 0.5) },
                 "&:active": { cursor: "grabbing" },
               }}
               onClick={(e) => e.stopPropagation()}
@@ -656,11 +532,38 @@ function HouseCard({
           )}
           <Box sx={{ flex: 1 }} />
           {(hasDiagram || hasElements) && (
-            <Tooltip title={hasDiagram ? t("navigator.hasProcessFlow", { count: node.element_count ?? 0 }) : t("navigator.bpmnElementCount", { count: node.element_count })}>
-              <Box sx={{ display: "inline-flex", alignItems: "center", gap: 0.25, opacity: 0.85, flexShrink: 0 }}>
+            <Tooltip title={hasDiagram ? t("navigator.viewFlow") : t("navigator.bpmnElementCount", { count: node.element_count })}>
+              <Box
+                role={hasDiagram ? "button" : undefined}
+                tabIndex={hasDiagram ? 0 : undefined}
+                aria-label={hasDiagram ? t("navigator.viewFlow") : undefined}
+                onClick={hasDiagram ? (e) => {
+                  e.stopPropagation();
+                  onViewFlow(node);
+                } : undefined}
+                onKeyDown={hasDiagram ? (e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onViewFlow(node);
+                  }
+                } : undefined}
+                sx={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 0.25,
+                  opacity: 0.85,
+                  flexShrink: 0,
+                  borderRadius: 1,
+                  p: 0.25,
+                  cursor: hasDiagram ? "pointer" : "default",
+                  // Stryker disable next-line ConditionalExpression,LogicalOperator,ObjectLiteral: hover styling; jsdom computes no :hover
+                  ...(hasDiagram && { "&:hover": { bgcolor: textWash(color, 0.2), opacity: 1 } }),
+                }}
+              >
                 <MaterialSymbol icon="schema" size={16} />
                 {hasElements && (
-                  <Typography variant="caption" sx={{ fontSize: "0.6rem", color: "#fff", fontWeight: 600, lineHeight: 1 }}>
+                  <Typography variant="caption" sx={{ fontSize: "0.6rem", color: readableTextColor(color), fontWeight: 600, lineHeight: 1 }}>
                     {node.element_count}
                   </Typography>
                 )}
@@ -675,8 +578,8 @@ function HouseCard({
                 height: 20,
                 fontSize: "0.65rem",
                 fontWeight: 600,
-                bgcolor: "rgba(255,255,255,0.25)",
-                color: "#fff",
+                bgcolor: textWash(color, 0.25),
+                color: readableTextColor(color),
                 flexShrink: 0,
               }}
             />
@@ -688,10 +591,11 @@ function HouseCard({
                 onClick={(e) => { e.stopPropagation(); onDrill(node.id); }}
                 sx={{
                   p: 0.25,
-                  color: "#fff",
+                  color: readableTextColor(color),
                   opacity: 0.7,
                   flexShrink: 0,
-                  "&:hover": { opacity: 1, bgcolor: "rgba(255,255,255,0.2)" },
+                  // Stryker disable next-line ObjectLiteral: hover styling; jsdom computes no :hover
+                  "&:hover": { opacity: 1, bgcolor: textWash(color, 0.2) },
                 }}
               >
                 <MaterialSymbol icon="zoom_in" size={18} />
@@ -700,18 +604,28 @@ function HouseCard({
           )}
         </Box>
       </Box>
-      <Box sx={{ p: 0.75, display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))", gap: 0.75, bgcolor: "rgba(0,0,0,0.02)" }}>
+      <Box
+        {...nestedGridProps(nestedColumns(columns, depth + 1), {
+          gap: 0.75,
+          // A 2 % black tint in both modes, as it has always rendered: `action.hover` is a white
+          // 8 % wash in dark mode, which visibly lifted the panel off the dark paper.
+          sx: { p: 0.75, bgcolor: (theme: Theme) => alpha(theme.palette.common.black, 0.02) },
+        })}
+      >
         {node.children.map((ch) => (
           <Box key={ch.id}>
             <HouseCard
               node={ch}
               displayLevel={displayLevel}
+              columns={columns}
+              depth={depth + 1}
               overlay={overlay}
               search={search}
               isAdmin={isAdmin}
               rowType={node.id}
               onOpen={onOpen}
               onDrill={onDrill}
+              onViewFlow={onViewFlow}
               dragRef={dragRef}
               onDragDrop={onDragDrop}
             />
@@ -741,54 +655,85 @@ function DrawerOverview({
 }) {
   const { t } = useTranslation(["bpm", "common"]);
   const stLabel = useSubtypeLabel();
-  const { getType } = useMetamodel();
+  const meta = useNavigatorMeta();
+  const caps = useNavigatorCapabilities();
+  const source = useNavigatorSource();
+  const { resolve: resolveProcessType } = meta.processTypes;
+  // The workspace date format as the host page loaded it (the app's bootstrap,
+  // or the portal page). Not `useDateFormat`: in a portal it would fetch the
+  // setting through the authenticated client, which a portal never calls.
+  const formatDate = (value: string) => formatDateWith(getCachedDateFormat(), value);
+  const phaseLabels = getPhaseLabels(t);
   const [card, setCard] = useState<Record<string, unknown> | null>(null);
   const [loading, setLoading] = useState(false);
 
+  // A portal source has no `loadCard`: it never calls `/cards/{id}` and never
+  // links to one. The description and lifecycle below then fall back to what the
+  // process map already carries, so the tab stays useful without a card fetch.
+  const loadCard = source.loadCard;
   useEffect(() => {
+    if (!loadCard) {
+      setCard(null);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setCard(null);
-    api
-      .get<Record<string, unknown>>(`/cards/${node.id}`)
+    loadCard(node.id)
       .then(setCard)
       .catch(console.error)
       .finally(() => setLoading(false));
-  }, [node.id]);
+  }, [node.id, loadCard]);
+
+  const description = (card?.description as string | undefined) ?? node.description;
+  const lifecycle =
+    (card?.lifecycle as Record<string, string> | undefined) ?? node.lifecycle ?? {};
 
   const attrChips: { label: string; color: string }[] = [];
   for (const opt of OVERLAY_OPTIONS) {
     const val = (node.attributes || {})[opt.key] as string | undefined;
-    const info = val ? ATTR_COLORS[opt.key]?.[val] : null;
+    const info =
+      opt.key === "processType"
+        ? val
+          ? resolveProcessType(val)
+          : null
+        : val
+          ? ATTR_COLORS[opt.key]?.[val]
+          : null;
     if (info) attrChips.push({ label: `${t(opt.labelKey)}: ${info.label}`, color: info.color });
   }
-  const bpType = getType("BusinessProcess");
-  const stDef = node.subtype ? bpType?.subtypes?.find((s) => s.key === node.subtype) : undefined;
+  const stDef = node.subtype ? meta.subtypes.find((s) => s.key === node.subtype) : undefined;
   const drawerSubtypeLabel = stDef ? stLabel(stDef) : null;
 
   return (
     <Box>
-      {/* Attribute chips */}
-      {attrChips.length > 0 && (
+      {/* Subtype + attribute chips */}
+      {(attrChips.length > 0 || drawerSubtypeLabel) && (
         <Box sx={{ display: "flex", gap: 0.5, mb: 2, flexWrap: "wrap" }}>
           {drawerSubtypeLabel && (
             <Chip size="small" label={drawerSubtypeLabel} variant="outlined" />
           )}
           {attrChips.map((c) => (
-            <Chip key={c.label} size="small" label={c.label} sx={{ bgcolor: c.color, color: "#fff" }} />
+            <Chip key={c.label} size="small" label={c.label} sx={{ bgcolor: c.color, color: readableTextColor(c.color) }} />
           ))}
         </Box>
       )}
 
-      {/* KPI row */}
+      {/* KPI row — the application and data counts are landscape data, which a
+          portal does not publish, so it shows the step count alone. */}
       <Box sx={{ display: "flex", gap: 2, mb: 2, flexWrap: "wrap" }}>
-        <Box sx={{ textAlign: "center", minWidth: 70 }}>
-          <Typography variant="h6" sx={{ fontWeight: 700 }}>{node.deepAppCount}</Typography>
-          <Typography variant="caption" color="text.secondary">{t("navigator.apps")}</Typography>
-        </Box>
-        <Box sx={{ textAlign: "center", minWidth: 70 }}>
-          <Typography variant="h6" sx={{ fontWeight: 700 }}>{node.deepDataObjects.size}</Typography>
-          <Typography variant="caption" color="text.secondary">{t("navigator.dataObjects")}</Typography>
-        </Box>
+        {caps.showRollups && (
+          <>
+            <Box sx={{ textAlign: "center", minWidth: 70 }}>
+              <Typography variant="h6" sx={{ fontWeight: 700 }}>{node.deepAppCount}</Typography>
+              <Typography variant="caption" color="text.secondary">{t("navigator.apps")}</Typography>
+            </Box>
+            <Box sx={{ textAlign: "center", minWidth: 70 }}>
+              <Typography variant="h6" sx={{ fontWeight: 700 }}>{node.deepDataObjects.size}</Typography>
+              <Typography variant="caption" color="text.secondary">{t("navigator.dataObjects")}</Typography>
+            </Box>
+          </>
+        )}
         <Box sx={{ textAlign: "center", minWidth: 70 }}>
           <Typography variant="h6" sx={{ fontWeight: 700 }}>{node.element_count ?? 0}</Typography>
           <Typography variant="caption" color="text.secondary">{t("navigator.elements")}</Typography>
@@ -808,7 +753,7 @@ function DrawerOverview({
               sx={{ cursor: "pointer" }}
             />
           )}
-          {node.has_diagram ? (
+          {node.has_diagram && caps.canOpenCard ? (
             <Chip
               size="small"
               icon={<MaterialSymbol icon="schema" size={14} />}
@@ -824,31 +769,30 @@ function DrawerOverview({
       {loading && <LinearProgress sx={{ mb: 2 }} />}
 
       {/* Description */}
-      {card && !!card.description && (
+      {!!description && (
         <>
           <Divider sx={{ my: 1.5 }} />
           <Typography variant="subtitle2" sx={{ mb: 0.5 }}>{t("common:labels.description")}</Typography>
           <Typography variant="body2" color="text.secondary" sx={{ whiteSpace: "pre-wrap", mb: 1 }}>
-            {String(card.description)}
+            <LinkifiedText text={String(description)} />
           </Typography>
         </>
       )}
 
       {/* Lifecycle */}
-      {card && !!card.lifecycle && Object.keys(card.lifecycle as Record<string, string>).length > 0 && (
+      {Object.keys(lifecycle).length > 0 && (
         <>
           <Divider sx={{ my: 1.5 }} />
           <Typography variant="subtitle2" sx={{ mb: 0.5 }}>{t("navigator.lifecycle")}</Typography>
           <Box sx={{ display: "flex", gap: 0.5, flexWrap: "wrap", mb: 1 }}>
-            {Object.entries(card.lifecycle as Record<string, string>).map(
+            {Object.entries(lifecycle).map(
               ([phase, date]) =>
                 date ? (
                   <Chip
                     key={phase}
                     size="small"
-                    label={`${phase}: ${date}`}
+                    label={`${phaseLabels[phase] ?? phase}: ${formatDate(date)}`}
                     variant="outlined"
-                    sx={{ textTransform: "capitalize" }}
                   />
                 ) : null,
             )}
@@ -879,20 +823,7 @@ function DrawerOverview({
               </Box>
             )}
             {card.approval_status ? (
-              <Chip
-                size="small"
-                label={String(card.approval_status)}
-                color={
-                  card.approval_status === "APPROVED"
-                    ? "success"
-                    : card.approval_status === "REJECTED"
-                      ? "error"
-                      : card.approval_status === "BROKEN"
-                        ? "warning"
-                        : "default"
-                }
-                variant="outlined"
-              />
+              <ApprovalStatusBadge status={String(card.approval_status)} />
             ) : null}
           </Box>
         </>
@@ -907,45 +838,50 @@ function DrawerOverview({
             {t("navigator.subProcesses", { count: node.children.length })}
           </Typography>
           <Box sx={{ display: "flex", flexDirection: "column", gap: 0.5 }}>
-            {node.children.map((ch) => (
-              <Box
-                key={ch.id}
-                onClick={() => onSwitchNode(ch)}
-                sx={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 1,
-                  px: 1.5,
-                  py: 0.75,
-                  borderRadius: 1,
-                  bgcolor: getCardColor(ch, overlay),
-                  color: "#fff",
-                  cursor: "pointer",
-                  "&:hover": { boxShadow: 2 },
-                }}
-              >
-                <Typography variant="body2" sx={{ fontWeight: 600, fontSize: "0.85rem", flex: 1 }}>
-                  {ch.name}
-                </Typography>
-                {ch.children.length > 0 && (
-                  <Chip
-                    size="small"
-                    label={`+${ch.children.length}`}
-                    sx={{
-                      height: 18,
-                      fontSize: "0.6rem",
-                      bgcolor: "rgba(255,255,255,0.25)",
-                      color: "#fff",
-                    }}
-                  />
-                )}
-                {ch.deepAppCount > 0 && (
-                  <Typography variant="caption" sx={{ opacity: 0.85 }}>
-                    {t("navigator.appsCount", { count: ch.deepAppCount })}
+            {node.children.map((ch) => {
+              const bg = getCardColor(ch, overlay, resolveProcessType);
+              return (
+                <Box
+                  key={ch.id}
+                  onClick={() => onSwitchNode(ch)}
+                  sx={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 1,
+                    px: 1.5,
+                    py: 0.75,
+                    borderRadius: 1,
+                    bgcolor: bg,
+                    color: readableTextColor(bg),
+                    cursor: "pointer",
+                    // Stryker disable next-line ObjectLiteral: hover styling; jsdom computes no :hover
+                    "&:hover": { boxShadow: 2 },
+                  }}
+                >
+                  <Typography variant="body2" sx={{ fontWeight: 600, fontSize: "0.85rem", flex: 1 }}>
+                    {ch.name}
                   </Typography>
-                )}
-              </Box>
-            ))}
+                  {ch.children.length > 0 && (
+                    <Chip
+                      size="small"
+                      label={`+${ch.children.length}`}
+                      sx={{
+                        height: 18,
+                        fontSize: "0.6rem",
+                        bgcolor: textWash(bg, 0.25),
+                        // Stryker disable next-line StringLiteral: `inherit` is the cascade's own value; a jsdom computed style cannot tell it from the default
+                        color: "inherit",
+                      }}
+                    />
+                  )}
+                  {ch.deepAppCount > 0 && (
+                    <Typography variant="caption" sx={{ opacity: 0.85 }}>
+                      {t("navigator.appsCount", { count: ch.deepAppCount })}
+                    </Typography>
+                  )}
+                </Box>
+              );
+            })}
           </Box>
         </>
       )}
@@ -963,7 +899,7 @@ function DrawerOverview({
                   key={tag.id}
                   size="small"
                   label={tag.name}
-                  sx={tag.color ? { bgcolor: tag.color, color: "#fff" } : {}}
+                  sx={tag.color ? { bgcolor: tag.color, color: readableTextColor(tag.color) } : {}}
                   variant={tag.color ? "filled" : "outlined"}
                 />
               ))}
@@ -985,44 +921,52 @@ function DrawerSteps({
   processId: string;
   onNavigate: (id: string) => void;
 }) {
+  const theme = useTheme();
   const { t } = useTranslation(["bpm", "common"]);
-  const [elements, setElements] = useState<ProcessElementData[]>([]);
+  const source = useNavigatorSource();
+  const caps = useNavigatorCapabilities();
+  const [elements, setElements] = useState<NavigatorStep[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
   useEffect(() => {
+    let cancelled = false;
     setLoading(true);
     setError("");
-    api
-      .get<ProcessElementData[]>(`/bpm/processes/${processId}/elements`)
-      .then(setElements)
-      .catch((err) => setError(err?.message || "Failed to load elements"))
-      .finally(() => setLoading(false));
-  }, [processId]);
+    source
+      .loadFlow(processId)
+      .then((flow) => {
+        if (!cancelled) setElements(flow.steps);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(failureMessage(err, "navigator.loadElementsFailed"));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [processId, source]);
 
   if (loading) return <LinearProgress />;
   if (error)
     return (
       <Typography color="text.secondary" sx={{ py: 2, textAlign: "center" }}>
-        {error}
+        {wordFailure(error, t)}
       </Typography>
     );
   if (elements.length === 0)
     return (
       <Box sx={{ py: 4, textAlign: "center" }}>
-        <MaterialSymbol icon="checklist" size={40} color="#ccc" />
+        <MaterialSymbol icon="checklist" size={40} color={theme.palette.action.disabled} />
         <Typography color="text.secondary" sx={{ mt: 1 }}>
           {t("navigator.noElements")}
         </Typography>
       </Box>
     );
 
-  // Group by lane
-  const lanes = new Map<string, ProcessElementData[]>();
-  for (const el of elements) {
-    const lane = el.lane_name || t("navigator.defaultLane");
-    lanes.set(lane, [...(lanes.get(lane) || []), el]);
-  }
+  const lanes = groupByLane(elements, t("navigator.defaultLane"));
 
   return (
     <Box>
@@ -1035,13 +979,10 @@ function DrawerSteps({
           )}
           <Box sx={{ display: "flex", flexDirection: "column", gap: 0 }}>
             {laneElements.map((el, idx) => {
-              const typeInfo = ELEMENT_TYPE_ICONS[el.element_type] || {
-                icon: "radio_button_unchecked",
-                color: "#999",
-              };
+              const typeInfo = elementTypeInfo(el.element_type);
               const isLast = idx === laneElements.length - 1;
               return (
-                <Box key={el.id}>
+                <Box key={el.bpmn_element_id}>
                   {/* Step card */}
                   <Box
                     sx={{
@@ -1053,7 +994,7 @@ function DrawerSteps({
                       borderRadius: 1.5,
                       border: 1,
                       borderColor: "divider",
-                      bgcolor: el.is_automated ? "rgba(126,87,194,0.04)" : "background.paper",
+                      bgcolor: el.is_automated ? alpha(BPM_AUTOMATED_STEP_TINT, 0.04) : "background.paper",
                       "&:hover": { bgcolor: "action.hover" },
                     }}
                   >
@@ -1065,13 +1006,13 @@ function DrawerSteps({
                           height: 28,
                           borderRadius: "50%",
                           bgcolor: typeInfo.color,
-                          color: "#fff",
+                          color: readableTextColor(typeInfo.color),
                           display: "flex",
                           alignItems: "center",
                           justifyContent: "center",
                         }}
                       >
-                        <MaterialSymbol icon={typeInfo.icon} size={16} color="#fff" />
+                        <MaterialSymbol icon={typeInfo.icon} size={16} color="inherit" />
                       </Box>
                     </Box>
 
@@ -1085,12 +1026,17 @@ function DrawerSteps({
                           <Chip
                             size="small"
                             label={t("navigator.auto")}
-                            sx={{ height: 16, fontSize: "0.55rem", bgcolor: "#7b1fa2", color: "#fff" }}
+                            sx={{ height: 16, fontSize: "0.55rem", bgcolor: BPM_FLOW_ACCENT_COLOR, color: "common.white" }}
                           />
                         )}
                       </Box>
                       <Typography variant="caption" color="text.secondary">
-                        {el.element_type}
+                        <ElementTypeChip
+                          variant="text"
+                          elementType={el.element_type}
+                          eventDefinitionType={el.event_definition_type}
+                          definitionName={el.definition_name}
+                        />
                       </Typography>
                       {el.documentation && (
                         <Typography
@@ -1098,7 +1044,7 @@ function DrawerSteps({
                           color="text.secondary"
                           sx={{ mt: 0.25, fontSize: "0.78rem", lineHeight: 1.4 }}
                         >
-                          {el.documentation}
+                          <LinkifiedText text={el.documentation} />
                         </Typography>
                       )}
                       {/* Linked entities */}
@@ -1108,7 +1054,11 @@ function DrawerSteps({
                             size="small"
                             icon={<MaterialSymbol icon="apps" size={12} />}
                             label={el.application_name}
-                            onClick={() => el.application_id && onNavigate(el.application_id)}
+                            onClick={
+                              caps.canOpenCard && el.application_id
+                                ? () => onNavigate(el.application_id!)
+                                : undefined
+                            }
                             sx={{
                               height: 20,
                               fontSize: "0.65rem",
@@ -1123,7 +1073,11 @@ function DrawerSteps({
                             size="small"
                             icon={<MaterialSymbol icon="database" size={12} />}
                             label={el.data_object_name}
-                            onClick={() => el.data_object_id && onNavigate(el.data_object_id)}
+                            onClick={
+                              caps.canOpenCard && el.data_object_id
+                                ? () => onNavigate(el.data_object_id!)
+                                : undefined
+                            }
                             sx={{
                               height: 20,
                               fontSize: "0.65rem",
@@ -1138,7 +1092,11 @@ function DrawerSteps({
                             size="small"
                             icon={<MaterialSymbol icon="memory" size={12} />}
                             label={el.it_component_name}
-                            onClick={() => el.it_component_id && onNavigate(el.it_component_id)}
+                            onClick={
+                              caps.canOpenCard && el.it_component_id
+                                ? () => onNavigate(el.it_component_id!)
+                                : undefined
+                            }
                             sx={{
                               height: 20,
                               fontSize: "0.65rem",
@@ -1148,6 +1106,43 @@ function DrawerSteps({
                             }}
                           />
                         )}
+                        {el.business_process_name && (
+                          <Tooltip title={t("navigator.linkedProcess")}>
+                            <Chip
+                              size="small"
+                              icon={<MaterialSymbol icon="route" size={12} />}
+                              label={el.business_process_name}
+                              onClick={
+                                caps.canOpenCard && el.business_process_id
+                                  ? () => onNavigate(calledProcessPath(el.business_process_id!))
+                                  : undefined
+                              }
+                              sx={{
+                                height: 20,
+                                fontSize: "0.65rem",
+                                cursor: "pointer",
+                                bgcolor: "action.hover",
+                                "&:hover": { bgcolor: "action.selected" },
+                              }}
+                            />
+                          </Tooltip>
+                        )}
+                        {(el.organizations || []).map((org) => (
+                          <Chip
+                            key={org.id}
+                            size="small"
+                            icon={<MaterialSymbol icon="corporate_fare" size={12} />}
+                            label={org.name}
+                            onClick={caps.canOpenCard ? () => onNavigate(org.id) : undefined}
+                            sx={{
+                              height: 20,
+                              fontSize: "0.65rem",
+                              cursor: "pointer",
+                              bgcolor: "action.hover",
+                              "&:hover": { bgcolor: "action.selected" },
+                            }}
+                          />
+                        ))}
                       </Box>
                     </Box>
                   </Box>
@@ -1155,7 +1150,7 @@ function DrawerSteps({
                   {/* Connector arrow between steps */}
                   {!isLast && (
                     <Box sx={{ display: "flex", justifyContent: "center", py: 0.25 }}>
-                      <MaterialSymbol icon="arrow_downward" size={16} color="#ccc" />
+                      <MaterialSymbol icon="arrow_downward" size={16} color={theme.palette.action.disabled} />
                     </Box>
                   )}
                 </Box>
@@ -1179,38 +1174,46 @@ function DrawerFlow({
   processId: string;
   onNavigate: (path: string) => void;
 }) {
+  const theme = useTheme();
   const { t } = useTranslation(["bpm", "common"]);
+  const source = useNavigatorSource();
+  const caps = useNavigatorCapabilities();
   const [svgThumbnail, setSvgThumbnail] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [hasPublished, setHasPublished] = useState(false);
   const [hasDrafts, setHasDrafts] = useState(false);
+  const [error, setError] = useState("");
 
   useEffect(() => {
+    let cancelled = false;
     setLoading(true);
     setHasPublished(false);
     setHasDrafts(false);
     setSvgThumbnail(null);
+    setError("");
 
-    // Check for published version (the only version shown in this preview)
-    Promise.all([
-      api
-        .get<{ bpmn_xml?: string; svg_thumbnail?: string; status?: string } | null>(
-          `/bpm/processes/${processId}/flow/published`,
-        )
-        .catch(() => null),
-      api
-        .get<{ id: string }[]>(`/bpm/processes/${processId}/flow/drafts`)
-        .catch(() => [] as { id: string }[]),
-    ])
-      .then(([pub, drafts]) => {
-        if (pub?.bpmn_xml) {
+    // One call for the published flow, its thumbnail and its steps — the tab
+    // used to make two, and the fullscreen preview a third for the same data.
+    source
+      .loadFlow(processId)
+      .then((flow) => {
+        if (cancelled) return;
+        if (flow.bpmnXml) {
           setHasPublished(true);
-          if (pub.svg_thumbnail) setSvgThumbnail(pub.svg_thumbnail);
+          if (flow.svgThumbnail) setSvgThumbnail(flow.svgThumbnail);
         }
-        if (drafts && drafts.length > 0) setHasDrafts(true);
+        if (flow.hasDrafts) setHasDrafts(true);
       })
-      .finally(() => setLoading(false));
-  }, [processId]);
+      .catch((err) => {
+        if (!cancelled) setError(failureMessage(err, "common:errors.generic"));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [processId, source]);
 
   // Navigate to card detail Process Flow tab (read-only published view)
   const openFlowTab = () => onNavigate(`/cards/${processId}?tab=1`);
@@ -1224,28 +1227,32 @@ function DrawerFlow({
       </Box>
     );
 
+  if (error) return <Alert severity="error">{wordFailure(error, t)}</Alert>;
+
   if (!hasPublished && !hasDrafts)
     return (
       <Box sx={{ py: 4, textAlign: "center" }}>
-        <MaterialSymbol icon="schema" size={40} color="#ccc" />
+        <MaterialSymbol icon="schema" size={40} color={theme.palette.action.disabled} />
         <Typography color="text.secondary" sx={{ mt: 1 }}>
           {t("navigator.noProcessFlow")}
         </Typography>
-        <Chip
-          size="small"
-          icon={<MaterialSymbol icon="open_in_new" size={14} />}
-          label={t("navigator.goToProcessFlow")}
-          onClick={openFlowTab}
-          color="primary"
-          sx={{ mt: 1, cursor: "pointer" }}
-        />
+        {caps.canOpenCard && (
+          <Chip
+            size="small"
+            icon={<MaterialSymbol icon="open_in_new" size={14} />}
+            label={t("navigator.goToProcessFlow")}
+            onClick={openFlowTab}
+            color="primary"
+            sx={{ mt: 1, cursor: "pointer" }}
+          />
+        )}
       </Box>
     );
 
   if (!hasPublished && hasDrafts)
     return (
       <Box sx={{ py: 4, textAlign: "center" }}>
-        <MaterialSymbol icon="edit_note" size={40} color="#ed6c02" />
+        <MaterialSymbol icon="edit_note" size={40} color={theme.palette.warning.main} />
         <Typography color="text.secondary" sx={{ mt: 1 }}>
           {t("navigator.noPublishedDraftAvailable")}
         </Typography>
@@ -1263,18 +1270,20 @@ function DrawerFlow({
   if (hasPublished && !svgThumbnail)
     return (
       <Box sx={{ py: 4, textAlign: "center" }}>
-        <MaterialSymbol icon="schema" size={40} color="#7b1fa2" />
+        <MaterialSymbol icon="schema" size={40} color={BPM_FLOW_ACCENT_COLOR} />
         <Typography color="text.secondary" sx={{ mt: 1 }}>
           {t("navigator.publishedFlowAvailable")}
         </Typography>
-        <Chip
-          size="small"
-          icon={<MaterialSymbol icon="open_in_new" size={14} />}
-          label={t("navigator.viewPublishedFlow")}
-          onClick={openFlowTab}
-          color="primary"
-          sx={{ mt: 1, cursor: "pointer" }}
-        />
+        {caps.canOpenCard && (
+          <Chip
+            size="small"
+            icon={<MaterialSymbol icon="open_in_new" size={14} />}
+            label={t("navigator.viewPublishedFlow")}
+            onClick={openFlowTab}
+            color="primary"
+            sx={{ mt: 1, cursor: "pointer" }}
+          />
+        )}
       </Box>
     );
 
@@ -1292,20 +1301,140 @@ function DrawerFlow({
           "&:hover": { boxShadow: 2 },
           "& svg": { maxWidth: "100%", height: "auto" },
         }}
-        onClick={openFlowTab}
+        onClick={caps.canOpenCard ? openFlowTab : undefined}
         dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(svgThumbnail!, { USE_PROFILES: { svg: true } }) }}
       />
-      <Box sx={{ display: "flex", justifyContent: "center" }}>
-        <Chip
-          size="small"
-          icon={<MaterialSymbol icon="open_in_new" size={14} />}
-          label={t("navigator.viewPublishedFlow")}
-          onClick={openFlowTab}
-          color="primary"
-          sx={{ cursor: "pointer" }}
-        />
-      </Box>
+      {caps.canOpenCard && (
+        <Box sx={{ display: "flex", justifyContent: "center" }}>
+          <Chip
+            size="small"
+            icon={<MaterialSymbol icon="open_in_new" size={14} />}
+            label={t("navigator.viewPublishedFlow")}
+            onClick={openFlowTab}
+            color="primary"
+            sx={{ cursor: "pointer" }}
+          />
+        </Box>
+      )}
     </Box>
+  );
+}
+
+/* ================================================================== */
+/*  Fullscreen Flow Preview Dialog                                     */
+/* ================================================================== */
+
+function FlowPreviewDialog({
+  node,
+  onClose,
+  onNavigate,
+}: {
+  node: ProcNode;
+  onClose: () => void;
+  onNavigate: (path: string) => void;
+}) {
+  const theme = useTheme();
+  const { t } = useTranslation(["bpm", "common"]);
+  const source = useNavigatorSource();
+  const caps = useNavigatorCapabilities();
+  const [loading, setLoading] = useState(true);
+  const [bpmnXml, setBpmnXml] = useState<string | null>(null);
+  const [elements, setElements] = useState<NavigatorStep[]>([]);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setBpmnXml(null);
+    setElements([]);
+    setError("");
+    source
+      .loadFlow(node.id)
+      .then((flow) => {
+        if (cancelled) return;
+        setBpmnXml(flow.bpmnXml);
+        setElements(flow.steps);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(failureMessage(err, "common:errors.generic"));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [node.id, source]);
+
+  const openFlowEditor = () => onNavigate(`/cards/${node.id}?tab=1`);
+
+  return (
+    <Dialog open onClose={onClose} fullScreen>
+      <AppBar position="relative" color="default" elevation={1}>
+        <Toolbar>
+          <IconButton edge="start" onClick={onClose} aria-label={t("common:actions.close")}>
+            <MaterialSymbol icon="close" />
+          </IconButton>
+          <Typography sx={{ ml: 2, flex: 1 }} variant="h6" component="div" noWrap>
+            {node.name} &mdash; {t("navigator.flow")}
+          </Typography>
+          {caps.canOpenCard && (
+            <Button
+              color="inherit"
+              startIcon={<MaterialSymbol icon="open_in_new" />}
+              onClick={openFlowEditor}
+            >
+              {t("navigator.viewFlow")}
+            </Button>
+          )}
+        </Toolbar>
+      </AppBar>
+      <DialogContent sx={{ p: 0, display: "flex", flexDirection: "column" }}>
+        {loading ? (
+          <Box sx={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", py: 6 }}>
+            <CircularProgress size={40} />
+          </Box>
+        ) : error ? (
+          // Stryker disable next-line ObjectLiteral: spacing is presentation
+          <Alert severity="error" sx={{ m: 2 }}>{wordFailure(error, t)}</Alert>
+        ) : !bpmnXml ? (
+          <Box sx={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", py: 6 }}>
+            <MaterialSymbol icon="schema" size={48} color={theme.palette.action.disabled} />
+            <Typography color="text.secondary" sx={{ mt: 1 }}>
+              {t("navigator.noProcessFlow")}
+            </Typography>
+            {caps.canOpenCard && (
+              <Chip
+                size="small"
+                icon={<MaterialSymbol icon="open_in_new" size={14} />}
+                label={t("navigator.goToProcessFlow")}
+                onClick={openFlowEditor}
+                color="primary"
+                sx={{ mt: 1.5, cursor: "pointer" }}
+              />
+            )}
+          </Box>
+        ) : (
+          <Box sx={{ flex: 1, minHeight: 0 }}>
+            <Suspense
+              fallback={
+                <Box sx={{ display: "flex", alignItems: "center", justifyContent: "center", height: "calc(100vh - 116px)" }}>
+                  <CircularProgress size={40} />
+                </Box>
+              }
+            >
+              <LazyBpmnViewer
+                bpmnXml={bpmnXml}
+                elements={elements}
+                onElementClick={() => {}}
+                height="calc(100vh - 116px)"
+                typeColors={source.typeColors}
+              />
+            </Suspense>
+          </Box>
+        )}
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -1320,7 +1449,9 @@ function DrawerApps({
   node: ProcNode;
   onNavigate: (id: string) => void;
 }) {
+  const theme = useTheme();
   const { t } = useTranslation(["bpm", "common"]);
+  const subtypeLabel = useCardSubtypeLabel();
   const apps = useMemo(
     () => Array.from(node.deepUniqueApps.values()).sort((a, b) => a.name.localeCompare(b.name)),
     [node],
@@ -1329,7 +1460,7 @@ function DrawerApps({
   if (apps.length === 0)
     return (
       <Box sx={{ py: 4, textAlign: "center" }}>
-        <MaterialSymbol icon="apps" size={40} color="#ccc" />
+        <MaterialSymbol icon="apps" size={40} color={theme.palette.action.disabled} />
         <Typography color="text.secondary" sx={{ mt: 1 }}>
           {t("navigator.noAppsLinked")}
         </Typography>
@@ -1355,21 +1486,21 @@ function DrawerApps({
             "&:hover": { bgcolor: "action.hover" },
           }}
         >
-          <MaterialSymbol icon="apps" size={18} color="#0f7eb5" />
+          <MaterialSymbol icon="apps" size={18} color={CARD_TYPE_COLORS.Application} />
           <Box sx={{ flex: 1, minWidth: 0 }}>
             <Typography variant="body2" sx={{ fontWeight: 500, fontSize: "0.85rem" }}>
               {app.name}
             </Typography>
             {app.subtype && (
               <Typography variant="caption" color="text.secondary">
-                {app.subtype}
+                {subtypeLabel("Application", app.subtype)}
               </Typography>
             )}
           </Box>
           {app.lifecycle?.endOfLife && (
             <Tooltip title={t("navigator.endOfLife")}>
               <Box>
-                <MaterialSymbol icon="warning" size={16} color="#e65100" />
+                <MaterialSymbol icon="warning" size={16} color={EOL_WARNING_COLOR} />
               </Box>
             </Tooltip>
           )}
@@ -1390,6 +1521,7 @@ function DrawerData({
   node: ProcNode;
   onNavigate: (id: string) => void;
 }) {
+  const theme = useTheme();
   const { t } = useTranslation(["bpm", "common"]);
   const dataObjs = useMemo(
     () => Array.from(node.deepDataObjects.values()).sort((a, b) => a.name.localeCompare(b.name)),
@@ -1399,7 +1531,7 @@ function DrawerData({
   if (dataObjs.length === 0)
     return (
       <Box sx={{ py: 4, textAlign: "center" }}>
-        <MaterialSymbol icon="database" size={40} color="#ccc" />
+        <MaterialSymbol icon="database" size={40} color={theme.palette.action.disabled} />
         <Typography color="text.secondary" sx={{ mt: 1 }}>
           {t("navigator.noDataObjectsLinked")}
         </Typography>
@@ -1425,7 +1557,7 @@ function DrawerData({
             "&:hover": { bgcolor: "action.hover" },
           }}
         >
-          <MaterialSymbol icon="database" size={18} color="#774fcc" />
+          <MaterialSymbol icon="database" size={18} color={CARD_TYPE_COLORS.DataObject} />
           <Typography variant="body2" sx={{ fontWeight: 500, fontSize: "0.85rem" }}>
             {d.name}
           </Typography>
@@ -1459,7 +1591,12 @@ function ProcessDrawer({
   onDrill: (id: string) => void;
 }) {
   const { t } = useTranslation(["bpm", "common"]);
+  const caps = useNavigatorCapabilities();
   const [tab, setTab] = useState(0);
+  // Rendered by key, not by index: a portal publishes only the first three, so
+  // a positional `tab === 3` would silently show Data under an Apps label.
+  const tabs = caps.drawerTabs;
+  const activeTab = tabs[Math.min(tab, tabs.length - 1)];
 
   // Reset tab when node changes
   useEffect(() => {
@@ -1475,7 +1612,7 @@ function ProcessDrawer({
           pt: 2,
           pb: 1,
           bgcolor: typeColor,
-          color: "#fff",
+          color: readableTextColor(typeColor),
         }}
       >
         <Box sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
@@ -1484,29 +1621,37 @@ function ProcessDrawer({
               width: 36,
               height: 36,
               borderRadius: 1.5,
-              bgcolor: "rgba(255,255,255,0.2)",
+              bgcolor: textWash(typeColor, 0.2),
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
               flexShrink: 0,
             }}
           >
-            <MaterialSymbol icon={typeIcon} size={22} color="#fff" />
+            <MaterialSymbol icon={typeIcon} size={22} color="inherit" />
           </Box>
           <Typography variant="h6" sx={{ fontWeight: 700, flex: 1, fontSize: "1.1rem" }} noWrap>
             {node.name}
           </Typography>
-          <Tooltip title={t("navigator.openCard")}>
-            <IconButton
-              onClick={() => onNavigate(node.id)}
-              size="small"
-              sx={{ color: "#fff" }}
-              aria-label={t("navigator.openCard")}
-            >
-              <MaterialSymbol icon="open_in_new" size={20} />
-            </IconButton>
-          </Tooltip>
-          <IconButton onClick={onClose} size="small" sx={{ color: "#fff" }}>
+          {caps.canOpenCard && (
+            <Tooltip title={t("navigator.openCard")}>
+              <IconButton
+                onClick={() => onNavigate(node.id)}
+                size="small"
+                // Stryker disable next-line ObjectLiteral,StringLiteral: `inherit` is the cascade's own value; a jsdom computed style cannot tell it from the default
+                sx={{ color: "inherit" }}
+                aria-label={t("navigator.openCard")}
+              >
+                <MaterialSymbol icon="open_in_new" size={20} />
+              </IconButton>
+            </Tooltip>
+          )}
+          <IconButton
+            onClick={onClose}
+            size="small"
+            // Stryker disable next-line ObjectLiteral,StringLiteral: `inherit` is the cascade's own value; a jsdom computed style cannot tell it from the default
+            sx={{ color: "inherit" }}
+          >
             <MaterialSymbol icon="close" size={20} />
           </IconButton>
         </Box>
@@ -1525,28 +1670,39 @@ function ProcessDrawer({
           "& .MuiTab-root": { minHeight: 36, py: 0, fontSize: "0.8rem" },
         }}
       >
-        <Tab label={t("navigator.overview")} icon={<MaterialSymbol icon="info" size={16} />} iconPosition="start" />
-        <Tab
-          label={`${t("navigator.steps")}${node.element_count ? ` (${node.element_count})` : ""}`}
-          icon={<MaterialSymbol icon="checklist" size={16} />}
-          iconPosition="start"
-        />
-        <Tab label={t("navigator.flow")} icon={<MaterialSymbol icon="schema" size={16} />} iconPosition="start" />
-        <Tab
-          label={`${t("navigator.apps")} (${node.deepAppCount})`}
-          icon={<MaterialSymbol icon="apps" size={16} />}
-          iconPosition="start"
-        />
-        <Tab
-          label={`${t("navigator.data")} (${node.deepDataObjects.size})`}
-          icon={<MaterialSymbol icon="database" size={16} />}
-          iconPosition="start"
-        />
+        {tabs.map((key) =>
+          key === "overview" ? (
+            <Tab key={key} label={t("navigator.overview")} icon={<MaterialSymbol icon="info" size={16} />} iconPosition="start" />
+          ) : key === "steps" ? (
+            <Tab
+              key={key}
+              label={`${t("navigator.steps")}${node.element_count ? ` (${node.element_count})` : ""}`}
+              icon={<MaterialSymbol icon="checklist" size={16} />}
+              iconPosition="start"
+            />
+          ) : key === "flow" ? (
+            <Tab key={key} label={t("navigator.flow")} icon={<MaterialSymbol icon="schema" size={16} />} iconPosition="start" />
+          ) : key === "apps" ? (
+            <Tab
+              key={key}
+              label={`${t("navigator.apps")} (${node.deepAppCount})`}
+              icon={<MaterialSymbol icon="apps" size={16} />}
+              iconPosition="start"
+            />
+          ) : (
+            <Tab
+              key={key}
+              label={`${t("navigator.data")} (${node.deepDataObjects.size})`}
+              icon={<MaterialSymbol icon="database" size={16} />}
+              iconPosition="start"
+            />
+          ),
+        )}
       </Tabs>
 
       {/* Tab content */}
       <Box sx={{ flex: 1, overflowY: "auto", p: 2 }}>
-        {tab === 0 && (
+        {activeTab === "overview" && (
           <DrawerOverview
             node={node}
             overlay={overlay}
@@ -1555,10 +1711,10 @@ function ProcessDrawer({
             onDrill={onDrill}
           />
         )}
-        {tab === 1 && <DrawerSteps processId={node.id} onNavigate={onNavigate} />}
-        {tab === 2 && <DrawerFlow processId={node.id} onNavigate={onNavigate} />}
-        {tab === 3 && <DrawerApps node={node} onNavigate={onNavigate} />}
-        {tab === 4 && <DrawerData node={node} onNavigate={onNavigate} />}
+        {activeTab === "steps" && <DrawerSteps processId={node.id} onNavigate={onNavigate} />}
+        {activeTab === "flow" && <DrawerFlow processId={node.id} onNavigate={onNavigate} />}
+        {activeTab === "apps" && <DrawerApps node={node} onNavigate={onNavigate} />}
+        {activeTab === "data" && <DrawerData node={node} onNavigate={onNavigate} />}
       </Box>
     </Box>
   );
@@ -1573,6 +1729,7 @@ function MatrixView({
 }: {
   onNavigate: (id: string) => void;
 }) {
+  const theme = useTheme();
   const { t } = useTranslation(["bpm", "common"]);
   const [data, setData] = useState<{
     rows: { id: string; name: string }[];
@@ -1580,20 +1737,25 @@ function MatrixView({
     cells: { process_id: string; application_id: string; source: string; element_name?: string }[];
   } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
 
   useEffect(() => {
     api
       .get<typeof data>("/reports/bpm/process-application-matrix")
       .then(setData)
-      .catch(console.error)
+      .catch((err) => {
+        console.error(err);
+        setError(failureMessage(err, "common:errors.generic"));
+      })
       .finally(() => setLoading(false));
   }, []);
 
   if (loading) return <LinearProgress />;
+  if (error) return <Alert severity="error">{wordFailure(error, t)}</Alert>;
   if (!data || !data.rows.length)
     return (
       <Box sx={{ py: 4, textAlign: "center" }}>
-        <MaterialSymbol icon="table_chart" size={48} color="#ccc" />
+        <MaterialSymbol icon="table_chart" size={48} color={theme.palette.action.disabled} />
         <Typography color="text.secondary" sx={{ mt: 1 }}>
           {t("reports.noDataLinkApplications")}
         </Typography>
@@ -1633,25 +1795,21 @@ function MatrixView({
                 {r.name}
               </TableCell>
               {data.columns.map((c) => {
-                const matches = data.cells.filter(
-                  (x) => x.process_id === r.id && x.application_id === c.id,
-                );
+                const { links, viaElement } = matrixCell(data.cells, r.id, c.id);
                 return (
                   <TableCell key={c.id} align="center">
-                    {matches.length > 0 && (
+                    {links.length > 0 && (
                       <Tooltip
-                        title={matches
+                        title={links
                           .map((x) =>
                             x.source === "element" ? `${t("reports.element")}: ${x.element_name}` : t("reports.relation"),
                           )
                           .join(", ")}
                       >
                         <Chip
-                          label={matches.some((x) => x.source === "element") ? "E" : "R"}
+                          label={viaElement ? "E" : "R"}
                           size="small"
-                          color={
-                            matches.some((x) => x.source === "element") ? "secondary" : "primary"
-                          }
+                          color={viaElement ? "secondary" : "primary"}
                         />
                       </Tooltip>
                     )}
@@ -1671,26 +1829,32 @@ function MatrixView({
 /* ================================================================== */
 
 function DependenciesView({ onNavigate }: { onNavigate: (id: string) => void }) {
+  const theme = useTheme();
   const { t } = useTranslation(["bpm", "common"]);
   const [data, setData] = useState<{
     nodes: { id: string; name: string }[];
     edges: { id: string; source: string; target: string }[];
   } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
 
   useEffect(() => {
     api
       .get<typeof data>("/reports/bpm/process-dependencies")
       .then(setData)
-      .catch(console.error)
+      .catch((err) => {
+        console.error(err);
+        setError(failureMessage(err, "common:errors.generic"));
+      })
       .finally(() => setLoading(false));
   }, []);
 
   if (loading) return <LinearProgress />;
+  if (error) return <Alert severity="error">{wordFailure(error, t)}</Alert>;
   if (!data || !data.nodes.length)
     return (
       <Box sx={{ py: 4, textAlign: "center" }}>
-        <MaterialSymbol icon="hub" size={48} color="#ccc" />
+        <MaterialSymbol icon="hub" size={48} color={theme.palette.action.disabled} />
         <Typography color="text.secondary" sx={{ mt: 1 }}>
           {t("reports.noDependencies")}
         </Typography>
@@ -1715,15 +1879,13 @@ function DependenciesView({ onNavigate }: { onNavigate: (id: string) => void }) 
           </TableHead>
           <TableBody>
             {data.edges.map((e) => {
-              const src = data.nodes.find((n) => n.id === e.source);
-              const tgt = data.nodes.find((n) => n.id === e.target);
               return (
                 <TableRow key={e.id} hover>
                   <TableCell
                     sx={{ cursor: "pointer", color: "primary.main" }}
                     onClick={() => onNavigate(e.source)}
                   >
-                    {src?.name || e.source}
+                    {nameOrId(data.nodes, e.source)}
                   </TableCell>
                   <TableCell align="center">
                     <MaterialSymbol icon="arrow_forward" size={18} />
@@ -1732,7 +1894,7 @@ function DependenciesView({ onNavigate }: { onNavigate: (id: string) => void }) 
                     sx={{ cursor: "pointer", color: "primary.main" }}
                     onClick={() => onNavigate(e.target)}
                   >
-                    {tgt?.name || e.target}
+                    {nameOrId(data.nodes, e.target)}
                   </TableCell>
                 </TableRow>
               );
@@ -1757,6 +1919,7 @@ function LevelIndicator({
   displayLevel: number;
   onChange: (level: number) => void;
 }) {
+  const theme = useTheme();
   const { t } = useTranslation(["bpm", "common"]);
   const marks = [];
   for (let i = 1; i <= maxLevel; i++) {
@@ -1776,7 +1939,7 @@ function LevelIndicator({
         maxWidth: 260,
       }}
     >
-      <MaterialSymbol icon="layers" size={18} color="#666" />
+      <MaterialSymbol icon="layers" size={18} color={theme.palette.text.secondary} />
       <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600, whiteSpace: "nowrap" }}>
         {t("navigator.depth")}
       </Typography>
@@ -1803,12 +1966,13 @@ function LevelIndicator({
 
 function OverlayLegend({ overlay }: { overlay: ColorOverlay }) {
   const { t } = useTranslation(["bpm", "common"]);
-  const items = ATTR_COLORS[overlay];
-  if (!items) return null;
+  const { options: processTypeOptions } = useNavigatorMeta().processTypes;
+  const items = legendItems(overlay, processTypeOptions);
+  if (items.length === 0) return null;
 
   return (
     <Box sx={{ display: "flex", alignItems: "center", gap: 1.5, flexWrap: "wrap" }}>
-      {Object.values(items).map((item) => (
+      {items.map((item) => (
         <Box key={item.label} sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
           <Box
             sx={{
@@ -1830,7 +1994,7 @@ function OverlayLegend({ overlay }: { overlay: ColorOverlay }) {
             width: 10,
             height: 10,
             borderRadius: "50%",
-            bgcolor: "#bdbdbd",
+            bgcolor: UNSET_COLOR,
             flexShrink: 0,
           }}
         />
@@ -1846,70 +2010,66 @@ function OverlayLegend({ overlay }: { overlay: ColorOverlay }) {
 /*  Main: ProcessNavigator                                             */
 /* ================================================================== */
 
-export default function ProcessNavigator() {
+/**
+ * The navigator itself. Renders from the source, capabilities and metamodel
+ * facts on the context, so the in-app page and a published web portal share
+ * one implementation. See `ProcessNavigatorContext.tsx`.
+ */
+export function ProcessNavigatorBody() {
+  const theme = useTheme();
   const { t } = useTranslation(["bpm", "common"]);
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { getType } = useMetamodel();
-  const { user } = useAuth();
-  const isAdmin = user?.role === "admin";
+  const source = useNavigatorSource();
+  const caps = useNavigatorCapabilities();
+  const meta = useNavigatorMeta();
+  const isAdmin = caps.canReorder;
   const containerRef = useRef<HTMLDivElement>(null);
 
-  // Metamodel type info for BusinessProcess
-  const processType = getType("BusinessProcess");
-  const typeIcon = processType?.icon ?? "route";
-  const typeColor = processType?.color ?? "#028f00";
+  const typeIcon = meta.typeIcon;
+  const typeColor = meta.typeColor;
 
   // ── Data ──
   const [data, setData] = useState<ProcItem[] | null>(null);
   const [organizations, setOrganizations] = useState<RefItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
   const [reordering, setReordering] = useState(false);
   const [rowOrder, setRowOrder] = useState<string[]>(["management", "core", "support"]);
 
-  // ── Load defaults from localStorage (URL params take priority) ──
-  const STORAGE_KEY = "turboea-report:process-navigator";
-  const [localConfig] = useState<Record<string, unknown> | null>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) return JSON.parse(raw);
-    } catch { /* ignore */ }
-    return null;
-  });
-
-  // ── URL-synced state (with localStorage fallback) ──
-  const hasUrlParams = searchParams.toString().length > 0;
-  const viewParam = (searchParams.get("view") as ViewMode) || (!hasUrlParams && localConfig?.viewMode as ViewMode) || "house";
-  const searchParam = searchParams.get("search") || "";
-  const levelParam = parseInt(searchParams.get("level") || (!hasUrlParams && localConfig?.displayLevel != null ? String(localConfig.displayLevel) : "2"), 10);
-  const overlayParam = (searchParams.get("overlay") as ColorOverlay) || (!hasUrlParams && localConfig?.overlay as ColorOverlay) || "processType";
-  const zoomParam = searchParams.get("zoom") || null;
-  const drawerParam = searchParams.get("open") || null;
-
-  const [viewMode, setViewMode] = useState<ViewMode>(viewParam);
-  const [search, setSearch] = useState(searchParam);
-  const [displayLevel, setDisplayLevel] = useState(levelParam);
-  const [overlay, setOverlay] = useState<ColorOverlay>(overlayParam);
-  const [zoomNodeId, setZoomNodeId] = useState<string | null>(zoomParam);
+  // ── Opening state: the URL, else stored preferences, else the defaults ──
+  const [opening] = useState(() =>
+    readOpeningState(searchParams, loadOpeningConfig(caps)),
+  );
+  const [viewMode, setViewMode] = useState<ViewMode>(opening.viewMode);
+  const [search, setSearch] = useState(opening.search);
+  const [displayLevel, setDisplayLevel] = useState(opening.displayLevel);
+  const [overlay, setOverlay] = useState<ColorOverlay>(opening.overlay);
+  const [columns, setColumns] = useState<ColumnCount>(opening.columns);
+  const [zoomNodeId, setZoomNodeId] = useState<string | null>(opening.zoomNodeId);
   const [drawerNode, setDrawerNode] = useState<ProcNode | null>(null);
+  // The `?open=` the page was opened with, held until the map has loaded so the
+  // URL sync below cannot erase it first.
+  const [pendingOpen, setPendingOpen] = useState<string | null>(opening.openId);
+  const [flowNode, setFlowNode] = useState<ProcNode | null>(null);
   const [orgFilter, setOrgFilter] = useState<RefItem[]>([]);
 
   // ── Load data ──
   const loadData = useCallback(() => {
-    Promise.all([
-      api.get<{ items: ProcItem[]; organizations: RefItem[]; business_contexts: RefItem[] }>(
-        "/reports/bpm/process-map",
-      ),
-      api.get<{ row_order: string[] }>("/settings/bpm-row-order").catch(() => ({ row_order: ["management", "core", "support"] })),
-    ])
-      .then(([r, rowOrderRes]) => {
-        setData(r.items);
+    source
+      .loadMap()
+      .then((r) => {
+        setData(r.items as ProcItem[]);
         setOrganizations(r.organizations ?? []);
-        if (rowOrderRes.row_order?.length) setRowOrder(rowOrderRes.row_order);
+        if (r.rowOrder?.length) setRowOrder(r.rowOrder);
+        setLoadError("");
       })
-      .catch(console.error)
+      .catch((err) => {
+        console.error(err);
+        setLoadError(failureMessage(err, "common:errors.generic"));
+      })
       .finally(() => setLoading(false));
-  }, []);
+  }, [source]);
 
   useEffect(() => {
     loadData();
@@ -1923,77 +2083,71 @@ export default function ProcessNavigator() {
   // ── Organization filter ──
   const orgFilterIds = useMemo(() => new Set(orgFilter.map((o) => o.id)), [orgFilter]);
 
-  const filteredTree = useMemo(() => {
-    if (orgFilterIds.size === 0) return fullTree;
-    // A process matches if it or any descendant is linked to a selected org
-    function nodeMatchesOrg(n: ProcNode): boolean {
-      if (n.org_ids.some((oid) => orgFilterIds.has(oid))) return true;
-      return n.children.some(nodeMatchesOrg);
-    }
-    function filterChildren(nodes: ProcNode[]): ProcNode[] {
-      return nodes
-        .filter(nodeMatchesOrg)
-        .map((n) => ({ ...n, children: filterChildren(n.children) }));
-    }
-    return filterChildren(fullTree);
-  }, [fullTree, orgFilterIds]);
+  const filteredTree = useMemo(
+    () => filterTreeByOrgs(fullTree, orgFilterIds),
+    [fullTree, orgFilterIds],
+  );
 
   // ── Zoom / breadcrumbs ──
-  const { displayTree, breadcrumbs } = useMemo(() => {
-    if (!zoomNodeId) return { displayTree: filteredTree, breadcrumbs: [] as ProcNode[] };
-    const ancestors = getAncestors(filteredTree, zoomNodeId);
-    const zoomNode = findNode(filteredTree, zoomNodeId);
-    if (!zoomNode) return { displayTree: filteredTree, breadcrumbs: [] as ProcNode[] };
-    return {
-      displayTree: zoomNode.children.length > 0 ? zoomNode.children : [zoomNode],
-      breadcrumbs: ancestors,
-    };
-  }, [filteredTree, zoomNodeId]);
+  const { displayTree, breadcrumbs } = useMemo(
+    () => zoomInto(filteredTree, zoomNodeId),
+    [filteredTree, zoomNodeId],
+  );
 
-  // ── Open drawer from URL param (initial mount only) ──
-  const initialDrawerApplied = useRef(false);
+  // ── Open drawer from URL param, once the map is in ──
   useEffect(() => {
-    if (!initialDrawerApplied.current && drawerParam && fullTree.length > 0) {
-      const node = findNode(fullTree, drawerParam);
-      if (node) setDrawerNode(node);
-      initialDrawerApplied.current = true;
-    }
-  }, [drawerParam, fullTree]);
+    if (!pendingOpen || !data) return;
+    const node = findNode(filteredTree, pendingOpen);
+    // Stryker disable next-line ConditionalExpression: an unknown id finds no node, and no node is a closed drawer; the guard narrows the type
+    if (node) setDrawerNode(node);
+    setPendingOpen(null);
+  }, [pendingOpen, data, filteredTree]);
+
+  // ── Keep the open drawer on the current map (it reloads after a reorder) ──
+  useEffect(() => {
+    setDrawerNode((cur) => (cur ? (findNode(filteredTree, cur.id) ?? cur) : cur));
+  }, [filteredTree]);
 
   // ── Sync state → URL ──
   useEffect(() => {
-    const params: Record<string, string> = {};
-    if (viewMode !== "house") params.view = viewMode;
-    if (search) params.search = search;
-    if (displayLevel !== 2) params.level = String(displayLevel);
-    if (overlay !== "processType") params.overlay = overlay;
-    if (zoomNodeId) params.zoom = zoomNodeId;
-    if (drawerNode) params.open = drawerNode.id;
+    const params = stateToParams({
+      viewMode,
+      search,
+      displayLevel,
+      overlay,
+      columns,
+      zoomNodeId,
+      openId: drawerNode?.id ?? pendingOpen,
+    });
     setSearchParams(params, { replace: true });
-  }, [viewMode, search, displayLevel, overlay, zoomNodeId, drawerNode, setSearchParams]);
+  }, [viewMode, search, displayLevel, overlay, columns, zoomNodeId, drawerNode, pendingOpen, setSearchParams]);
 
   // ── Auto-persist to localStorage ──
   useEffect(() => {
+    if (!caps.persistPreferences) return;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
         viewMode,
         displayLevel,
         overlay,
+        columns,
       }));
     } catch { /* ignore */ }
-  }, [viewMode, displayLevel, overlay, STORAGE_KEY]);
+  }, [viewMode, displayLevel, overlay, columns, caps.persistPreferences]);
 
   // ── Reset all parameters to defaults ──
   const handleReset = useCallback(() => {
     try { localStorage.removeItem(STORAGE_KEY); } catch { /* ignore */ }
     setViewMode("house");
     setSearch("");
-    setDisplayLevel(2);
+    setDisplayLevel(DEFAULT_LEVEL);
     setOverlay("processType");
+    setColumns(DEFAULT_COLUMNS);
     setZoomNodeId(null);
     setDrawerNode(null);
+    setPendingOpen(null);
     setOrgFilter([]);
-  }, [STORAGE_KEY]);
+  }, []);
 
   // ── Keyboard shortcuts ──
   useEffect(() => {
@@ -2015,6 +2169,8 @@ export default function ProcessNavigator() {
     (node: ProcNode) => setDrawerNode(node),
     [],
   );
+
+  const handleViewFlow = useCallback((node: ProcNode) => setFlowNode(node), []);
 
   const handleDrill = useCallback((id: string) => {
     setZoomNodeId(id);
@@ -2038,43 +2194,44 @@ export default function ProcessNavigator() {
     setDrawerNode(n);
   }, []);
 
+  // ── Process House rows: metamodel-driven grouping by processType ──
+  const {
+    options: ptOptions,
+    defaultKey: ptDefaultKey,
+    resolve: resolveProcessType,
+  } = meta.processTypes;
+
+  const houseRows = useMemo(
+    () => groupHouseRows(displayTree, ptOptions.map((o) => o.key), ptDefaultKey),
+    [displayTree, ptOptions, ptDefaultKey],
+  );
+
+  const effectiveRowOrder = useMemo(
+    () => orderRows(rowOrder, ptOptions.map((o) => o.key), Object.keys(houseRows)),
+    [rowOrder, ptOptions, houseRows],
+  );
+
   // ── Drag-and-drop reorder for cards (admin only) ──
   const dragRef = useRef<{ id: string; rowType: string } | null>(null);
   const handleDragDrop = useCallback(
     async (dragId: string, dropId: string, rowType: string) => {
-      if (!data || reordering || dragId === dropId) return;
-
-      // rowType is either a process-type row ("management"/"core"/"support")
+      if (!data || reordering) return;
+      // rowType is either a process-type row key (e.g. "management")
       // or a parent node ID (for leaf cards inside a container).
-      const isProcessRow = ["management", "core", "support"].includes(rowType);
-      const siblings = data
-        .filter((d) => isProcessRow
-          ? (!d.parent_id && ((d.attributes?.processType as string) || "core") === rowType)
-          : d.parent_id === rowType)
-        .sort((a, b) => {
-          const oa = (a.attributes?.sortOrder as number) ?? 999;
-          const ob = (b.attributes?.sortOrder as number) ?? 999;
-          if (oa !== ob) return oa - ob;
-          return a.name.localeCompare(b.name);
-        });
+      const reordered = reorderSiblings(
+        data,
+        dragId,
+        dropId,
+        rowType,
+        effectiveRowOrder.includes(rowType),
+        ptDefaultKey,
+      );
+      if (!reordered) return;
 
-      const fromIdx = siblings.findIndex((s) => s.id === dragId);
-      const toIdx = siblings.findIndex((s) => s.id === dropId);
-      if (fromIdx < 0 || toIdx < 0) return;
-
-      const reordered = [...siblings];
-      const [moved] = reordered.splice(fromIdx, 1);
-      reordered.splice(toIdx, 0, moved);
-
+      if (!source.reorderCards) return;
       setReordering(true);
       try {
-        await Promise.all(
-          reordered.map((s, i) =>
-            api.patch(`/cards/${s.id}`, {
-              attributes: { ...(s.attributes || {}), sortOrder: i },
-            }),
-          ),
-        );
+        await source.reorderCards(reordered.map((s, i) => ({ id: s.id, sortOrder: i })));
         loadData();
       } catch (e) {
         console.error("Drag reorder failed", e);
@@ -2082,68 +2239,27 @@ export default function ProcessNavigator() {
         setReordering(false);
       }
     },
-    [data, reordering, loadData],
+    [data, reordering, loadData, effectiveRowOrder, ptDefaultKey, source],
   );
 
   // ── Row reorder (admin) ──
   const handleMoveRow = useCallback(
     async (rowType: string, direction: "up" | "down") => {
-      const idx = rowOrder.indexOf(rowType);
-      const swapIdx = direction === "up" ? idx - 1 : idx + 1;
-      if (idx < 0 || swapIdx < 0 || swapIdx >= rowOrder.length) return;
-      const newOrder = [...rowOrder];
-      [newOrder[idx], newOrder[swapIdx]] = [newOrder[swapIdx], newOrder[idx]];
+      const newOrder = moveRow(effectiveRowOrder, rowType, direction);
+      if (!newOrder) return;
       setRowOrder(newOrder);
       // Persist to backend
       try {
-        await api.patch("/settings/bpm-row-order", { row_order: newOrder });
+        await source.saveRowOrder?.(newOrder);
       } catch (e) {
         console.error("Failed to save row order", e);
       }
     },
-    [rowOrder],
+    [effectiveRowOrder, source],
   );
 
-  // ── Process House: group roots by processType ──
-  const houseRows = useMemo(() => {
-    const rows: Record<string, ProcNode[]> = {
-      management: [],
-      core: [],
-      support: [],
-    };
-    const source = displayTree;
-    for (const node of source) {
-      const pType = (node.attributes?.processType as string) || "core";
-      if (rows[pType]) {
-        rows[pType].push(node);
-      } else {
-        rows.core.push(node); // Default to core
-      }
-    }
-    return rows;
-  }, [displayTree]);
-
   // ── Search filter for house view ──
-  const searchLower = search.toLowerCase();
-  const matchedIds = useMemo(() => {
-    if (!searchLower) return null;
-    const ids = new Set<string>();
-    for (const n of allFlat) {
-      if (n.name.toLowerCase().includes(searchLower)) {
-        ids.add(n.id);
-        // Also add ancestors so container is visible
-        let cur: ProcNode | null = n;
-        while (cur?.parent_id) {
-          const parent = allFlat.find((p) => p.id === cur!.parent_id);
-          if (parent) {
-            ids.add(parent.id);
-            cur = parent;
-          } else break;
-        }
-      }
-    }
-    return ids;
-  }, [searchLower, allFlat]);
+  const matchedIds = useMemo(() => matchingIds(allFlat, search), [search, allFlat]);
 
   const totalProcesses = allFlat.length;
   const matchCount = matchedIds ? matchedIds.size : totalProcesses;
@@ -2180,20 +2296,24 @@ export default function ProcessNavigator() {
               </Box>
             </Tooltip>
           </ToggleButton>
-          <ToggleButton value="matrix">
-            <Tooltip title={t("navigator.processAppMatrix")}>
-              <Box sx={{ display: "flex" }}>
-                <MaterialSymbol icon="table_chart" size={18} />
-              </Box>
-            </Tooltip>
-          </ToggleButton>
-          <ToggleButton value="dependencies">
-            <Tooltip title={t("reports.processDependencies")}>
-              <Box sx={{ display: "flex" }}>
-                <MaterialSymbol icon="hub" size={18} />
-              </Box>
-            </Tooltip>
-          </ToggleButton>
+          {caps.viewModes.includes("matrix") && (
+            <ToggleButton value="matrix">
+              <Tooltip title={t("navigator.processAppMatrix")}>
+                <Box sx={{ display: "flex" }}>
+                  <MaterialSymbol icon="table_chart" size={18} />
+                </Box>
+              </Tooltip>
+            </ToggleButton>
+          )}
+          {caps.viewModes.includes("dependencies") && (
+            <ToggleButton value="dependencies">
+              <Tooltip title={t("reports.processDependencies")}>
+                <Box sx={{ display: "flex" }}>
+                  <MaterialSymbol icon="hub" size={18} />
+                </Box>
+              </Tooltip>
+            </ToggleButton>
+          )}
         </ToggleButtonGroup>
 
         <Tooltip title={t("navigator.resetToDefaults")}>
@@ -2228,7 +2348,7 @@ export default function ProcessNavigator() {
             InputProps={{
               startAdornment: (
                 <InputAdornment position="start">
-                  <MaterialSymbol icon="search" size={18} color="#999" />
+                  <MaterialSymbol icon="search" size={18} color={theme.palette.text.disabled} />
                 </InputAdornment>
               ),
               endAdornment: search ? (
@@ -2267,6 +2387,8 @@ export default function ProcessNavigator() {
             />
           )}
 
+          <ColumnCountPicker value={columns} onChange={setColumns} />
+
           {/* Organization filter */}
           {organizations.length > 0 && (
             <Autocomplete
@@ -2292,7 +2414,7 @@ export default function ProcessNavigator() {
                     startAdornment: (
                       <>
                         <InputAdornment position="start">
-                          <MaterialSymbol icon="corporate_fare" size={16} color="#999" />
+                          <MaterialSymbol icon="corporate_fare" size={16} color={theme.palette.text.disabled} />
                         </InputAdornment>
                         {params.InputProps.startAdornment}
                       </>
@@ -2354,18 +2476,29 @@ export default function ProcessNavigator() {
       {/* ── Main Content ── */}
       {viewMode === "house" && (
         <>
-          {displayTree.length === 0 ? (
+          {/* A failed reload keeps the house that is already on screen and
+              says so above it; only a failed first load has nothing to keep. */}
+          {loadError && data && (
+            // Stryker disable next-line ObjectLiteral: spacing is presentation
+            <Alert severity="error" sx={{ mb: 2 }}>
+              {wordFailure(loadError, t)}
+            </Alert>
+          )}
+          {loadError && !data ? (
+            <Alert severity="error">{wordFailure(loadError, t)}</Alert>
+          ) : displayTree.length === 0 ? (
             <Box sx={{ py: 8, textAlign: "center" }}>
-              <MaterialSymbol icon="account_tree" size={56} color="#ccc" />
+              <MaterialSymbol icon="account_tree" size={56} color={theme.palette.action.disabled} />
               <Typography color="text.secondary" sx={{ mt: 1, fontSize: "1.05rem" }}>
                 {t("navigator.noProcessesFound")}
               </Typography>
             </Box>
           ) : (
             <Box sx={{ display: "flex", flexDirection: "column", gap: 2.5 }}>
-              {rowOrder.map((rowType, rowIdx) => {
+              {effectiveRowOrder.map((rowType, rowIdx) => {
                 const nodes = houseRows[rowType] || [];
                 if (nodes.length === 0 && search) return null;
+                const rowOption = resolveProcessType(rowType);
                 return (
                   <Box key={rowType}>
                     {/* Row header */}
@@ -2383,25 +2516,25 @@ export default function ProcessNavigator() {
                           width: 4,
                           height: 20,
                           borderRadius: 2,
-                          bgcolor: PROCESS_TYPE_ROW_COLORS[rowType],
+                          bgcolor: rowOption.color,
                         }}
                       />
                       <Typography
                         variant="subtitle2"
                         sx={{
                           fontWeight: 700,
-                          color: PROCESS_TYPE_ROW_COLORS[rowType],
+                          color: rowOption.color,
                           textTransform: "uppercase",
                           letterSpacing: 0.5,
                           fontSize: "0.75rem",
                         }}
                       >
-                        {t(PROCESS_TYPE_ROW_LABEL_KEYS[rowType])}
+                        {t("navigator.processRow", { type: rowOption.label })}
                       </Typography>
                       <Typography variant="caption" color="text.secondary">
                         ({nodes.length})
                       </Typography>
-                      {isAdmin && rowOrder.length > 1 && (
+                      {isAdmin && effectiveRowOrder.length > 1 && (
                         <Box sx={{ display: "flex", ml: 0.5 }}>
                           <IconButton
                             size="small"
@@ -2413,7 +2546,7 @@ export default function ProcessNavigator() {
                           </IconButton>
                           <IconButton
                             size="small"
-                            disabled={rowIdx === rowOrder.length - 1}
+                            disabled={rowIdx === effectiveRowOrder.length - 1}
                             onClick={() => handleMoveRow(rowType, "down")}
                             sx={{ p: 0.25 }}
                           >
@@ -2436,7 +2569,7 @@ export default function ProcessNavigator() {
                         }}
                       >
                         <Typography variant="body2" color="text.secondary">
-                          {t("navigator.noProcessesDefined", { type: t(PROCESS_TYPE_ROW_LABEL_KEYS[rowType]).toLowerCase() })}
+                          {t("navigator.noProcessesDefined", { type: t("navigator.processRow", { type: rowOption.label }) })}
                         </Typography>
                       </Box>
                     ) : (() => {
@@ -2445,55 +2578,48 @@ export default function ProcessNavigator() {
                       const allLeaves = nodes.every(
                         (n) => n.level >= displayLevel || n.children.length === 0,
                       );
+                      // Honour the user's column choice, but never leave a
+                      // short row stretched across empty tracks.
+                      const rowCols = Math.min(columns, nodes.length) as ColumnCount;
                       return allLeaves ? (
                         // Leaf cards: multi-column grid filling the row
-                        <Box
-                          sx={{
-                            display: "grid",
-                            gridTemplateColumns: "repeat(auto-fill, minmax(380px, 1fr))",
-                            gap: 1.5,
-                          }}
-                        >
+                        <Box {...columnGridProps(rowCols, { gap: 1.5 })}>
                           {nodes.map((node) => (
                             <HouseCard
                               key={node.id}
                               node={node}
                               displayLevel={displayLevel}
+                              columns={columns}
                               overlay={overlay}
                               search={search}
                               isAdmin={isAdmin}
                               rowType={rowType}
+                              inProcessRow
                               onOpen={handleOpenDrawer}
                               onDrill={handleDrill}
+                              onViewFlow={handleViewFlow}
                               dragRef={dragRef}
                               onDragDrop={handleDragDrop}
                             />
                           ))}
                         </Box>
                       ) : (
-                        // Container cards: 2-column layout on wide screens
-                        <Box
-                          sx={{
-                            display: "grid",
-                            gridTemplateColumns: {
-                              xs: "1fr",
-                              md: nodes.length === 1 ? "1fr" : "1fr 1fr",
-                              lg: nodes.length <= 2 ? "repeat(" + nodes.length + ", 1fr)" : "1fr 1fr 1fr",
-                            },
-                            gap: 1.5,
-                          }}
-                        >
+                        // Container cards: same column choice as leaf rows
+                        <Box {...columnGridProps(rowCols, { gap: 1.5 })}>
                           {nodes.map((node) => (
                             <HouseCard
                               key={node.id}
                               node={node}
                               displayLevel={displayLevel}
+                              columns={columns}
                               overlay={overlay}
                               search={search}
                               isAdmin={isAdmin}
                               rowType={rowType}
+                              inProcessRow
                               onOpen={handleOpenDrawer}
                               onDrill={handleDrill}
+                              onViewFlow={handleViewFlow}
                               dragRef={dragRef}
                               onDragDrop={handleDragDrop}
                             />
@@ -2514,8 +2640,12 @@ export default function ProcessNavigator() {
         </>
       )}
 
-      {viewMode === "matrix" && <MatrixView onNavigate={handleNavigate} />}
-      {viewMode === "dependencies" && <DependenciesView onNavigate={handleNavigate} />}
+      {viewMode === "matrix" && caps.viewModes.includes("matrix") && (
+        <MatrixView onNavigate={handleNavigate} />
+      )}
+      {viewMode === "dependencies" && caps.viewModes.includes("dependencies") && (
+        <DependenciesView onNavigate={handleNavigate} />
+      )}
 
       {/* ── Detail Drawer ── */}
       <Drawer
@@ -2537,6 +2667,108 @@ export default function ProcessNavigator() {
           />
         )}
       </Drawer>
+
+      {/* ── Fullscreen Flow Preview ── */}
+      {flowNode && (
+        <FlowPreviewDialog
+          node={flowNode}
+          onClose={() => setFlowNode(null)}
+          onNavigate={handleNavigate}
+        />
+      )}
     </Box>
+  );
+}
+
+/* ================================================================== */
+/*  Authenticated container                                            */
+/* ================================================================== */
+
+/**
+ * The in-app Process Navigator.
+ *
+ * Supplies the authenticated source and the full capability set, so this export
+ * behaves exactly as it did before the context seam existed — which is what lets
+ * `ProcessNavigator.test.tsx` go on guarding it unchanged. The published portal
+ * twin is `features/web-portals/PortalProcessNavigator.tsx`.
+ */
+export default function ProcessNavigator() {
+  const { getType } = useMetamodel();
+  const processTypes = useProcessTypeOptions();
+  const { user } = useAuth();
+  const bpType = getType("BusinessProcess");
+  const linkTypeColors = useLinkTypeColors();
+
+  const source = useMemo<ProcessNavigatorSource>(
+    () => ({
+      typeColors: linkTypeColors,
+      loadMap: async () => {
+        const [r, rowOrderRes] = await Promise.all([
+          api.get<{ items: ProcItem[]; organizations: RefItem[] }>("/reports/bpm/process-map"),
+          api
+            .get<{ row_order: string[] }>("/settings/bpm-row-order")
+            .catch(() => ({ row_order: ["management", "core", "support"] })),
+        ]);
+        return {
+          items: r.items,
+          organizations: r.organizations ?? [],
+          rowOrder: rowOrderRes.row_order ?? [],
+        };
+      },
+      // One call for what used to be two endpoints fetched three times: the
+      // Steps tab, the flow thumbnail and the fullscreen preview all want the
+      // published flow and its elements.
+      loadFlow: async (processId): Promise<ProcessFlowPayload> => {
+        // A failed flow or elements read is an error the tabs show; only the
+        // drafts read may fail quietly — it is refused to a viewer who may not
+        // see drafts, and it only decides the "drafts available" hint.
+        const [pub, els, drafts] = await Promise.all([
+          api.get<ProcessFlowVersion | null>(`/bpm/processes/${processId}/flow/published`),
+          api.get<ProcessElement[]>(`/bpm/processes/${processId}/elements`),
+          api
+            .get<{ id: string }[]>(`/bpm/processes/${processId}/flow/drafts`)
+            .catch(() => [] as { id: string }[]),
+        ]);
+        return {
+          bpmnXml: pub?.bpmn_xml ?? null,
+          svgThumbnail: pub?.svg_thumbnail ?? null,
+          steps: (els ?? []) as NavigatorStep[],
+          hasDrafts: (drafts?.length ?? 0) > 0,
+        };
+      },
+      loadCard: (processId) => api.get<Record<string, unknown>>(`/cards/${processId}`),
+      reorderCards: async (updates) => {
+        await Promise.all(
+          updates.map((u) =>
+            api.patch(`/cards/${u.id}`, { attributes: { sortOrder: u.sortOrder } }),
+          ),
+        );
+      },
+      saveRowOrder: async (order) => {
+        await api.patch("/settings/bpm-row-order", { row_order: order });
+      },
+    }),
+    [linkTypeColors],
+  );
+
+  const capabilities = useMemo<NavigatorCapabilities>(
+    () => ({ ...FULL_CAPABILITIES, canReorder: user?.role === "admin" }),
+    [user?.role],
+  );
+
+  const meta = useMemo<NavigatorMeta>(
+    () => ({
+      typeIcon: bpType?.icon ?? "route",
+      typeColor: bpType?.color ?? BPM_CALLED_PROCESS_COLOR,
+      subtypes: bpType?.subtypes ?? [],
+      processTypes,
+    }),
+    [bpType, processTypes],
+  );
+
+  return (
+    <ProcessNavigatorProvider value={{ source, capabilities, meta }}>
+      <ProcessNavigatorBody />
+    </ProcessNavigatorProvider>
   );
 }

@@ -68,6 +68,9 @@ MCP_PUBLIC_URL=https://your-domain.example.com/mcp
 | `TURBO_EA_PUBLIC_URL` | `http://localhost:8920` | The public URL of your Turbo EA instance |
 | `MCP_PUBLIC_URL` | `http://localhost:8920/mcp` (docker compose) | The public URL of the MCP server (used in OAuth redirect URIs). When running the container standalone, the code default is `http://localhost:8001` |
 | `MCP_PORT` | `8001` | Internal port for the MCP container (rarely needs changing) |
+| `SECRET_KEY` | *(none)* | Set it to the backend's value. Signs the OAuth client ids the MCP server hands out, so a client that registered once keeps working after a restart; without it the server signs with a key that dies with the process and logs a warning. Docker compose, the Helm chart and the cloud templates pass it in automatically |
+| `MCP_ALLOWED_ORIGINS` | *(empty)* | Comma-separated extra origins whose browser requests the MCP endpoint accepts. Requests without an `Origin` header are always accepted |
+| `MCP_ALLOWED_HOSTS` | *(empty)* | Comma-separated extra host names the MCP endpoint accepts in the `Host` header, beyond the hosts of `TURBO_EA_PUBLIC_URL` and `MCP_PUBLIC_URL`. Needed only when a proxy forwards a different host name; see [Behind a proxy that changes the host name](#proxy-host-name) |
 
 ### Step 3: Add the OAuth redirect URI to your SSO app
 
@@ -85,6 +88,8 @@ This is required for the OAuth flow that authenticates users when they connect f
 2. Scroll to the **MCP Integration (AI Tool Access)** section.
 3. Toggle the switch to **enable** MCP.
 4. The UI will show the MCP Server URL and setup instructions to share with your team.
+
+![MCP Integration section on the AI settings tab](../assets/img/en/95b_admin_settings_mcp.png)
 
 !!! warning
     The toggle is disabled if SSO is not configured. Set up SSO first.
@@ -118,6 +123,29 @@ Add to your workspace `.vscode/mcp.json`:
 ```
 
 Use `https://your-domain.example.com/mcp` as the endpoint. The older doubled form `https://your-domain.example.com/mcp/mcp` still works, so existing connectors keep functioning without changes.
+
+### Microsoft Copilot Studio
+
+Copilot Studio connects to MCP servers from Microsoft's cloud, not from the user's machine. The instance must therefore be reachable from the public internet over HTTPS, with a certificate from a public certificate authority. An instance that only answers on an internal network or a VPN works from desktop tools and fails in Copilot Studio.
+
+1. In your agent, open **Tools > Add a tool > New tool > Model Context Protocol**.
+2. Enter the server URL `https://your-domain.example.com/mcp`.
+3. Under **Authentication**, choose **OAuth 2.0**, then **Dynamic discovery**.
+4. Create the connection and sign in with your SSO account when prompted.
+
+Copilot Studio registers itself once and keeps the client id it receives. That id carries its own redirect URIs, signed with the instance's `SECRET_KEY`, so the connection keeps working when the MCP container restarts or is upgraded. Changing `SECRET_KEY` invalidates every registered client: recreate the tool in Copilot Studio afterwards.
+
+### Behind a proxy that changes the host name { #proxy-host-name }
+
+The MCP endpoint protects itself against DNS rebinding by checking the `Host` header of every request. It accepts the host names of `TURBO_EA_PUBLIC_URL` and `MCP_PUBLIC_URL`, plus `localhost` and `127.0.0.1`. The MCP container logs the full list once at startup. Any other host name is refused with `421 Misdirected Request`, and the MCP container logs `Invalid Host header: <name>`.
+
+Some proxies forward a host name other than the public one. Azure Front Door in front of an Azure Container Apps HTTP route, for example, sends the route's own `<route>.<environment>.azurecontainerapps.io` name. Sign-in still works in that case, but every MCP connection fails. List the forwarded name in `MCP_ALLOWED_HOSTS`:
+
+```dotenv
+MCP_ALLOWED_HOSTS=my-route.my-environment.westeurope.azurecontainerapps.io
+```
+
+Entries are host names alone, comma-separated, without `https://` or a path; the container logs a warning for an entry that can never match. Matching is exact, against the header as the proxy sends it, in lower case. Add `:port` when the proxy sends one, or `:*` to accept any port. Subdomain wildcards are not supported. On Kubernetes, set the variable through `mcp.extraEnv` in the Helm values.
 
 ---
 
@@ -155,15 +183,20 @@ In this mode, the server authenticates with email/password and refreshes the tok
 
 ## Available Capabilities
 
-The MCP server exposes **47 tools** across two groups: **30 read tools** that query EA data and **17 write tools** (13 additive, 4 destructive) that create and maintain cards, relations, diagrams, risks, ADRs and more — including turning artifacts an AI tool has in its own context (spreadsheets, BPMN XML, DrawIO XML, documents, images) into structured EA data. Every tool carries MCP `ToolAnnotations` (read-only / destructive / idempotent hints) so connectors can surface destructiveness in their UI.
+The MCP server exposes **58 tools** across two groups: **35 read tools** that query EA data and **23 write tools** (18 additive, 5 destructive) that create and maintain cards, relations, diagrams, risks, ADRs and more — including turning artifacts an AI tool has in its own context (spreadsheets, BPMN XML, DrawIO XML, documents, images) into structured EA data. Every tool carries MCP `ToolAnnotations` (read-only / destructive / idempotent hints) so connectors can surface destructiveness in their UI.
 
 ### Dry-run safety on writes
 
-Every write tool defaults to **`dry_run=true`**. In this mode the backend runs every validator and resolver, builds the complete plan, then **rolls back the transaction** so nothing is persisted. The AI tool returns the preview to the user; only after explicit confirmation should it call the tool again with `dry_run=false` to commit. This prevents an enthusiastic agent from quietly seeding hundreds of cards on a misinterpreted spreadsheet.
+Every write tool defaults to **`dry_run=true`**, and nothing is persisted until the AI tool calls it again with `dry_run=false` — which it should only do after the user has seen the preview and confirmed. This prevents an enthusiastic agent from quietly seeding hundreds of cards on a misinterpreted spreadsheet. The preview comes in one of two kinds:
+
+- **Verified by the backend.** Where the underlying endpoint supports a dry run, the backend runs every validator and resolver — permissions, card ids, what the user may read — builds the complete result, then **rolls the transaction back**. This covers cards (`create_cards_bulk`, `update_cards_bulk`), relations (`upsert_relations_bulk`) and diagrams (`create_diagram`, `update_diagram`). A diagram preview returns the card links the backend accepted, and for an update the exact change: renamed fields, card links added and removed, and whether the canvas changed.
+- **Built by the MCP server.** Where the endpoint has no dry run, the tool validates and translates its input and shows the exact payload a commit would send, without calling the write endpoint: `import_bpmn` (the draft → submit → approve walk; its flow-node counts are an estimate and the preview says `verified: false`), `create_adr`, `update_adr`, `sign_adr`, `create_soaw`, `add_card_comment`, `transition_card_lifecycle`, `assign_stakeholders`, `create_risks`, `update_risks`, `archive_cards` (which shows each card's archive impact), and `set_card_logos` / `clear_card_logos` (which look up each card's type and current logo, and fetch every `image_url`).
+
+Either way, the preview is recorded in the audit log as a dry-run batch, so an administrator can see what an agent proposed as well as what it committed.
 
 ### Read tools
 
-The server exposes 30 read tools grouped into eight clusters.
+The server exposes 32 read tools grouped into eight clusters.
 
 **Cards & metamodel**
 
@@ -173,7 +206,7 @@ The server exposes 30 read tools grouped into eight clusters.
 | `get_card` | Get full details of a card by UUID |
 | `get_card_relations` | Get all relations connected to a card |
 | `get_card_hierarchy` | Get ancestors and children of a card |
-| `list_card_types` | List all card types in the metamodel |
+| `list_card_types` | List all card types in the metamodel; each type's `category` is the key of its category (architecture layer) |
 | `get_relation_types` | List relation types, optionally filtered by card type |
 | `resolve_card_refs` | Pre-validate name-based card references (name → UUID) before a bulk import — resolves only, never writes |
 | `analyze_impact` | Dependency blast-radius analysis for a proposed change to a card |
@@ -226,6 +259,8 @@ The server exposes 30 read tools grouped into eight clusters.
 | `get_card_stakeholders` | Users + roles assigned to a card |
 | `get_card_comments` | Threaded comments on a card |
 | `get_card_documents` | Document links attached to a card |
+| `get_card_logo` | A card's logo: mime, size and a sha256 of the stored bytes, so a write can be verified without transferring the image (pass `include_image` when you do want it) |
+| `list_available_icons` | Search the built-in brand-icon pack for a slug to pass to `set_card_logos` |
 
 **Diagrams**
 
@@ -244,9 +279,9 @@ All tools are bound by the authenticated user's RBAC — a viewer will simply ge
 
 ### Write tools
 
-The server exposes 17 write tools, each annotated as **additive** (creates or extends data) or **destructive** (modifies or removes existing data) so connectors can warn accordingly.
+The server exposes 19 write tools, each annotated as **additive** (creates or extends data) or **destructive** (modifies or removes existing data) so connectors can warn accordingly.
 
-**Additive (13)**
+**Additive (14)**
 
 | Tool | Description |
 |------|-------------|
@@ -263,15 +298,31 @@ The server exposes 17 write tools, each annotated as **additive** (creates or ex
 | `sign_adr` | Sign an ADR (requires the `adr.sign` permission; otherwise returns a UI deep-link to sign in the browser). |
 | `create_diagram` | Create a free-form DrawIO diagram with optional links to existing cards. |
 | `import_bpmn` | Save a BPMN 2.0 XML diagram against an **existing** Business Process card. If no card matches the given name, the tool returns a `card_not_found` error pointing the agent at `create_cards_bulk` — this forces the agent to create the card explicitly with description, subtype and attributes first, instead of taking a shortcut that lands a sparse card. |
+| `set_card_logos` | Set the custom logo on many cards at once — the bulk way to put product marks on an Application inventory. Three ways to supply the image, one per row: a built-in `icon_slug` (resolved server-side, nothing transferred), an `image_url` the MCP server downloads for you from an allowlisted icon host, or `image_base64` from the agent's own context. The packs are a shortcut, not the source of truth — a dry run lists the slugs they do not carry under `unknown_icon_slugs` **and** fetches every `image_url`, so a missing brand or a dead link is reported before anything is written rather than left as a logo nobody could set. `mime` is optional and sniffed from the bytes. PNG/JPEG/WebP/GIF only, 1 MB each. Each row echoes a sha256 so the caller can prove what landed. Use `clear_card_logos` to remove one. |
 
-**Destructive (4)**
+**Destructive (5)**
 
 | Tool | Description |
 |------|-------------|
 | `upsert_relations_bulk` | Create or delete relations between cards. Source / target / type are validated against the metamodel. Deletion is refused unless the operator opts in (see guardrails). |
 | `archive_cards` | Soft-delete cards. Recoverable — archived cards can be restored for 30 days before auto-purge. |
 | `update_diagram` | Replace a diagram's DrawIO XML, name, or card links. |
-| `rollback_batch` | Reverse the writes performed under a previous mutation batch. |
+| `rollback_batch` | Reverse the writes performed under a previous mutation batch — card, relation, risk, stakeholder-role, tag and draft-decision writes; todos and notifications are left in place. |
+| `clear_card_logos` | Remove the custom logo from cards, falling them back to their card-type icon. Recoverable — set it again to restore. |
+
+### Fork additions (tags and documents)
+
+This deployment runs a fork that adds seven tools on top of the ones above; they are included in the totals.
+
+| Tool | Kind | Description |
+|------|------|-------------|
+| `list_tag_groups` | read | The tag vocabulary: every tag group with its tags, mode, mandatory flag and type restriction. |
+| `assign_card_tags` | additive | Add or remove tags on cards, addressing tags by **name** (`"Tag"`, or `"Group / Tag"` when a name is used in more than one group). An unknown or ambiguous name aborts the whole call before anything is written. `update_cards_bulk` cannot change tags. |
+| `create_tag_group` | additive | Create a tag group. Refuses a name that already exists. |
+| `create_tags` | additive | Create tags in a group addressed by name or id. Names already in the group are skipped, not duplicated. |
+| `list_documents` | read | List the files in the Azure Blob Storage document container. |
+| `read_document` | read | Read one file from the document container. |
+| `upload_document` | additive | Upload a file to the document container. It writes to Azure Blob Storage, not to Turbo EA, so it opens no mutation batch. |
 
 ### Artifact upload
 
@@ -291,9 +342,10 @@ Defense in depth on top of dry-run, so an LLM mishap can't cause mass damage:
 
 - **Per-call size caps.** The MCP write tools enforce a much smaller cap than the underlying Excel-importer endpoints: 200 rows for `create_cards_bulk`, 500 ops for `upsert_relations_bulk`. Big enough for any realistic single artifact upload, small enough that a dry-run preview is still scannable.
 - **No relation deletion by default.** `upsert_relations_bulk` refuses `action: "delete"` ops — to remove relations, use the web UI where the action is captured under the user's identity. Operators can opt in by setting `MCP_ALLOW_RELATION_DELETE=true`.
-- **Kill switch.** `MCP_WRITES_ENABLED=false` turns off all 17 write tools without redeploying code. The 30 read tools keep working.
+- **Kill switch.** `MCP_WRITES_ENABLED=false` turns off all 19 write tools without redeploying code. The 32 read tools keep working.
+- **Logo fetching is allowlisted.** The built-in icon packs cannot cover every product a customer runs, and an assistant is often sandboxed with no route to the web, so `set_card_logos` accepts an `image_url` and the MCP server fetches it. Only `https`, only the hosts in `MCP_LOGO_FETCH_HOSTS`, only a public address, at most two redirects (each re-checked), at most 1 MB read as a stream, and the bytes must carry a real PNG/JPEG/WebP/GIF signature. The fetch happens at the MCP edge, never in the backend, and the image is then uploaded through the ordinary route — so a URL chosen by an LLM never reaches the process holding the database. `MCP_LOGO_FETCH_ENABLED=false` switches it off.
 - **Audit origin tag.** Every backend request from the MCP server carries an `X-Turbo-EA-Origin: mcp` header. Events emitted from those requests are tagged `origin: "mcp"` in the audit-log payload, so admins can filter MCP-driven writes out of the timeline distinct from web-UI actions.
-- **Mutation batches.** Every MCP write call opens a mutation batch before any writes; every event emitted during the call is stamped with the batch id. Admins (or the `get_change_history` tool) can reconstruct the full per-event diff of a commit from one id, and `rollback_batch` can reverse it. Commits above `MCP_BATCH_CONFIRMATION_THRESHOLD` rows must echo back a one-shot `confirm_token` issued by the prior dry-run (15-minute TTL), so a large commit always follows a reviewed preview.
+- **Mutation batches.** Every MCP write call — the preview as well as the commit — is one mutation batch in the audit log, opened before anything is written; every event emitted during the call is stamped with the batch id, and every write tool returns that `batch_id`. Admins (or the `get_change_history` tool) can reconstruct the full per-event diff of a commit from one id, and `rollback_batch` can reverse it — including deleting a diagram that `create_diagram` made, unless someone has published it since. A diagram update is reported as not reversible, because the previous canvas is not kept. Commits above `MCP_BATCH_CONFIRMATION_THRESHOLD` rows must pass back the one-shot `confirm_token` the prior dry-run returned. The backend checks it when the commit's batch opens, before anything is written: it must come from a dry-run of the same tool by the same user less than 15 minutes earlier, and it authorises a single commit. Every bulk write tool follows this preview → confirm cycle: `create_cards_bulk`, `update_cards_bulk`, `archive_cards`, `upsert_relations_bulk`, `assign_stakeholders`, `create_risks`, `update_risks`, `set_card_logos`, `clear_card_logos`.
 - **No hard delete.** The toolset deliberately omits permanent card deletion. `archive_cards` and `update_cards_bulk` *are* exposed, but archiving is a recoverable soft-delete (30-day restore window) and both are destructiveness-annotated and dry-run-gated. Adding any tool that performs an irreversible mutation (hard delete, force-purge) would require an explicit design review.
 
 The six guardrail environment variables on the MCP container:
@@ -303,9 +355,12 @@ The six guardrail environment variables on the MCP container:
 | `MCP_WRITES_ENABLED` | `true` | Master switch for write tools. `false` → read-only MCP. |
 | `MCP_MAX_CARDS_PER_CALL` | `200` | Hard cap on `create_cards_bulk` / `update_cards_bulk` rows per request. |
 | `MCP_MAX_RELATIONS_PER_CALL` | `500` | Hard cap on `upsert_relations_bulk` operations per request. |
+| `MCP_MAX_LOGOS_PER_CALL` | `50` | Hard cap on `set_card_logos` rows per request. Lower than the card cap because each logo is its own upload and carries image bytes. |
 | `MCP_ALLOW_RELATION_DELETE` | `false` | When `true`, `upsert_relations_bulk` accepts `action: "delete"` ops. |
-| `MCP_BATCH_CONFIRMATION_THRESHOLD` | `20` | Commits touching more rows than this require the `confirm_token` from a prior dry-run. |
-| `MCP_REQUIRE_DRYRUN_FIRST` | `true` | Enables the confirm-token gate above. Set `false` only for trusted automation pipelines that explicitly skip the preview round-trip. |
+| `MCP_LOGO_FETCH_ENABLED` | `true` | When `true`, `set_card_logos` may take an `image_url`: the MCP server downloads the image and uploads it through the ordinary route, so every permission, size and format check still applies. Set to `false` to refuse the URL path entirely — icon slugs and pasted bytes keep working. |
+| `MCP_LOGO_FETCH_HOSTS` | *(built-in)* | Comma-separated hosts a logo may be fetched from, exact match. Defaults to `raw.githubusercontent.com`, `cdn.jsdelivr.net`, `cdn.simpleicons.org`, `upload.wikimedia.org` — public icon hosting, where the request carries a file name and nothing about your landscape. A domain-to-logo lookup service can be added, at the cost of telling it which vendors you run. |
+| `MCP_BATCH_CONFIRMATION_THRESHOLD` | `20` | Commits touching more rows than this require the `confirm_token` from a prior dry-run. The backend applies its own limit of 20 rows whatever this is set to, so this value can only lower the limit, never raise it. |
+| `MCP_REQUIRE_DRYRUN_FIRST` | `true` | When `true`, the MCP server refuses a commit above the threshold that carries no `confirm_token` with an explanatory error, before calling the backend. `false` switches off only that early error: the backend still requires the token on every commit above 20 rows. |
 
 ### Resources
 
@@ -344,6 +399,7 @@ Data access through MCP — read or write — follows the same RBAC model as the
 - **OAuth 2.1 with PKCE**: The authentication flow uses Proof Key for Code Exchange (S256) to prevent authorization code interception.
 - **Per-user RBAC**: Every MCP query — read or write — runs with the authenticated user's permissions. No shared service accounts.
 - **Dry-run by default on writes**: Write tools default to a validate-and-rollback preview. The AI tool must explicitly call again with `dry_run=false` before anything is persisted, and every change is audited under the user's identity.
+- **Every record says it came through MCP**: every card, diagram, risk, decision, SoAW, comment and BPM flow version an agent creates carries `created_via: mcp` next to the person who ran the agent, and an agent's later edit sets `updated_via: mcp`. The web interface shows it as an **MCP** chip on the record, and the Inventory's **Origin** filter lists everything an agent created.
 - **No file parsing in MCP**: The MCP server itself does not accept PDFs, Excel files, images or other binary artifacts. The calling AI tool parses them in its own context and sends structured rows. This keeps the attack surface narrow and avoids exposing the server to malformed binary input.
 - **Token rotation**: Access tokens expire after 1 hour. Refresh tokens last 30 days. Authorization codes are single-use and expire after 10 minutes.
 - **Internal-only port**: The MCP container exposes port 8001 only on the internal Docker network. All external access goes through the Nginx reverse proxy.
@@ -360,3 +416,6 @@ Data access through MCP — read or write — follows the same RBAC model as the
 | AI tool cannot connect | Check that `MCP_PUBLIC_URL` matches the URL accessible from the user's machine. Ensure HTTPS is working. |
 | User gets empty results | MCP respects RBAC permissions. If a user has restricted access, they will only see the cards their role allows. |
 | Connection drops after 1 hour | The AI tool should handle token refresh automatically. If not, reconnect. |
+| Copilot Studio reports "Connection creation failed" | Copilot Studio calls from Microsoft's cloud. Check that `https://your-domain.example.com/mcp` is reachable from the internet with a publicly trusted certificate, and that `MCP_PUBLIC_URL` is that public address. The Nginx log during an attempt shows the last request that arrived; no request at all means the instance is not reachable. |
+| A Copilot Studio tool stopped working after upgrading to 2.175.2 | Tools created before 2.175.2 hold a client id that did not survive a restart. Delete the tool and add it again once; the new id survives later restarts. |
+| MCP connections fail with `421 Misdirected Request`, and the MCP log shows `Invalid Host header` | A proxy in front of Turbo EA forwards a host name other than the public one. Add the name from the log line to `MCP_ALLOWED_HOSTS` and restart the MCP container; see [Behind a proxy that changes the host name](#proxy-host-name). |

@@ -1,0 +1,193 @@
+# Fork deployment of turbo-ea on Azure Container Apps (resource group turboea-rg).
+#
+# The container template mirrors deploy/azure-container-apps/main.bicep: one app
+# with the edge nginx (ingress, 8920), frontend (8080), backend (8000) and MCP
+# server (8001) as sidecars on localhost, one replica, /app/data on Azure Files.
+# The differences from the template are the fork's own:
+#   - images come from ghcr.io/vinkbram/turbo-ea (the fork's builds);
+#   - the MCP server is always deployed, with the Azure Blob document store
+#     (AZURE_STORAGE_*) its list/read/upload_document tools use;
+#   - POSTGRES_SSL=true for the Flexible Server.
+#
+# Rendered and applied by apply.sh; ${...} placeholders are filled from the
+# environment there. Secrets never live in this file. Day-to-day image updates
+# go through .github/workflows/deploy-azure.yml, which only swaps image tags.
+properties:
+  workloadProfileName: Consumption
+  configuration:
+    activeRevisionsMode: Single
+    ingress:
+      external: true
+      targetPort: 8920
+      transport: auto
+      allowInsecure: false
+    secrets:
+      - name: secret-key
+        value: ${SECRET_KEY}
+      - name: postgres-password
+        value: ${POSTGRES_PASSWORD}
+      - name: storage-connection-string
+        value: ${AZURE_STORAGE_CONNECTION_STRING}
+  template:
+    scale:
+      minReplicas: 1
+      maxReplicas: 1
+    volumes:
+      - name: data
+        storageType: AzureFile
+        storageName: data
+        mountOptions: dir_mode=0777,file_mode=0777,uid=1000,gid=1000,mfsymlinks,nobrl,cache=none
+    containers:
+      - name: backend
+        image: ${IMAGE_REPOSITORY}/backend:${IMAGE_TAG}
+        resources:
+          cpu: 1.0
+          memory: 2Gi
+        env:
+          - name: POSTGRES_HOST
+            value: ${POSTGRES_HOST}
+          - name: POSTGRES_PORT
+            value: "5432"
+          - name: POSTGRES_DB
+            value: ${POSTGRES_DB}
+          - name: POSTGRES_USER
+            value: ${POSTGRES_USER}
+          - name: POSTGRES_PASSWORD
+            secretRef: postgres-password
+          - name: POSTGRES_SSL
+            value: "true"
+          - name: SECRET_KEY
+            secretRef: secret-key
+          - name: ENVIRONMENT
+            value: production
+          - name: ALLOWED_ORIGINS
+            value: ${PUBLIC_URL}
+          - name: DB_POOL_SIZE
+            value: "10"
+          - name: DB_MAX_OVERFLOW
+            value: "5"
+          - name: SEED_DEMO
+            value: "false"
+          - name: HOME
+            value: /tmp
+          - name: PYTHONDONTWRITEBYTECODE
+            value: "1"
+        volumeMounts:
+          - volumeName: data
+            mountPath: /app/data
+        probes:
+          # Migrations and seeding run before /api/health answers; 10 x 30 s.
+          - type: Startup
+            httpGet:
+              path: /api/health
+              port: 8000
+            periodSeconds: 30
+            failureThreshold: 10
+            timeoutSeconds: 5
+          - type: Readiness
+            httpGet:
+              path: /api/health
+              port: 8000
+            periodSeconds: 10
+            failureThreshold: 3
+          - type: Liveness
+            httpGet:
+              path: /api/health
+              port: 8000
+            periodSeconds: 30
+            failureThreshold: 3
+      - name: frontend
+        image: ${IMAGE_REPOSITORY}/frontend:${IMAGE_TAG}
+        resources:
+          cpu: 0.25
+          memory: 0.5Gi
+        probes:
+          - type: Startup
+            tcpSocket:
+              port: 8080
+            periodSeconds: 5
+            failureThreshold: 10
+          - type: Liveness
+            tcpSocket:
+              port: 8080
+            periodSeconds: 30
+            failureThreshold: 3
+      - name: nginx
+        image: ${IMAGE_REPOSITORY}/nginx:${IMAGE_TAG}
+        resources:
+          cpu: 0.25
+          memory: 0.5Gi
+        env:
+          - name: TURBO_EA_PUBLIC_URL
+            value: ${PUBLIC_URL}
+          # TLS terminates on the Container Apps ingress.
+          - name: TURBO_EA_TLS_ENABLED
+            value: "false"
+          - name: TURBO_EA_EMBED_ALLOWED_ORIGINS
+            value: ""
+          - name: NGINX_TRUSTED_PROXIES
+            value: ""
+          # The frontend sidecar owns 8080, so the edge listens on 8920.
+          - name: NGINX_HTTP_PORT
+            value: "8920"
+          - name: NGINX_BACKEND_UPSTREAM
+            value: http://127.0.0.1:8000
+          - name: NGINX_FRONTEND_UPSTREAM
+            value: http://127.0.0.1:8080
+          - name: NGINX_MCP_UPSTREAM
+            value: http://127.0.0.1:8001
+        probes:
+          - type: Startup
+            httpGet:
+              path: /api/health
+              port: 8920
+            periodSeconds: 30
+            failureThreshold: 10
+          - type: Readiness
+            httpGet:
+              path: /api/health
+              port: 8920
+            periodSeconds: 10
+            failureThreshold: 3
+          - type: Liveness
+            tcpSocket:
+              port: 8920
+            periodSeconds: 30
+            failureThreshold: 3
+      - name: mcp-server
+        image: ${IMAGE_REPOSITORY}/mcp-server:${IMAGE_TAG}
+        resources:
+          cpu: 0.5
+          memory: 1Gi
+        env:
+          - name: TURBO_EA_URL
+            value: http://127.0.0.1:8000
+          - name: TURBO_EA_PUBLIC_URL
+            value: ${PUBLIC_URL}
+          - name: MCP_PUBLIC_URL
+            value: ${PUBLIC_URL}/mcp
+          - name: MCP_PORT
+            value: "8001"
+          - name: MCP_WRITES_ENABLED
+            value: "true"
+          - name: SECRET_KEY
+            secretRef: secret-key
+          - name: AZURE_STORAGE_CONNECTION_STRING
+            secretRef: storage-connection-string
+          - name: AZURE_STORAGE_CONTAINER
+            value: ea-documents
+          - name: HOME
+            value: /tmp
+        probes:
+          - type: Startup
+            httpGet:
+              path: /health
+              port: 8001
+            periodSeconds: 5
+            failureThreshold: 10
+          - type: Liveness
+            httpGet:
+              path: /health
+              port: 8001
+            periodSeconds: 30
+            failureThreshold: 3

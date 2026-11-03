@@ -26,6 +26,7 @@ import { api, ApiError } from "@/api/client";
 import type { TurboLensVendorHierarchy } from "@/types";
 import { formatCost, vendorTypeColor } from "./utils";
 import { useAnalysisPolling } from "./useAnalysisPolling";
+import { CARD_TYPE_COLORS, CATEGORICAL_COLORS, STATUS_COLORS } from "@/theme/tokens";
 
 // ---------------------------------------------------------------------------
 // Sort options
@@ -44,19 +45,29 @@ export default function TurboLensResolution() {
   const [resolving, setResolving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  // A failed load is shown in place of the hierarchy, never as "no data".
+  // "" = failed with no message of its own.
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [typeFilter, setTypeFilter] = useState("__all__");
   const [categoryFilter, setCategoryFilter] = useState("__all__");
   const [sortBy, setSortBy] = useState<SortKey>("linked");
   const { startPolling, polling: pollActive } = useAnalysisPolling(() => loadHierarchy(), (msg) => setError(msg));
+  // A type the resolver did not name is shown as it came.
+  const vendorTypeLabel = useCallback(
+    (tp: string) => t(`turbolens_vendor_type_${tp}`, { defaultValue: tp }),
+    [t],
+  );
 
   const loadHierarchy = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const data = await api.get<TurboLensVendorHierarchy[]>("/turbolens/vendors/hierarchy");
       setHierarchy(data);
-    } catch {
+    } catch (err: unknown) {
       setHierarchy([]);
+      setLoadError(err instanceof Error ? err.message : "");
     } finally {
       setLoading(false);
     }
@@ -84,8 +95,9 @@ export default function TurboLensResolution() {
   // Derived data
   const allTypes = useMemo(() => {
     const types = new Set(hierarchy.map(v => v.vendor_type || "unknown"));
-    return Array.from(types).sort();
-  }, [hierarchy]);
+    // In the order of the names the user reads, not of the keys behind them.
+    return Array.from(types).sort((a, b) => vendorTypeLabel(a).localeCompare(vendorTypeLabel(b)));
+  }, [hierarchy, vendorTypeLabel]);
 
   const allCategories = useMemo(() => {
     const cats = new Set(hierarchy.map(v => v.category).filter(Boolean) as string[]);
@@ -95,7 +107,8 @@ export default function TurboLensResolution() {
   const filtered = useMemo(() => {
     let result = hierarchy;
     if (typeFilter !== "__all__") {
-      result = result.filter(v => v.vendor_type === typeFilter);
+      // Same derivation as the option list: an untyped entry is "unknown".
+      result = result.filter(v => (v.vendor_type || "unknown") === typeFilter);
     }
     if (categoryFilter !== "__all__") {
       result = result.filter(v => v.category === categoryFilter);
@@ -120,7 +133,9 @@ export default function TurboLensResolution() {
 
   // KPI calculations
   const canonicalVendors = hierarchy.filter(v => v.vendor_type === "vendor").length;
-  const productsModules = hierarchy.filter(v => v.vendor_type !== "vendor").length;
+  const productsModules = hierarchy.filter(
+    v => v.vendor_type === "product" || v.vendor_type === "module",
+  ).length;
   const totalLinked = hierarchy.reduce((s, v) => s + v.app_count + v.itc_count, 0);
   const withConfidence = hierarchy.filter(v => v.confidence != null);
   const avgConfidence = withConfidence.length > 0
@@ -164,9 +179,11 @@ export default function TurboLensResolution() {
         <Box sx={{ display: "flex", justifyContent: "center", py: 8 }}>
           <CircularProgress />
         </Box>
+      ) : loadError !== null ? (
+        <Alert severity="error">{loadError || t("common:errors.generic")}</Alert>
       ) : hierarchy.length === 0 ? (
         <Paper sx={{ p: 4, textAlign: "center" }}>
-          <MaterialSymbol icon="account_tree" size={48} color="#9e9e9e" />
+          <MaterialSymbol icon="account_tree" size={48} color={STATUS_COLORS.neutral} />
           <Typography color="text.secondary" sx={{ mt: 1 }}>
             {t("turbolens_no_hierarchy")}
           </Typography>
@@ -182,25 +199,25 @@ export default function TurboLensResolution() {
               icon="storefront"
               label={t("turbolens_kpi_canonical_vendors")}
               value={canonicalVendors}
-              color="#0f7eb5"
+              color={CARD_TYPE_COLORS.Application}
             />
             <MetricCard
               icon="inventory_2"
               label={t("turbolens_kpi_products_modules")}
               value={productsModules}
-              color="#8e24aa"
+              color={CATEGORICAL_COLORS[1]}
             />
             <MetricCard
               icon="link"
               label={t("turbolens_kpi_linked_cards")}
               value={totalLinked}
-              color="#4caf50"
+              color={STATUS_COLORS.success}
             />
             <MetricCard
               icon="speed"
               label={t("turbolens_kpi_avg_confidence")}
               value={`${Math.round(avgConfidence)}%`}
-              color={avgConfidence >= 80 ? "#4caf50" : avgConfidence >= 50 ? "#ffa31f" : "#f44336"}
+              color={avgConfidence >= 80 ? STATUS_COLORS.success : avgConfidence >= 50 ? STATUS_COLORS.warning : STATUS_COLORS.error}
             />
           </Stack>
 
@@ -229,7 +246,7 @@ export default function TurboLensResolution() {
               >
                 <MenuItem value="__all__">{t("turbolens_filter_all")}</MenuItem>
                 {allTypes.map(tp => (
-                  <MenuItem key={tp} value={tp}>{tp}</MenuItem>
+                  <MenuItem key={tp} value={tp}>{vendorTypeLabel(tp)}</MenuItem>
                 ))}
               </Select>
             </FormControl>
@@ -288,7 +305,8 @@ export default function TurboLensResolution() {
                     </TableCell>
                     <TableCell>
                       <Chip
-                        label={v.vendor_type}
+                        // Same derivation as the type filter: an untyped entry is "unknown".
+                        label={vendorTypeLabel(v.vendor_type || "unknown")}
                         size="small"
                         color={vendorTypeColor(v.vendor_type)}
                       />

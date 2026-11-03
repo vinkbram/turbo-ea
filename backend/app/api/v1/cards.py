@@ -4,8 +4,9 @@ import csv
 import io
 import uuid
 from datetime import datetime
+from typing import Literal
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,7 +17,6 @@ from app.database import get_db
 from app.models.card import Card
 from app.models.card_type import CardType
 from app.models.event import Event
-from app.models.ppm_cost_line import PpmBudgetLine, PpmCostLine
 from app.models.relation import Relation
 from app.models.relation_type import RelationType
 from app.models.stakeholder import Stakeholder
@@ -60,237 +60,76 @@ from app.schemas.card import (
     CardRestoreResponse,
     CardTypeCount,
     CardUpdate,
+    DataQualityBreakdown,
+    DataQualityFactor,
+    DescendantRelationRow,
+    DescendantRelationsResponse,
+    DescendantRelationSummaryEntry,
+    DescendantRelationVia,
     RestoreImpactPassenger,
     RestoreImpactResponse,
     StakeholderRef,
     TagRef,
 )
-from app.services import card_lifecycle, notification_service
+from app.services import (
+    audit_labels,
+    audit_log,
+    card_approval,
+    card_lifecycle,
+    card_reference,
+    card_write_service,
+    notification_service,
+)
 from app.services.calculation_engine import run_calculations_for_card
 from app.services.card_completeness import missing_mandatory
+from app.services.card_flags import orphaned_condition, stale_condition
+from app.services.card_logo_service import logo_updated_map
+from app.services.card_read_scope import (
+    CardReadScope,
+    require_card_readable,
+    require_inventory_browse,
+    scrub_event_payloads,
+)
 from app.services.card_resolver import CardResolver
+from app.services.card_search import card_search_filter, card_search_rank
 from app.services.card_uniqueness import check_sibling_name_unique
+from app.services.card_write_service import (
+    MACRO_CAPABILITY_LEVEL_KEY,  # noqa: F401 - re-exported for legacy importers
+    _assign_reference_on_create,  # noqa: F401
+    _check_hierarchy_depth,
+    _check_hierarchy_label,
+    _check_parent_not_descendant,
+    _check_required_not_cleared,
+    _check_select_options,
+    _get_ppm_exclusions,
+    _is_empty_attr,  # noqa: F401
+    _max_descendant_depth,  # noqa: F401
+    _recalc_changed_descendants,
+    _sync_hierarchy_levels,
+    _validate_boolean_attributes,
+    _validate_cost_attributes,
+    _validate_hierarchy_label,
+    _validate_percentage_attributes,
+    _validate_strict_attributes,
+    _validate_url_attributes,
+    _walk_ancestor_chain,  # noqa: F401
+    emit_hierarchy_cascade_events,
+)
 from app.services.cost_field_filter import cost_field_keys_from_card_schema
-from app.services.data_quality import calc_data_quality
+from app.services.data_quality import calc_data_quality, calc_data_quality_breakdown
 from app.services.event_bus import event_bus
+from app.services.lifecycle import lifecycle_rank
 from app.services.permission_service import PermissionService
-
-# Fields that PPM budget/cost lines manage — calculations must not overwrite these.
-_PPM_MANAGED_FIELDS = {"costBudget", "costActual"}
-
-
-async def _get_ppm_exclusions(db: AsyncSession, card: Card) -> set[str]:
-    """Return field keys that PPM manages for this card (skip in calculations)."""
-    if card.type != "Initiative":
-        return set()
-    has_budget = await db.scalar(
-        select(func.count(PpmBudgetLine.id)).where(PpmBudgetLine.initiative_id == card.id)
-    )
-    has_costs = await db.scalar(
-        select(func.count(PpmCostLine.id)).where(PpmCostLine.initiative_id == card.id)
-    )
-    excluded: set[str] = set()
-    if has_budget:
-        excluded.add("costBudget")
-    if has_costs:
-        excluded.add("costActual")
-    return excluded
-
 
 router = APIRouter(prefix="/cards", tags=["cards"])
 
-_ALLOWED_URL_SCHEMES = ("http://", "https://", "mailto:")
 
-
-async def _validate_url_attributes(db: AsyncSession, card_type: str, attributes: dict) -> None:
-    """Validate that any attribute whose field type is 'url' uses an allowed scheme."""
-    if not attributes:
-        return
-    result = await db.execute(select(CardType.fields_schema).where(CardType.key == card_type))
-    schema = result.scalar_one_or_none()
-    if not schema:
-        return
-    url_keys: set[str] = set()
-    for section in schema:
-        for field in section.get("fields", []):
-            if field.get("type") == "url":
-                url_keys.add(field["key"])
-    for key in url_keys:
-        val = attributes.get(key)
-        if val is not None and val != "":
-            if not isinstance(val, str):
-                raise HTTPException(422, f"Field '{key}' must be a string URL")
-            if not val.strip().startswith(_ALLOWED_URL_SCHEMES):
-                raise HTTPException(
-                    422,
-                    f"Field '{key}' must use http://, https://, or mailto: scheme",
-                )
-
-
-async def _validate_strict_attributes(db: AsyncSession, card_type: str, attributes: dict) -> None:
-    """Reject ``attributes`` keys that are not declared in the type's
-    ``fields_schema`` (S5).
-
-    Off by default — importers legitimately stash side-channel metadata
-    on the JSONB column. AI-agent writes opt in via
-    ``strict_attributes=True`` so an LLM hallucinating a field name
-    surfaces an actionable 422 with the valid key list instead of
-    silently writing data that never renders in the UI.
-    """
-    if not attributes:
-        return
-    result = await db.execute(select(CardType.fields_schema).where(CardType.key == card_type))
-    schema = result.scalar_one_or_none()
-    if not schema:
-        return
-    valid_keys: set[str] = set()
-    for section in schema:
-        for field in section.get("fields", []):
-            key = field.get("key")
-            if key:
-                valid_keys.add(key)
-    unknown = sorted(k for k in attributes.keys() if k not in valid_keys)
-    if unknown:
-        raise HTTPException(
-            422,
-            {
-                "error": "unknown_attribute_keys",
-                "message": (
-                    f"Card type '{card_type}' does not define attribute(s): "
-                    f"{', '.join(unknown)}. Set strict_attributes=False to "
-                    "store side-channel JSONB metadata anyway."
-                ),
-                "unknown_keys": unknown,
-                "valid_keys": sorted(valid_keys),
-                "card_type": card_type,
-            },
-        )
-
-
-async def _max_descendant_depth(db: AsyncSession, card_id: uuid.UUID) -> int:
-    """Return the maximum depth of the subtree rooted at card_id (0 if no children)."""
-    children_result = await db.execute(
-        select(Card.id).where(Card.parent_id == card_id, Card.status == "ACTIVE")
-    )
-    child_ids = [row[0] for row in children_result.all()]
-    if not child_ids:
-        return 0
-    max_depth = 0
-    for cid in child_ids:
-        d = await _max_descendant_depth(db, cid)
-        max_depth = max(max_depth, d + 1)
-    return max_depth
-
-
-MACRO_CAPABILITY_LEVEL_KEY: str = "Macro"
-
-
-async def _walk_ancestor_chain(
-    db: AsyncSession, start_id: uuid.UUID | None, *, exclude: set[uuid.UUID]
-) -> tuple[int, bool]:
-    """Walk up the parent chain from ``start_id``.
-
-    Returns ``(depth, root_is_macro)`` where ``depth`` is the number of
-    parents traversed and ``root_is_macro`` is True if the topmost ancestor
-    (the one whose own parent_id is NULL) carries
-    ``attributes.capabilityLevel == "Macro"``. Macro-rooted chains get
-    special treatment in level math and depth checks: the macro itself
-    occupies position 0 and doesn't count toward the L1..L5 limit.
-    """
-    depth = 0
-    root_is_macro = False
-    current_id = start_id
-    seen: set[uuid.UUID] = set(exclude)
-    last_attrs: dict | None = None
-    while current_id and current_id not in seen:
-        seen.add(current_id)
-        depth += 1
-        res = await db.execute(select(Card.parent_id, Card.attributes).where(Card.id == current_id))
-        row = res.first()
-        if row is None:
-            break
-        parent_id, attrs = row[0], row[1]
-        if parent_id is None:
-            last_attrs = attrs
-        current_id = parent_id
-    if last_attrs is not None and (last_attrs or {}).get("capabilityLevel") == (
-        MACRO_CAPABILITY_LEVEL_KEY
-    ):
-        root_is_macro = True
-    return depth, root_is_macro
-
-
-async def _check_hierarchy_depth(
-    db: AsyncSession, card: Card, new_parent_id: uuid.UUID | None
-) -> None:
-    """Raise HTTPException if setting new_parent_id would push any descendant beyond level 5.
-
-    Macros sit at "level 0" above L1, so chains rooted at a macro are
-    allowed to be one level deeper (Macro → L1 → L2 → L3 → L4 → L5).
-    """
-    if card.type != "BusinessCapability":
-        return
-    if new_parent_id is None:
-        return  # removing parent always safe
-
-    ancestor_depth, root_is_macro = await _walk_ancestor_chain(db, new_parent_id, exclude={card.id})
-
-    # card itself would be at level = ancestor_depth + 1
-    own_level = ancestor_depth + 1
-    # deepest descendant would be at own_level + max_descendant_depth
-    desc_depth = await _max_descendant_depth(db, card.id)
-    deepest = own_level + desc_depth
-
-    max_depth = 6 if root_is_macro else 5
-    if deepest > max_depth:
-        raise HTTPException(
-            400,
-            f"Cannot set parent: hierarchy would exceed maximum depth of {max_depth} levels "
-            f"(this item would be L{own_level}, deepest descendant would be L{deepest})",
-        )
-
-
-async def _sync_capability_level(db: AsyncSession, card: Card) -> None:
-    """Auto-compute capabilityLevel for BusinessCapability based on parent depth.
-
-    Macros are pinned: a card whose own ``capabilityLevel`` is ``"Macro"``
-    keeps that value regardless of where it sits. For everyone else, if the
-    chain root is a macro, we subtract one from the depth so the macro
-    occupies position 0 and its children correctly resolve to L1, L2, …
-    Cascades to children recursively.
-    """
-    if card.type != "BusinessCapability":
-        return
-
-    own_attrs = card.attributes or {}
-    if own_attrs.get("capabilityLevel") == MACRO_CAPABILITY_LEVEL_KEY:
-        # Macros are roots — refresh nothing, but still cascade so children
-        # that just got re-parented to this macro pick up the right level.
-        children_result = await db.execute(
-            select(Card).where(Card.parent_id == card.id, Card.status == "ACTIVE")
-        )
-        for child in children_result.scalars().all():
-            await _sync_capability_level(db, child)
-        return
-
-    depth, root_is_macro = await _walk_ancestor_chain(db, card.parent_id, exclude={card.id})
-
-    logical_depth = max(depth - 1, 0) if root_is_macro else depth
-    level_key = f"L{min(logical_depth + 1, 5)}"
-    attrs = dict(own_attrs)
-    if attrs.get("capabilityLevel") != level_key:
-        attrs["capabilityLevel"] = level_key
-        card.attributes = attrs
-
-    # Cascade to direct children
-    children_result = await db.execute(
-        select(Card).where(Card.parent_id == card.id, Card.status == "ACTIVE")
-    )
-    for child in children_result.scalars().all():
-        await _sync_capability_level(db, child)
-
-
-def _card_to_response(card: Card, *, strip_cost_keys: frozenset[str] = frozenset()) -> CardResponse:
+def _card_to_response(
+    card: Card,
+    *,
+    strip_cost_keys: frozenset[str] = frozenset(),
+    logo_updated_at: datetime | None = None,
+) -> CardResponse:
     tags = []
     for t in card.tags or []:
         tags.append(
@@ -322,18 +161,23 @@ def _card_to_response(card: Card, *, strip_cost_keys: frozenset[str] = frozenset
         name=card.name,
         description=card.description,
         parent_id=str(card.parent_id) if card.parent_id else None,
+        parent_label=card.parent_label,
         lifecycle=card.lifecycle,
         attributes=attributes,
         status=card.status,
         approval_status=card.approval_status,
         data_quality=card.data_quality,
         external_id=card.external_id,
+        reference=card.reference,
         alias=card.alias,
         archived_at=card.archived_at,
         created_by=str(card.created_by) if card.created_by else None,
         updated_by=str(card.updated_by) if card.updated_by else None,
+        created_via=card.created_via,
+        updated_via=card.updated_via,
         created_at=card.created_at,
         updated_at=card.updated_at,
+        logo_updated_at=logo_updated_at,
         tags=tags,
         stakeholders=stakeholder_refs,
     )
@@ -376,7 +220,41 @@ async def _cost_redaction_map(
 async def _card_response_with_cost_check(db: AsyncSession, user: User, card: Card) -> CardResponse:
     """Build a CardResponse, redacting cost fields per the cost permission rule."""
     redact = await _cost_redaction_map(db, user, [card])
-    return _card_to_response(card, strip_cost_keys=redact.get(card.id, frozenset()))
+    logos = await logo_updated_map(db, [card])
+    return _card_to_response(
+        card,
+        strip_cost_keys=redact.get(card.id, frozenset()),
+        logo_updated_at=logos.get(card.id),
+    )
+
+
+async def _require_card_read(db: AsyncSession, user: User, card_id: uuid.UUID) -> str:
+    """Read gate for card-scoped GETs; returns the card's type key.
+
+    Readable = `inventory.view` (per-type aware) OR stakeholder `card.view`
+    OR — when the card is an Initiative — the PPM module's `ppm.view`. The PPM
+    detail page (/ppm/:id, route-gated on ppm.view) fronts the Initiative card
+    itself, so ppm.view must be able to read it (#1043). An explicit View deny
+    on the card's type wins over that fallback (`has_app_permission` answers
+    False for every permission on a View-denied type).
+
+    404 when the card does not exist *or* is hidden from the caller by a type
+    deny — a hidden card does not exist for them. 403 otherwise.
+    """
+    type_key = await PermissionService._card_type_key(db, card_id)
+    if type_key is None:
+        raise HTTPException(404, "Card not found")
+    if await PermissionService.check_permission(
+        db, user, "inventory.view", card_id, "card.view", card_type_key=type_key
+    ):
+        return type_key
+    if type_key == "Initiative" and await PermissionService.has_app_permission(
+        db, user, "ppm.view", card_type_key=type_key
+    ):
+        return type_key
+    if await PermissionService.is_type_denied(db, user, "inventory.view", type_key):
+        raise HTTPException(404, "Card not found")
+    raise HTTPException(403, "Insufficient permissions")
 
 
 _ALLOWED_SORT_COLUMNS = {
@@ -388,6 +266,7 @@ _ALLOWED_SORT_COLUMNS = {
     "created_at",
     "updated_at",
     "subtype",
+    "created_via",
 }
 
 
@@ -416,12 +295,43 @@ async def list_cards(
             "diagram editor's view perspectives to recolor cells."
         ),
     ),
+    orphaned: bool = Query(
+        False,
+        description=(
+            "Keep only cards with no relation in either direction. Evaluated "
+            "server-side because the client only ever holds the relations of "
+            "the type it is currently displaying."
+        ),
+    ),
+    stale: bool = Query(
+        False,
+        description=(
+            "Keep only cards not updated in the last 90 days (`card_flags.STALE_AFTER_DAYS`)."
+        ),
+    ),
+    created_via: str | None = Query(
+        None,
+        pattern="^(mcp|web|api|ext|system)$",
+        description=(
+            "Keep only cards created through this channel: `web` (the web UI), "
+            "`mcp` (an AI agent through the MCP server), `api` (a direct API "
+            "call), `ext` (an extension) or `system` (a background job)."
+        ),
+    ),
     page: int = Query(1, ge=1),
     page_size: int = Query(10000, ge=1, le=10000),
-    sort_by: str = Query("name"),
-    sort_dir: str = Query("asc"),
+    sort_by: str | None = Query(
+        None,
+        description=(
+            "Sort column. Defaults to `name` ascending. When omitted together "
+            "with `sort_dir` and a `search` term is given, results are ordered "
+            "by search relevance first (exact, then starts-with, then "
+            "starts-a-word, then contains) and alphabetically within each tier."
+        ),
+    ),
+    sort_dir: str | None = Query(None, description="`asc` (default) or `desc`."),
 ):
-    await PermissionService.require_permission(db, user, "inventory.view")
+    read_scope = await require_inventory_browse(db, user)
     q = select(Card)
     count_q = select(func.count(Card.id))
 
@@ -429,6 +339,10 @@ async def list_cards(
     hidden_types_sq = select(CardType.key).where(CardType.is_hidden == True)  # noqa: E712
     q = q.where(Card.type.not_in(hidden_types_sq))
     count_q = count_q.where(Card.type.not_in(hidden_types_sq))
+    # ...and cards the caller may not read (card-type View deny).
+    q = q.where(*read_scope.where(Card, mode="inventory"))
+    count_q = count_q.where(*read_scope.where(Card, mode="inventory"))
+    withheld_ids: list[str] = []
 
     if ids:
         # Skip silently-malformed UUIDs so a single bad id doesn't 500 a batch.
@@ -445,6 +359,13 @@ async def list_cards(
             return CardListResponse(items=[], total=0, page=page, page_size=page_size)
         q = q.where(Card.id.in_(id_list))
         count_q = count_q.where(Card.id.in_(id_list))
+        if not read_scope.is_unrestricted(mode="inventory"):
+            rows = await db.execute(select(Card.id, Card.type).where(Card.id.in_(id_list)))
+            withheld_ids = [
+                str(cid)
+                for cid, ctype in rows.all()
+                if not read_scope.readable(cid, ctype, mode="inventory")
+            ]
 
     if type:
         types_list = [t.strip() for t in type.split(",") if t.strip()]
@@ -469,12 +390,16 @@ async def list_cards(
         q = q.where(Card.status == "ACTIVE")
         count_q = count_q.where(Card.status == "ACTIVE")
     if search:
-        like = f"%{search}%"
-        q = q.where(or_(Card.name.ilike(like), Card.description.ilike(like)))
-        count_q = count_q.where(or_(Card.name.ilike(like), Card.description.ilike(like)))
+        match = card_search_filter(search)
+        q = q.where(match)
+        count_q = count_q.where(match)
     if parent_id:
-        q = q.where(Card.parent_id == uuid.UUID(parent_id))
-        count_q = count_q.where(Card.parent_id == uuid.UUID(parent_id))
+        try:
+            parent_uuid = uuid.UUID(parent_id)
+        except ValueError as exc:
+            raise HTTPException(422, "parent_id must be a UUID") from exc
+        q = q.where(Card.parent_id == parent_uuid)
+        count_q = count_q.where(Card.parent_id == parent_uuid)
     if approval_status:
         statuses = [s.strip() for s in approval_status.split(",") if s.strip()]
         q = q.where(Card.approval_status.in_(statuses))
@@ -483,12 +408,28 @@ async def list_cards(
         mine_cards_sq = select(Stakeholder.card_id).where(Stakeholder.user_id == user.id).distinct()
         q = q.where(Card.id.in_(mine_cards_sq))
         count_q = count_q.where(Card.id.in_(mine_cards_sq))
+    if orphaned:
+        q = q.where(orphaned_condition())
+        count_q = count_q.where(orphaned_condition())
+    if stale:
+        q = q.where(stale_condition())
+        count_q = count_q.where(stale_condition())
+    if created_via:
+        q = q.where(Card.created_via == created_via)
+        count_q = count_q.where(Card.created_via == created_via)
 
     # Sorting — H9: whitelist sort columns
-    if sort_by not in _ALLOWED_SORT_COLUMNS:
-        sort_by = "name"
-    sort_col = getattr(Card, sort_by, Card.name)
-    q = q.order_by(sort_col.desc() if sort_dir == "desc" else sort_col.asc())
+    effective_sort = sort_by if sort_by in _ALLOWED_SORT_COLUMNS else "name"
+    sort_col = getattr(Card, effective_sort, Card.name)
+    order = [sort_col.desc() if sort_dir == "desc" else sort_col.asc()]
+    # Relevance first, but only when the caller expressed no sort preference of
+    # their own — an explicit `sort_by`/`sort_dir` always wins (#918).
+    if search and sort_by is None and sort_dir is None:
+        order.insert(0, card_search_rank(search).asc())
+    # Stable tiebreaker: without it two same-named cards can be duplicated or
+    # skipped across pages, which corrupts any paged consumer's append.
+    order.append(Card.id.asc())
+    q = q.order_by(*order)
     q = q.offset((page - 1) * page_size).limit(page_size)
 
     total_result = await db.execute(count_q)
@@ -501,11 +442,19 @@ async def list_cards(
     result = await db.execute(q)
     cards = list(result.scalars().all())
     redact = await _cost_redaction_map(db, user, cards)
+    logos = await logo_updated_map(db, cards)
     items = [
-        _card_to_response(card, strip_cost_keys=redact.get(card.id, frozenset())) for card in cards
+        _card_to_response(
+            card,
+            strip_cost_keys=redact.get(card.id, frozenset()),
+            logo_updated_at=logos.get(card.id),
+        )
+        for card in cards
     ]
 
-    return CardListResponse(items=items, total=total, page=page, page_size=page_size)
+    return CardListResponse(
+        items=items, total=total, page=page, page_size=page_size, withheld_ids=withheld_ids
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -549,7 +498,7 @@ async def list_my_stakeholder_cards(
 
     # Self-lookups need the same gate as the rest of the workspace; cross-user
     # lookups additionally require `stakeholders.view`.
-    await PermissionService.require_permission(db, user, "inventory.view")
+    read_scope = await require_inventory_browse(db, user)
     if target_user_id != user.id:
         target = await db.get(User, target_user_id)
         if target is None:
@@ -573,6 +522,7 @@ async def list_my_stakeholder_cards(
         .join(roles_subq, roles_subq.c.card_id == Card.id)
         .where(Card.status == "ACTIVE")
         .where(Card.type.not_in(hidden_types_sq))
+        .where(*read_scope.where(Card, mode="inventory"))
         .order_by(Card.updated_at.desc())
         .limit(limit)
         .options(
@@ -641,15 +591,17 @@ async def list_my_created_cards(
     Workspace → Cards I Created section can offer a "Show more" button
     on long lists.
     """
-    await PermissionService.require_permission(db, user, "inventory.view")
+    read_scope = await require_inventory_browse(db, user)
 
     hidden_types_sq = select(CardType.key).where(CardType.is_hidden == True)  # noqa: E712
+    readable = read_scope.where(Card, mode="inventory")
 
     base = (
         select(Card)
         .where(Card.created_by == user.id)
         .where(Card.status == "ACTIVE")
         .where(Card.type.not_in(hidden_types_sq))
+        .where(*readable)
     )
 
     total = (
@@ -659,6 +611,7 @@ async def list_my_created_cards(
             .where(Card.created_by == user.id)
             .where(Card.status == "ACTIVE")
             .where(Card.type.not_in(hidden_types_sq))
+            .where(*readable)
         )
     ).scalar() or 0
 
@@ -692,49 +645,28 @@ async def create_card(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    await PermissionService.require_permission(db, user, "inventory.create")
-    await _validate_url_attributes(db, body.type, body.attributes or {})
-    if body.strict_attributes:
-        await _validate_strict_attributes(db, body.type, body.attributes or {})
-    parent_uuid = uuid.UUID(body.parent_id) if body.parent_id else None
-    await check_sibling_name_unique(db, type_key=body.type, parent_id=parent_uuid, name=body.name)
-    card = Card(
-        type=body.type,
-        subtype=body.subtype,
+    # Per-card-type overrides apply here: the role's global `inventory.create`
+    # can be denied for this type, or granted where the role lacks it.
+    await PermissionService.require_permission(
+        db, user, "inventory.create", card_type_key=body.type
+    )
+    if body.parent_id:
+        # A parent hidden from the caller does not exist for them.
+        await require_card_readable(db, user, uuid.UUID(body.parent_id), mode="module")
+    card = await card_write_service.create_card(
+        db,
+        card_write_service.WriteActor.from_user(user),
+        type_key=body.type,
         name=body.name,
+        subtype=body.subtype,
         description=body.description,
-        parent_id=parent_uuid,
-        lifecycle=body.lifecycle or {},
-        attributes=body.attributes or {},
+        parent_id=uuid.UUID(body.parent_id) if body.parent_id else None,
+        parent_label=body.parent_label,
+        lifecycle=body.lifecycle,
+        attributes=body.attributes,
         external_id=body.external_id,
         alias=body.alias,
-        approval_status="DRAFT",
-        created_by=user.id,
-        updated_by=user.id,
-    )
-    db.add(card)
-    await db.flush()
-
-    # Guard: hierarchy depth limit for BusinessCapability
-    if card.parent_id:
-        await _check_hierarchy_depth(db, card, card.parent_id)
-
-    # Auto-set capability level for BusinessCapability
-    await _sync_capability_level(db, card)
-
-    # Compute data quality score
-    card.data_quality = await calc_data_quality(db, card)
-
-    # Run calculated fields (skip PPM-managed cost fields if PPM data exists)
-    ppm_excl = await _get_ppm_exclusions(db, card)
-    await run_calculations_for_card(db, card, exclude_fields=ppm_excl)
-
-    await event_bus.publish(
-        "card.created",
-        {"id": str(card.id), "type": card.type, "name": card.name},
-        db=db,
-        card_id=card.id,
-        user_id=user.id,
+        strict_attributes=body.strict_attributes,
     )
     await db.commit()
     result = await db.execute(
@@ -781,9 +713,24 @@ async def bulk_create_cards(
     Single transaction per request — partial failures still roll back
     succeeded rows in the same batch. Permission: `inventory.create`.
     """
-    await PermissionService.require_permission(db, user, "inventory.create")
-
     rows = list(body.cards)
+
+    # A batch may span card types, and `inventory.create` is overridable per
+    # type — so the check runs once per *distinct* type rather than once for
+    # the request. Denied types are named so a spreadsheet importer can tell
+    # the user which sheet to drop, and this runs before anything is built so
+    # an unauthorised batch creates nothing.
+    denied_types: list[str] = []
+    for type_key in sorted({r.type for r in rows}):
+        if not await PermissionService.has_app_permission(
+            db, user, "inventory.create", card_type_key=type_key
+        ):
+            denied_types.append(type_key)
+    if denied_types:
+        raise HTTPException(
+            403,
+            "Not enough permissions to create cards of type: " + ", ".join(denied_types),
+        )
 
     # `row_index` is used as a dict key throughout this handler (parent
     # resolution, topo sort, per-row results) and by the caller to pair each
@@ -823,7 +770,9 @@ async def bulk_create_cards(
     # That's any type referenced by a `parent_path/name` ref. We always
     # include the rows' own types so resolution against the live DB works.
     parent_types: set[str] = {r.type for r in rows}
-    resolver = await CardResolver.load(db, parent_types)
+    # A parent the caller may not read resolves as missing, as if it did not exist.
+    read_scope = await CardReadScope.load(db, user)
+    resolver = await CardResolver.load(db, parent_types, read_scope=read_scope, mode="module")
 
     # Build a dep graph: each row → its parent row (if the parent is in the
     # same batch). Rows that resolve their parent against the live DB or
@@ -888,6 +837,33 @@ async def bulk_create_cards(
     # child rows in the same batch can resolve their parent.
     created_path_to_id: dict[str, uuid.UUID] = {}
 
+    # Per-type config cache + running per-PREFIX counters (global series). The
+    # number is always system-generated; counters are keyed by prefix so cards
+    # sharing a prefix stay contiguous, each seeded once via a global scan.
+    # Rolled-back rows leave gaps, which is acceptable by design.
+    _ref_types: dict[str, CardType | None] = {}
+    allocator = card_reference.ReferenceAllocator()
+
+    # Fields schemas for every type in the batch, fetched once. The select-option
+    # check below runs per row, so it must not repeat a query per row the way
+    # `_validate_url_attributes` does.
+    batch_types = sorted({r.type for r in rows})
+    schemas_by_type: dict[str, list | None] = {
+        key: schema
+        for key, schema in (
+            await db.execute(
+                select(CardType.key, CardType.fields_schema).where(CardType.key.in_(batch_types))
+            )
+        ).all()
+    }
+
+    async def _bulk_assign_reference(card: Card, row) -> None:
+        if row.type not in _ref_types:
+            _ref_types[row.type] = (
+                await db.execute(select(CardType).where(CardType.key == row.type))
+            ).scalar_one_or_none()
+        await allocator.assign(db, card, _ref_types[row.type])
+
     for row_idx in order:
         r = rows_by_index[row_idx]
         # Per-row savepoint so a row that fails at flush time (e.g. a database
@@ -898,6 +874,10 @@ async def bulk_create_cards(
         row_sp = await db.begin_nested()
         try:
             await _validate_url_attributes(db, r.type, r.attributes or {})
+            await _validate_percentage_attributes(db, r.type, r.attributes or {})
+            await _validate_boolean_attributes(db, r.type, r.attributes or {})
+            await _validate_cost_attributes(db, r.type, r.attributes or {})
+            _check_select_options(r.type, schemas_by_type.get(r.type), r.attributes or {}, {})
 
             # Resolve parent_id.
             resolved_parent: uuid.UUID | None = None
@@ -906,6 +886,12 @@ async def bulk_create_cards(
                     resolved_parent = uuid.UUID(r.parent_id)
                 except ValueError as exc:
                     raise HTTPException(422, f"Invalid parent_id UUID: {r.parent_id}") from exc
+                if not read_scope.readable(
+                    resolved_parent,
+                    await PermissionService._card_type_key(db, resolved_parent),
+                    mode="module",
+                ):
+                    raise HTTPException(404, "Parent card not found")
             elif r.parent_name:
                 # Look up against same-batch created rows first.
                 ref_keys = [
@@ -947,12 +933,19 @@ async def bulk_create_cards(
                 name=r.name,
             )
 
+            # Same vocabulary check the single-card path runs, so a spreadsheet
+            # cannot land a hierarchy label the metamodel never declared.
+            await _validate_hierarchy_label(
+                db, r.type, r.parent_label, None, has_parent=resolved_parent is not None
+            )
+
             card = Card(
                 type=r.type,
                 subtype=r.subtype,
                 name=r.name,
                 description=r.description,
                 parent_id=resolved_parent,
+                parent_label=r.parent_label if resolved_parent is not None else None,
                 lifecycle=r.lifecycle or {},
                 attributes=r.attributes or {},
                 external_id=r.external_id,
@@ -964,12 +957,16 @@ async def bulk_create_cards(
             db.add(card)
             await db.flush()
 
+            await _bulk_assign_reference(card, r)
+
             if card.parent_id:
                 await _check_hierarchy_depth(db, card, card.parent_id)
-            await _sync_capability_level(db, card)
-            card.data_quality = await calc_data_quality(db, card)
+            changed_levels = await _sync_hierarchy_levels(db, card)
             ppm_excl = await _get_ppm_exclusions(db, card)
             await run_calculations_for_card(db, card, exclude_fields=ppm_excl)
+            await _recalc_changed_descendants(db, changed_levels, card.id)
+            # After the calculations — see the note in `create_card`.
+            card.data_quality = await calc_data_quality(db, card)
 
             if not body.dry_run:
                 await event_bus.publish(
@@ -981,8 +978,14 @@ async def bulk_create_cards(
                 )
         except HTTPException as exc:
             await row_sp.rollback()
+            # `CardBulkCreateResult.error` is a plain string; the sibling-name
+            # collision raises an object-shaped detail, so flatten it here.
+            detail = exc.detail
+            error_str = (
+                detail.get("message", str(detail)) if isinstance(detail, dict) else str(detail)
+            )
             by_index[r.row_index] = CardBulkCreateResult(
-                row_index=r.row_index, status="failed", error=exc.detail
+                row_index=r.row_index, status="failed", error=error_str
             )
         except Exception as exc:  # noqa: BLE001 — surface anything to the user
             await row_sp.rollback()
@@ -1053,14 +1056,16 @@ async def resolve_card_refs(
     `missing`. Ambiguous results include up to a handful of candidate
     paths so the UI can render a useful disambiguation hint.
     """
-    await PermissionService.require_permission(db, user, "inventory.view")
+    read_scope = await require_inventory_browse(db, user)
 
     type_keys: set[str] = {r.type for r in body.refs}
-    resolver = await CardResolver.load(db, type_keys)
+    resolver = await CardResolver.load(db, type_keys, read_scope=read_scope, mode="inventory")
 
     results: list[CardRefResolveResult] = []
     for ref in body.refs:
-        outcome = resolver.resolve(ref.type, ref.ref)
+        # These strings are typed by people, so an unescaped `/` that matches
+        # no path is read as part of the name (#1278).
+        outcome = resolver.resolve(ref.type, ref.ref, literal_fallback=True)
         candidates_payload: list[CardRefCandidate] | None = None
         if outcome.candidates:
             candidates_payload = [
@@ -1090,11 +1095,12 @@ async def cards_counts(
     Declared above /{card_id} so the literal `counts` segment isn't shadowed
     by the UUID-typed catch-all and parsed as a (broken) UUID.
     """
-    await PermissionService.require_permission(db, user, "inventory.view")
+    read_scope = await require_inventory_browse(db, user)
     hidden_types_sq = select(CardType.key).where(CardType.is_hidden == True)  # noqa: E712
     rows = await db.execute(
         select(Card.type, func.count(Card.id))
         .where(Card.status == "ACTIVE", Card.type.not_in(hidden_types_sq))
+        .where(*read_scope.where(Card, mode="inventory"))
         .group_by(Card.type)
     )
     by_type = [CardTypeCount(type=tp, count=int(cnt)) for tp, cnt in rows.all()]
@@ -1106,9 +1112,7 @@ async def cards_counts(
 async def get_card(
     card_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
 ):
-    await PermissionService.require_permission(
-        db, user, "inventory.view", card_id=uuid.UUID(card_id), card_permission="card.view"
-    )
+    await _require_card_read(db, user, uuid.UUID(card_id))
     result = await db.execute(
         select(Card)
         .where(Card.id == uuid.UUID(card_id))
@@ -1120,25 +1124,57 @@ async def get_card(
     card = result.scalar_one_or_none()
     if not card:
         raise HTTPException(404, "Card not found")
-    return await _card_response_with_cost_check(db, user, card)
+    response = await _card_response_with_cost_check(db, user, card)
+    # The header's provenance chip names the person beside the channel: one
+    # query for both ids, and only ``display_name`` — never more of the user.
+    names = await _user_display_names(db, card.created_by, card.updated_by)
+    response.created_by_name = names.get(card.created_by)
+    response.updated_by_name = names.get(card.updated_by)
+    return response
+
+
+async def _user_display_names(
+    db: AsyncSession, *user_ids: uuid.UUID | None
+) -> dict[uuid.UUID, str]:
+    """``{user_id: display_name}`` for the given ids, in one query."""
+    ids = {uid for uid in user_ids if uid is not None}
+    if not ids:
+        return {}
+    rows = await db.execute(select(User.id, User.display_name).where(User.id.in_(ids)))
+    return {uid: name for uid, name in rows.all()}
 
 
 @router.get("/{card_id}/hierarchy")
 async def get_hierarchy(
     card_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
 ):
-    """Return ancestors (root→parent), children, and computed level."""
+    """Return ancestors (root→parent), children, and computed level.
+
+    Two link labels are in play and they are NOT the same field (#1100):
+
+    * each ``children`` node carries **its own** ``parent_label`` — the label on
+      that child's edge to this card;
+    * the top-level ``parent_label`` is **this card's** label for its edge to
+      its own parent, i.e. what the Parent chip renders. It is deliberately not
+      hung off the last ancestor node, whose ``parent_label`` would be that
+      ancestor's link to *its* parent one level further up.
+    """
     uid = uuid.UUID(card_id)
-    await PermissionService.require_permission(
-        db, user, "inventory.view", card_id=uid, card_permission="card.view"
-    )
+    await _require_card_read(db, user, uid)
+    read_scope = await CardReadScope.load(db, user)
     result = await db.execute(select(Card).where(Card.id == uid))
     card = result.scalar_one_or_none()
     if not card:
         raise HTTPException(404, "Card not found")
 
-    # Walk up parent chain to collect ancestors
+    # Walk up parent chain to collect ancestors. The walk covers the full
+    # chain (the level is structural), but an ancestor hidden from the caller
+    # by a type deny is left out of the list they are shown. Module mode, like
+    # the card's other sub-reads (relation summary, descendants, history): the
+    # gate above admits a card through `ppm.view` or a stakeholder role too,
+    # and inventory mode would show such a reader an empty tree.
     ancestors: list[dict] = []
+    depth = 0
     current = card
     seen: set[uuid.UUID] = {uid}
     while current.parent_id and current.parent_id not in seen:
@@ -1147,23 +1183,89 @@ async def get_hierarchy(
         parent = res.scalar_one_or_none()
         if not parent:
             break
-        ancestors.append({"id": str(parent.id), "name": parent.name, "type": parent.type})
+        depth += 1
+        if read_scope.readable(parent.id, parent.type, mode="module"):
+            ancestors.append(
+                {
+                    "id": str(parent.id),
+                    "name": parent.name,
+                    "type": parent.type,
+                    "subtype": parent.subtype,
+                    "parent_label": parent.parent_label,
+                }
+            )
         current = parent
     ancestors.reverse()  # root first
 
     # Direct children
     children_result = await db.execute(
-        select(Card).where(Card.parent_id == uid, Card.status == "ACTIVE").order_by(Card.name)
+        select(Card)
+        .where(Card.parent_id == uid, Card.status == "ACTIVE")
+        .where(*read_scope.where(Card, mode="module"))
+        .order_by(Card.name)
     )
     children = [
-        {"id": str(c.id), "name": c.name, "type": c.type} for c in children_result.scalars().all()
+        {
+            "id": str(c.id),
+            "name": c.name,
+            "type": c.type,
+            "subtype": c.subtype,
+            "parent_label": c.parent_label,
+        }
+        for c in children_result.scalars().all()
     ]
 
     return {
         "ancestors": ancestors,
         "children": children,
-        "level": len(ancestors) + 1,
+        "level": depth + 1,
+        "parent_label": card.parent_label,
     }
+
+
+@router.get("/{card_id}/data-quality", response_model=DataQualityBreakdown)
+async def get_data_quality_breakdown(
+    card_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """What the card's data-quality score is made of, and what would raise it (#1334).
+
+    Computed by the scorer that writes ``cards.data_quality``, so the two never
+    disagree. Gated like the card's other sub-reads: a card the caller may not
+    read is 404. The payload names no other card — relation factors carry
+    metamodel keys only, as the approval gate's 400 does.
+    """
+    await _require_card_read(db, user, card_id)
+    card = (await db.execute(select(Card).where(Card.id == card_id))).scalar_one_or_none()
+    if not card:
+        raise HTTPException(404, "Card not found")
+    breakdown = await calc_data_quality_breakdown(db, card)
+    if breakdown is None:
+        raise HTTPException(404, "Card type not found")
+    return DataQualityBreakdown(
+        score=breakdown.score,
+        ungated_score=breakdown.ungated_score,
+        total_weight=breakdown.total_weight,
+        filled_weight=breakdown.filled_weight,
+        blocked_by_required=breakdown.blocked_by_required,
+        factors=[
+            DataQualityFactor(
+                kind=f.kind,
+                key=f.key,
+                weight=f.weight,
+                filled=f.filled,
+                score_if_filled=None if f.filled else breakdown.score_if_filled(f),
+                gain=None if f.filled else breakdown.gain(f),
+                section=f.section,
+                side=f.side,
+                other_type_key=f.other_type_key,
+                label=f.label,
+                name=f.name,
+            )
+            for f in breakdown.factors
+        ],
+    )
 
 
 @router.get("/{card_id}/relation-summary", response_model=CardRelationSummaryResponse)
@@ -1183,15 +1285,16 @@ async def relation_summary(
     relations.
     """
     uid = uuid.UUID(card_id)
-    await PermissionService.require_permission(
-        db, user, "inventory.view", card_id=uid, card_permission="card.view"
-    )
+    await _require_card_read(db, user, uid)
     card = await db.get(Card, uid)
     if not card:
         raise HTTPException(404, "Card not found")
 
-    # Same hidden-type / archived filter rules as GET /relations so counts
-    # match what the user would actually see if they clicked through.
+    # Same hidden-type / archived / read-scope filter rules as GET /relations
+    # (module mode there too) so counts match what the user would actually
+    # see if they clicked through.
+    read_scope = await CardReadScope.load(db, user)
+    peer_readable = read_scope.where(Card, mode="module")
     hidden_types_sq = select(CardType.key).where(CardType.is_hidden == True)  # noqa: E712
     excluded_card_sq = select(Card.id).where(
         or_(Card.type.in_(hidden_types_sq), Card.status == "ARCHIVED")
@@ -1203,6 +1306,7 @@ async def relation_summary(
         .where(
             Relation.source_id == uid,
             Relation.target_id.not_in(excluded_card_sq),
+            *peer_readable,
         )
         .group_by(Relation.type, Card.type)
     )
@@ -1212,6 +1316,7 @@ async def relation_summary(
         .where(
             Relation.target_id == uid,
             Relation.source_id.not_in(excluded_card_sq),
+            *peer_readable,
         )
         .group_by(Relation.type, Card.type)
     )
@@ -1259,14 +1364,20 @@ async def relation_summary(
     # Hierarchy snapshot — children count + parent info. ACTIVE children
     # only, matching what the diagram editor would actually drill into.
     children_count = await db.scalar(
-        select(func.count(Card.id)).where(Card.parent_id == uid, Card.status == "ACTIVE")
+        select(func.count(Card.id)).where(
+            Card.parent_id == uid, Card.status == "ACTIVE", *peer_readable
+        )
     )
     parent_id_str: str | None = None
     parent_name: str | None = None
     parent_type: str | None = None
     if card.parent_id is not None:
         parent = await db.get(Card, card.parent_id)
-        if parent and parent.status == "ACTIVE":
+        if (
+            parent
+            and parent.status == "ACTIVE"
+            and read_scope.readable(parent.id, parent.type, mode="module")
+        ):
             parent_id_str = str(parent.id)
             parent_name = parent.name
             parent_type = parent.type
@@ -1276,13 +1387,289 @@ async def relation_summary(
         parent_id=parent_id_str,
         parent_name=parent_name,
         parent_type=parent_type,
+        # Tied to `parent_id_str`, not read straight off the card: an archived
+        # parent is reported as no parent here, and a label for a parent this
+        # response does not name would be unattributable.
+        parent_label=card.parent_label if parent_id_str else None,
     )
     return CardRelationSummaryResponse(by_type=entries, hierarchy=hierarchy)
+
+
+# ── Descendant relation roll-up (discussion #863) ─────────────────────
+#
+# "Show me the applications hanging off this capability's sub-capabilities
+# without maintaining the link twice." Deliberately a *read-only view*: the
+# rolled-up rows are never editable from the parent, so `relations` stays the
+# single source of truth for every edge. Scoped to card detail — these rows do
+# not leak into the inventory grid, the matrix report or exports, where they
+# would double counts.
+
+# Belt-and-braces cap on the relation fan-out. `collect_descendants` already
+# caps the subtree at 10k nodes; this bounds the edge count on a subtree that
+# is small but densely connected.
+_MAX_DESCENDANT_RELATIONS = 20_000
+
+
+RelationDirection = Literal["outgoing", "incoming"]
+
+
+async def _descendant_relation_map(
+    db: AsyncSession,
+    root: Card,
+    *,
+    relation_type: str | None = None,
+    direction: RelationDirection | None = None,
+    read_scope: CardReadScope | None = None,
+) -> dict[tuple[str, RelationDirection], dict[uuid.UUID, list[Card]]]:
+    """Map ``(relation_type_key, direction) -> {peer_card_id: [descendants linking it]}``.
+
+    ``direction`` is the DESCENDANT's side of the row — ``outgoing`` when it is
+    the source. A self-referencing type therefore rolls up twice, once per
+    side, matching the two groups the Relations section renders for it; a
+    cross-type type still yields exactly one bucket. Pass ``direction`` to keep
+    only one side.
+
+    Rules (all three agreed on discussion #863):
+
+    - **Full descendant subtree**, not just direct children — an L1 capability
+      rolling up only L2 would miss the applications, which sit at L3+.
+    - **Peers already directly linked to the root are excluded**, per relation
+      type, so the "+N" chip only ever advertises rows the user cannot already
+      see in the list above it.
+    - **Peers inside the subtree are excluded** — a relation between two
+      descendants is internal to the tree, not an additional related card.
+
+    Archived cards, cards of hidden types and cards outside ``read_scope``
+    (module mode, as ``GET /relations``) are filtered on both ends, so the
+    roll-up matches what ``GET /relations`` would show the same user.
+    """
+    read_scope = read_scope or CardReadScope.everything()
+    readable = read_scope.clause(Card, mode="module")
+    try:
+        descendant_ids = await card_lifecycle.collect_descendants(db, root.id)
+    except HTTPException:
+        # subtree_too_large — degrade to "no roll-up" rather than breaking the
+        # whole Relations section on a pathological tree.
+        return {}
+    if not descendant_ids:
+        return {}
+
+    # ACTIVE descendants only, mirroring the hierarchy section + relation-summary.
+    desc_rows = await db.execute(
+        select(Card).where(
+            Card.id.in_(descendant_ids),
+            Card.status == "ACTIVE",
+            *read_scope.where(Card, mode="module"),
+        )
+    )
+    descendants = {c.id: c for c in desc_rows.scalars().all()}
+    if not descendants:
+        return {}
+
+    # Same hidden-type / archived exclusion as relation_summary, so a peer the
+    # user could not open never shows up in the count.
+    hidden_types_sq = select(CardType.key).where(CardType.is_hidden == True)  # noqa: E712
+    excluded_card_sq = select(Card.id).where(
+        or_(Card.type.in_(hidden_types_sq), Card.status == "ARCHIVED")
+    )
+
+    desc_id_list = list(descendants.keys())
+    rel_q = select(Relation).where(
+        or_(Relation.source_id.in_(desc_id_list), Relation.target_id.in_(desc_id_list)),
+        Relation.source_id.not_in(excluded_card_sq),
+        Relation.target_id.not_in(excluded_card_sq),
+    )
+    if readable is not None:
+        readable_ids_sq = select(Card.id).where(readable)
+        rel_q = rel_q.where(
+            Relation.source_id.in_(readable_ids_sq), Relation.target_id.in_(readable_ids_sq)
+        )
+    if relation_type:
+        rel_q = rel_q.where(Relation.type == relation_type)
+    rel_rows = await db.execute(rel_q.limit(_MAX_DESCENDANT_RELATIONS))
+    relations = list(rel_rows.scalars().all())
+    if not relations:
+        return {}
+
+    # Edges the root already owns — (relation_type, peer_id) pairs to suppress.
+    direct_q = select(Relation).where(
+        or_(Relation.source_id == root.id, Relation.target_id == root.id)
+    )
+    if relation_type:
+        direct_q = direct_q.where(Relation.type == relation_type)
+    direct_rows = await db.execute(direct_q)
+    # Keyed per side too: a direct "root has site P" must not hide P from the
+    # INCOMING roll-up when a descendant is P's site — that is exactly the row
+    # the incoming chip has to say something new about.
+    already_linked: set[tuple[str, RelationDirection, uuid.UUID]] = set()
+    for r in direct_rows.scalars().all():
+        if r.source_id == root.id:
+            already_linked.add((r.type, "outgoing", r.target_id))
+        else:
+            already_linked.add((r.type, "incoming", r.source_id))
+
+    inside_tree = set(descendants.keys()) | {root.id}
+    out: dict[tuple[str, RelationDirection], dict[uuid.UUID, list[Card]]] = {}
+    for r in relations:
+        # Resolve which end is the descendant and which is the peer. A relation
+        # with both ends inside the subtree is skipped by the `inside_tree`
+        # check below regardless of which end we pick here.
+        side: RelationDirection
+        if r.source_id in descendants:
+            owner_id, peer_id, side = r.source_id, r.target_id, "outgoing"
+        else:
+            owner_id, peer_id, side = r.target_id, r.source_id, "incoming"
+        if direction is not None and side != direction:
+            continue
+        if peer_id in inside_tree:
+            continue
+        if (r.type, side, peer_id) in already_linked:
+            continue
+        owner = descendants.get(owner_id)
+        if owner is None:
+            continue
+        by_peer = out.setdefault((r.type, side), {})
+        vias = by_peer.setdefault(peer_id, [])
+        # Dedup provenance: one descendant may link the same peer more than
+        # once if the metamodel ever allows parallel edges.
+        if not any(v.id == owner.id for v in vias):
+            vias.append(owner)
+    return out
+
+
+@router.get("/{card_id}/descendant-relations/summary")
+async def descendant_relation_summary(
+    card_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> list[DescendantRelationSummaryEntry]:
+    """Per-relation-type count of cards reachable only through descendants.
+
+    Powers the "+N in sub-items" chip on the Relations section. Returns an
+    empty list for leaf cards and for non-hierarchical types.
+    """
+    uid = uuid.UUID(card_id)
+    await _require_card_read(db, user, uid)
+    card = await db.get(Card, uid)
+    if not card:
+        raise HTTPException(404, "Card not found")
+
+    by_side = await _descendant_relation_map(
+        db, card, read_scope=await CardReadScope.load(db, user)
+    )
+    entries = [
+        DescendantRelationSummaryEntry(relation_type_key=rt_key, direction=side, count=len(peers))
+        for (rt_key, side), peers in by_side.items()
+        if peers
+    ]
+    # The key alone is no longer a total order — a self-referencing type has
+    # two entries. Outgoing first, as `relation_summary` orders its sides.
+    entries.sort(key=lambda e: (e.relation_type_key, 0 if e.direction == "outgoing" else 1))
+    return entries
+
+
+@router.get("/{card_id}/descendant-relations", response_model=DescendantRelationsResponse)
+async def descendant_relations(
+    card_id: str,
+    relation_type: str = Query(..., description="Relation type key to roll up"),
+    direction: RelationDirection | None = Query(
+        None,
+        description=(
+            "Which side of the relation type to roll up — the card's outgoing or "
+            "incoming rows. Omit for both, which only differ for a self-referencing type."
+        ),
+    ),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """The rolled-up peer cards for one relation type, with provenance.
+
+    Each row is a distinct peer card plus the descendants that link it, so a
+    card reachable through two sub-capabilities appears once with two `via`
+    entries. Read-only by design — there is no matching write route.
+    """
+    uid = uuid.UUID(card_id)
+    await _require_card_read(db, user, uid)
+    card = await db.get(Card, uid)
+    if not card:
+        raise HTTPException(404, "Card not found")
+
+    by_side = await _descendant_relation_map(
+        db,
+        card,
+        relation_type=relation_type,
+        direction=direction,
+        read_scope=await CardReadScope.load(db, user),
+    )
+    # Union the requested sides. A peer reached on both sides of a
+    # self-referencing type is one row; its `via` owners are re-deduped here
+    # because the builder only dedups within a side.
+    peers: dict[uuid.UUID, list[Card]] = {}
+    for (rt_key, _side), by_peer in by_side.items():
+        if rt_key != relation_type:
+            continue
+        for peer_id, owners in by_peer.items():
+            vias = peers.setdefault(peer_id, [])
+            seen = {v.id for v in vias}
+            vias.extend(o for o in owners if o.id not in seen)
+    if not peers:
+        return DescendantRelationsResponse(rows=[], total=0, via_total=0)
+
+    peer_rows = await db.execute(select(Card).where(Card.id.in_(list(peers.keys()))))
+    peer_cards = list(peer_rows.scalars().all())
+
+    # Order: subtype (metamodel order) → lifecycle urgency → name. Sorting
+    # server-side keeps subtype buckets contiguous across pages — grouping only
+    # the current page would split a bucket in half at the page boundary.
+    subtype_order: dict[str, int] = {}
+    if peer_cards:
+        peer_type = await db.scalar(
+            select(CardType).where(CardType.key == peer_cards[0].type).limit(1)
+        )
+        for idx, sub in enumerate(peer_type.subtypes or [] if peer_type else []):
+            if isinstance(sub, dict) and sub.get("key"):
+                subtype_order[sub["key"]] = idx
+
+    def _sort_key(c: Card) -> tuple[int, int, str]:
+        # Unknown / missing subtype sorts last, mirroring the trailing
+        # "No subtype" bucket in the relations list.
+        sub_idx = (
+            subtype_order.get(c.subtype, len(subtype_order)) if c.subtype else len(subtype_order)
+        )
+        return (sub_idx, lifecycle_rank(c.lifecycle), c.name.lower())
+
+    peer_cards.sort(key=_sort_key)
+
+    total = len(peer_cards)
+    # Counted across every peer, not just the current page — the header states
+    # how concentrated the roll-up is over the whole result set.
+    via_total = len({d.id for owners in peers.values() for d in owners})
+    start = (page - 1) * page_size
+    window = peer_cards[start : start + page_size]
+
+    rows = [
+        DescendantRelationRow(
+            id=str(p.id),
+            name=p.name,
+            type=p.type,
+            subtype=p.subtype,
+            lifecycle=p.lifecycle or {},
+            via=[
+                DescendantRelationVia(id=str(d.id), name=d.name, type=d.type)
+                for d in sorted(peers.get(p.id, []), key=lambda d: d.name.lower())
+            ],
+        )
+        for p in window
+    ]
+    return DescendantRelationsResponse(rows=rows, total=total, via_total=via_total)
 
 
 @router.patch("/bulk")
 async def bulk_update(
     body: CardBulkUpdate,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -1290,8 +1677,30 @@ async def bulk_update(
     uuids = [uuid.UUID(i) for i in body.ids]
     result = await db.execute(select(Card).where(Card.id.in_(uuids)))
     sheets = list(result.scalars().all())
+
+    # Per-card-type overrides reach bulk edit asymmetrically, on purpose: a
+    # type that *denies* `inventory.edit` for this role blocks bulk edits of
+    # that type, while a type that *allows* it grants nothing extra here —
+    # `inventory.bulk_edit` above remains the authority to edit in bulk at
+    # all. Anything else would turn a per-type allow into a silent grant of a
+    # landscape-wide capability the role was never given.
+    denied_types = sorted(
+        {
+            card.type
+            for card in sheets
+            if await PermissionService.is_type_denied(db, user, "inventory.edit", card.type)
+        }
+    )
+    if denied_types:
+        raise HTTPException(
+            403,
+            "Not enough permissions to edit cards of type: " + ", ".join(denied_types),
+        )
     updates = body.updates.model_dump(exclude_unset=True)
     strict_attrs = updates.pop("strict_attributes", False)
+    # The human-readable reference is per-card and uniqueness-gated; it is never
+    # editable in bulk (auto refs are write-once, manual refs must stay unique).
+    updates.pop("reference", None)
     if "attributes" in updates and updates["attributes"]:
         # Strict-attribute validation runs per distinct type because
         # `fields_schema` is per-type.
@@ -1301,6 +1710,9 @@ async def bulk_update(
                 continue
             seen_types.add(card.type)
             await _validate_url_attributes(db, card.type, updates["attributes"])
+            await _validate_percentage_attributes(db, card.type, updates["attributes"])
+            await _validate_boolean_attributes(db, card.type, updates["attributes"])
+            await _validate_cost_attributes(db, card.type, updates["attributes"])
             if strict_attrs:
                 await _validate_strict_attributes(db, card.type, updates["attributes"])
     # Preserve cost-typed keys for any card the user may not see costs on —
@@ -1312,9 +1724,90 @@ async def bulk_update(
         if "attributes" in updates and updates["attributes"]
         else {}
     )
+
+    # Prefetch schemas once per distinct type for the per-card required-field
+    # guard below (each card compares against its own existing attributes, so
+    # the check itself cannot be deduplicated per type the way strict/URL
+    # validation is).
+    req_schemas: dict[str, list | None] = {}
+    if "attributes" in updates:
+        type_keys = {c.type for c in sheets}
+        if type_keys:
+            rows = await db.execute(
+                select(CardType.key, CardType.fields_schema).where(CardType.key.in_(type_keys))
+            )
+            req_schemas = {key: schema for key, schema in rows.all()}
+
+    # Same prefetch for the hierarchy-label vocabulary — the check is per card
+    # (each compares against its own stored label and its own final parent), so
+    # only the type lookup can be deduplicated.
+    hierarchy_vocab: dict[str, list | None] = {}
+    if "parent_label" in updates and updates["parent_label"]:
+        type_keys = {c.type for c in sheets}
+        if type_keys:
+            rows = await db.execute(
+                select(CardType.key, CardType.hierarchy_labels).where(CardType.key.in_(type_keys))
+            )
+            hierarchy_vocab = {key: vocab for key, vocab in rows.all()}
+
+    # A bulk edit that clears the parent takes every card's link label with it,
+    # whether or not the caller sent one — the label describes an edge that no
+    # longer exists (#1100). Applies to the whole batch, so it belongs here
+    # rather than in the per-card loop.
+    if "parent_id" in updates and not updates["parent_id"]:
+        updates["parent_label"] = None
+
+    # Guard: a bulk re-parent has to clear the same bar as the per-card PATCH.
+    # Without this the endpoint happily builds cycles, blows past the capability
+    # depth limit and leaves hierarchyLevel/capabilityLevel stale — and it is
+    # reachable from the MCP `update_cards_bulk` tool, not just the UI.
+    moved: list[Card] = []
+    if "parent_id" in updates:
+        new_pid = uuid.UUID(updates["parent_id"]) if updates["parent_id"] else None
+        moved = [c for c in sheets if c.parent_id != new_pid]
+        await _check_parent_not_descendant(db, {c.id for c in moved}, new_pid)
+
+        # The payload may rename in the same call, so check the name the card
+        # will actually land with, not the one it has now.
+        def _target_name(card: Card) -> str:
+            return updates["name"] if "name" in updates else card.name
+
+        # Collisions against cards already in the DB.
+        for card in moved:
+            await _check_hierarchy_depth(db, card, new_pid)
+            await check_sibling_name_unique(
+                db,
+                type_key=card.type,
+                parent_id=new_pid,
+                name=_target_name(card),
+                exclude_card_id=card.id,
+            )
+        # Collisions *within* the batch — two selected cards of the same type
+        # and name landing under one parent. `check_sibling_name_unique` reads
+        # committed rows, so it cannot see the siblings we are about to move.
+        batch_slots: set[tuple[str, str]] = set()
+        for card in moved:
+            name = _target_name(card)
+            slot = (card.type, (name or "").strip().lower())
+            if not slot[1]:
+                continue
+            if slot in batch_slots:
+                raise HTTPException(
+                    409,
+                    f'Cannot set parent: two selected cards are both named "{name}" '
+                    "and would become siblings under the same parent",
+                )
+            batch_slots.add(slot)
+
     # Capture per-card before/after diff so the MCP dry-run preview can
     # surface field-level changes the agent will commit. Also lets
     # `rollback_batch` reverse the update by replaying the snapshots.
+    #
+    # A preview computes the diff but never writes: leaving the session clean
+    # is what makes the dry run genuinely side-effect free. The previous
+    # mutate-then-`db.rollback()` shape discarded the *caller's* entire
+    # transaction, and a savepoint rollback still left expired ORM objects
+    # behind for the next statement to trip over.
     diffs: list[dict] = []
     for card in sheets:
         before: dict = {}
@@ -1322,27 +1815,58 @@ async def bulk_update(
         for field, value in updates.items():
             if field == "parent_id" and value is not None:
                 value = uuid.UUID(value)
-            elif field == "attributes" and value:
-                strip = incoming_attr_redact.get(card.id)
-                if strip:
-                    old_attrs = dict(card.attributes or {})
-                    value = {k: v for k, v in value.items() if k not in strip}
-                    for key in strip:
-                        if key in old_attrs:
-                            value[key] = old_attrs[key]
+            elif field == "attributes":
+                if value:
+                    strip = incoming_attr_redact.get(card.id)
+                    if strip:
+                        old_attrs = dict(card.attributes or {})
+                        value = {k: v for k, v in value.items() if k not in strip}
+                        for key in strip:
+                            if key in old_attrs:
+                                value[key] = old_attrs[key]
+                # Guard: never clear a required field — checked against the
+                # post-redaction final state, per card (also on dry-run, so an
+                # MCP preview surfaces the violation before any commit).
+                _check_required_not_cleared(
+                    card.type, req_schemas.get(card.type), value or {}, dict(card.attributes or {})
+                )
+                # Guard: select values must be declared options (same state,
+                # same per-card comparison, so it rides along here).
+                _check_select_options(
+                    card.type, req_schemas.get(card.type), value or {}, dict(card.attributes or {})
+                )
+            elif field == "parent_label" and value:
+                # Per card: the vocabulary is per type, and whether an edge
+                # exists at all depends on this card's own final parent.
+                final_pid = (
+                    (uuid.UUID(updates["parent_id"]) if updates["parent_id"] else None)
+                    if "parent_id" in updates
+                    else card.parent_id
+                )
+                _check_hierarchy_label(
+                    card.type,
+                    hierarchy_vocab.get(card.type),
+                    value,
+                    card.parent_label,
+                    has_parent=final_pid is not None,
+                )
             old_val = getattr(card, field)
             if old_val != value:
                 before[field] = str(old_val) if field == "parent_id" and old_val else old_val
                 after[field] = str(value) if field == "parent_id" and value else value
-            setattr(card, field, value)
+                # Only write what actually moved. Assigning an unchanged value
+                # is free (SQLAlchemy compares by equality), but `updated_by`
+                # below is not — and a card the bulk edit did not change must
+                # not surface as "changed just now" in the Inventory while its
+                # History tab stays empty (#995).
+                if not body.dry_run:
+                    setattr(card, field, value)
         if before:
             diffs.append({"id": str(card.id), "before": before, "after": after})
-        card.updated_by = user.id
+            if not body.dry_run:
+                card.updated_by = user.id
 
     if body.dry_run:
-        # Roll back so the preview never persists; return the diffs the
-        # agent can show the user before committing.
-        await db.rollback()
         return {
             "dry_run": True,
             "results": [
@@ -1353,16 +1877,85 @@ async def bulk_update(
             "would_update": len(diffs),
         }
 
+    # A parent change moves the whole subtree, so hierarchyLevel /
+    # capabilityLevel have to be recomputed for the moved card and every
+    # descendant — same cascade update_card runs. Do this before the
+    # data-quality pass so scores see the fresh level attributes.
+    changed_levels_by_card: list[tuple[Card, list[Card]]] = []
+    previous_levels: dict[uuid.UUID, dict] = {}
+    for card in moved:
+        changed_levels_by_card.append(
+            (card, await _sync_hierarchy_levels(db, card, previous=previous_levels))
+        )
+
+    # Mirror update_card: substantive edits break an approved card. `diffs` was
+    # computed before the flip, so the broken ids are carried separately and
+    # folded into each card's event payload below.
+    broken_ids: set[str] = set()
+    for diff in diffs:
+        card = next((c for c in sheets if str(c.id) == diff["id"]), None)
+        if card is not None and card_approval.break_approval(card, diff["after"].keys()):
+            broken_ids.add(diff["id"])
+
     # Recompute completeness score and calculated fields per card, mirroring
     # create_card / bulk_create_cards / update_card. Without this a bulk edit
     # persists the new values but leaves data_quality and calculated fields
     # frozen at their prior (often creation-time) value.
+    changed_ids = {diff["id"] for diff in diffs}
     for card in sheets:
-        card.data_quality = await calc_data_quality(db, card)
+        # Only the cards this edit actually touched. Recomputing a card the
+        # bulk edit left alone can still move a stale calculated field, which
+        # UPDATEs the row and moves Last-changed with nothing in History (#995).
+        if str(card.id) not in changed_ids:
+            continue
         ppm_excl = await _get_ppm_exclusions(db, card)
         await run_calculations_for_card(db, card, exclude_fields=ppm_excl)
+        # After the calculations — see the note in `create_card`.
+        card.data_quality = await calc_data_quality(db, card)
+
+    # Re-run calcs for descendants whose level moved, after each card's own run.
+    for card, changed_levels in changed_levels_by_card:
+        await _recalc_changed_descendants(db, changed_levels, card.id)
+
+    # Emit an event per changed card. Without this a bulk edit is invisible in
+    # the card History tab and in the mutation-batch audit ledger — the batch
+    # id / origin stamping in event_bus.publish is what lets an admin
+    # reconstruct (or roll back) an MCP-driven bulk write.
+    for diff in diffs:
+        changes: dict[str, dict] = {
+            field: {"old": diff["before"].get(field), "new": diff["after"].get(field)}
+            for field in diff["after"]
+        }
+        if diff["id"] in broken_ids:
+            changes["approval_status"] = card_approval.approval_change_entry()
+        await event_bus.publish(
+            "card.updated",
+            {"id": diff["id"], "changes": changes},
+            db=db,
+            card_id=uuid.UUID(diff["id"]),
+            user_id=user.id,
+        )
+
+    # Descendants dragged along by a bulk re-parent get their own entry — their
+    # Modified date moved too (see the updated_at invariant in CLAUDE.md).
+    for card, changed_levels in changed_levels_by_card:
+        await emit_hierarchy_cascade_events(db, changed_levels, previous_levels, card.id, user.id)
+
+    # One notification per person, however many of their cards this edit broke
+    # — a five-hundred-card mass edit must not put five hundred bell entries on
+    # every stakeholder. Built before the commit (the rows are in the session),
+    # delivered after the response.
+    broken_recipients = await card_approval.build_approval_broken_recipients(
+        db,
+        cards=[c for c in sheets if str(c.id) in broken_ids],
+        actor_id=user.id,
+        actor_display_name=user.display_name,
+    )
 
     await db.commit()
+    await card_approval.deliver_approval_broken(
+        db, broken_recipients, actor_id=user.id, background_tasks=background_tasks
+    )
     result = await db.execute(
         select(Card)
         .where(Card.id.in_(uuids))
@@ -1381,6 +1974,7 @@ async def bulk_update(
 @router.post("/bulk-archive", response_model=CardBulkArchiveResponse)
 async def bulk_archive_cards(
     body: CardBulkArchiveRequest,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -1451,13 +2045,16 @@ async def bulk_archive_cards(
     primary_id_set = {p.id for p in primaries}
     descendants_set: set[uuid.UUID] = set()
     related_set: set[uuid.UUID] = set()
+    read_scope = await CardReadScope.load(db, user)
 
     for p in primaries:
         per_primary_body = CardArchiveRequest(
             child_strategy=body.child_strategy,
             cascade_all_related=body.cascade_all_related,
         )
-        descendants, related, _ = await _resolve_archive_delete_set(db, p, per_primary_body)
+        descendants, related, _ = await _resolve_archive_delete_set(
+            db, p, per_primary_body, read_scope
+        )
         for did in descendants:
             if did not in primary_id_set:
                 descendants_set.add(did)
@@ -1470,14 +2067,19 @@ async def bulk_archive_cards(
         db, user, full_affected, app_perm="inventory.archive", card_perm="card.archive"
     )
 
+    child_results: list[card_lifecycle.ChildStrategyResult] = []
     if body.child_strategy in ("disconnect", "reparent"):
         for p in primaries:
-            await card_lifecycle.apply_child_strategy(db, p, body.child_strategy, user.id)
+            child_results.append(
+                await card_lifecycle.apply_child_strategy(db, p, body.child_strategy, user.id)
+            )
     for rid in related_set:
         rel_res = await db.execute(select(Card).where(Card.id == rid))
         rcard = rel_res.scalar_one_or_none()
         if rcard is not None and rcard.status == "ACTIVE":
-            await card_lifecycle.apply_child_strategy(db, rcard, "disconnect", user.id)
+            child_results.append(
+                await card_lifecycle.apply_child_strategy(db, rcard, "disconnect", user.id)
+            )
 
     flip_res = await db.execute(
         select(Card)
@@ -1494,10 +2096,26 @@ async def bulk_archive_cards(
     archived_card_ids = [str(p.id) for p in primaries if p.id in flipped_ids]
     cascaded_card_ids = [str(cid) for cid in (descendants_set | related_set) if cid in flipped_ids]
 
+    # A child moved out of the way keeps its event, but one we archived in the
+    # same breath is excluded from the notification — telling somebody to
+    # re-approve a card that has just left the active landscape is how a bell
+    # gets muted.
+    await card_approval.record_child_strategy_effects(
+        db,
+        results=child_results,
+        actor_id=user.id,
+        actor_display_name=user.display_name,
+        archived_ids=frozenset(flipped_ids),
+        background_tasks=background_tasks,
+    )
+
     for fcard in flipped:
+        event_data = {"id": str(fcard.id), "type": fcard.type, "name": fcard.name}
+        if body.reason:
+            event_data["reason"] = body.reason
         await event_bus.publish(
             "card.archived",
-            {"id": str(fcard.id), "type": fcard.type, "name": fcard.name},
+            event_data,
             db=db,
             card_id=fcard.id,
             user_id=user.id,
@@ -1528,6 +2146,7 @@ async def bulk_archive_cards(
 @router.post("/bulk-delete", response_model=CardBulkDeleteResponse)
 async def bulk_delete_cards(
     body: CardBulkDeleteRequest,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -1588,13 +2207,16 @@ async def bulk_delete_cards(
     primary_id_set = {p.id for p in primaries}
     descendants_set: set[uuid.UUID] = set()
     related_set: set[uuid.UUID] = set()
+    read_scope = await CardReadScope.load(db, user)
 
     for p in primaries:
         per_primary_body = CardDeleteRequest(
             child_strategy=body.child_strategy,
             cascade_all_related=body.cascade_all_related,
         )
-        descendants, related, _ = await _resolve_archive_delete_set(db, p, per_primary_body)
+        descendants, related, _ = await _resolve_archive_delete_set(
+            db, p, per_primary_body, read_scope
+        )
         for did in descendants:
             if did in primary_id_set:
                 continue
@@ -1609,14 +2231,19 @@ async def bulk_delete_cards(
         db, user, full_affected, app_perm="inventory.delete", card_perm="card.delete"
     )
 
+    child_results: list[card_lifecycle.ChildStrategyResult] = []
     if body.child_strategy in ("disconnect", "reparent"):
         for p in primaries:
-            await card_lifecycle.apply_child_strategy(db, p, body.child_strategy, user.id)
+            child_results.append(
+                await card_lifecycle.apply_child_strategy(db, p, body.child_strategy, user.id)
+            )
     for rid in related_set:
         rel_res = await db.execute(select(Card).where(Card.id == rid))
         rcard = rel_res.scalar_one_or_none()
         if rcard is not None:
-            await card_lifecycle.apply_child_strategy(db, rcard, "disconnect", user.id)
+            child_results.append(
+                await card_lifecycle.apply_child_strategy(db, rcard, "disconnect", user.id)
+            )
 
     # Order the DELETE leaves-first across the entire target set so the self-FK
     # on `parent_id` is satisfied at every step. The naive "primaries last,
@@ -1652,6 +2279,17 @@ async def bulk_delete_cards(
     deleted_payload: list[tuple[uuid.UUID, str, str]] = [
         (c.id, c.type, c.name) for c in target_objs
     ]
+
+    # Before the deletes, and before the `card.deleted` events: a child we are
+    # about to remove gets neither an event nor a nudge to re-approve it.
+    await card_approval.record_child_strategy_effects(
+        db,
+        results=child_results,
+        actor_id=user.id,
+        actor_display_name=user.display_name,
+        removed_ids=frozenset(target_by_id),
+        background_tasks=background_tasks,
+    )
 
     for did, dtype, dname in deleted_payload:
         await event_bus.publish(
@@ -1804,17 +2442,18 @@ async def update_card(
     # `strict_attributes` is a request-side flag, not a column.
     strict_attrs = updates.pop("strict_attributes", False)
 
-    # Validate URL-typed attributes
-    if "attributes" in updates and updates["attributes"]:
-        await _validate_url_attributes(db, card.type, updates["attributes"])
-        if strict_attrs:
-            await _validate_strict_attributes(db, card.type, updates["attributes"])
+    new_parent = updates.get("parent_id")
+    if new_parent and str(new_parent) != str(card.parent_id):
+        # A parent hidden from the caller does not exist for them.
+        await require_card_readable(db, user, uuid.UUID(str(new_parent)), mode="module")
 
     # Preserve cost-typed keys when the user lacks cost access on this card.
     # PATCH does a full replace on `attributes`, so simply dropping the
     # forbidden keys from the incoming payload would wipe whatever the card
     # already had. Merge the existing values back so the user's update can
-    # only touch the non-cost keys they were allowed to see.
+    # only touch the non-cost keys they were allowed to see. This is
+    # permission shaping of the incoming payload, so it stays route-side —
+    # the write service applies the merged result.
     if "attributes" in updates and updates["attributes"] is not None:
         if not await PermissionService.can_view_costs(db, user, card.id):
             type_schema_row = await db.execute(
@@ -1829,120 +2468,15 @@ async def update_card(
                         new_attrs[key] = old_attrs[key]
                 updates["attributes"] = new_attrs
 
-    # Preserve PPM-managed cost fields so the frontend payload doesn't wipe them
-    if card.type == "Initiative" and "attributes" in updates:
-        ppm_excl = await _get_ppm_exclusions(db, card)
-        if ppm_excl:
-            old_attrs = dict(card.attributes or {})
-            new_attrs = dict(updates["attributes"] or {})
-            for key in ppm_excl:
-                if key in old_attrs:
-                    new_attrs[key] = old_attrs[key]
-            updates["attributes"] = new_attrs
-
-    # Guard: hierarchy depth limit before applying parent change
-    if "parent_id" in updates:
-        new_pid = uuid.UUID(updates["parent_id"]) if updates["parent_id"] else None
-        if new_pid != card.parent_id:
-            await _check_hierarchy_depth(db, card, new_pid)
-
-    # Guard: sibling-name uniqueness when name or parent changes. Only
-    # fires when the requested final state would introduce a new
-    # collision — renaming a card to its own current name, or merely
-    # editing unrelated fields, never trips this check.
-    name_changed = "name" in updates and updates["name"] != card.name
-    pid_changed = "parent_id" in updates and (
-        (uuid.UUID(updates["parent_id"]) if updates["parent_id"] else None) != card.parent_id
+    changed = await card_write_service.update_card(
+        db,
+        card_write_service.WriteActor.from_user(user),
+        card,
+        updates,
+        strict_attributes=strict_attrs,
     )
-    if name_changed or pid_changed:
-        new_name = updates["name"] if "name" in updates else card.name
-        new_pid_final = (
-            (uuid.UUID(updates["parent_id"]) if updates["parent_id"] else None)
-            if "parent_id" in updates
-            else card.parent_id
-        )
-        await check_sibling_name_unique(
-            db,
-            type_key=card.type,
-            parent_id=new_pid_final,
-            name=new_name,
-            exclude_card_id=card.id,
-        )
 
-    changes = {}
-    for field, value in updates.items():
-        if field == "parent_id" and value is not None:
-            value = uuid.UUID(value)
-        old = getattr(card, field)
-        if old != value:
-            changes[field] = {"old": old, "new": value}
-            setattr(card, field, value)
-
-    if changes:
-        card.updated_by = user.id
-        # Break approval status on edit (attribute/lifecycle changes break it)
-        if card.approval_status == "APPROVED":
-            status_breaking = {
-                "name",
-                "description",
-                "lifecycle",
-                "attributes",
-                "subtype",
-                "alias",
-                "parent_id",
-            }
-            if status_breaking & changes.keys():
-                card.approval_status = "BROKEN"
-
-        # Auto-sync capability level when parent changes or level is missing
-        if "parent_id" in changes or (
-            card.type == "BusinessCapability" and not (card.attributes or {}).get("capabilityLevel")
-        ):
-            await _sync_capability_level(db, card)
-
-        # Recalculate completion
-        card.data_quality = await calc_data_quality(db, card)
-
-        # Run calculated fields (skip PPM-managed cost fields if PPM data exists)
-        ppm_excl = await _get_ppm_exclusions(db, card)
-        await run_calculations_for_card(db, card, exclude_fields=ppm_excl)
-
-        def _serialize_val(v: object) -> object:
-            """Convert a value to something JSON-serialisable."""
-            if v is None or isinstance(v, (str, int, float, bool)):
-                return v
-            if isinstance(v, (dict, list)):
-                return v
-            if isinstance(v, uuid.UUID):
-                return str(v)
-            if isinstance(v, datetime):
-                return v.isoformat()
-            return str(v)
-
-        serialised_changes = {
-            k: {"old": _serialize_val(v["old"]), "new": _serialize_val(v["new"])}
-            for k, v in changes.items()
-        }
-        await event_bus.publish(
-            "card.updated",
-            {"id": str(card.id), "changes": serialised_changes},
-            db=db,
-            card_id=card.id,
-            user_id=user.id,
-        )
-
-        # Notify subscribers about the update
-        changed_fields = ", ".join(changes.keys())
-        await notification_service.create_notifications_for_subscribers(
-            db,
-            card_id=card.id,
-            notif_type="card_updated",
-            title=f"{card.name} Updated",
-            message=f'{user.display_name} updated "{card.name}" ({changed_fields})',
-            link=f"/cards/{card.id}",
-            data={"changes": list(changes.keys())},
-        )
-
+    if changed:
         await db.commit()
         result = await db.execute(
             select(Card)
@@ -1970,17 +2504,22 @@ async def get_archive_impact(
     the relations list endpoint at `/api/v1/relations`.
     """
     uid = uuid.UUID(card_id)
-    await PermissionService.require_permission(
-        db, user, "inventory.view", card_id=uid, card_permission="card.view"
-    )
+    await _require_card_read(db, user, uid)
     res = await db.execute(select(Card).where(Card.id == uid))
     primary = res.scalar_one_or_none()
     if not primary:
         raise HTTPException(404, "Card not found")
 
-    children, grandparent, related_rows = await card_lifecycle.gather_archive_impact(db, primary)
+    read_scope = await CardReadScope.load(db, user)
+    children, grandparent, related_rows = await card_lifecycle.gather_archive_impact(
+        db, primary, read_scope
+    )
 
-    descendants = await card_lifecycle.collect_descendants(db, uid)
+    descendants = list(
+        await read_scope.readable_card_ids(
+            db, await card_lifecycle.collect_descendants(db, uid), mode="module"
+        )
+    )
     descendant_count = len(descendants)
     approved_descendant_count = 0
     if descendants:
@@ -1995,7 +2534,9 @@ async def get_archive_impact(
     if children:
         for child in children:
             sub = await card_lifecycle.collect_descendants(db, child.id)
-            children_per_descendant[child.id] = len(sub)
+            children_per_descendant[child.id] = len(
+                await read_scope.readable_card_ids(db, sub, mode="module")
+            )
 
     return ArchiveImpactResponse(
         child_count=len(children),
@@ -2042,48 +2583,21 @@ async def _resolve_archive_delete_set(
     db: AsyncSession,
     primary: Card,
     body: CardArchiveRequest | CardDeleteRequest,
+    read_scope: CardReadScope | None = None,
 ) -> tuple[list[uuid.UUID], list[uuid.UUID], list[uuid.UUID]]:
     """Resolve (descendants, related_card_ids, full_affected_excluding_primary).
 
-    - descendants: empty unless `child_strategy == "cascade"`.
-    - related_card_ids: deduped, primary-stripped, descendant-stripped.
-    - full_affected_excluding_primary: union, deduped.
+    Thin wrapper over the shared card write service so the archive and
+    delete routes keep their historical call shape.
     """
-    descendants: list[uuid.UUID] = []
-    if body.child_strategy == "cascade":
-        descendants = await card_lifecycle.collect_descendants(db, primary.id)
-
-    requested_related: list[uuid.UUID] = []
-    seen_related: set[uuid.UUID] = set()
-    for raw in body.related_card_ids:
-        try:
-            rid = uuid.UUID(raw)
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(422, f"Invalid related_card_ids entry: {raw!r}") from exc
-        if rid == primary.id or rid in seen_related:
-            continue
-        seen_related.add(rid)
-        requested_related.append(rid)
-
-    if body.cascade_all_related:
-        for peer_id in await card_lifecycle.expand_cascade_all_related(db, primary.id):
-            if peer_id == primary.id or peer_id in seen_related:
-                continue
-            seen_related.add(peer_id)
-            requested_related.append(peer_id)
-
-    descendant_set = set(descendants)
-    related_card_ids = [rid for rid in requested_related if rid not in descendant_set]
-
-    full_set: list[uuid.UUID] = []
-    seen_full: set[uuid.UUID] = set()
-    for cid in [*descendants, *related_card_ids]:
-        if cid in seen_full:
-            continue
-        seen_full.add(cid)
-        full_set.append(cid)
-
-    return descendants, related_card_ids, full_set
+    return await card_write_service.resolve_archive_delete_set(
+        db,
+        primary,
+        child_strategy=body.child_strategy,
+        related_card_ids=body.related_card_ids,
+        cascade_all_related=body.cascade_all_related,
+        read_scope=read_scope,
+    )
 
 
 async def _ensure_permission_on_each(
@@ -2096,23 +2610,41 @@ async def _ensure_permission_on_each(
 ) -> None:
     if not card_ids:
         return
+    # One query for every card's type, so the per-type override lookup inside
+    # `check_permission` does not re-read each row.
+    type_rows = await db.execute(select(Card.id, Card.type).where(Card.id.in_(card_ids)))
+    type_by_id = {row_id: row_type for row_id, row_type in type_rows.all()}
+    read_scope = await CardReadScope.load(db, user)
     denied: list[str] = []
+    hidden_denied = 0
     for cid in card_ids:
-        if not await PermissionService.check_permission(db, user, app_perm, cid, card_perm):
-            denied.append(str(cid))
-            if len(denied) >= 5:
+        if not await PermissionService.check_permission(
+            db, user, app_perm, cid, card_perm, card_type_key=type_by_id.get(cid)
+        ):
+            # Never echo the id of a card the caller cannot see.
+            if read_scope.readable(cid, type_by_id.get(cid), mode="module"):
+                denied.append(str(cid))
+            else:
+                hidden_denied += 1
+            if len(denied) + hidden_denied >= 5:
                 break
-    if denied:
+    if denied or hidden_denied:
+        parts = []
+        if denied:
+            parts.append(", ".join(denied))
+        if hidden_denied:
+            parts.append(f"{hidden_denied} card(s) you cannot see")
         raise HTTPException(
             403,
-            f"Not enough permissions for cards: {', '.join(denied)}"
-            + (" (and possibly more)" if len(denied) >= 5 else ""),
+            f"Not enough permissions for cards: {'; '.join(parts)}"
+            + (" (and possibly more)" if len(denied) + hidden_denied >= 5 else ""),
         )
 
 
 @router.post("/{card_id}/archive", response_model=CardArchiveResponse)
 async def archive_card(
     card_id: str,
+    background_tasks: BackgroundTasks,
     body: CardArchiveRequest = Body(default_factory=CardArchiveRequest),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
@@ -2153,7 +2685,7 @@ async def archive_card(
         )
 
     descendants, related_card_ids, full_affected = await _resolve_archive_delete_set(
-        db, primary, body
+        db, primary, body, await CardReadScope.load(db, user)
     )
     await _ensure_permission_on_each(
         db,
@@ -2163,64 +2695,17 @@ async def archive_card(
         card_perm="card.archive",
     )
 
-    # Apply parent-id mutation on the primary's direct children for disconnect/reparent.
-    if direct_children and body.child_strategy in ("disconnect", "reparent"):
-        await card_lifecycle.apply_child_strategy(db, primary, body.child_strategy, user.id)
-    # For ticked related cards, give their own children a `disconnect` so their
-    # `parent_id` doesn't point at a soon-to-be-archived parent. Single-hop.
-    for rid in related_card_ids:
-        rel_res = await db.execute(select(Card).where(Card.id == rid))
-        rcard = rel_res.scalar_one_or_none()
-        if rcard is not None and rcard.status == "ACTIVE":
-            await card_lifecycle.apply_child_strategy(db, rcard, "disconnect", user.id)
-
-    # Flip primary + cascade descendants + ticked related to ARCHIVED.
-    to_flip_ids = [primary.id, *full_affected]
-    flip_res = await db.execute(
-        select(Card)
-        .where(Card.id.in_(to_flip_ids), Card.status == "ACTIVE")
-        .options(
-            selectinload(Card.tags).selectinload(Tag.group),
-            selectinload(Card.stakeholders).selectinload(Stakeholder.user),
-        )
+    _, affected_children_ids, affected_related_card_ids = await card_write_service.archive_card_set(
+        db,
+        card_write_service.WriteActor.from_user(user),
+        primary,
+        child_strategy=body.child_strategy,
+        descendants=descendants,
+        related_card_ids=related_card_ids,
+        full_affected=full_affected,
+        direct_children=direct_children,
+        background_tasks=background_tasks,
     )
-    flip_cards = list(flip_res.scalars().all())
-    flipped = card_lifecycle.archive_cards_in_place(flip_cards, user.id)
-
-    # Cross-boundary peer relations are kept in the database and hidden from
-    # active views via the archived-status filter in `GET /relations`. They
-    # reappear automatically when the card is restored. Hard-delete and the
-    # 30-day auto-purge clean them up.
-
-    affected_children_ids = [
-        cid for cid in descendants if cid in {c.id for c in flipped if c.id != primary.id}
-    ]
-    affected_related_card_ids = [rid for rid in related_card_ids if rid in {c.id for c in flipped}]
-
-    for fcard in flipped:
-        await event_bus.publish(
-            "card.archived",
-            {"id": str(fcard.id), "type": fcard.type, "name": fcard.name},
-            db=db,
-            card_id=fcard.id,
-            user_id=user.id,
-        )
-
-    if affected_children_ids or affected_related_card_ids:
-        await event_bus.publish(
-            "card.archived.batch",
-            {
-                "id": str(primary.id),
-                "type": primary.type,
-                "name": primary.name,
-                "child_strategy": body.child_strategy,
-                "affected_children_ids": [str(x) for x in affected_children_ids],
-                "affected_related_card_ids": [str(x) for x in affected_related_card_ids],
-            },
-            db=db,
-            card_id=primary.id,
-            user_id=user.id,
-        )
 
     await db.commit()
 
@@ -2253,14 +2738,14 @@ async def get_restore_impact(
     individually restored are filtered out.
     """
     uid = uuid.UUID(card_id)
-    await PermissionService.require_permission(
-        db, user, "inventory.view", card_id=uid, card_permission="card.view"
-    )
+    await _require_card_read(db, user, uid)
     res = await db.execute(select(Card).where(Card.id == uid))
     primary = res.scalar_one_or_none()
     if not primary:
         raise HTTPException(404, "Card not found")
-    rows = await card_lifecycle.gather_restore_impact(db, primary)
+    rows = await card_lifecycle.gather_restore_impact(
+        db, primary, await CardReadScope.load(db, user)
+    )
     return RestoreImpactResponse(
         passengers=[
             RestoreImpactPassenger(
@@ -2369,6 +2854,7 @@ async def restore_card(
 @router.delete("/{card_id}", response_model=CardDeleteResponse)
 async def delete_card(
     card_id: str,
+    background_tasks: BackgroundTasks,
     body: CardDeleteRequest = Body(default_factory=CardDeleteRequest),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
@@ -2404,7 +2890,7 @@ async def delete_card(
         )
 
     descendants, related_card_ids, _full_affected = await _resolve_archive_delete_set(
-        db, primary, body
+        db, primary, body, await CardReadScope.load(db, user)
     )
     permission_targets = [*descendants, *related_card_ids]
     await _ensure_permission_on_each(
@@ -2416,15 +2902,20 @@ async def delete_card(
     )
 
     # For disconnect/reparent, mutate the primary's children before deletion.
+    child_results: list[card_lifecycle.ChildStrategyResult] = []
     if direct_children and body.child_strategy in ("disconnect", "reparent"):
-        await card_lifecycle.apply_child_strategy(db, primary, body.child_strategy, user.id)
+        child_results.append(
+            await card_lifecycle.apply_child_strategy(db, primary, body.child_strategy, user.id)
+        )
     # Single-hop: any ticked related card's children get disconnected before
     # the related card is deleted, so the FK on `cards.parent_id` doesn't trip.
     for rid in related_card_ids:
         rel_res = await db.execute(select(Card).where(Card.id == rid))
         rcard = rel_res.scalar_one_or_none()
         if rcard is not None:
-            await card_lifecycle.apply_child_strategy(db, rcard, "disconnect", user.id)
+            child_results.append(
+                await card_lifecycle.apply_child_strategy(db, rcard, "disconnect", user.id)
+            )
 
     # Capture what we'll be reporting before the rows are gone.
     affected_children_ids = list(descendants)
@@ -2445,6 +2936,17 @@ async def delete_card(
         deleted_payload.append((cobj.id, cobj.type, cobj.name))
     target_objs.append(primary)
     deleted_payload.append((primary.id, primary.type, primary.name))
+
+    # Before the deletes, and before the `card.deleted` events: a child we are
+    # about to remove gets neither an event nor a nudge to re-approve it.
+    await card_approval.record_child_strategy_effects(
+        db,
+        results=child_results,
+        actor_id=user.id,
+        actor_display_name=user.display_name,
+        removed_ids=frozenset(c.id for c in target_objs),
+        background_tasks=background_tasks,
+    )
 
     for did, dtype, dname in deleted_payload:
         await event_bus.publish(
@@ -2526,12 +3028,17 @@ async def get_history(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
 ):
-    await PermissionService.require_permission(
-        db, user, "inventory.view", card_id=uuid.UUID(card_id), card_permission="card.view"
+    await _require_card_read(db, user, uuid.UUID(card_id))
+    # A relation event names its peer; drop the ones whose peer is hidden from
+    # the caller, so History does not list a card the Relations section omits.
+    read_scope = await CardReadScope.load(db, user)
+    peer_ok = read_scope.ref_clause(
+        Event.data["peer_type"].astext, Event.data["peer_id"].astext, mode="module"
     )
     q = (
         select(Event)
         .where(Event.card_id == uuid.UUID(card_id))
+        .where(*(() if peer_ok is None else (peer_ok,)))
         .options(selectinload(Event.user))
         .order_by(Event.created_at.desc())
         .offset((page - 1) * page_size)
@@ -2539,16 +3046,17 @@ async def get_history(
     )
     result = await db.execute(q)
     events = result.scalars().all()
+    payloads = await scrub_event_payloads(db, read_scope, [e.data for e in events])
     return [
         {
             "id": str(e.id),
             "event_type": e.event_type,
-            "data": e.data,
+            "data": data,
             "user_id": str(e.user_id) if e.user_id else None,
             "user_display_name": e.user.display_name if e.user else None,
             "created_at": e.created_at.isoformat() if e.created_at else None,
         }
-        for e in events
+        for e, data in zip(events, payloads)
     ]
 
 
@@ -2614,11 +3122,45 @@ async def my_permissions(
     user: User = Depends(get_current_user),
 ):
     """Return the current user's effective permissions on a specific card."""
-    result = await db.execute(select(Card).where(Card.id == uuid.UUID(card_id)))
-    if not result.scalar_one_or_none():
-        raise HTTPException(404, "Card not found")
+    await require_card_readable(db, user, uuid.UUID(card_id), mode="module")
 
     return await PermissionService.get_effective_card_permissions(db, user, uuid.UUID(card_id))
+
+
+# A type key the caller sent that matches no card type is recorded as itself,
+# and the ``type`` / ``types`` query string is the caller's to make as long as
+# it likes, so such a key is clipped before it reaches ``details`` (unbounded
+# JSONB).
+_EXPORT_TYPE_DETAIL_WIDTH = 255
+
+
+async def _audit_cards_export(
+    db: AsyncSession, user: User, fmt: str, type_keys: list[str], rows: int
+) -> None:
+    """Record an ``access.export.cards`` row for a bulk card export.
+
+    Called once the rows are collected and before the response is built, so the
+    record names what actually left the instance; the caller commits it.
+    ``type_keys`` are the card types the export was filtered to (empty for all
+    of them), recorded by label in ``context.card_type``; the target names the
+    card type only when the export covered exactly one.
+    """
+    labels = await audit_labels.card_type_labels(db, type_keys)
+    type_labels = [labels.get(k) or k[:_EXPORT_TYPE_DETAIL_WIDTH] for k in type_keys]
+    target = None
+    if len(type_keys) == 1:
+        target = ("card_type", type_keys[0], type_labels[0])
+    context: dict = {"format": fmt, "rows": rows}
+    if type_labels:
+        context["card_type"] = type_labels
+    await audit_log.record(
+        db,
+        action="access.export.cards",
+        category="access",
+        actor=user,
+        target=target,
+        context=context,
+    )
 
 
 @router.get("/export/json")
@@ -2642,9 +3184,11 @@ async def export_json(
     if len(type_list) > 20:
         raise HTTPException(400, "Maximum 20 type keys allowed")
 
+    read_scope = await CardReadScope.load(db, user)
     q = (
         select(Card)
         .where(Card.status == "ACTIVE", Card.type.in_(type_list))
+        .where(*read_scope.where(Card, mode="module"))
         .options(selectinload(Card.tags).selectinload(Tag.group))
     )
     if include_stakeholders:
@@ -2678,7 +3222,9 @@ async def export_json(
             provider_card_ids -= set(card_ids)
 
             if provider_card_ids:
-                prov_q = select(Card.id, Card.name).where(Card.id.in_(provider_card_ids))
+                prov_q = select(Card.id, Card.name).where(
+                    Card.id.in_(provider_card_ids), *read_scope.where(Card, mode="module")
+                )
                 prov_result = await db.execute(prov_q)
                 prov_name_map = {row.id: row.name for row in prov_result.all()}
 
@@ -2692,7 +3238,11 @@ async def export_json(
                         prov_name = prov_name_map[rel.target_id]
                     else:
                         continue
-                    provider_names_by_card.setdefault(card_key, []).append(prov_name)
+                    # Name each provider once per card: a card may be linked to
+                    # the same provider through several relation types.
+                    names = provider_names_by_card.setdefault(card_key, [])
+                    if prov_name not in names:
+                        names.append(prov_name)
 
     redact = await _cost_redaction_map(db, user, list(cards))
     items = []
@@ -2735,6 +3285,8 @@ async def export_json(
             }
         )
 
+    await _audit_cards_export(db, user, "json", type_list, len(items))
+    await db.commit()
     return items
 
 
@@ -2745,16 +3297,45 @@ async def export_csv(
     type: str | None = Query(None),
 ):
     await PermissionService.require_permission(db, user, "inventory.export")
-    q = select(Card).where(Card.status == "ACTIVE")
+    read_scope = await CardReadScope.load(db, user)
+    q = (
+        select(Card)
+        .where(Card.status == "ACTIVE")
+        .where(*read_scope.where(Card, mode="module"))
+        .options(selectinload(Card.stakeholders).selectinload(Stakeholder.user))
+    )
     if type:
         q = q.where(Card.type == type)
     result = await db.execute(q)
     sheets = list(result.scalars().all())
     redact = await _cost_redaction_map(db, user, sheets)
 
+    # Role-key → label map for the stakeholders column, one query for all
+    # (type, role) pairs present in the export.
+    role_rows = await db.execute(
+        select(
+            StakeholderRoleDefinition.card_type_key,
+            StakeholderRoleDefinition.key,
+            StakeholderRoleDefinition.label,
+        ).where(StakeholderRoleDefinition.is_archived == False)  # noqa: E712
+    )
+    role_labels = {(row[0], row[1]): row[2] for row in role_rows.all()}
+
+    def _stakeholders_cell(card: Card) -> str:
+        # Emails, not display names — the only unambiguous user reference
+        # (mirrors the Excel exporter and LeanIX's subscriptions columns).
+        parts = []
+        for s in sorted(card.stakeholders or [], key=lambda s: s.role):
+            who = s.user.email if s.user else str(s.user_id)
+            label = role_labels.get((card.type, s.role), s.role)
+            parts.append(f"{label}: {who}")
+        return "; ".join(parts)
+
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["id", "type", "name", "description", "status", "lifecycle", "attributes"])
+    writer.writerow(
+        ["id", "type", "name", "description", "status", "lifecycle", "attributes", "stakeholders"]
+    )
     for card in sheets:
         attrs = card.attributes or {}
         strip = redact.get(card.id)
@@ -2769,8 +3350,11 @@ async def export_csv(
                 card.status,
                 str(card.lifecycle),
                 str(attrs),
+                _stakeholders_cell(card),
             ]
         )
+    await _audit_cards_export(db, user, "csv", [type] if type else [], len(sheets))
+    await db.commit()
     output.seek(0)
     stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
     base = f"cards_{type}" if type else "cards"

@@ -22,14 +22,16 @@ import Paper from "@mui/material/Paper";
 import Stack from "@mui/material/Stack";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
+import LinkifiedText from "@/components/LinkifiedText";
 import MaterialSymbol from "@/components/MaterialSymbol";
-import { api, ApiError } from "@/api/client";
+import { api } from "@/api/client";
 import { useDateFormat } from "@/hooks/useDateFormat";
 import type { MitigationTask, MitigationTaskOccurrence } from "@/types";
 import CompleteOccurrenceDialog, {
   type CompleteMode,
 } from "./CompleteOccurrenceDialog";
 import { activationDate } from "@/lib/recurrence/leadTime";
+import { todayIsoDate } from "@/lib/dates";
 import MitigationTaskDialog, {
   type MitigationTaskDialogPayload,
 } from "./MitigationTaskDialog";
@@ -47,6 +49,12 @@ interface Props {
   riskId: string;
   riskReference: string;
   riskClosed: boolean;
+  /**
+   * Whether the viewer holds `risks.manage`. Without it every write control
+   * is disabled except completing an occurrence assigned to the viewer, the
+   * backend's own carve-out. Defaults to true for callers that gate upstream.
+   */
+  canManage?: boolean;
   users: UserOption[];
   currentUserId: string | null;
   /** Notify parent when the open/total/overdue summary changes, so the
@@ -64,7 +72,7 @@ export interface TaskSummary {
 }
 
 function deriveSummary(tasks: MitigationTask[]): TaskSummary {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayIsoDate();
   let open = 0;
   let done = 0;
   let skipped = 0;
@@ -112,6 +120,7 @@ export default function MitigationTasksPanel({
   riskId,
   riskReference,
   riskClosed,
+  canManage = true,
   users,
   currentUserId,
   onSummaryChange,
@@ -122,6 +131,9 @@ export default function MitigationTasksPanel({
   const [tasks, setTasks] = useState<MitigationTask[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // A failed load is not an empty list: the empty state stays hidden until a
+  // load succeeds, even after the error alert is dismissed.
+  const [loadFailed, setLoadFailed] = useState(false);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
 
   const [editorOpen, setEditorOpen] = useState(false);
@@ -132,6 +144,12 @@ export default function MitigationTasksPanel({
   const [completeTask, setCompleteTask] = useState<MitigationTask | null>(null);
   const [completeOcc, setCompleteOcc] = useState<MitigationTaskOccurrence | null>(null);
 
+  // Any failure is shown — a dropped connection is a TypeError, not an ApiError.
+  const showError = useCallback(
+    (e: unknown) => setError(e instanceof Error ? e.message : t("common:errors.generic")),
+    [t],
+  );
+
   const refresh = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -140,37 +158,34 @@ export default function MitigationTasksPanel({
         `/risks/${riskId}/mitigation-tasks`,
       );
       setTasks(items);
+      setLoadFailed(false);
       onSummaryChange?.(deriveSummary(items));
     } catch (e) {
-      if (e instanceof ApiError) setError(e.message);
+      setLoadFailed(true);
+      showError(e);
     } finally {
       setLoading(false);
     }
-  }, [riskId, onSummaryChange]);
+  }, [riskId, onSummaryChange, showError]);
 
   useEffect(() => {
     refresh();
   }, [refresh]);
 
+  // Create, edit, complete and skip let a failed write reach their dialog,
+  // which shows it and stays open so the user's input is not lost. `refresh`
+  // reports its own failure on the panel, so it never rejects into a dialog.
   const handleCreate = async (payload: MitigationTaskDialogPayload) => {
-    try {
-      await api.post(`/risks/${riskId}/mitigation-tasks`, payload);
-      await refresh();
-    } catch (e) {
-      if (e instanceof ApiError) setError(e.message);
-    }
+    await api.post(`/risks/${riskId}/mitigation-tasks`, payload);
+    await refresh();
   };
 
   const handleEdit = async (
     task: MitigationTask,
     payload: MitigationTaskDialogPayload,
   ) => {
-    try {
-      await api.patch(`/mitigation-tasks/${task.id}`, payload);
-      await refresh();
-    } catch (e) {
-      if (e instanceof ApiError) setError(e.message);
-    }
+    await api.patch(`/mitigation-tasks/${task.id}`, payload);
+    await refresh();
   };
 
   const handleDelete = async (task: MitigationTask) => {
@@ -181,22 +196,18 @@ export default function MitigationTasksPanel({
       await api.delete(`/mitigation-tasks/${task.id}`);
       await refresh();
     } catch (e) {
-      if (e instanceof ApiError) setError(e.message);
+      showError(e);
     }
   };
 
   const handleTerminate = async (notes: string | null) => {
     if (!completeTask || !completeOcc) return;
     const verb = completeMode === "complete" ? "complete" : "skip";
-    try {
-      await api.post(
-        `/mitigation-tasks/${completeTask.id}/occurrences/${completeOcc.id}/${verb}`,
-        { notes },
-      );
-      await refresh();
-    } catch (e) {
-      if (e instanceof ApiError) setError(e.message);
-    }
+    await api.post(
+      `/mitigation-tasks/${completeTask.id}/occurrences/${completeOcc.id}/${verb}`,
+      { notes },
+    );
+    await refresh();
   };
 
   const handlePromote = async (
@@ -210,11 +221,11 @@ export default function MitigationTasksPanel({
       );
       await refresh();
     } catch (e) {
-      if (e instanceof ApiError) setError(e.message);
+      showError(e);
     }
   };
 
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayIsoDate();
 
   return (
     <Paper variant="outlined" sx={{ p: 2 }}>
@@ -232,7 +243,7 @@ export default function MitigationTasksPanel({
           variant="contained"
           size="small"
           startIcon={<MaterialSymbol icon="add_task" size={16} />}
-          disabled={riskClosed}
+          disabled={riskClosed || !canManage}
           onClick={() => {
             setEditorTask(null);
             setEditorOpen(true);
@@ -253,9 +264,11 @@ export default function MitigationTasksPanel({
           {t("risks.tasks.loading")}
         </Typography>
       ) : tasks.length === 0 ? (
-        <Typography variant="body2" color="text.secondary">
-          {t("risks.tasks.empty")}
-        </Typography>
+        !loadFailed && (
+          <Typography variant="body2" color="text.secondary">
+            {t("risks.tasks.empty")}
+          </Typography>
+        )
       ) : (
         <Stack spacing={1.5}>
           {tasks.map((task) => {
@@ -368,8 +381,8 @@ export default function MitigationTasksPanel({
                       )}
                     </Stack>
                     {task.description && (
-                      <Typography variant="body2" color="text.secondary">
-                        {task.description}
+                      <Typography variant="body2" color="text.secondary" sx={{ whiteSpace: "pre-wrap" }}>
+                        <LinkifiedText text={task.description} />
                       </Typography>
                     )}
                     <Stack
@@ -415,7 +428,7 @@ export default function MitigationTasksPanel({
                           <IconButton
                             size="small"
                             color="primary"
-                            disabled={riskClosed}
+                            disabled={riskClosed || !canManage}
                             onClick={() => handlePromote(task, live)}
                           >
                             <MaterialSymbol icon="bolt" size={18} />
@@ -429,7 +442,7 @@ export default function MitigationTasksPanel({
                           <IconButton
                             size="small"
                             color="success"
-                            disabled={riskClosed}
+                            disabled={riskClosed || !(canManage || canCompleteSelf)}
                             onClick={() => {
                               setCompleteTask(task);
                               setCompleteOcc(live);
@@ -448,7 +461,7 @@ export default function MitigationTasksPanel({
                           <IconButton
                             size="small"
                             color="warning"
-                            disabled={riskClosed}
+                            disabled={riskClosed || !canManage}
                             onClick={() => {
                               setCompleteTask(task);
                               setCompleteOcc(live);
@@ -465,7 +478,7 @@ export default function MitigationTasksPanel({
                       <span>
                         <IconButton
                           size="small"
-                          disabled={riskClosed}
+                          disabled={riskClosed || !canManage}
                           onClick={() => {
                             setEditorTask(task);
                             setEditorOpen(true);
@@ -488,7 +501,7 @@ export default function MitigationTasksPanel({
                         <IconButton
                           size="small"
                           color="error"
-                          disabled={riskClosed}
+                          disabled={riskClosed || !canManage}
                           onClick={() => handleDelete(task)}
                         >
                           <MaterialSymbol icon="delete" size={18} />

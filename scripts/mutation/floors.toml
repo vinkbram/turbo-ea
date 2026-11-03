@@ -1,0 +1,115 @@
+# Mutation-score floors, read by scripts/mutation/gate.py. Integers, percent.
+# They ratchet upward only: a PR that lifts a measured score raises its floor
+# here in the same diff; nothing ever lowers one (CLAUDE.md, Testing
+# Conventions). Score = killed / (killed + survived); a mutant no test reaches
+# counts as survived.
+
+# Mutants on the lines a pull request adds or changes. Enforced by the
+# Backend / Frontend / MCP Mutation Tests jobs on every PR, once at least
+# `min_mutants` of them are in scope (below that a percentage is noise and the
+# Test Plan answers for each survivor instead). The changed lines of a file
+# listed under [modules] answer to that module's own floor instead, with no
+# min_mutants threshold: #1247 added 540 mutants to a 97% module at the diff
+# floor's rate and took it under its floor, and only the nightly said so.
+[diff]
+backend = 60
+frontend = 60
+mcp = 60
+min_mutants = 10
+
+# The whole suite, measured by mutation-nightly.yml. A floor sits just under
+# the measured score. The MCP server was measured in full on 2026-10-05:
+# 39.8% at the baseline, 69.5% after the first test-hardening pass, 99.9%
+# on 2026-10-09 after the helper and entrypoint tests. The
+# backend's baseline (60,921 mutants) completed on 2026-10-08 at 71.2%, and
+# the nightly of 2026-10-11 measured it whole again at 78.9% of 59,697. The
+# frontend's baseline completed on 2026-10-14 under the stable shard deal of
+# #1240, at 61.1% of 125,104.
+[suite]
+backend = 76
+frontend = 59
+mcp = 97
+
+# Critical existing modules, enforced per file by the nightly once fully
+# measured: the code where a weak test is a security or a money bug.
+[modules]
+# MCP server, re-measured 2026-10-09 after the helper and entrypoint tests.
+"mcp-server/turbo_ea_mcp/server.py" = 97      # write-tool helpers, token lookup, entrypoints
+"mcp-server/turbo_ea_mcp/oauth.py" = 98       # redirect-URI validation (CWE-601)
+"mcp-server/turbo_ea_mcp/logo_fetch.py" = 98  # SSRF guards on agent-chosen URLs
+"mcp-server/turbo_ea_mcp/api_client.py" = 98  # chunked id lookups, origin + batch headers
+"mcp-server/turbo_ea_mcp/batches.py" = 95     # mutation-batch ledger and confirm tokens
+"mcp-server/turbo_ea_mcp/config.py" = 98      # env parsing, the write kill switch
+
+# Backend, measured file by file with mutmut_scope.py on 2026-10-05 after the
+# test-hardening passes. Each floor sits about 2 points under its score.
+# card_read_scope, calculation_engine and permission_service were re-measured
+# on 2026-10-09 at 100% after the survivor pass of #1184. Every backend floor
+# below was raised to about 2 points under the nightly of 2026-10-11 (at most
+# 98) where that was higher; a file under 100 mutants keeps its floor, since
+# one survivor there moves its score by more than the margin.
+"backend/app/core/security.py" = 98                   # JWTs, portal tokens, the res claim
+"backend/app/core/permissions.py" = 98                # permission registry, type cells
+"backend/app/core/encryption.py" = 98                 # Fernet secrets at rest
+"backend/app/services/public_access.py" = 97          # SSO gate, visitor email, cookies
+"backend/app/services/card_read_scope.py" = 98        # the one card read scope
+"backend/app/services/attachment_validation.py" = 98  # uploads are what their bytes say
+"backend/app/services/relation_orientation.py" = 96   # relations in their type's direction
+"backend/app/services/calculation_engine.py" = 98     # the formula engine
+"backend/app/services/risk_service.py" = 92           # risk register metrics and seeding
+"backend/app/services/lifecycle.py" = 98              # does this card's cost count
+"backend/app/services/fiscal_year.py" = 88
+"backend/app/services/card_flags.py" = 97             # orphaned / stale / EOL coverage
+"backend/app/services/extensions/cron.py" = 98        # extension job schedules
+"backend/app/services/bpmn_flow_order.py" = 97        # the reading order of a process
+
+# Authentication, measured 2026-10-08 after the security hardening pass. auth.py's
+# route handlers are decorated, which mutmut never mutates, so its score is its
+# helpers' (cookies, session issue, federated provisioning, emailed links).
+"backend/app/services/proxy_auth_service.py" = 98     # trusted-proxy identity headers
+"backend/app/services/sso_service.py" = 97            # SSO code exchange, id_token checks
+"backend/app/services/email_backends/oauth.py" = 95   # mail OAuth tokens and their cache
+"backend/app/api/v1/auth.py" = 98
+
+# The card write path, measured 2026-10-08 after the card-write pass.
+"backend/app/services/card_write_service.py" = 97     # every card and relation write
+
+# Platform migration, measured 2026-10-08 after the migration-apply pass.
+"backend/app/services/migration/apply.py" = 98        # landing a third-party EA export
+
+# Audit and approval, measured 2026-10-08 after the rollback/approval pass.
+"backend/app/services/rollback_service.py" = 98       # undoing a mutation batch
+"backend/app/services/card_approval.py" = 98          # approval breaks and their fan-out
+
+# Authorization, measured in full by the nightly on 2026-10-08 at 93.0%.
+"backend/app/services/permission_service.py" = 98     # app, type-cell and stakeholder grants
+
+# Workspace transfer, measured 2026-10-08 after the applier pass, and again on
+# 2026-10-15 after the id-remap pass of #1247 (applier 99.5%, remap 98.6%; every
+# survivor left is an equivalent mutant).
+"backend/app/services/workspace_io/applier.py" = 97   # importing a whole workspace bundle
+"backend/app/services/workspace_io/remap.py" = 96     # ids held inside blobs (#1246)
+
+# Frontend, measured with Stryker (static mutants ignored) on 2026-10-05.
+# linkify, richHtml, routePermissions, dragFill and portfolioHelpers were
+# re-measured on 2026-10-09 at 100% against their own unit tests.
+"frontend/src/lib/returnPath.ts" = 98                # post-SSO open-redirect guards
+"frontend/src/lib/linkify.ts" = 98                   # what in free text becomes a link
+"frontend/src/lib/richHtml.ts" = 98                  # the one stored-HTML sanitiser
+"frontend/src/lib/routePermissions.ts" = 98          # route gating (its table is static)
+"frontend/src/lib/relationSort.ts" = 93
+"frontend/src/lib/searchRank.ts" = 92
+"frontend/src/lib/cardTree.ts" = 93
+"frontend/src/lib/fiscalYear.ts" = 93
+"frontend/src/components/grid/dragFill.ts" = 98
+"frontend/src/features/reports/portfolioHelpers.ts" = 98
+"frontend/src/features/bpm/processNavigatorState.ts" = 97  # the Process Navigator's tree, URL and reorder rules
+"frontend/src/features/reports/matrixState.ts" = 98      # which cards and relations the Matrix shows
+"frontend/src/features/reports/matrixExport.ts" = 98     # the Matrix print summary and export sheets
+"frontend/src/features/ppm/ppmGanttModel.ts" = 96       # the project Gantt's rows, dates and dependency rules
+"frontend/src/features/web-portals/portalViewerState.ts" = 97  # which fields and relations a public portal shows
+"frontend/src/features/ppm/ppmPortfolioModel.ts" = 98    # the PPM portfolio board's filters, bars, totals and export
+"frontend/src/features/cards/cardTabs.ts" = 89            # which tabs card detail shows, and in which order
+"frontend/src/features/cards/sections/historyChanges.ts" = 90  # how the History tab reads an event
+"frontend/src/features/cards/sectionConfig.ts" = 94        # the card page's section order and hidden fields
+"frontend/src/features/reports/ldvViewModel.ts" = 91   # the Layered Dependency View's card, line and canvas rules

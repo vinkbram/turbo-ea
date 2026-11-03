@@ -20,12 +20,19 @@ from app.core.permissions import (
     CARD_PERMISSIONS,
     CARD_TO_APP_PERMISSION_MAP,
     DEFAULT_CARD_PERMISSIONS_BY_ROLE,
+    LEGACY_APP_PERMISSION_RENAMES,
+    LEGACY_CARD_PERMISSION_KEYS,
     MEMBER_PERMISSIONS,
     OBSERVER_CARD_PERMISSIONS,
     PROCESS_OWNER_CARD_PERMISSIONS,
     RESPONSIBLE_CARD_PERMISSIONS,
     TECH_APP_OWNER_CARD_PERMISSIONS,
+    TYPE_SCOPED_APP_PERMISSIONS,
     VIEWER_PERMISSIONS,
+    migrate_legacy_app_permissions,
+    strip_legacy_card_permissions,
+    type_cell_decision,
+    validate_type_role_permissions,
 )
 
 # ---------------------------------------------------------------------------
@@ -319,3 +326,282 @@ class TestPermissionCounts:
     def test_minimum_stakeholder_roles(self):
         """There should be at least 5 default stakeholder roles."""
         assert len(DEFAULT_CARD_PERMISSIONS_BY_ROLE) >= 5
+
+
+# ---------------------------------------------------------------------------
+# Legacy card permission keys
+# ---------------------------------------------------------------------------
+
+
+class TestLegacyCardPermissionKeys:
+    """The dead keys migration 024 left in ``stakeholder_role_definitions``.
+
+    024 rewrote the ``fs.`` prefix to ``card.`` without applying the semantic
+    rename shipping alongside it, and 033 repaired only the app-level twins in
+    ``roles.permissions``. The leftovers made every stakeholder-role save 422.
+    """
+
+    def test_names_exactly_the_two_known_stale_keys(self):
+        assert LEGACY_CARD_PERMISSION_KEYS == frozenset(
+            {"card.quality_seal", "card.manage_subscriptions"}
+        )
+
+    def test_stale_keys_are_not_live_permissions(self):
+        # The invariant that makes dropping them safe: nothing reads either one,
+        # so removing them cannot take away a grant anybody actually holds.
+        assert not (LEGACY_CARD_PERMISSION_KEYS & ALL_CARD_PERMISSION_KEYS)
+
+    def test_modern_equivalents_exist_and_are_untouched(self):
+        assert "card.approval_status" in ALL_CARD_PERMISSION_KEYS
+        assert "card.manage_stakeholders" in ALL_CARD_PERMISSION_KEYS
+
+    def test_strips_stale_keys(self):
+        assert strip_legacy_card_permissions(
+            {"card.view": True, "card.quality_seal": True, "card.manage_subscriptions": False}
+        ) == {"card.view": True}
+
+    def test_does_not_remap_onto_the_modern_keys(self):
+        # Remapping would newly grant approve/reject and stakeholder management
+        # to every holder of a legacy role — an escalation dressed as a fix.
+        assert strip_legacy_card_permissions({"card.quality_seal": True}) == {}
+
+    def test_leaves_unknown_keys_for_the_caller_to_reject(self):
+        # Keeps the API validator a validator: only keys this codebase itself
+        # once wrote are forgiven, never anything a client invents.
+        assert strip_legacy_card_permissions({"fake.permission": True}) == {"fake.permission": True}
+        assert strip_legacy_card_permissions({"*": True}) == {"*": True}
+
+    def test_preserves_false_values_and_clean_maps(self):
+        assert strip_legacy_card_permissions({"card.edit": False}) == {"card.edit": False}
+        assert strip_legacy_card_permissions({}) == {}
+
+    def test_is_idempotent(self):
+        once = strip_legacy_card_permissions({"card.view": True, "card.quality_seal": True})
+        assert strip_legacy_card_permissions(once) == once
+
+    def test_tolerates_non_dict(self):
+        # NOT NULL in the model, but a hand-edited or third-party row could hold
+        # anything and this runs on every write path.
+        assert strip_legacy_card_permissions(None) is None
+
+
+# ---------------------------------------------------------------------------
+# Legacy app-level permission keys
+# ---------------------------------------------------------------------------
+
+
+class TestLegacyAppPermissionKeys:
+    """The pre-024 names migration 033 renamed inside ``roles.permissions``.
+
+    Unlike the card-level keys, these are RENAMED rather than dropped: each maps
+    onto a permission that still exists and still means the same thing, so the
+    stored ``true`` is a grant somebody made on purpose.
+    """
+
+    def test_every_target_is_a_live_permission(self):
+        # The invariant that makes renaming (rather than dropping) correct here:
+        # each destination must be a key the application actually reads.
+        for target in LEGACY_APP_PERMISSION_RENAMES.values():
+            assert target in ALL_APP_PERMISSION_KEYS, target
+
+    def test_no_source_is_a_live_permission(self):
+        # And each source must be dead, or the rename would move a live grant.
+        for source in LEGACY_APP_PERMISSION_RENAMES:
+            assert source not in ALL_APP_PERMISSION_KEYS, source
+
+    def test_renames_the_three_known_keys(self):
+        assert migrate_legacy_app_permissions(
+            {
+                "subscriptions.view": True,
+                "subscriptions.manage": True,
+                "inventory.quality_seal": True,
+            }
+        ) == {
+            "stakeholders.view": True,
+            "stakeholders.manage": True,
+            "inventory.approval_status": True,
+        }
+
+    def test_preserves_the_stored_value_rather_than_granting(self):
+        # A role that did NOT have the permission must not gain it.
+        assert migrate_legacy_app_permissions({"subscriptions.view": False}) == {
+            "stakeholders.view": False
+        }
+
+    def test_modern_key_wins_when_both_present(self):
+        # Matches migration 033: a deliberate newer value is never clobbered by
+        # a stale one, whichever order they happen to be stored in.
+        assert migrate_legacy_app_permissions(
+            {"subscriptions.view": True, "stakeholders.view": False}
+        ) == {"stakeholders.view": False}
+
+    def test_preserves_the_admin_wildcard(self):
+        assert migrate_legacy_app_permissions({"*": True}) == {"*": True}
+
+    def test_leaves_unknown_keys_for_the_caller_to_reject(self):
+        assert migrate_legacy_app_permissions({"fake.permission": True}) == {
+            "fake.permission": True
+        }
+
+    def test_clean_map_is_returned_untouched(self):
+        perms = {"inventory.view": True}
+        assert migrate_legacy_app_permissions(perms) == perms
+
+    def test_is_idempotent(self):
+        once = migrate_legacy_app_permissions({"subscriptions.view": True})
+        assert migrate_legacy_app_permissions(once) == once
+
+    def test_tolerates_non_dict(self):
+        assert migrate_legacy_app_permissions(None) is None
+
+    def test_card_and_app_tiers_do_not_overlap(self):
+        # The two normalisers must never both claim a key, or the tier a map
+        # belongs to would change its meaning.
+        assert not (set(LEGACY_APP_PERMISSION_RENAMES) & LEGACY_CARD_PERMISSION_KEYS)
+
+
+# ---------------------------------------------------------------------------
+# Per-card-type permission overrides (discussion #1068)
+# ---------------------------------------------------------------------------
+
+
+class TestTypeScopedPermissions:
+    """The overridable subset is a subset of the real inventory keys."""
+
+    def test_all_type_scoped_keys_are_real_app_keys(self):
+        assert TYPE_SCOPED_APP_PERMISSIONS <= ALL_APP_PERMISSION_KEYS
+
+    def test_type_scoped_keys_are_view_and_the_four_write_actions(self):
+        assert TYPE_SCOPED_APP_PERMISSIONS == {
+            "inventory.view",
+            "inventory.create",
+            "inventory.edit",
+            "inventory.archive",
+            "inventory.delete",
+        }
+
+    def test_export_and_bulk_edit_stay_global(self):
+        assert "inventory.export" not in TYPE_SCOPED_APP_PERMISSIONS
+        assert "inventory.bulk_edit" not in TYPE_SCOPED_APP_PERMISSIONS
+
+    def test_adds_no_new_permission_keys(self):
+        # The override map reuses existing keys, so every default role dict
+        # still covers the whole registry (see test_role_covers_all_app_keys).
+        for key in TYPE_SCOPED_APP_PERMISSIONS:
+            assert key in APP_PERMISSIONS["inventory"]["permissions"]
+
+
+class TestValidateTypeRolePermissions:
+    ROLES = {"admin", "member", "viewer"}
+    WILDCARD = {"admin"}
+
+    def _validate(self, raw):
+        return validate_type_role_permissions(
+            raw, known_role_keys=self.ROLES, wildcard_role_keys=self.WILDCARD
+        )
+
+    def test_none_is_empty(self):
+        assert self._validate(None) == {}
+
+    def test_empty_map_is_empty(self):
+        assert self._validate({}) == {}
+
+    def test_valid_map_round_trips(self):
+        raw = {"member": {"inventory.create": False}, "viewer": {"inventory.edit": True}}
+        assert self._validate(raw) == raw
+
+    def test_empty_inner_map_is_dropped(self):
+        # An override map with no cells means "inherit everything", which is
+        # the same statement as having no entry at all.
+        assert self._validate({"member": {}}) == {}
+
+    def test_unknown_role_rejected(self):
+        with pytest.raises(ValueError, match="Unknown role key"):
+            self._validate({"nope": {"inventory.create": False}})
+
+    def test_wildcard_role_rejected(self):
+        # Admin must stay un-overridable or an instance could be locked out.
+        with pytest.raises(ValueError, match="cannot be overridden"):
+            self._validate({"admin": {"inventory.create": False}})
+
+    def test_non_type_scoped_permission_rejected(self):
+        with pytest.raises(ValueError, match="cannot be set per card type"):
+            self._validate({"member": {"inventory.export": False}})
+
+    def test_view_cell_accepted(self):
+        assert self._validate({"member": {"inventory.view": False}}) == {
+            "member": {"inventory.view": False}
+        }
+
+    def test_unknown_permission_rejected(self):
+        with pytest.raises(ValueError, match="cannot be set per card type"):
+            self._validate({"member": {"made.up": True}})
+
+    def test_non_bool_value_rejected(self):
+        with pytest.raises(ValueError, match="must be a boolean"):
+            self._validate({"member": {"inventory.create": "yes"}})
+
+    def test_non_dict_payload_rejected(self):
+        with pytest.raises(ValueError, match="must be an object"):
+            self._validate([1, 2, 3])
+
+    def test_non_dict_cells_rejected(self):
+        with pytest.raises(ValueError, match="must be an object"):
+            self._validate({"member": True})
+
+
+class TestTypeCellDecision:
+    """The one rule every per-type checker shares (backend and frontend)."""
+
+    @pytest.mark.parametrize(
+        ("cells", "permission", "expected"),
+        [
+            # Nothing stored: inherit.
+            ({}, "inventory.edit", None),
+            (None, "inventory.view", None),
+            # A stored cell decides its own permission, either way.
+            ({"inventory.edit": False}, "inventory.edit", False),
+            ({"inventory.edit": True}, "inventory.edit", True),
+            ({"inventory.view": True}, "inventory.view", True),
+            ({"inventory.view": False}, "inventory.view", False),
+            # A cell never decides another permission...
+            ({"inventory.create": False}, "inventory.edit", None),
+            ({"inventory.view": True}, "inventory.edit", None),
+            # ...except an explicit View deny, which takes everything.
+            ({"inventory.view": False}, "inventory.edit", False),
+            ({"inventory.view": False, "inventory.edit": True}, "inventory.edit", False),
+            ({"inventory.view": False}, "comments.create", False),
+            ({"inventory.view": False}, "ppm.view", False),
+            # A non-scoped permission is never decided by an ordinary cell.
+            ({"inventory.edit": True}, "comments.create", None),
+        ],
+    )
+    def test_decision_table(self, cells, permission, expected):
+        assert type_cell_decision(cells, permission) is expected
+
+
+class TestValidationMessages:
+    """The messages reach the admin verbatim (the route turns them into a 400)."""
+
+    def _refusal(self, raw) -> str:
+        with pytest.raises(ValueError) as exc:
+            validate_type_role_permissions(
+                raw, known_role_keys={"admin", "member"}, wildcard_role_keys={"admin"}
+            )
+        return str(exc.value)
+
+    def test_not_an_object(self):
+        assert self._refusal(["member"]) == "role_permissions must be an object"
+
+    def test_a_key_that_is_not_a_role_key(self):
+        assert self._refusal({7: {}}) == "role_permissions keys must be role keys"
+
+    def test_a_permission_outside_the_type_scoped_set(self):
+        message = self._refusal({"member": {"admin.users": False}})
+        allowed = ", ".join(sorted(TYPE_SCOPED_APP_PERMISSIONS))
+        assert message.endswith(f"(allowed: {allowed})")
+
+
+def test_nothing_to_migrate_returns_the_very_same_map():
+    perms = {"inventory.view": True}
+    assert migrate_legacy_app_permissions(perms) is perms

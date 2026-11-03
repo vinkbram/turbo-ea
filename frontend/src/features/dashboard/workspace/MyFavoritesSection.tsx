@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
+import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import IconButton from "@mui/material/IconButton";
@@ -13,6 +14,7 @@ import { api } from "@/api/client";
 import type { Card as CardType } from "@/types";
 import CardTypePill from "./CardTypePill";
 import SectionPaper, { EmptyState } from "./SectionPaper";
+import { DASHBOARD_KPI_COLORS } from "@/theme/tokens";
 
 interface FavoriteRow {
   id: string;
@@ -29,6 +31,9 @@ export default function MyFavoritesSection() {
   const [loading, setLoading] = useState(true);
   const [cards, setCards] = useState<CardType[]>([]);
   const [undoSnack, setUndoSnack] = useState<CardType | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // Stays set after the alert is dismissed: a failed load is not "nothing favourited".
+  const [loadFailed, setLoadFailed] = useState(false);
 
   const load = async () => {
     setLoading(true);
@@ -39,6 +44,9 @@ export default function MyFavoritesSection() {
         slice.map((f) => api.get<CardType>(`/cards/${f.card_id}`).catch(() => null)),
       );
       setCards(fetched.filter((c): c is CardType => c !== null));
+    } catch (err) {
+      setLoadFailed(true);
+      setError(err instanceof Error ? err.message : t("common:errors.generic"));
     } finally {
       setLoading(false);
     }
@@ -55,13 +63,16 @@ export default function MyFavoritesSection() {
     // back if the request fails.
     setCards((prev) => prev.filter((c) => c.id !== card.id));
     setUndoSnack(card);
+    setError(null);
     try {
       await api.delete(`/favorites/${card.id}`);
-    } catch {
+    } catch (err) {
       setCards((prev) =>
         prev.some((c) => c.id === card.id) ? prev : [card, ...prev].slice(0, MAX_VISIBLE),
       );
-      setUndoSnack(null);
+      // Only this card's undo goes — a later removal keeps its own.
+      setUndoSnack((cur) => (cur?.id === card.id ? null : cur));
+      setError(err instanceof Error ? err.message : t("common:errors.generic"));
     }
   };
 
@@ -82,13 +93,18 @@ export default function MyFavoritesSection() {
   return (
     <SectionPaper
       icon="cards_star"
-      iconColor="#f5a623"
+      iconColor={DASHBOARD_KPI_COLORS.favorites}
       title={t("common:dashboard.workspace.myFavorites")}
     >
+      {error && (
+        <Alert severity="error" onClose={() => setError(null)} sx={{ mb: 1 }}>
+          {error}
+        </Alert>
+      )}
       {loading ? (
         <LinearProgress />
       ) : cards.length === 0 ? (
-        <EmptyState message={t("common:dashboard.workspace.empty.favorites")} />
+        !loadFailed && <EmptyState message={t("common:dashboard.workspace.empty.favorites")} />
       ) : (
         <Box>
           {cards.map((card) => (
@@ -119,7 +135,7 @@ export default function MyFavoritesSection() {
                     removeFavorite(card);
                   }}
                 >
-                  <MaterialSymbol icon="cards_star" size={18} color="#f5a623" />
+                  <MaterialSymbol icon="cards_star" size={18} color={DASHBOARD_KPI_COLORS.favorites} />
                 </IconButton>
               </Tooltip>
             </Box>

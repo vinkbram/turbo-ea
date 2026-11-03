@@ -138,9 +138,7 @@ class TestUpdateCardsBulk:
 
     @pytest.mark.asyncio
     async def test_missing_card_id_rejected(self, fake_token):
-        out = await server.update_cards_bulk(
-            updates=[{"name": "missing card_id"}]
-        )
+        out = await server.update_cards_bulk(updates=[{"name": "missing card_id"}])
         data = _parse(out)
         assert data["error"] == "missing_card_id"
 
@@ -150,7 +148,10 @@ class TestArchiveCards:
     async def test_dry_run_aggregates_impacts(self, fake_token):
         post, patch_, get, calls = _route_writes_through_batch(
             get_responses={
-                "/cards/c1/archive-impact": {"child_count": 1, "children": [{"id": "kid"}]},
+                "/cards/c1/archive-impact": {
+                    "child_count": 1,
+                    "children": [{"id": "kid"}],
+                },
                 "/cards/c2/archive-impact": {"child_count": 0},
             }
         )
@@ -193,63 +194,319 @@ class TestArchiveCards:
 
 class TestAdrTools:
     @pytest.mark.asyncio
-    async def test_create_adr_dry_run(self, fake_token):
-        post_mock = AsyncMock()  # must not be called
-        with patch.object(server.TurboEAClient, "post", post_mock):
+    async def test_create_adr_dry_run_shows_translated_payload(self, fake_token):
+        post, _patch, _get, calls = _route_writes_through_batch()
+        with patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)):
             out = await server.create_adr(
-                title="Use Postgres", sections=[{"heading": "Context", "body": "x"}]
+                title="Use Postgres",
+                sections=[
+                    {"heading": "Context", "body": "We need a database."},
+                    {"heading": "Alternatives Considered", "body": "MySQL."},
+                ],
             )
-        post_mock.assert_not_called()
+        # A preview posts no ADR: only its own dry-run batch, opened and closed.
+        assert calls["post"] == [
+            ("/mutation-batches?row_count=1", {"tool_name": "create_adr", "dry_run": True}),
+            ("/mutation-batches/B-001/commit", {"summary": {"status": "previewed"}}),
+        ]
         data = _parse(out)
         assert data["dry_run"] is True
+        assert data["batch_id"] == "B-001"
+        # The preview is the exact backend payload — sections are already
+        # mapped onto the stored columns (#800).
         assert data["would_create"]["title"] == "Use Postgres"
+        assert data["would_create"]["context"] == "We need a database."
+        assert data["would_create"]["alternatives_considered"] == "MySQL."
+        assert "sections" not in data["would_create"]
 
     @pytest.mark.asyncio
-    async def test_create_adr_commit(self, fake_token):
+    async def test_create_adr_commit_sends_backend_fields(self, fake_token):
         post, patch_, get, calls = _route_writes_through_batch(
             write_responses={"/adr": {"id": "ADR-1", "title": "x"}}
         )
         with patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)):
             out = await server.create_adr(
-                title="x", sections=[{"heading": "h", "body": "b"}], dry_run=False
+                title="x",
+                sections=[
+                    {"heading": "context", "body": "ctx"},
+                    {"heading": "Decision", "body": "dec"},
+                ],
+                linked_card_ids=["c1", "c2"],
+                related_adr_ids=["ADR-000"],
+                dry_run=False,
             )
         data = _parse(out)
         assert data["id"] == "ADR-1"
         assert data["batch_id"] == "B-001"
+        adr_calls = [c for c in calls["post"] if c[0] == "/adr"]
+        assert len(adr_calls) == 1
+        body = adr_calls[0][1]
+        assert body["context"] == "ctx"
+        assert body["decision"] == "dec"
+        assert body["linked_card_ids"] == ["c1", "c2"]
+        assert body["related_decisions"] == ["ADR-000"]
+        assert "sections" not in body
+        assert "related_adr_ids" not in body
+
+    @pytest.mark.asyncio
+    async def test_create_adr_rejects_unknown_heading(self, fake_token):
+        post_mock = AsyncMock()
+        with patch.object(server.TurboEAClient, "post", post_mock):
+            out = await server.create_adr(
+                title="x",
+                sections=[{"heading": "Rationale", "body": "b"}],
+                dry_run=False,
+            )
+        post_mock.assert_not_called()
+        data = _parse(out)
+        assert data["error"] == "unknown_heading"
+        assert data["heading"] == "Rationale"
+        assert "Alternatives Considered" in data["supported_headings"]
+
+    @pytest.mark.asyncio
+    async def test_create_adr_rejects_workflow_status(self, fake_token):
+        post_mock = AsyncMock()
+        with patch.object(server.TurboEAClient, "post", post_mock):
+            out = await server.create_adr(
+                title="x",
+                sections=[{"heading": "Context", "body": "b"}],
+                status="in_review",
+                dry_run=False,
+            )
+        post_mock.assert_not_called()
+        data = _parse(out)
+        assert data["error"] == "invalid_status"
+
+    @pytest.mark.asyncio
+    async def test_create_adr_concatenates_repeated_headings(self, fake_token):
+        with patch.object(server.TurboEAClient, "post", AsyncMock()):
+            out = await server.create_adr(
+                title="x",
+                sections=[
+                    {"heading": "Context", "body": "First."},
+                    {"heading": "context", "body": "Second."},
+                ],
+            )
+        data = _parse(out)
+        assert data["would_create"]["context"] == "First.\n\nSecond."
+
+    @pytest.mark.asyncio
+    async def test_update_adr_commit_sends_backend_fields(self, fake_token):
+        post, patch_, get, calls = _route_writes_through_batch(
+            patch_responses={"/adr/A-1": {"id": "A-1", "title": "x"}}
+        )
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "patch", AsyncMock(side_effect=patch_)),
+        ):
+            out = await server.update_adr(
+                adr_id="A-1",
+                sections=[{"heading": "Consequences", "body": "cons"}],
+                linked_card_ids=[],
+                dry_run=False,
+            )
+        data = _parse(out)
+        assert data["batch_id"] == "B-001"
+        assert len(calls["patch"]) == 1
+        body = calls["patch"][0][1]
+        assert body["consequences"] == "cons"
+        # Empty list means "remove all links" and must survive translation.
+        assert body["linked_card_ids"] == []
+        assert "sections" not in body
+
+    @pytest.mark.asyncio
+    async def test_update_adr_dry_run_shows_translated_payload(self, fake_token):
+        post, _patch, _get, calls = _route_writes_through_batch()
+        patch_mock = AsyncMock()  # must not be called
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "patch", patch_mock),
+        ):
+            out = await server.update_adr(
+                adr_id="A-1",
+                sections=[{"heading": "alternatives_considered", "body": "alt"}],
+            )
+        patch_mock.assert_not_called()
+        assert calls["post"] == [
+            ("/mutation-batches?row_count=1", {"tool_name": "update_adr", "dry_run": True}),
+            (
+                "/mutation-batches/B-001/commit",
+                {"summary": {"adr_id": "A-1", "status": "previewed"}},
+            ),
+        ]
+        assert _parse(out) == {
+            "dry_run": True,
+            "adr_id": "A-1",
+            "would_update": {"alternatives_considered": "alt"},
+            "batch_id": "B-001",
+        }
+
+    @pytest.mark.asyncio
+    async def test_update_adr_rejects_signed_status(self, fake_token):
+        patch_mock = AsyncMock()
+        with patch.object(server.TurboEAClient, "patch", patch_mock):
+            out = await server.update_adr(adr_id="A-1", status="signed", dry_run=False)
+        patch_mock.assert_not_called()
+        data = _parse(out)
+        assert data["error"] == "invalid_status"
+        assert "sign_adr" in data["message"]
+
+    @pytest.mark.asyncio
+    async def test_update_adr_rejects_unknown_status(self, fake_token):
+        patch_mock = AsyncMock()
+        with patch.object(server.TurboEAClient, "patch", patch_mock):
+            out = await server.update_adr(
+                adr_id="A-1", status="accepted", dry_run=False
+            )
+        patch_mock.assert_not_called()
+        data = _parse(out)
+        assert data["error"] == "unknown_status"
 
     @pytest.mark.asyncio
     async def test_sign_adr_403_returns_pending_deep_link(self, fake_token):
-        async def raising(*args, **kwargs):
+        post, _patch, _get, calls = _route_writes_through_batch()
+
+        async def raising(path, json=None):
+            if path.startswith("/mutation-batches"):
+                return await post(path, json)
             raise RuntimeError("HTTP 403 Forbidden: Not enough permissions")
 
         with patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=raising)):
             out = await server.sign_adr(adr_id="ADR-9", dry_run=False)
         data = _parse(out)
         assert data["status"] == "pending"
+        assert data["reason"] == "missing_adr_sign_permission"
         assert data["deep_link"] == "/ea-delivery/adr/ADR-9?action=sign"
+        assert data["batch_id"] == "B-001"
+        # The attempt is still a closed batch in the audit log.
+        assert calls["post"][-1] == (
+            "/mutation-batches/B-001/commit",
+            {"summary": {"adr_id": "ADR-9", "status": "pending"}},
+        )
 
 
 class TestTransitionLifecycle:
     @pytest.mark.asyncio
     async def test_approve_action_posts(self, fake_token):
-        post_mock = AsyncMock(return_value={"approval_status": "APPROVED"})
-        with patch.object(server.TurboEAClient, "post", post_mock):
-            await server.transition_card_lifecycle(card_id="c1", target="approve", dry_run=False)
-        path, body = post_mock.call_args[0][0], None
-        assert "approval-status?action=approve" in path
+        post, _patch, _get, calls = _route_writes_through_batch(
+            write_responses={"/cards/c1/approval-status": {"approval_status": "APPROVED"}}
+        )
+        with patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)):
+            out = await server.transition_card_lifecycle(
+                card_id="c1", target="approve", dry_run=False
+            )
+        writes = [c for c in calls["post"] if not c[0].startswith("/mutation-batches")]
+        assert writes == [("/cards/c1/approval-status?action=approve", None)]
+        assert _parse(out) == {"approval_status": "APPROVED", "batch_id": "B-001"}
 
     @pytest.mark.asyncio
-    async def test_phase_target_patches_lifecycle(self, fake_token):
+    async def test_phase_target_merges_lifecycle(self, fake_token):
+        # PATCH /cards/{id} replaces the whole lifecycle JSONB — the tool
+        # must read-merge-write with the canonical phase→date keys, not
+        # send a `{"phase": ...}` dict that wipes existing dates.
+        get_mock = AsyncMock(
+            return_value={
+                "id": "c1",
+                "lifecycle": {"plan": "2025-01-01", "active": "2025-06-01"},
+            }
+        )
         patch_mock = AsyncMock(return_value={"id": "c1"})
-        with patch.object(server.TurboEAClient, "patch", patch_mock):
+        with (
+            patch.object(server.TurboEAClient, "get", get_mock),
+            patch.object(server.TurboEAClient, "patch", patch_mock),
+            patch.object(
+                server.TurboEAClient,
+                "post",
+                AsyncMock(side_effect=_route_writes_through_batch()[0]),
+            ),
+        ):
             await server.transition_card_lifecycle(
-                card_id="c1", target="phaseOut", effective_date="2026-12-31", dry_run=False
+                card_id="c1",
+                target="phaseOut",
+                effective_date="2026-12-31",
+                dry_run=False,
             )
         path = patch_mock.call_args[0][0]
         body = patch_mock.call_args[1]["json"]
         assert path == "/cards/c1"
-        assert body["lifecycle"]["phase"] == "phaseOut"
-        assert body["lifecycle"]["effective_date"] == "2026-12-31"
+        assert body["lifecycle"] == {
+            "plan": "2025-01-01",
+            "active": "2025-06-01",
+            "phaseOut": "2026-12-31",
+        }
+
+    @pytest.mark.asyncio
+    async def test_phase_target_defaults_effective_date_to_today(self, fake_token):
+        get_mock = AsyncMock(return_value={"id": "c1", "lifecycle": {}})
+        patch_mock = AsyncMock(return_value={"id": "c1"})
+        with (
+            patch.object(server.TurboEAClient, "get", get_mock),
+            patch.object(server.TurboEAClient, "patch", patch_mock),
+            patch.object(
+                server.TurboEAClient,
+                "post",
+                AsyncMock(side_effect=_route_writes_through_batch()[0]),
+            ),
+        ):
+            await server.transition_card_lifecycle(
+                card_id="c1", target="active", dry_run=False
+            )
+        body = patch_mock.call_args[1]["json"]
+        # ISO date, not a phase marker
+        assert len(body["lifecycle"]["active"]) == 10
+        assert body["lifecycle"]["active"].count("-") == 2
+
+    @pytest.mark.asyncio
+    async def test_plan_is_a_valid_phase_target(self, fake_token):
+        get_mock = AsyncMock(return_value={"id": "c1", "lifecycle": {}})
+        patch_mock = AsyncMock(return_value={"id": "c1"})
+        with (
+            patch.object(server.TurboEAClient, "get", get_mock),
+            patch.object(server.TurboEAClient, "patch", patch_mock),
+            patch.object(
+                server.TurboEAClient,
+                "post",
+                AsyncMock(side_effect=_route_writes_through_batch()[0]),
+            ),
+        ):
+            out = await server.transition_card_lifecycle(
+                card_id="c1", target="plan", effective_date="2026-01-01", dry_run=False
+            )
+        data = _parse(out)
+        assert "error" not in data
+        assert patch_mock.call_args[1]["json"]["lifecycle"]["plan"] == "2026-01-01"
+
+    @pytest.mark.asyncio
+    async def test_phase_dry_run_shows_before_and_after(self, fake_token):
+        get_mock = AsyncMock(
+            return_value={"id": "c1", "lifecycle": {"plan": "2025-01-01"}}
+        )
+        patch_mock = AsyncMock()
+        with (
+            patch.object(server.TurboEAClient, "get", get_mock),
+            patch.object(server.TurboEAClient, "patch", patch_mock),
+            patch.object(
+                server.TurboEAClient,
+                "post",
+                AsyncMock(side_effect=_route_writes_through_batch()[0]),
+            ),
+        ):
+            out = await server.transition_card_lifecycle(
+                card_id="c1", target="active", effective_date="2026-03-01"
+            )
+        patch_mock.assert_not_called()
+        assert _parse(out) == {
+            "dry_run": True,
+            "would_transition": {
+                "card_id": "c1",
+                "target": "active",
+                "family": "lifecycle_phase",
+                "effective_date": "2026-03-01",
+                "lifecycle_before": {"plan": "2025-01-01"},
+                "lifecycle_after": {"plan": "2025-01-01", "active": "2026-03-01"},
+            },
+            "batch_id": "B-001",
+        }
 
     @pytest.mark.asyncio
     async def test_invalid_target_rejected(self, fake_token):
@@ -326,7 +583,9 @@ class TestAnalyzeImpact:
             )
         data = _parse(out)
         # ITComponent node should be dropped along with the edge that touches it
-        all_node_ids = {n["id"] for nodes in data["nodes_by_depth"].values() for n in nodes}
+        all_node_ids = {
+            n["id"] for nodes in data["nodes_by_depth"].values() for n in nodes
+        }
         assert "n1" not in all_node_ids
 
 
@@ -351,13 +610,488 @@ class TestDiagramReadTools:
 class TestAddCardComment:
     @pytest.mark.asyncio
     async def test_threaded_reply(self, fake_token):
-        post_mock = AsyncMock(return_value={"id": "cmt-1"})
-        with patch.object(server.TurboEAClient, "post", post_mock):
-            await server.add_card_comment(
+        post, _patch, _get, calls = _route_writes_through_batch(
+            write_responses={"/cards/c1/comments": {"id": "cmt-1"}}
+        )
+        with patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)):
+            out = await server.add_card_comment(
                 card_id="c1", body="reply", parent_id="cmt-0", dry_run=False
             )
-        path = post_mock.call_args[0][0]
-        body = post_mock.call_args[1]["json"]
+        assert _parse(out) == {"id": "cmt-1", "batch_id": "B-001"}
+        (write,) = [c for c in calls["post"] if not c[0].startswith("/mutation-batches")]
+        path, body = write
         assert path == "/cards/c1/comments"
-        assert body["body"] == "reply"
+        # Backend CommentCreate names the field `content` — sending `body`
+        # was an unconditional 422 (#802 audit).
+        assert body["content"] == "reply"
+        assert "body" not in body
         assert body["parent_id"] == "cmt-0"
+
+
+class TestCreateSoaw:
+    SECTIONS = [
+        {"heading": "Scope", "body": "Everything."},
+        {"heading": "Constraints", "body": "Budget.", "insert_after": "1.1"},
+    ]
+
+    @pytest.mark.asyncio
+    async def test_dry_run_shows_translated_payload(self, fake_token):
+        post, _patch, _get, calls = _route_writes_through_batch()
+        with patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)):
+            out = await server.create_soaw(
+                initiative_id="i1", title="SoAW for X", sections=self.SECTIONS
+            )
+        # A preview posts no SoAW: only its own dry-run batch, opened and closed.
+        assert calls["post"] == [
+            ("/mutation-batches?row_count=1", {"tool_name": "create_soaw", "dry_run": True}),
+            ("/mutation-batches/B-001/commit", {"summary": {"status": "previewed"}}),
+        ]
+        data = _parse(out)
+        assert data["dry_run"] is True
+        assert data["batch_id"] == "B-001"
+        wc = data["would_create"]
+        # Backend field is `name`, not `title` — sending `title` was the
+        # unconditional 422 of #802.
+        assert wc["name"] == "SoAW for X"
+        assert "title" not in wc
+        # Sections are a dict keyed by custom section id, not a list.
+        assert wc["sections"] == {
+            "custom_mcp_1": {
+                "title": "Scope",
+                "content": "Everything.",
+                "hidden": False,
+            },
+            "custom_mcp_2": {
+                "title": "Constraints",
+                "content": "Budget.",
+                "hidden": False,
+                "insertAfter": "1.1",
+            },
+        }
+        assert wc["initiative_id"] == "i1"
+        assert wc["status"] == "draft"
+
+    @pytest.mark.asyncio
+    async def test_commit_posts_backend_fields_through_batch(self, fake_token):
+        post, patch_, get, calls = _route_writes_through_batch(
+            write_responses={"/soaw": {"id": "S-1", "name": "SoAW for X"}}
+        )
+        with patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)):
+            out = await server.create_soaw(
+                initiative_id="i1",
+                title="SoAW for X",
+                sections=self.SECTIONS,
+                dry_run=False,
+            )
+        data = _parse(out)
+        assert data["id"] == "S-1"
+        assert data["batch_id"] == "B-001"
+        soaw_calls = [c for c in calls["post"] if c[0] == "/soaw"]
+        assert len(soaw_calls) == 1
+        body = soaw_calls[0][1]
+        assert body["name"] == "SoAW for X"
+        assert isinstance(body["sections"], dict)
+        assert "title" not in body
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["in_review", "approved", "signed", "accepted"])
+    async def test_rejects_non_draft_status(self, fake_token, status):
+        post_mock = AsyncMock()
+        with patch.object(server.TurboEAClient, "post", post_mock):
+            out = await server.create_soaw(
+                initiative_id="i1",
+                title="x",
+                sections=[{"heading": "h", "body": "b"}],
+                status=status,
+                dry_run=False,
+            )
+        post_mock.assert_not_called()
+        data = _parse(out)
+        assert data["error"] in ("invalid_status", "unknown_status")
+
+    @pytest.mark.asyncio
+    async def test_rejects_malformed_sections(self, fake_token):
+        post_mock = AsyncMock()
+        with patch.object(server.TurboEAClient, "post", post_mock):
+            out_no_heading = await server.create_soaw(
+                initiative_id="i1", title="x", sections=[{"body": "b"}], dry_run=False
+            )
+            out_no_body = await server.create_soaw(
+                initiative_id="i1",
+                title="x",
+                sections=[{"heading": "h"}],
+                dry_run=False,
+            )
+            out_not_dict = await server.create_soaw(
+                initiative_id="i1", title="x", sections=["nope"], dry_run=False
+            )
+        post_mock.assert_not_called()
+        assert _parse(out_no_heading)["error"] == "missing_heading"
+        assert _parse(out_no_body)["error"] == "missing_body"
+        assert _parse(out_not_dict)["error"] == "invalid_section"
+
+
+_IGNORED_DRY_RUN_MESSAGE = (
+    "The Turbo EA backend did not honour dry_run (it is older "
+            "than 2.180.0), so this call WAS PERSISTED. Tell the user; "
+            "upgrade the backend before using diagram previews."
+)
+
+
+class TestUpdateDiagramDryRun:
+    @pytest.mark.asyncio
+    async def test_dry_run_is_a_backend_dry_run_inside_a_dry_run_batch(self, fake_token):
+        # Regression: before the backend had a `dry_run` flag, forwarding one
+        # in the PATCH body silently overwrote the diagram. The preview now
+        # always carries `dry_run: true`, which the backend rolls back.
+        verified = {
+            "dry_run": True,
+            "id": "D1",
+            "name": "New name",
+            "card_ids": ["c1"],
+            "card_refs": ["11111111-2222-3333-4444-555555555555"],
+            "xml_chars": 92,
+            "xml_changed": True,
+            "changes": {"name": {"old": "Landscape", "new": "New name"}},
+            "added_card_ids": [],
+            "removed_card_ids": [],
+        }
+        post, patch_, _get, calls = _route_writes_through_batch(
+            patch_responses={"/diagrams/D1": verified}
+        )
+        xml = '<mxGraphModel><object cardId="11111111-2222-3333-4444-555555555555"/></mxGraphModel>'
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "patch", AsyncMock(side_effect=patch_)),
+        ):
+            out = await server.update_diagram(diagram_id="D1", drawio_xml=xml, name="New name")
+        assert calls["patch"] == [
+            ("/diagrams/D1", {"data": {"xml": xml}, "name": "New name", "dry_run": True})
+        ]
+        assert calls["post"] == [
+            ("/mutation-batches?row_count=1", {"tool_name": "update_diagram", "dry_run": True}),
+            (
+                "/mutation-batches/B-001/commit",
+                {"summary": {"diagram_id": "D1", "status": "previewed"}},
+            ),
+        ]
+        assert _parse(out) == {
+            "dry_run": True,
+            "diagram_id": "D1",
+            "would_update": {"data": {"xml": xml}, "name": "New name"},
+            "verified": verified,
+            "batch_id": "B-001",
+            "new_card_refs": ["11111111-2222-3333-4444-555555555555"],
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_backend_that_ignored_dry_run_is_reported_as_persisted(self, fake_token):
+        # A backend older than 2.180.0 drops the unknown `dry_run` flag and
+        # commits: the response then lacks `dry_run: true`, and the tool must
+        # say the diagram was overwritten, never present it as a preview.
+        committed = {"id": "D1", "name": "n", "card_ids": []}
+        post, patch_, _get, calls = _route_writes_through_batch(
+            patch_responses={"/diagrams/D1": committed}
+        )
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "patch", AsyncMock(side_effect=patch_)),
+        ):
+            out = await server.update_diagram(diagram_id="D1", name="n")
+        data = _parse(out)
+        assert data["error"] == "backend_ignored_dry_run"
+        assert data["persisted"] == committed
+        assert data["batch_id"] == "B-001"
+        assert data["message"] == _IGNORED_DRY_RUN_MESSAGE
+        assert "dry_run" not in data
+        assert calls["post"][-1] == (
+            "/mutation-batches/B-001/commit",
+            {"summary": {"status": "backend_ignored_dry_run"}},
+        )
+
+    @pytest.mark.asyncio
+    async def test_commit_body_carries_dry_run_false(self, fake_token):
+        post, patch_, get, calls = _route_writes_through_batch(
+            patch_responses={"/diagrams/D1": {"id": "D1"}}
+        )
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "patch", AsyncMock(side_effect=patch_)),
+        ):
+            out = await server.update_diagram(diagram_id="D1", name="n", dry_run=False)
+        assert _parse(out) == {"id": "D1", "batch_id": "B-001"}
+        assert calls["patch"] == [("/diagrams/D1", {"name": "n", "dry_run": False})]
+        assert calls["post"] == [
+            ("/mutation-batches?row_count=1", {"tool_name": "update_diagram", "dry_run": False}),
+            (
+                "/mutation-batches/B-001/commit",
+                {"summary": {"diagram_id": "D1", "xml_sent": False}},
+            ),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_commit_with_xml_records_it_changed(self, fake_token):
+        post, patch_, _get, calls = _route_writes_through_batch(
+            patch_responses={"/diagrams/D1": {"id": "D1"}}
+        )
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "patch", AsyncMock(side_effect=patch_)),
+        ):
+            await server.update_diagram(diagram_id="D1", drawio_xml="<x/>", dry_run=False)
+        assert calls["post"][-1] == (
+            "/mutation-batches/B-001/commit",
+            {"summary": {"diagram_id": "D1", "xml_sent": True}},
+        )
+
+
+class TestAssignStakeholders:
+    @pytest.mark.asyncio
+    async def test_assign_sends_json_body_not_query_string(self, fake_token):
+        post, patch_, get, calls = _route_writes_through_batch(
+            write_responses={"/cards/c1/stakeholders": {"id": "st-1"}}
+        )
+        with patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)):
+            out = await server.assign_stakeholders(
+                operations=[
+                    {
+                        "action": "assign",
+                        "card_id": "c1",
+                        "user_id": "u1",
+                        "role": "responsible",
+                    }
+                ],
+                dry_run=False,
+            )
+        data = _parse(out)
+        assert data["batch_id"] == "B-001"
+        st_calls = [c for c in calls["post"] if c[0].startswith("/cards/")]
+        assert len(st_calls) == 1
+        path, body = st_calls[0]
+        assert path == "/cards/c1/stakeholders"  # no ?user_id=… query string
+        assert body == {"user_id": "u1", "role": "responsible"}
+
+    @pytest.mark.asyncio
+    async def test_remove_uses_client_delete(self, fake_token):
+        post, patch_, get, calls = _route_writes_through_batch()
+        delete_mock = AsyncMock(return_value={})
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "delete", delete_mock),
+        ):
+            out = await server.assign_stakeholders(
+                operations=[{"action": "remove", "stakeholder_id": "st-9"}],
+                dry_run=False,
+            )
+        data = _parse(out)
+        delete_mock.assert_awaited_once_with("/stakeholders/st-9")
+        assert data["outcomes"][0]["result"] == {"status": "deleted"}
+
+    @pytest.mark.asyncio
+    async def test_malformed_op_rejected_in_dry_run(self, fake_token):
+        post_mock = AsyncMock()
+        with patch.object(server.TurboEAClient, "post", post_mock):
+            out_missing = await server.assign_stakeholders(
+                operations=[{"action": "assign", "card_id": "c1"}]
+            )
+            out_unknown = await server.assign_stakeholders(
+                operations=[{"action": "promote", "card_id": "c1"}]
+            )
+        post_mock.assert_not_called()
+        missing = _parse(out_missing)
+        assert missing["error"] == "missing_fields"
+        assert set(missing["missing"]) == {"user_id", "role"}
+        assert _parse(out_unknown)["error"] == "unknown_action"
+
+
+class TestCreateRisks:
+    @pytest.mark.asyncio
+    async def test_dry_run_shows_translated_payload(self, fake_token):
+        post, _patch, _get, calls = _route_writes_through_batch()
+        with patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)):
+            out = await server.create_risks(
+                risks=[
+                    {
+                        "title": "Key-person dependency",
+                        "probability": "high",
+                        "impact": "critical",
+                        "linked_card_ids": ["c1"],
+                    }
+                ]
+            )
+        # The preview opens and closes its own dry-run batch (#1302) and
+        # writes nothing.
+        assert [c[0] for c in calls["post"]] == [
+            "/mutation-batches?row_count=1",
+            "/mutation-batches/B-001/commit",
+        ]
+        assert calls["post"][0][1] == {"tool_name": "create_risks", "dry_run": True}
+        data = _parse(out)
+        assert data["dry_run"] is True
+        assert data["batch_id"] == "B-001"
+        assert "confirm_token" not in data
+        row = data["would_create"][0]
+        # Aliases rewritten onto the real RiskCreate field names.
+        assert row["initial_probability"] == "high"
+        assert row["initial_impact"] == "critical"
+        assert row["card_ids"] == ["c1"]
+        assert "probability" not in row
+        assert "linked_card_ids" not in row
+
+    @pytest.mark.asyncio
+    async def test_commit_single_post_with_card_ids(self, fake_token):
+        post, patch_, get, calls = _route_writes_through_batch(
+            write_responses={"/risks": {"id": "R-1", "reference": "R-000001"}}
+        )
+        with patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)):
+            out = await server.create_risks(
+                risks=[{"title": "t", "linked_card_ids": ["c1", "c2"]}],
+                dry_run=False,
+            )
+        data = _parse(out)
+        assert data["batch_id"] == "B-001"
+        risk_calls = [c for c in calls["post"] if c[0].startswith("/risks")]
+        # One POST /risks with card_ids inline — no follow-up /risks/{id}/cards.
+        assert len(risk_calls) == 1
+        assert risk_calls[0][0] == "/risks"
+        assert risk_calls[0][1]["card_ids"] == ["c1", "c2"]
+
+    @pytest.mark.asyncio
+    async def test_numeric_probability_rejected(self, fake_token):
+        post_mock = AsyncMock()
+        with patch.object(server.TurboEAClient, "post", post_mock):
+            out = await server.create_risks(
+                risks=[{"title": "t", "probability": 3}], dry_run=False
+            )
+        post_mock.assert_not_called()
+        data = _parse(out)
+        assert data["error"] == "invalid_value"
+        assert data["field"] == "initial_probability"
+        assert data["allowed_values"] == ["very_high", "high", "medium", "low"]
+
+    @pytest.mark.asyncio
+    async def test_unknown_field_rejected_never_dropped(self, fake_token):
+        post_mock = AsyncMock()
+        with patch.object(server.TurboEAClient, "post", post_mock):
+            out_status = await server.create_risks(
+                risks=[{"title": "t", "status": "mitigated"}], dry_run=False
+            )
+            out_source = await server.create_risks(
+                risks=[{"title": "t", "source_type": "manual"}], dry_run=False
+            )
+            out_other = await server.create_risks(
+                risks=[{"title": "t", "severity": "high"}], dry_run=False
+            )
+        post_mock.assert_not_called()
+        assert _parse(out_status)["error"] == "unknown_field"
+        assert "update_risks" in _parse(out_status)["message"]
+        assert _parse(out_source)["error"] == "unknown_field"
+        other = _parse(out_other)
+        assert other["error"] == "unknown_field"
+        assert other["field"] == "severity"
+        assert "title" in other["allowed_fields"]
+
+
+class TestUpdateRisks:
+    @pytest.mark.asyncio
+    async def test_update_validates_literals_and_adds_links(self, fake_token):
+        post, patch_, get, calls = _route_writes_through_batch(
+            patch_responses={"/risks/R-1": {"id": "R-1"}}
+        )
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "patch", AsyncMock(side_effect=patch_)),
+        ):
+            out = await server.update_risks(
+                updates=[
+                    {
+                        "risk_id": "R-1",
+                        "residual_probability": "low",
+                        "status": "mitigated",
+                        "linked_card_ids": ["c9"],
+                    }
+                ],
+                dry_run=False,
+            )
+        data = _parse(out)
+        assert data["batch_id"] == "B-001"
+        body = calls["patch"][0][1]
+        assert body == {"residual_probability": "low", "status": "mitigated"}
+        link_calls = [c for c in calls["post"] if c[0] == "/risks/R-1/cards"]
+        assert link_calls[0][1] == {"card_ids": ["c9"]}
+
+    @pytest.mark.asyncio
+    async def test_bad_status_rejected(self, fake_token):
+        patch_mock = AsyncMock()
+        with patch.object(server.TurboEAClient, "patch", patch_mock):
+            out = await server.update_risks(
+                updates=[{"risk_id": "R-1", "status": "resolved"}], dry_run=False
+            )
+        patch_mock.assert_not_called()
+        data = _parse(out)
+        assert data["error"] == "invalid_value"
+        assert data["field"] == "status"
+
+    @pytest.mark.asyncio
+    async def test_missing_risk_id_rejected(self, fake_token):
+        out = await server.update_risks(updates=[{"title": "t"}])
+        assert _parse(out)["error"] == "missing_risk_id"
+
+
+class TestSignAdrComment:
+    @pytest.mark.asyncio
+    async def test_commit_sends_comment_body(self, fake_token):
+        post, _patch, _get, calls = _route_writes_through_batch(
+            write_responses={"/adr/A-1/sign": {"signed": True}}
+        )
+        with patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)):
+            await server.sign_adr(adr_id="A-1", comment="LGTM", dry_run=False)
+        assert ("/adr/A-1/sign", {"comment": "LGTM"}) in calls["post"]
+
+    @pytest.mark.asyncio
+    async def test_commit_without_comment_sends_empty_body(self, fake_token):
+        post, _patch, _get, calls = _route_writes_through_batch(
+            write_responses={"/adr/A-1/sign": {"signed": True}}
+        )
+        with patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)):
+            await server.sign_adr(adr_id="A-1", dry_run=False)
+        assert ("/adr/A-1/sign", {}) in calls["post"]
+
+
+class TestArchiveCardsValidation:
+    @pytest.mark.asyncio
+    async def test_invalid_child_strategy_rejected_up_front(self, fake_token):
+        # The dry-run path calls a different endpoint than the commit, so
+        # a bad enum used to pass preview and 422 on commit.
+        post_mock = AsyncMock()
+        get_mock = AsyncMock()
+        with (
+            patch.object(server.TurboEAClient, "post", post_mock),
+            patch.object(server.TurboEAClient, "get", get_mock),
+        ):
+            out = await server.archive_cards(card_ids=["c1"], child_strategy="orphan")
+        post_mock.assert_not_called()
+        get_mock.assert_not_called()
+        data = _parse(out)
+        assert data["error"] == "invalid_child_strategy"
+        assert data["allowed_values"] == ["cascade", "disconnect", "reparent"]
+
+    @pytest.mark.asyncio
+    async def test_dry_run_includes_would_send_payload(self, fake_token):
+        post, patch_, get, calls = _route_writes_through_batch(
+            get_responses={"/cards/c1/archive-impact": {"child_count": 0}}
+        )
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "get", AsyncMock(side_effect=get)),
+        ):
+            out = await server.archive_cards(
+                card_ids=["c1"], reason="cleanup", child_strategy="cascade"
+            )
+        data = _parse(out)
+        assert data["would_send"] == {
+            "card_ids": ["c1"],
+            "cascade_all_related": False,
+            "child_strategy": "cascade",
+            "reason": "cleanup",
+        }

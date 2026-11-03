@@ -1,19 +1,30 @@
 from app.models.app_settings import AppSettings
 from app.models.architecture_decision import ArchitectureDecision
 from app.models.architecture_decision_card import ArchitectureDecisionCard
+from app.models.audit_log import AuditLogEntry
 from app.models.base import Base
 from app.models.bookmark import Bookmark
 from app.models.calculation import Calculation
 from app.models.card import Card
+from app.models.card_logo import CardLogo
 from app.models.card_type import CardType
+from app.models.card_type_category import CardTypeCategory
+from app.models.catalogue_cache import CatalogueCache
 from app.models.comment import Comment
 from app.models.compliance_regulation import ComplianceRegulation
+from app.models.dashboard import Dashboard, DashboardKpiSnapshot
 from app.models.diagram import Diagram
 from app.models.diagram_favorite import DiagramFavorite
 from app.models.diagram_group import DiagramGroup, diagram_group_members
 from app.models.document import Document
 from app.models.ea_principle import EAPrinciple
 from app.models.event import Event
+from app.models.extension import (
+    Extension,
+    ExtensionInstall,
+    ExtensionLicense,
+    ExtensionSchemaVersion,
+)
 from app.models.file_attachment import FileAttachment
 from app.models.kpi_snapshot import KpiSnapshot
 from app.models.migration import IdentityMap, Migration, StagedRecord
@@ -29,8 +40,9 @@ from app.models.ppm_task_comment import PpmTaskComment
 from app.models.ppm_wbs import PpmWbs
 from app.models.process_assessment import ProcessAssessment
 from app.models.process_diagram import ProcessDiagram
-from app.models.process_element import ProcessElement
+from app.models.process_element import ProcessElement, ProcessElementOrganization
 from app.models.process_flow_version import ProcessFlowVersion
+from app.models.process_message_flow import ProcessMessageFlow
 from app.models.relation import Relation
 from app.models.relation_type import RelationType
 from app.models.resource_type import ResourceType
@@ -88,6 +100,7 @@ __all__ = [
     "CardType",
     "RelationType",
     "Card",
+    "CardLogo",
     "Relation",
     "Stakeholder",
     "TagGroup",
@@ -98,6 +111,10 @@ __all__ = [
     "SavedReport",
     "Todo",
     "Event",
+    "Extension",
+    "ExtensionInstall",
+    "ExtensionLicense",
+    "ExtensionSchemaVersion",
     "Document",
     "EAPrinciple",
     "Bookmark",
@@ -107,6 +124,7 @@ __all__ = [
     "DiagramGroup",
     "diagram_group_members",
     "SoAW",
+    "CatalogueCache",
     "KpiSnapshot",
     "IdentityMap",
     "Migration",
@@ -132,7 +150,9 @@ __all__ = [
     "ProcessDiagram",
     "ProcessElement",
     "ProcessAssessment",
+    "ProcessElementOrganization",
     "ProcessFlowVersion",
+    "ProcessMessageFlow",
     "SsoInvitation",
     "WebPortal",
     "SnowConnection",
@@ -143,5 +163,9 @@ __all__ = [
     "SnowIdentityMap",
     "UserFavorite",
     "ResourceType",
+    "CardTypeCategory",
+    "Dashboard",
+    "DashboardKpiSnapshot",
     "OpsRequestNonce",
+    "AuditLogEntry",
 ]

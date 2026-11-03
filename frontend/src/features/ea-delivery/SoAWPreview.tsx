@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useParams, useNavigate } from "react-router-dom";
-import DOMPurify from "dompurify";
+import { useParams, useNavigate } from "react-router";
+import { sanitizeRichHtml } from "@/lib/richHtml";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
 import Button from "@mui/material/Button";
@@ -12,13 +12,15 @@ import Alert from "@mui/material/Alert";
 import Snackbar from "@mui/material/Snackbar";
 import CircularProgress from "@mui/material/CircularProgress";
 import useMediaQuery from "@mui/material/useMediaQuery";
-import { useTheme } from "@mui/material/styles";
+import { alpha, useTheme } from "@mui/material/styles";
 import Divider from "@mui/material/Divider";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { buildPreviewBody, exportToPdf, PREVIEW_CSS } from "./soawExport";
 import { api } from "@/api/client";
 import { useDateFormat } from "@/hooks/useDateFormat";
+import { usePageSubject } from "@/hooks/usePageTitle";
 import type { SoAW, SoAWSectionData } from "@/types";
+import { DELIVERABLE_COLORS, RAG_COLORS, WARNING_STRONG_COLOR } from "@/theme/tokens";
 
 const STATUS_COLORS: Record<string, "default" | "warning" | "success" | "info"> = {
   draft: "default",
@@ -43,6 +45,7 @@ export default function SoAWPreview() {
   const compact = useMediaQuery(theme.breakpoints.down("sm"));
 
   const [soaw, setSoaw] = useState<SoAW | null>(null);
+  usePageSubject(soaw?.name);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [snack, setSnack] = useState("");
@@ -131,7 +134,7 @@ export default function SoAWPreview() {
             <MaterialSymbol icon="arrow_back" size={22} />
           </IconButton>
         </Tooltip>
-        {!compact && <MaterialSymbol icon="description" size={26} color="#e65100" />}
+        {!compact && <MaterialSymbol icon="description" size={26} color={DELIVERABLE_COLORS.soaw} />}
         <Typography
           variant={compact ? "subtitle1" : "h5"}
           sx={{ fontWeight: 700, flex: 1, minWidth: 0 }}
@@ -189,7 +192,7 @@ export default function SoAWPreview() {
       <Box
         className="soaw-preview"
         sx={{ maxWidth: 800, mx: "auto", px: { xs: 1, sm: 0 } }}
-        dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(bodyHtml) }}
+        dangerouslySetInnerHTML={{ __html: sanitizeRichHtml(bodyHtml) }}
       />
 
       {/* Signature Block */}
@@ -208,7 +211,7 @@ export default function SoAWPreview() {
             <MaterialSymbol
               icon={soaw.status === "signed" ? "verified" : "draw"}
               size={24}
-              color={soaw.status === "signed" ? "#2e7d32" : "#ed6c02"}
+              color={soaw.status === "signed" ? RAG_COLORS.green : WARNING_STRONG_COLOR}
             />
             <Typography variant="h6" sx={{ fontWeight: 700 }}>
               {t("editor.signatures")}
@@ -234,7 +237,9 @@ export default function SoAWPreview() {
                     sig.status === "signed" ? "success.light" : "divider",
                   borderRadius: 1,
                   bgcolor:
-                    sig.status === "signed" ? "success.50" : "action.hover",
+                    sig.status === "signed"
+                      ? alpha(theme.palette.success.main, 0.08)
+                      : "action.hover",
                 }}
               >
                 {sig.status === "signed" ? (
@@ -247,7 +252,7 @@ export default function SoAWPreview() {
                         mb: 1,
                       }}
                     >
-                      <MaterialSymbol icon="verified" size={20} color="#2e7d32" />
+                      <MaterialSymbol icon="verified" size={20} color={RAG_COLORS.green} />
                       <Typography
                         variant="subtitle2"
                         sx={{ fontWeight: 700, color: "success.dark" }}
@@ -283,7 +288,7 @@ export default function SoAWPreview() {
                         mb: 1,
                       }}
                     >
-                      <MaterialSymbol icon="pending" size={20} color="#ed6c02" />
+                      <MaterialSymbol icon="pending" size={20} color={WARNING_STRONG_COLOR} />
                       <Typography
                         variant="subtitle2"
                         sx={{ fontWeight: 700, color: "warning.dark" }}

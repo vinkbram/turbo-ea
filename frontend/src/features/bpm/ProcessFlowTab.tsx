@@ -3,12 +3,12 @@
  *
  * Three sub-tabs:
  *   Published — The current approved process flow (read-only, watermark + approval status).
- *   Drafts    — Work-in-progress flows visible to member/bpm_admin/admin/process_owner/responsible/observer.
+ *   Drafts    — Work-in-progress flows visible to member/bpm_admin/admin/processOwner/responsible/observer.
  *   Archived  — Previously published versions (read-only list with revision + archival date).
  */
 import { useState, useEffect, useCallback } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
+import { Link as RouterLink, useNavigate } from "react-router";
 import DOMPurify from "dompurify";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
@@ -40,12 +40,26 @@ import TableRow from "@mui/material/TableRow";
 import TextField from "@mui/material/TextField";
 import Collapse from "@mui/material/Collapse";
 import Snackbar from "@mui/material/Snackbar";
+import { alpha, useTheme } from "@mui/material/styles";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import OriginChip from "@/components/OriginChip";
 import CardPicker from "@/components/CardPicker";
+import { useMetamodel } from "@/hooks/useMetamodel";
+import { useLinkTypeColors } from "./useLinkTypeColors";
+import { useTypeLabel } from "@/hooks/useResolveLabel";
+import { calledProcessPath } from "./calledProcess";
 import BpmnViewer from "./BpmnViewer";
 import BpmnTemplateChooser from "./BpmnTemplateChooser";
+import ElementTypeChip from "./ElementTypeChip";
+import MessageFlowsTable from "./MessageFlowsTable";
+import { isArtefactType } from "./elementTypes";
 import { api } from "@/api/client";
+import { failureMessage, wordFailure } from "@/lib/failureMessage";
 import { useDateFormat } from "@/hooks/useDateFormat";
+import { escapeHtml } from "@/lib/printDocument";
+// Aliased: this file already has a local STATUS_COLORS holding MUI palette
+// names, which is a different thing from the design tokens' hex values.
+import { PRINT_COLORS, STATUS_COLORS as SEMANTIC_COLORS, brand } from "@/theme";
 import type { ProcessFlowVersion, ProcessFlowPermissions, ProcessElement } from "@/types";
 
 interface Props {
@@ -60,12 +74,19 @@ const STATUS_COLORS: Record<string, "success" | "warning" | "info" | "default" |
   draft: "default",
   pending: "warning",
   archived: "info",
+  // Distinct from `archived`: an auditor must be able to tell a version that was
+  // superseded by a newer approval from one that was withdrawn on purpose.
+  withdrawn: "error",
 };
 
 export default function ProcessFlowTab({ processId, processName, initialSubTab }: Props) {
   const { t } = useTranslation(["bpm", "common"]);
+  const theme = useTheme();
   const { formatDate, formatDateTime } = useDateFormat();
   const navigate = useNavigate();
+  const { getType } = useMetamodel();
+  const linkTypeColors = useLinkTypeColors();
+  const typeLabelOf = useTypeLabel();
   const [subTab, setSubTab] = useState(initialSubTab ?? 0);
 
   // Permissions
@@ -73,22 +94,30 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
     can_view_drafts: false,
     can_edit_draft: false,
     can_approve: false,
+    can_withdraw: false,
   });
 
   // Published
   const [published, setPublished] = useState<ProcessFlowVersion | null>(null);
   const [loadingPub, setLoadingPub] = useState(true);
+  // A failed permissions / published load: shown instead of "nothing published".
+  const [loadError, setLoadError] = useState("");
 
-  // Drafts
+  // Drafts — loading until the first load has run, so the empty state never
+  // flashes before it.
   const [drafts, setDrafts] = useState<ProcessFlowVersion[]>([]);
-  const [loadingDrafts, setLoadingDrafts] = useState(false);
+  const [loadingDrafts, setLoadingDrafts] = useState(true);
+  const [draftsError, setDraftsError] = useState("");
 
   // Archived
   const [archived, setArchived] = useState<ProcessFlowVersion[]>([]);
-  const [loadingArchived, setLoadingArchived] = useState(false);
+  const [loadingArchived, setLoadingArchived] = useState(true);
+  const [archivedError, setArchivedError] = useState("");
 
   // Process elements (steps / lanes table for published view)
   const [elements, setElements] = useState<ProcessElement[]>([]);
+  // A failed elements load: shown in place of the table, never as "no table".
+  const [elementsError, setElementsError] = useState("");
 
   // Draft preview state
   const [expandedDraft, setExpandedDraft] = useState<string | null>(null);
@@ -101,6 +130,7 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
   // Draft elements (pre-linking before publish)
   const [draftElements, setDraftElements] = useState<Record<string, ProcessElement[]>>({});
   const [draftElementsLoading, setDraftElementsLoading] = useState<Record<string, boolean>>({});
+  const [draftElementsError, setDraftElementsError] = useState<Record<string, string>>({});
 
   // Dialog states
   const [showTemplateChooser, setShowTemplateChooser] = useState(false);
@@ -111,15 +141,27 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
     version: ProcessFlowVersion;
   } | null>(null);
   const [actionError, setActionError] = useState("");
+  // Withdrawal has its own dialog: it takes a mandatory written reason, which
+  // the plain confirm dialog has no field for.
+  const [withdrawVersion, setWithdrawVersion] = useState<ProcessFlowVersion | null>(null);
+  const [withdrawReason, setWithdrawReason] = useState("");
+  const [withdrawing, setWithdrawing] = useState(false);
+  const [withdrawError, setWithdrawError] = useState("");
 
   // Load permissions, published version, elements, and eagerly load drafts
   const loadInitial = useCallback(async () => {
     setLoadingPub(true);
+    setLoadError("");
+    setElementsError("");
     try {
       const [permsData, pubData, elemData] = await Promise.all([
         api.get<ProcessFlowPermissions>(`/bpm/processes/${processId}/flow/permissions`),
         api.get<ProcessFlowVersion | null>(`/bpm/processes/${processId}/flow/published`),
-        api.get<ProcessElement[]>(`/bpm/processes/${processId}/elements`).catch(() => [] as ProcessElement[]),
+        // A failed elements read still shows the flow; the table says it failed.
+        api.get<ProcessElement[]>(`/bpm/processes/${processId}/elements`).catch((err: unknown) => {
+          setElementsError(failureMessage(err, "common:errors.generic"));
+          return [] as ProcessElement[];
+        }),
       ]);
       setPerms(permsData);
       setPublished(pubData);
@@ -136,8 +178,9 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
           setDrafts([]);
         }
       }
-    } catch {
+    } catch (err) {
       setPublished(null);
+      setLoadError(failureMessage(err, "common:errors.generic"));
     } finally {
       setLoadingPub(false);
     }
@@ -146,13 +189,15 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
   const loadDrafts = useCallback(async () => {
     if (!perms.can_view_drafts) return;
     setLoadingDrafts(true);
+    setDraftsError("");
     try {
       const data = await api.get<ProcessFlowVersion[]>(
         `/bpm/processes/${processId}/flow/drafts`
       );
       setDrafts(data);
-    } catch {
+    } catch (err) {
       setDrafts([]);
+      setDraftsError(failureMessage(err, "common:errors.generic"));
     } finally {
       setLoadingDrafts(false);
     }
@@ -161,13 +206,15 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
   const loadArchived = useCallback(async () => {
     if (!perms.can_view_drafts) return;
     setLoadingArchived(true);
+    setArchivedError("");
     try {
       const data = await api.get<ProcessFlowVersion[]>(
         `/bpm/processes/${processId}/flow/archived`
       );
       setArchived(data);
-    } catch {
+    } catch (err) {
       setArchived([]);
+      setArchivedError(failureMessage(err, "common:errors.generic"));
     } finally {
       setLoadingArchived(false);
     }
@@ -187,9 +234,13 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
   const handleElementUpdate = async (elementId: string, updates: Record<string, unknown>) => {
     try {
       await api.put(`/bpm/processes/${processId}/elements/${elementId}`, updates);
-      const elemData = await api.get<ProcessElement[]>(`/bpm/processes/${processId}/elements`).catch(() => [] as ProcessElement[]);
-      setElements(elemData);
-      setSnack(t("flowTab.elementUpdated"));
+      try {
+        setElements(await api.get<ProcessElement[]>(`/bpm/processes/${processId}/elements`));
+        setSnack(t("flowTab.elementUpdated"));
+      } catch {
+        // The write landed; only the re-read failed. Keep the table on screen.
+        setSnack(t("flowTab.elementUpdatedRefreshFailed"));
+      }
     } catch {
       setSnack(t("flowTab.elementUpdateFailed"));
     }
@@ -240,6 +291,14 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
     }
   };
 
+  // Every confirm dialog opens without the previous one's error: the error
+  // renders only inside the dialog, so clearing it on open is enough.
+  const openConfirm = (type: "submit" | "approve" | "reject" | "delete", version: ProcessFlowVersion) => {
+    setActionError("");
+    setConfirmAction({ type, version });
+  };
+  const closeConfirm = () => setConfirmAction(null);
+
   const handleAction = async () => {
     if (!confirmAction) return;
     setActionError("");
@@ -267,7 +326,32 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
       loadDrafts();
       loadArchived();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Action failed");
+      setActionError(err instanceof Error ? err.message : t("flowTab.actionFailed"));
+    }
+  };
+
+  const handleWithdraw = async () => {
+    if (!withdrawVersion) return;
+    setWithdrawError("");
+    setWithdrawing(true);
+    try {
+      await api.post(
+        `/bpm/processes/${processId}/flow/versions/${withdrawVersion.id}/withdraw`,
+        { reason: withdrawReason.trim() }
+      );
+      setWithdrawVersion(null);
+      setWithdrawReason("");
+      loadInitial();
+      loadDrafts();
+      loadArchived();
+      // Land on Drafts: withdrawal opens a fresh draft, and that is what the
+      // user needs next. Leaving them on an empty Published tab is what made
+      // the flow look like it had vanished.
+      setSubTab(1);
+    } catch (err) {
+      setWithdrawError(err instanceof Error ? err.message : t("flowTab.withdrawFailed"));
+    } finally {
+      setWithdrawing(false);
     }
   };
 
@@ -285,13 +369,17 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
 
   const loadDraftElements = async (draftId: string) => {
     setDraftElementsLoading((prev) => ({ ...prev, [draftId]: true }));
+    setDraftElementsError((prev) => ({ ...prev, [draftId]: "" }));
     try {
       const elems = await api.get<ProcessElement[]>(
         `/bpm/processes/${processId}/flow/versions/${draftId}/draft-elements`
       );
       setDraftElements((prev) => ({ ...prev, [draftId]: elems }));
-    } catch {
-      setDraftElements((prev) => ({ ...prev, [draftId]: [] }));
+    } catch (err) {
+      setDraftElementsError((prev) => ({
+        ...prev,
+        [draftId]: err instanceof Error ? err.message : t("common:errors.generic"),
+      }));
     } finally {
       setDraftElementsLoading((prev) => ({ ...prev, [draftId]: false }));
     }
@@ -304,8 +392,17 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
         updates
       );
       // Reload draft elements to get resolved names
-      await loadDraftElements(draftId);
-      setSnack(t("flowTab.draftElementLinkUpdated"));
+      try {
+        const elems = await api.get<ProcessElement[]>(
+          `/bpm/processes/${processId}/flow/versions/${draftId}/draft-elements`
+        );
+        setDraftElements((prev) => ({ ...prev, [draftId]: elems }));
+        setSnack(t("flowTab.draftElementLinkUpdated"));
+      } catch {
+        // The write landed; only the re-read failed. Keep the table on screen,
+        // as the published table does.
+        setSnack(t("flowTab.elementUpdatedRefreshFailed"));
+      }
     } catch {
       setSnack(t("flowTab.draftElementLinkFailed"));
     }
@@ -328,8 +425,8 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
         console.error("Failed to load draft detail:", err);
       }
     }
-    // Load draft elements
-    if (!draftElements[draftId]) {
+    // Load draft elements — again when the last attempt failed
+    if (!draftElements[draftId] || draftElementsError[draftId]) {
       loadDraftElements(draftId);
     }
   };
@@ -365,20 +462,28 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
       viewer.destroy();
       document.body.removeChild(el);
     } catch {
-      // Fallback: try svg_thumbnail
-      svgContent = version.svg_thumbnail || "";
+      // Fallback: the stored thumbnail. It is client-supplied, so it is
+      // sanitised like the thumbnails this tab renders.
+      svgContent = DOMPurify.sanitize(version.svg_thumbnail || "");
     }
 
     if (!svgContent) return;
 
-    const title = processName || t("flowTab.processFlow");
-    const watermarkText = version.approved_by_name
-      ? t("flowTab.revisionApprovedBy", { revision: version.revision, name: version.approved_by_name, date: formatVersionDate(version.approved_at) })
-      : t("flowTab.revisionLabel", { revision: version.revision });
+    // The print page is same-origin, so every name written into it is escaped:
+    // markup in a process or approver name would otherwise run as the app.
+    const title = escapeHtml(processName || t("flowTab.processFlow"));
+    const watermarkText = escapeHtml(
+      version.approved_by_name
+        ? t("flowTab.revisionApprovedBy", { revision: version.revision, name: version.approved_by_name, date: formatVersionDate(version.approved_at) })
+        : t("flowTab.revisionLabel", { revision: version.revision }),
+    );
 
     const printWindow = window.open("", "_blank");
     if (!printWindow) return;
 
+    // The print page is a bare window outside the MUI theme, so its inks are
+    // the design tokens themselves rather than palette values.
+    const printSuccess = SEMANTIC_COLORS.success;
     const doc = printWindow.document;
     doc.open();
     doc.write(`<!DOCTYPE html>
@@ -389,25 +494,25 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
     @page { size: landscape; margin: 15mm; }
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
-    .header { display: flex; justify-content: space-between; align-items: center; padding: 12px 0; border-bottom: 2px solid #4caf50; margin-bottom: 16px; }
-    .header h1 { font-size: 18px; color: #333; }
-    .watermark { display: inline-flex; align-items: center; gap: 6px; background: rgba(76,175,80,0.1); border: 1px solid #4caf50; border-radius: 4px; padding: 4px 12px; }
-    .watermark svg { width: 16px; height: 16px; fill: #4caf50; }
-    .watermark span { color: #4caf50; font-weight: 600; font-size: 12px; }
+    .header { display: flex; justify-content: space-between; align-items: center; padding: 12px 0; border-bottom: 2px solid ${printSuccess}; margin-bottom: 16px; }
+    .header h1 { font-size: 18px; color: ${PRINT_COLORS.text}; }
+    .watermark { display: inline-flex; align-items: center; gap: 6px; background: ${alpha(printSuccess, 0.1)}; border: 1px solid ${printSuccess}; border-radius: 4px; padding: 4px 12px; }
+    .watermark svg { width: 16px; height: 16px; fill: ${printSuccess}; }
+    .watermark span { color: ${printSuccess}; font-weight: 600; font-size: 12px; }
     .diagram { width: 100%; text-align: center; }
     .diagram svg { max-width: 100%; height: auto; }
-    .footer { margin-top: 16px; padding-top: 8px; border-top: 1px solid #ddd; display: flex; justify-content: space-between; font-size: 11px; color: #888; }
+    .footer { margin-top: 16px; padding-top: 8px; border-top: 1px solid ${PRINT_COLORS.rule}; display: flex; justify-content: space-between; font-size: 11px; color: ${PRINT_COLORS.muted}; }
     @media print {
       .no-print { display: none !important; }
     }
   </style>
 </head>
 <body>
-  <div class="no-print" style="padding:12px;text-align:center;background:#f5f5f5;border-bottom:1px solid #ddd">
-    <button id="turbo-print-btn" style="padding:8px 24px;font-size:14px;cursor:pointer;background:#1976d2;color:#fff;border:none;border-radius:4px">
+  <div class="no-print" style="padding:12px;text-align:center;background:${PRINT_COLORS.panel};border-bottom:1px solid ${PRINT_COLORS.rule}">
+    <button id="turbo-print-btn" style="padding:8px 24px;font-size:14px;cursor:pointer;background:${brand.primary};color:${PRINT_COLORS.paper};border:none;border-radius:4px">
       ${t("flowTab.printSaveAsPdf")}
     </button>
-    <button id="turbo-close-btn" style="padding:8px 24px;font-size:14px;cursor:pointer;background:#fff;color:#333;border:1px solid #ccc;border-radius:4px;margin-left:8px">
+    <button id="turbo-close-btn" style="padding:8px 24px;font-size:14px;cursor:pointer;background:${PRINT_COLORS.paper};color:${PRINT_COLORS.text};border:1px solid ${PRINT_COLORS.control};border-radius:4px;margin-left:8px">
       ${t("common:actions.close")}
     </button>
   </div>
@@ -447,14 +552,24 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
 
   const renderEditableCell = (
     element: ProcessElement,
-    field: "application" | "data_object" | "it_component",
+    field: "application" | "data_object" | "it_component" | "business_process",
     cardTypeKey: string,
     onUpdate: (id: string, updates: Record<string, unknown>) => void,
     elementId: string,
   ) => {
     const nameField = `${field}_name` as keyof ProcessElement;
+    const idField = `${field}_id` as keyof ProcessElement;
     const currentName = element[nameField] as string | undefined;
+    const currentId = element[idField] as string | undefined;
     const isEditing = editingCell?.elementId === elementId && editingCell?.field === field;
+    // The display name of the card type, never its key ("Business Process",
+    // not "BusinessProcess").
+    const typeName = typeLabelOf(getType(cardTypeKey)) || cardTypeKey;
+    // A step whose XML reference is another tool's process id: shown as a
+    // hint under the link affordance until the process is picked.
+    const isProcessLink = field === "business_process";
+    const foreignRef =
+      isProcessLink && !currentId && element.called_element ? element.called_element : null;
 
     if (isEditing) {
       return (
@@ -464,9 +579,10 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
           onChange={(val) => onUpdate(elementId, { [`${field}_id`]: val?.id || "" })}
           onBlur={() => setEditingCell(null)}
           enabled={isEditing}
+          excludeIds={isProcessLink ? [processId] : undefined}
           autoFocus
           sx={{ minWidth: 160 }}
-          placeholder={t("flowTab.searchCardType", { type: cardTypeKey })}
+          placeholder={t("flowTab.searchCardType", { type: typeName })}
         />
       );
     }
@@ -474,20 +590,107 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
     return (
       <Box
         onClick={() => setEditingCell({ elementId, field })}
-        sx={linkCellSx}
+        sx={{ ...linkCellSx, ...(foreignRef ? { height: "auto", flexDirection: "column", alignItems: "flex-start" } : {}) }}
       >
         {currentName ? (
           <Chip
             label={currentName}
             size="small"
-            color={field === "application" ? "primary" : field === "data_object" ? "secondary" : "default"}
-            onDelete={() => onUpdate(elementId, { [`${field}_id`]: "" })}
+            color={field === "application" ? "primary" : field === "data_object" ? "secondary" : field === "business_process" ? "success" : "default"}
+            variant={isProcessLink ? "outlined" : "filled"}
+            icon={isProcessLink ? <MaterialSymbol icon="route" size={14} /> : undefined}
+            // The Calls chip is a link into the callee's flow (middle-click
+            // opens it in a new tab); the cell behind it still opens the picker.
+            {...(isProcessLink && currentId
+              ? {
+                  component: RouterLink,
+                  to: calledProcessPath(currentId),
+                  clickable: true,
+                  onClick: (ev: React.MouseEvent) => ev.stopPropagation(),
+                }
+              : {})}
+            onDelete={(ev: React.SyntheticEvent) => {
+              // On a link chip the delete icon sits inside the <a>: keep the
+              // browser from following it.
+              ev.preventDefault();
+              onUpdate(elementId, { [`${field}_id`]: "" });
+            }}
             sx={{ maxWidth: 160 }}
           />
         ) : (
+          <>
+            <Box sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
+              <MaterialSymbol icon="add_link" size={14} color={theme.palette.action.disabled} />
+              <Typography variant="caption" color="text.disabled">{t("flowTab.linkCardType", { type: typeName })}</Typography>
+            </Box>
+            {foreignRef && (
+              <Typography variant="caption" color="text.secondary" sx={{ fontStyle: "italic" }}>
+                {t("flowTab.importedReference", { ref: foreignRef })}
+              </Typography>
+            )}
+          </>
+        )}
+      </Box>
+    );
+  };
+
+  const renderOrgCell = (
+    element: ProcessElement,
+    onUpdate: (id: string, updates: Record<string, unknown>) => void,
+    elementId: string,
+  ) => {
+    const orgs = element.organizations || [];
+    const isEditing = editingCell?.elementId === elementId && editingCell?.field === "organization";
+    // The card type's display name; the column header until the metamodel loads.
+    const orgTypeName = typeLabelOf(getType("Organization")) || t("flowTab.organization");
+
+    if (isEditing) {
+      // Picking a card adds it to the step's organizations (M:N).
+      return (
+        <CardPicker
+          types="Organization"
+          value={null}
+          excludeIds={orgs.map((o) => o.id)}
+          onChange={(val) => {
+            if (val) {
+              onUpdate(elementId, { organization_ids: [...orgs.map((o) => o.id), val.id] });
+            } else {
+              setEditingCell(null);
+            }
+          }}
+          onBlur={() => setEditingCell(null)}
+          enabled={isEditing}
+          autoFocus
+          sx={{ minWidth: 160 }}
+          placeholder={t("flowTab.searchCardType", { type: orgTypeName })}
+        />
+      );
+    }
+
+    return (
+      <Box
+        onClick={() => setEditingCell({ elementId, field: "organization" })}
+        sx={{ ...linkCellSx, height: "auto", flexWrap: "wrap", gap: 0.5, py: 0.25 }}
+      >
+        {orgs.length > 0 ? (
+          orgs.map((org) => (
+            <Chip
+              key={org.id}
+              label={org.name}
+              size="small"
+              color="info"
+              onDelete={() =>
+                onUpdate(elementId, {
+                  organization_ids: orgs.filter((o) => o.id !== org.id).map((o) => o.id),
+                })
+              }
+              sx={{ maxWidth: 160 }}
+            />
+          ))
+        ) : (
           <Box sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
-            <MaterialSymbol icon="add_link" size={14} color="#bbb" />
-            <Typography variant="caption" color="text.disabled">{t("flowTab.linkCardType", { type: cardTypeKey })}</Typography>
+            <MaterialSymbol icon="add_link" size={14} color={theme.palette.action.disabled} />
+            <Typography variant="caption" color="text.disabled">{t("flowTab.linkCardType", { type: orgTypeName })}</Typography>
           </Box>
         )}
       </Box>
@@ -535,7 +738,7 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
           <Chip label={currentTCode} size="small" variant="outlined" />
         ) : (
           <Box sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
-            <MaterialSymbol icon="edit" size={14} color="#bbb" />
+            <MaterialSymbol icon="edit" size={14} color={theme.palette.action.disabled} />
             <Typography variant="caption" color="text.disabled">{t("common:actions.add")}</Typography>
           </Box>
         )}
@@ -550,7 +753,12 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
     title = t("flowTab.processStepsAndElements"),
     subtitle = t("flowTab.elementsTableSubtitle"),
   ) => {
-    const namedElements = elems.filter((e) => e.name);
+    // The backend already returns elements in process-flow order, but the `#`
+    // column below is a position in this array — so sort a copy defensively
+    // rather than trusting the caller to have kept that order.
+    const namedElements = [...elems]
+      .sort((a, b) => (a.sequence_order ?? 0) - (b.sequence_order ?? 0))
+      .filter((e) => e.name);
     if (namedElements.length === 0) return null;
 
     return (
@@ -561,6 +769,13 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
         <Typography variant="caption" color="text.secondary" sx={{ mb: 1, display: "block" }}>
           {subtitle}
         </Typography>
+        <Alert
+          severity="info"
+          icon={<MaterialSymbol icon="info" size={18} />}
+          sx={{ mb: 1, py: 0, "& .MuiAlert-message": { py: 0.75 } }}
+        >
+          {t("flowTab.organizationLinkNote")}
+        </Alert>
         <TableContainer component={Paper} variant="outlined">
           <Table size="small">
             <TableHead>
@@ -575,33 +790,63 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
                   </Tooltip>
                 </TableCell>
                 <TableCell sx={{ fontWeight: 600 }}>{t("flowTab.tCode")}</TableCell>
+                <TableCell sx={{ fontWeight: 600 }}>
+                  <Tooltip title={t("flowTab.organizationTooltip")}>
+                    <Box component="span" sx={{ display: "inline-flex", alignItems: "center", gap: 0.5 }}>
+                      {t("flowTab.organization")}
+                      <MaterialSymbol icon="info" size={14} color={theme.palette.text.disabled} />
+                    </Box>
+                  </Tooltip>
+                </TableCell>
                 <TableCell sx={{ fontWeight: 600 }}>{t("flowTab.application")}</TableCell>
                 <TableCell sx={{ fontWeight: 600 }}>{t("flowTab.dataObject")}</TableCell>
                 <TableCell sx={{ fontWeight: 600 }}>{t("flowTab.itComponent")}</TableCell>
+                <TableCell sx={{ fontWeight: 600 }}>
+                  <Tooltip title={t("flowTab.businessProcessTooltip")}>
+                    <Box component="span" sx={{ display: "inline-flex", alignItems: "center", gap: 0.5 }}>
+                      {t("flowTab.businessProcess")}
+                      <MaterialSymbol icon="info" size={14} color={theme.palette.text.disabled} />
+                    </Box>
+                  </Tooltip>
+                </TableCell>
               </TableRow>
             </TableHead>
             <TableBody>
               {namedElements.map((e, idx) => {
                 const elemKey = e[idField] as string;
+                // A data object / data store is not a step: it has no lane,
+                // no automation and links only to a Data Object card.
+                const artefact = isArtefactType(e.element_type);
+                const dash = <Typography variant="body2" color="text.secondary">{"\u2014"}</Typography>;
                 return (
-                  <TableRow key={elemKey} hover>
+                  <TableRow key={elemKey} hover data-artefact={artefact ? "true" : undefined}>
                     <TableCell>{idx + 1}</TableCell>
                     <TableCell>{e.name}</TableCell>
                     <TableCell>
-                      <Chip label={e.element_type} size="small" variant="outlined" />
+                      <ElementTypeChip
+                        elementType={e.element_type}
+                        eventDefinitionType={e.event_definition_type}
+                        definitionName={e.definition_name}
+                      />
                     </TableCell>
                     <TableCell>{e.lane_name || "\u2014"}</TableCell>
                     <TableCell>
-                      {e.is_automated ? (
+                      {artefact ? (
+                        dash
+                      ) : e.is_automated ? (
                         <Chip label={t("common:labels.yes")} size="small" color="success" />
                       ) : (
                         <Typography variant="body2" color="text.secondary">{t("common:labels.no")}</Typography>
                       )}
                     </TableCell>
-                    <TableCell>{renderTCodeCell(e, onUpdate, elemKey)}</TableCell>
-                    <TableCell>{renderEditableCell(e, "application", "Application", onUpdate, elemKey)}</TableCell>
+                    <TableCell>{artefact ? dash : renderTCodeCell(e, onUpdate, elemKey)}</TableCell>
+                    <TableCell>{artefact ? dash : renderOrgCell(e, onUpdate, elemKey)}</TableCell>
+                    <TableCell>{artefact ? dash : renderEditableCell(e, "application", "Application", onUpdate, elemKey)}</TableCell>
                     <TableCell>{renderEditableCell(e, "data_object", "DataObject", onUpdate, elemKey)}</TableCell>
-                    <TableCell>{renderEditableCell(e, "it_component", "ITComponent", onUpdate, elemKey)}</TableCell>
+                    <TableCell>{artefact ? dash : renderEditableCell(e, "it_component", "ITComponent", onUpdate, elemKey)}</TableCell>
+                    <TableCell>
+                      {artefact ? dash : renderEditableCell(e, "business_process", "BusinessProcess", onUpdate, elemKey)}
+                    </TableCell>
                   </TableRow>
                 );
               })}
@@ -620,11 +865,14 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
         <Typography color="text.secondary">{t("flowTab.loadingPublished")}</Typography>
       );
     }
+    if (loadError) {
+      return <Alert severity="error">{wordFailure(loadError, t)}</Alert>;
+    }
     if (!published) {
       const hasDrafts = drafts.length > 0;
       return (
         <Box sx={{ textAlign: "center", py: 4 }}>
-          <MaterialSymbol icon="route" size={48} color="#666" />
+          <MaterialSymbol icon="route" size={48} color={theme.palette.text.secondary} />
           <Typography variant="h6" gutterBottom>
             {t("flowTab.noPublishedYet")}
           </Typography>
@@ -692,6 +940,21 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
               {t("flowTab.createNewDraftFromThis")}
             </Button>
           )}
+          {perms.can_withdraw && (
+            <Button
+              variant="outlined"
+              size="small"
+              color="error"
+              startIcon={<MaterialSymbol icon="unpublished" />}
+              onClick={() => {
+                setWithdrawReason("");
+                setWithdrawError("");
+                setWithdrawVersion(published);
+              }}
+            >
+              {t("flowTab.withdraw")}
+            </Button>
+          )}
           <Box sx={{ flex: 1 }} />
           <Button
             variant="outlined"
@@ -723,11 +986,26 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
             elements={elements}
             onElementClick={() => {}}
             height={400}
+            typeColors={linkTypeColors}
           />
         )}
 
         {/* Editable process elements table */}
-        {renderElementsTable(elements, handleElementUpdate)}
+        {elementsError ? (
+          // Stryker disable next-line ObjectLiteral: spacing is presentation
+          <Alert severity="error" sx={{ mt: 2 }}>
+            {wordFailure(elementsError, t)}
+          </Alert>
+        ) : (
+          renderElementsTable(elements, handleElementUpdate)
+        )}
+
+        {/* Messages exchanged between pools, each linkable to an Interface card */}
+        <MessageFlowsTable
+          processId={processId}
+          canEdit={perms.can_edit_draft}
+          onNotify={setSnack}
+        />
       </Box>
     );
   };
@@ -766,7 +1044,9 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
           </Box>
         )}
 
-        {drafts.length === 0 ? (
+        {draftsError ? (
+          <Alert severity="error">{wordFailure(draftsError, t)}</Alert>
+        ) : drafts.length === 0 ? (
           <Box sx={{ textAlign: "center", py: 3 }}>
             <Typography color="text.secondary">{t("flowTab.noDrafts")}</Typography>
           </Box>
@@ -779,7 +1059,7 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
                     <MaterialSymbol
                       icon={d.status === "pending" ? "hourglass_top" : "edit_note"}
                       size={24}
-                      color={d.status === "pending" ? "#ed6c02" : "#666"}
+                      color={d.status === "pending" ? theme.palette.warning.main : theme.palette.text.secondary}
                     />
                   </ListItemIcon>
                   <ListItemText
@@ -793,6 +1073,19 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
                           size="small"
                           color={STATUS_COLORS[d.status] || "default"}
                         />
+                        {/* Provenance for a draft opened by a withdrawal, so it
+                            is obvious why this draft exists and what it replaces. */}
+                        {d.from_withdrawn_revision != null && (
+                          <Chip
+                            label={t("flowTab.withdrawnStatus")}
+                            size="small"
+                            color="error"
+                            variant="outlined"
+                          />
+                        )}
+                        {/* The channel the draft came through — an AI agent
+                            importing BPMN over MCP, the API, an extension. */}
+                        <OriginChip origin={d.created_via} />
                       </Box>
                     }
                     secondary={
@@ -801,13 +1094,18 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
                         {d.status === "pending" && d.submitted_by_name && (
                           <> &mdash; {t("flowTab.submittedBy", { name: d.submitted_by_name })}</>
                         )}
+                        {d.from_withdrawn_revision != null && (
+                          <Typography component="span" variant="caption" display="block">
+                            {t("flowTab.fromWithdrawnRevision", { revision: d.from_withdrawn_revision })}
+                          </Typography>
+                        )}
                       </>
                     }
                   />
                   <MaterialSymbol
                     icon={expandedDraft === d.id ? "expand_less" : "expand_more"}
                     size={20}
-                    color="#999"
+                    color={theme.palette.text.disabled}
                   />
                 </ListItemButton>
 
@@ -834,9 +1132,7 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
                           size="small"
                           variant="contained"
                           color="primary"
-                          onClick={() =>
-                            setConfirmAction({ type: "submit", version: d })
-                          }
+                          onClick={() => openConfirm("submit", d)}
                         >
                           {t("common:actions.submit")}
                         </Button>
@@ -846,9 +1142,7 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
                           size="small"
                           variant="outlined"
                           color="error"
-                          onClick={() =>
-                            setConfirmAction({ type: "delete", version: d })
-                          }
+                          onClick={() => openConfirm("delete", d)}
                         >
                           {t("common:actions.delete")}
                         </Button>
@@ -862,9 +1156,7 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
                           size="small"
                           variant="contained"
                           color="success"
-                          onClick={() =>
-                            setConfirmAction({ type: "approve", version: d })
-                          }
+                          onClick={() => openConfirm("approve", d)}
                         >
                           {t("common:actions.approve")}
                         </Button>
@@ -874,9 +1166,7 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
                           size="small"
                           variant="outlined"
                           color="error"
-                          onClick={() =>
-                            setConfirmAction({ type: "reject", version: d })
-                          }
+                          onClick={() => openConfirm("reject", d)}
                         >
                           {t("common:actions.reject")}
                         </Button>
@@ -914,6 +1204,11 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
                     {/* Draft element pre-linking table */}
                     {draftElementsLoading[d.id] ? (
                       <Typography color="text.secondary" sx={{ mt: 2 }}>{t("flowTab.loadingElements")}</Typography>
+                    ) : draftElementsError[d.id] ? (
+                      // Stryker disable next-line ObjectLiteral: spacing is presentation
+                      <Alert severity="error" sx={{ mt: 2 }}>
+                        {draftElementsError[d.id]}
+                      </Alert>
                     ) : draftElements[d.id] && draftElements[d.id].length > 0 ? (
                       renderElementsTable(
                         draftElements[d.id],
@@ -952,6 +1247,10 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
       );
     }
 
+    if (archivedError) {
+      return <Alert severity="error">{wordFailure(archivedError, t)}</Alert>;
+    }
+
     if (archived.length === 0) {
       return (
         <Box sx={{ textAlign: "center", py: 3 }}>
@@ -966,7 +1265,11 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
           <Paper key={a.id} variant="outlined" sx={{ mb: 1 }}>
             <ListItemButton onClick={() => loadVersionDetail(a.id)}>
               <ListItemIcon>
-                <MaterialSymbol icon="inventory_2" size={24} color="#999" />
+                <MaterialSymbol
+                  icon={a.status === "withdrawn" ? "unpublished" : "inventory_2"}
+                  size={24}
+                  color={a.status === "withdrawn" ? SEMANTIC_COLORS.error : theme.palette.text.disabled}
+                />
               </ListItemIcon>
               <ListItemText
                 primary={
@@ -974,16 +1277,62 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
                     <Typography variant="body1" fontWeight={500}>
                       {t("flowTab.revisionLabel", { revision: a.revision })}
                     </Typography>
-                    <Chip label={t("common:status.archived")} size="small" color="info" />
+                    <Chip
+                      label={
+                        a.status === "withdrawn"
+                          ? t("flowTab.withdrawnStatus")
+                          : t("common:status.archived")
+                      }
+                      size="small"
+                      color={a.status === "withdrawn" ? "error" : "info"}
+                    />
                   </Box>
                 }
                 secondary={
-                  <>
-                    {t("flowTab.approvedByOnArchivedOn", { name: a.approved_by_name || "\u2014", approvedDate: formatVersionDate(a.approved_at), archivedDate: formatVersionDate(a.archived_at) })}
-                  </>
+                  a.status === "withdrawn" ? (
+                    <>
+                      {/* A withdrawn revision has to show both halves: it was
+                          approved by someone, and later withdrawn by someone
+                          else. Showing only the withdrawal loses the approver
+                          an auditor is looking for. */}
+                      {t("flowTab.originallyApprovedBy", { name: a.approved_by_name || "\u2014", date: formatVersionDate(a.approved_at) })}
+                      <Typography component="span" variant="body2" display="block">
+                        {t("flowTab.withdrawnByOn", { name: a.withdrawn_by_name || "\u2014", date: formatVersionDate(a.withdrawn_at) })}
+                      </Typography>
+                      {a.withdrawal_reason && (
+                        <Typography
+                          component="span"
+                          variant="body2"
+                          display="block"
+                          sx={{ mt: 0.5, fontStyle: "italic" }}
+                        >
+                          {t("flowTab.withdrawalReasonLabel")}: {a.withdrawal_reason}
+                        </Typography>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      {t("flowTab.approvedByOnArchivedOn", { name: a.approved_by_name || "\u2014", approvedDate: formatVersionDate(a.approved_at), archivedDate: formatVersionDate(a.archived_at) })}
+                    </>
+                  )
                 }
               />
             </ListItemButton>
+
+            {/* Any past version can be picked up again as a new draft \u2014 the
+                backend has always supported based_on_id, it was just never
+                offered outside the Published tab. */}
+            {perms.can_edit_draft && (
+              <Box sx={{ display: "flex", gap: 0.5, px: 2, pb: 1 }}>
+                <Button
+                  size="small"
+                  startIcon={<MaterialSymbol icon="content_copy" />}
+                  onClick={() => handleCreateDraftFromVersion(a.id)}
+                >
+                  {t("flowTab.createNewDraftFromThis")}
+                </Button>
+              </Box>
+            )}
           </Paper>
         ))}
       </List>
@@ -1045,6 +1394,18 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
                 <strong>{t("common:status.archived")}</strong> {t("flowTab.archivedOnOriginallyApproved", { archivedDate: formatVersionDate(viewingVersion.archived_at), name: viewingVersion.approved_by_name || "\u2014", approvedDate: formatVersionDate(viewingVersion.approved_at), revision: viewingVersion.revision })}
               </Alert>
             )}
+            {viewingVersion.status === "withdrawn" && (
+              <Alert
+                severity="error"
+                icon={<MaterialSymbol icon="unpublished" size={20} />}
+                sx={{ borderRadius: 0 }}
+              >
+                <strong>{t("flowTab.withdrawnStatus")}</strong> {t("flowTab.withdrawnByOnRevision", { name: viewingVersion.withdrawn_by_name || "—", date: formatVersionDate(viewingVersion.withdrawn_at), revision: viewingVersion.revision })}
+                {viewingVersion.withdrawal_reason && (
+                  <> &mdash; {viewingVersion.withdrawal_reason}</>
+                )}
+              </Alert>
+            )}
             {viewingVersion.status === "pending" && (
               <Alert severity="warning" sx={{ borderRadius: 0 }}>
                 <strong>{t("flowTab.pendingApproval")}</strong> &mdash; {t("flowTab.submittedByOnRevision", { name: viewingVersion.submitted_by_name || "\u2014", date: formatVersionDate(viewingVersion.submitted_at), revision: viewingVersion.revision })}
@@ -1097,11 +1458,66 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
     },
   };
 
+  // ── Withdraw dialog ──────────────────────────────────────────────────
+  // Its own dialog rather than a `confirmAction` type: withdrawal takes a
+  // mandatory written reason, which is what makes it auditable.
+
+  const WITHDRAW_REASON_MIN = 10;
+
+  const renderWithdrawDialog = () => {
+    if (!withdrawVersion) return null;
+    const reasonTooShort = withdrawReason.trim().length < WITHDRAW_REASON_MIN;
+    return (
+      <Dialog open onClose={() => setWithdrawVersion(null)} maxWidth="sm" fullWidth>
+        <DialogTitle>{t("flowTab.confirmWithdrawTitle")}</DialogTitle>
+        <DialogContent>
+          <DialogContentText>{t("flowTab.confirmWithdrawDescription")}</DialogContentText>
+          <Typography variant="body2" sx={{ mt: 1 }}>
+            {t("flowTab.revisionLabel", { revision: withdrawVersion.revision })}
+          </Typography>
+          <Alert severity="warning" sx={{ mt: 2 }}>
+            {t("flowTab.withdrawWarning", { name: processName })}
+          </Alert>
+          <TextField
+            label={t("flowTab.withdrawalReasonLabel")}
+            helperText={t("flowTab.withdrawalReasonHelp", { min: WITHDRAW_REASON_MIN })}
+            value={withdrawReason}
+            onChange={(e) => setWithdrawReason(e.target.value)}
+            multiline
+            minRows={3}
+            fullWidth
+            required
+            autoFocus
+            sx={{ mt: 2 }}
+          />
+          {withdrawError && (
+            <Alert severity="error" sx={{ mt: 1 }}>
+              {withdrawError}
+            </Alert>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setWithdrawVersion(null)} disabled={withdrawing}>
+            {t("common:actions.cancel")}
+          </Button>
+          <Button
+            variant="contained"
+            color="error"
+            onClick={handleWithdraw}
+            disabled={reasonTooShort || withdrawing}
+          >
+            {withdrawing ? t("common:labels.loading") : t("flowTab.withdraw")}
+          </Button>
+        </DialogActions>
+      </Dialog>
+    );
+  };
+
   const renderConfirmDialog = () => {
     if (!confirmAction) return null;
     const labels = actionLabels[confirmAction.type];
     return (
-      <Dialog open onClose={() => setConfirmAction(null)}>
+      <Dialog open onClose={closeConfirm}>
         <DialogTitle>{labels.title}</DialogTitle>
         <DialogContent>
           <DialogContentText>{labels.description}</DialogContentText>
@@ -1115,7 +1531,7 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
           )}
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setConfirmAction(null)}>{t("common:actions.cancel")}</Button>
+          <Button onClick={closeConfirm}>{t("common:actions.cancel")}</Button>
           <Button
             variant="contained"
             color={labels.color}
@@ -1130,10 +1546,19 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
 
   // ── Main render ──────────────────────────────────────────────────────
 
+  // Drafts and Archived exist only with draft access. Until the permissions are
+  // known no tab is selected (rather than one that may not exist); once they
+  // deny it, Published is the only tab there is.
+  const shownTab: number | false = perms.can_view_drafts
+    ? subTab
+    : subTab !== 0 && loadingPub
+      ? false
+      : 0;
+
   return (
     <Box>
       <Tabs
-        value={subTab}
+        value={shownTab}
         onChange={(_, v) => setSubTab(v)}
         sx={{ borderBottom: 1, borderColor: "divider", mb: 2 }}
       >
@@ -1142,12 +1567,13 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
         {perms.can_view_drafts && <Tab label={t("common:status.archived")} />}
       </Tabs>
 
-      {subTab === 0 && renderPublished()}
-      {subTab === 1 && perms.can_view_drafts && renderDrafts()}
-      {subTab === 2 && perms.can_view_drafts && renderArchived()}
+      {shownTab === 0 && renderPublished()}
+      {shownTab === 1 && renderDrafts()}
+      {shownTab === 2 && renderArchived()}
 
       {renderFullScreenDialog()}
       {renderConfirmDialog()}
+      {renderWithdrawDialog()}
       <Snackbar
         open={!!snack}
         autoHideDuration={3000}

@@ -1,12 +1,13 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useSearchParams } from "react-router-dom";
+import { useSearchParams } from "react-router";
 import Box from "@mui/material/Box";
 import CircularProgress from "@mui/material/CircularProgress";
 import Tab from "@mui/material/Tab";
 import Tabs from "@mui/material/Tabs";
 import Typography from "@mui/material/Typography";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import { usePageSection } from "@/hooks/usePageTitle";
 
 const TurboLensDashboard = lazy(() => import("./TurboLensDashboard"));
 const TurboLensVendors = lazy(() => import("./TurboLensVendors"));
@@ -80,6 +81,8 @@ export default function TurboLensPage() {
     }),
     [t],
   );
+
+  usePageSection(tabLabels[tab]);
 
   return (
     <Box>

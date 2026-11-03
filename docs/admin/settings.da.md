@@ -4,23 +4,36 @@ Siden **Indstillinger** under **Admin → Indstillinger** (`/admin/settings`) er
 
 | Faneblad | URL | Hvad det styrer | Fuld vejledning |
 |-----|-----|------------------|------------|
-| **Generelt** | `/admin/settings?tab=general` | Udseende (logo, favicon, valuta, datoformat, aktiverede sprog, regnskabsår), e-mail-afsendelse, **modulkontakter** (BPM, PPM, GRC, TurboLens, Sponsor button) | Denne side |
+| **Generelt** | `/admin/settings?tab=general` | Udseende (logo, favicon, valuta, datoformat, aktiverede sprog, regnskabsår), e-mail-afsendelse, **modulkontakter** (BPM, PPM, GRC, TurboLens, Sponsor button, TurboRPG-tilstand) | Denne side |
 | **Autentificering** | `/admin/settings?tab=authentication` | SSO-udbydere, registrering, adgangskodepolitik | [Autentificering og SSO](sso.md) |
 | **AI** | `/admin/settings?tab=ai` | LLM-udbyder, model, websøgningsbackend, AI-forslagskontakter pr. korttype | [AI-funktioner](ai.md) |
 | **EOL** | `/admin/settings?tab=eol` | Massetilknytning af produkter til endoflife.date-poster | [End-of-Life (EOL)](eol.md) |
 | **Webportaler** | `/admin/settings?tab=web-portals` | Offentlige skrivebeskyttede portal-slugs, synlighedsfiltre | [Webportaler](web-portals.md) |
-| **ServiceNow** | `/admin/settings?tab=servicenow` | ServiceNow-forbindelse, synkroniseringskonfiguration, identitetskortlægning | [ServiceNow-integration](servicenow.md) |
+| **Integrationer** | `/admin/settings?tab=integrations` | ServiceNow-synkronisering og integrationer tilføjet af udvidelser | [ServiceNow-integration](servicenow.md) |
 | **TurboLens** | `/admin/settings?tab=turbolens` | TurboLens-specifikke kontakter, aktiverede reguleringer, analysepolling | Se afsnittet [TurboLens-indstillinger](#turbolens-indstillinger) nedenfor |
+| **Migrering** | `/admin/settings?tab=migration` | Import fra andre EA-platforme og fuld overførsel af arbejdsområde mellem Turbo EA-instanser | [Platformsmigrering](migration.md) |
+| **Revisionslog** | `/admin/settings?tab=audit-log` | **Ændringer**: ændringsregisteret — hvem der ændrede hvad, og om det kom fra webgrænsefladen, API'et, et AI-værktøj eller en udvidelse. **Sikkerhed og administration**: logins, mislykkede forsøg, spærringer og andre sikkerhedshændelser | [Revisionslog](audit-log.md) |
+| **Ressourcer** | `/admin/settings?tab=resources` | Alle filer og links, der er vedhæftet et kort, med lagerstatistik og masseoprydning | [Ressourcer](resources.md) |
 
 Resten af denne side dækker fanebladet **Generelt**.
 
-![Generelle indstillinger](../assets/img/en/28_admin_settings_general.png)
+![Generelle indstillinger](../assets/img/da/28_admin_settings_general.png)
 
 ## Udseende
 
 ### Logo
 
 Upload et brugerdefineret logo, der vises i den øverste navigationslinje. Understøttede formater: PNG, JPEG, SVG, WebP, GIF. Klik på **Nulstil** for at vende tilbage til standard-Turbo EA-logoet.
+
+### Navigationslinjens stil
+
+Vælg baggrunds- og tekstfarve for den øverste navigationslinje. Den valgte stil gælder for **alle brugere** af instansen, på både desktop og mobil (inklusive den mobile sidemenu). Vælg en af de syv kuraterede forudindstillinger — Marineblå (standard), Lys, Koksgrå, Skifer, Blå, Skovgrøn eller Blomme — eller vælg **Brugerdefineret** for frit at angive baggrunds- og tekstfarve med farvevælgerne. En live-forhåndsvisning viser, hvordan navigationslinjen vil se ud, før du gemmer, og en advarsel vises, når kontrasten mellem tekst og baggrund er for lav (under WCAG AA). Klik på **Nulstil til standard** for at vende tilbage til standardstilen.
+
+### Applikationstitel
+
+Angiv det navn, denne instans er kendt under. Det erstatter «Turbo EA» i browserfanen, på login-siden og i de e-mails, instansen sender.
+
+Browserfanen viser den side, du er på, foran — `Inventar | Turbo EA` i inventaret, `SAP S/4HANA | Turbo EA` på et kort, `GRC · Risiko | Turbo EA` på en side åbnet på en bestemt fane — så en række åbne faner forbliver læsbar. Forsiden og login-siden viser kun titlen.
 
 ### Favicon
 
@@ -52,7 +65,7 @@ Mindst ét sprog skal forblive aktiveret til enhver tid.
 
 ### Regnskabsårets start
 
-Vælg den måned, der starter din organisations regnskabsår (januar til december). Denne indstilling påvirker, hvordan **budgetlinjer** i PPM-modulet grupperes efter regnskabsår. For eksempel, hvis regnskabsåret starter i april, tilhører en budgetlinje dateret juni 2026 regnskabsåret 2026-2027.
+Vælg den måned, der starter din organisations regnskabsår (januar til december). Denne indstilling påvirker, hvordan **budgetlinjer** i PPM-modulet grupperes efter regnskabsår. For eksempel, hvis regnskabsåret starter i april, tilhører en budgetlinje dateret juni 2026 regnskabsåret 2026-2027. Den afgør også, hvilket regnskabsår [Omkostningsrapporten](../guide/reports.md) viser.
 
 Standarden er **januar** (kalenderår = regnskabsår).
 
@@ -69,6 +82,10 @@ Når et kort arkiveres, skjules det fra oversigten, rapporter og relationer, men
 
 Udrensningen kører hver time og genindlæser denne indstilling ved hver kørsel, så ændringer træder i kraft uden at genstarte applikationen. Arkiveringsbannere og bekræftelsesdialoger afspejler automatisk den konfigurerede periode.
 
+### Opbevaring af sikkerhedslog
+
+Feltet **Opbevaring af sikkerhedslog** angiver, hvor mange dage posterne under underfanen **Sikkerhed og administration** i [Revisionsloggen](audit-log.md) gemmes: **365** som standard, højst **3650**, eller **0** for at gemme dem for altid. Ældre poster slettes én gang hver nat; intet andet sletter nogensinde en post.
+
 ## E-mail
 
 Turbo EA sender invitations-e-mails, undersøgelsesnotifikationer, nulstillinger af adgangskoder og andre systemmeddelelser. Vælg en **afsendelsesmetode**, der passer til din mailplatform.
@@ -77,6 +94,8 @@ Turbo EA sender invitations-e-mails, undersøgelsesnotifikationer, nulstillinger
     Microsoft 365 deaktiverer grundlæggende SMTP-godkendelse (ikke tilgængelig for nye lejere, fjernes for eksisterende i løbet af 2026–2027), og Google Workspace deaktiverede den i marts 2025. Brug en af OAuth-metoderne nedenfor til disse platforme i stedet for en postkasseadgangskode.
 
 ### Afsendelsesmetoder
+
+![E-mail-afsendelse med listen over afsendelsesmetoder](../assets/img/da/95a_admin_settings_email.png)
 
 | Metode | Hvornår skal den bruges |
 |--------|--------------------------|
@@ -96,10 +115,10 @@ Turbo EA sender invitations-e-mails, undersøgelsesnotifikationer, nulstillinger
 | Felt | Beskrivelse |
 |------|-------------|
 | **SMTP-vært** | Værtsnavnet på din mailserver (f.eks. `smtp.gmail.com`) |
-| **SMTP-port** | Serverporten (typisk 587 for TLS) |
+| **SMTP-port** | Serverporten (587 for STARTTLS, 465 for implicit TLS/SSL) |
 | **SMTP-bruger** | Brugernavnet til godkendelse |
 | **SMTP-adgangskode** | Adgangskoden til godkendelse (gemmes krypteret) |
-| **Brug TLS** | Aktivér STARTTLS-kryptering (anbefales) |
+| **Brug TLS** | Aktivér STARTTLS-kryptering (anbefales). Ignoreres på port 465, som altid bruger implicit TLS/SSL |
 
 ### Microsoft Graph API (anbefales til Microsoft 365)
 
@@ -126,12 +145,20 @@ Når du har konfigureret en metode, skal du klikke på **Send test-e-mail** for 
 
 ## BPM-modul
 
+![Modulkontakter under Indstillinger → Generelt](../assets/img/da/95_admin_settings_modules.png)
+
 Slå **Business Process Management**-modulet til eller fra. Når det er deaktiveret:
 
 - **BPM**-navigationselementet skjules for alle brugere
 - Business Process-kort forbliver i databasen, men BPM-specifikke funktioner (procesflow-editor, BPM-dashboard, BPM-rapporter) er ikke tilgængelige
 
 Dette er nyttigt for organisationer, der ikke bruger BPM og ønsker en renere navigationsoplevelse.
+
+### Kræv en separat godkender
+
+Slået fra som standard. Når den er slået til, kan den, der indsender en revision af et procesflow, ikke selv godkende den — funktionsadskillelse, sådan som kvalitetssystemer som GxP og ISO 9001 forventer.
+
+Lad den være slået fra i et lille team, hvor den samme person udarbejder og godkender. At slå den til ændrer ikke, hvad der registreres: indsendelse, godkendelse, afvisning og tilbagetrækning havner i kortets fane **Historik** under alle omstændigheder.
 
 ## PPM-modul
 
@@ -153,11 +180,59 @@ Slå **Governance, Risk and Compliance**-modulet til eller fra. Når det er deak
 
 Se [GRC-vejledningen](../guide/grc.md) for den fulde funktionsreference.
 
+## Opdateringsnotifikationer
+
+Turbo EA tjekker én gang om dagen, om der er udgivet en nyere version, og lægger i så fald en notifikation i klokken hos hver bruger, hvis rolle giver `admin.settings`. Et klik åbner udgivelsesnoterne — changeloggen for den version — i en dialog inde i Turbo EA. Hver notifikation bliver ved med at vise netop den version, den annoncerede, uanset hvor længe den har ligget i klokken: noterne læses fra den changelog, der følger med imaget, så de koster ingen udgående forespørgsel og virker uændret på en air-gapped installation. Kun en udgivelse, du endnu ikke har installeret, kommer i stedet fra det daglige tjeks cache, for en changelog skrevet på byggetidspunktet kan ikke beskrive den; for dem åbner en **Se på GitHub**-knap udgivelsessiden i en ny fane.
+
+Notifikationer bærer det navn, der er konfigureret for denne instans, så en omdøbt installation ikke annoncerer sig under et andet produktnavn.
+
+Tjekket **giver kun besked**: der hentes intet, og intet ændres på værten. Opgradering er fortsat den bevidste, backup-sikrede procedure, der er beskrevet i [Drift](operations.md#the-upgrade-procedure). En administrator, der hellere vil være fri for påmindelsen, kan slå rækken **Opdatering tilgængelig** fra i sine egne notifikationsindstillinger.
+
+Slås kontakten **fra**, bortfalder den daglige forespørgsel til github.com helt, hvilket er præcis, hvad en air-gapped installation eller et miljø med begrænset udgående trafik har brug for. Uanset hvad kører instansen normalt: Kan udgivelsesfeedet ikke nås, registreres fejlen stilfærdigt, og der vises intet.
+
+### Når opgraderingen er gennemført
+
+En anden kontakt, **Annoncér opgraderinger til brugerne**, dækker den anden halvdel. Når instansen genstarter på en nyere version, får **alle** brugere — ikke kun administratorer — én notifikation om, at appen er opdateret, og et klik viser changeloggen for alle de versioner, opgraderingen krydsede. En instans, der springer fra 2.57.0 til 2.60.0, viser alle fire udgivelser, ikke kun den sidste. Hver af disse beskeder forbliver knyttet til sin egen opgradering, så en besked fra et år siden stadig viser de versioner, *den* opgradering krydsede.
+
+Annonceringen sendes **én gang pr. version**: ti genstarter på samme version giver én notifikation, og en tilbagerulning giver ingen. En helt ny installation annoncerer intet, for der er ingen opgradering at beskrive. Noterne kommer fra changeloggen i imaget, så denne halvdel kræver slet ikke netværk.
+
+Denne er **kun i appen** og sendes aldrig som e-mail — den når hver aktiv bruger ved hver opgradering, og en e-mailkanal ville gøre hver patch-udgivelse til en masseudsendelse. Den enkelte bruger kan stadig slå den fra under **Opdateringsnotifikationer** i sine egne notifikationsindstillinger, hvor e-mailkontakten vises deaktiveret.
+
+### Notifikationer fra udvidelsesbutikken
+
+En tredje kontakt, **Notifikationer fra udvidelsesbutikken**, gør det samme for [udvidelsesbutikken](extensions.md). En gang om dagen læser instansen butikkens offentlige katalog og giver ved ændringer besked til alle brugere, hvis rolle giver `admin.manage_extensions` — den samme tilladelse, der åbner siden Udvidelser. To ting annonceres: en udvidelse udgivet i butikken, som du ikke har installeret, og en nyere version af en, du har.
+
+Travle udgivelsesdage forbliver overskuelige: uanset hvor mange udvidelser der er ændret, får hver administrator **én** notifikation pr. type ("3 udvidelsesopdateringer tilgængelige") og ikke én pr. udvidelse. Hver ændring annonceres **én gang** — et katalog, der ligger uændret i en måned, giver én notifikation, ikke tredive — og et klik åbner fanen Butik inde i Turbo EA.
+
+Den allerførste vellykkede læsning af kataloget annoncerer **ingen** nye udvidelser: en instans, der møder butikken for første gang, ville ellers rapportere hele indholdet. Opdateringer til udvidelser, du allerede har, rapporteres derimod med det samme, fordi de altid er få og kan håndteres straks.
+
+Ligesom versionstjekket er dette **kun en notifikation** — intet hentes eller installeres, og installation er fortsat en bevidst handling på siden Udvidelser. Slås kontakten **fra**, forsvinder den daglige forespørgsel til butikken helt. Den enkelte administrator kan slå rækkerne **Ny udvidelse tilgængelig** og **Udvidelsesopdatering tilgængelig** fra hver for sig i sine egne notifikationsindstillinger.
+
 ## Støt-knap
 
 Vis eller skjul **Støt**-knappen i brugermenuen (avatar). Når den er skjult, ser brugerne ikke længere Støt-knappen i deres profilmenu. Støt-knappen — og dialogen, der forklarer, hvordan man støtter Turbo EA — er altid tilgængelig fra dette indstillingspanel, så administratorer stadig kan nå den, selv når den er skjult i menuen.
 
 Hvis din virksomhed sponsorerer Turbo EA og gerne vil have sit logo vist på turbo-ea.org, så kontakt [sponsorship@turbo-ea.org](mailto:sponsorship@turbo-ea.org).
+
+## TurboRPG (gamificeret datakvalitet)
+
+![Kontakt til TurboRPG-tilstand](../assets/img/da/95c_admin_settings_gamification.png)
+
+**TurboRPG-tilstand** gør datakvalitet til et spil. Slå dette til for at fejre hver gemning, der forbedrer et korts datakvalitet. Det er **slået fra** som standard og gælder for alle; der er ingen indstilling pr. bruger.
+
+Mens det er slået til, afspiller gemning af en ændring, der hæver et korts score, en kort belønning på kortsiden og i kortets eksempelpanel, som når man får liv i et spil:
+
+- et glødende grønt **+X%** (de point, som gemningen tilførte) forlader den gemte sektion – dens overskrift, hvor knappen Gem sidder – og flyver i en bue til **datakvalitetsringen**;
+- ved **nedslaget** blinker ringen, en glorie og et skær i scorens farve breder sig fra den, et glimt fejer hen over den, den popper, dens fyld vokser til den nye score som en livsbjælke, og tallet tæller op;
+- på kortsiden bliver en slank **scorebjælke** med kortets navn og score hæftet under den øverste bjælke, når du er scrollet forbi kortets overskrift; så længe den vises, flyver gevinsten i stedet hen til den. Klik på barens score – chippen med pilen – for at åbne den samme opdeling af datakvaliteten som ved ringen.
+
+En gemning fra overskriften (navnet eller undertypen) eller fra sektionen End of Life har ingen sektion at flyve fra, så **+X%** stiger blot op over ringen.
+
+To øjeblikke tæller som **milepæle** og får et kort konfettiregn med en billedtekst: at nå det grønne bånd (**80%** og derover, *Færdig!*) og at nå **100%** (*Perfekt score!*).
+
+En gemning, der **rydder eller fjerner data** og sænker scoren, afspiller den dæmpede omvendte version, så den opleves som point, der forlader scoren, og ikke som en straf: et rødt **−X%** flyver fra ringen tilbage til sektionen, bjælken tømmes – den tabte bredde vises kortvarigt i rødt – og tallet tæller ned og dæmpes et øjeblik. Der er intet blink, ingen glorie og intet konfettiregn.
+
+Brugere, der har slået **reduceret bevægelse** til i deres operativsystem, ser ingen bevægelse: intet flyver, scoren opdateres med det samme, og en statisk **+X%**-etiket (eller rød **−X%**) vises i to sekunder. Skærmlæsere annoncerer hver ændring én gang (for eksempel *+6,7% datakvalitet* eller *−6,7% datakvalitet*).
 
 ## TurboLens-indstillinger
 

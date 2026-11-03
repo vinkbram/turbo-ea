@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.schemas.risk_mitigation_task import MAX_LEAD_TIME_DAYS, RecurrenceUnitLiteral
 
@@ -10,6 +11,47 @@ from app.schemas.risk_mitigation_task import MAX_LEAD_TIME_DAYS, RecurrenceUnitL
 class StakeholderCreate(BaseModel):
     user_id: str
     role: str  # responsible/accountable/observer
+
+
+class StakeholderBulkOperation(BaseModel):
+    """One add/remove of a (card, user, role) stakeholder assignment.
+
+    The user may be referenced by ``user_id`` or by ``user_email`` (resolved
+    case-insensitively server-side) — the spreadsheet importer round-trips
+    emails, the grid editor already holds ids.
+    """
+
+    row_index: int | None = None
+    action: Literal["add", "remove"] = "add"
+    card_id: str
+    user_id: str | None = None
+    user_email: str | None = None
+    role: str
+
+    @model_validator(mode="after")
+    def _require_user_ref(self) -> StakeholderBulkOperation:
+        if not self.user_id and not self.user_email:
+            raise ValueError("Either user_id or user_email is required")
+        return self
+
+
+class StakeholderBulkRequest(BaseModel):
+    operations: list[StakeholderBulkOperation] = Field(..., min_length=1, max_length=1000)
+    dry_run: bool = False
+
+
+class StakeholderBulkResult(BaseModel):
+    row_index: int | None = None
+    status: Literal["added", "removed", "noop", "error"]
+    error: str | None = None
+
+
+class StakeholderBulkResponse(BaseModel):
+    results: list[StakeholderBulkResult]
+    added: int
+    removed: int
+    failed: int
+    dry_run: bool
 
 
 class CommentCreate(BaseModel):
@@ -28,6 +70,10 @@ class CommentResponse(BaseModel):
     user_display_name: str | None = None
     content: str
     parent_id: str | None = None
+    # The channel behind the create / the last edit (``web``, ``mcp``, ``api``,
+    # ``ext``, ``system``); None for comments made before migration 157.
+    created_via: str | None = None
+    updated_via: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
     replies: list[CommentResponse] = []
@@ -39,6 +85,10 @@ class TodoCreate(BaseModel):
     description: str
     assigned_to: str | None = None
     due_date: str | None = None
+    # Optional in-app deep link rendered on the todo (e.g. an ADR page).
+    # Relative paths only ("/…") — validated in the route so a todo can
+    # never carry an external URL.
+    link: str | None = Field(default=None, max_length=500)
     # Recurrence (card todos only). ``recurrence_unit == "none"`` (the
     # default) creates an ordinary one-shot todo. ``lead_time_days`` is
     # optional — when omitted on a recurring todo the server picks a smart
@@ -72,8 +122,35 @@ class TodoResponse(BaseModel):
     recurrence_unit: str = "none"
     recurrence_interval: int = 1
     lead_time_days: int = 0
+    # External-tracker mirror (extension todos bridge). Read-only over REST —
+    # deliberately absent from TodoCreate/TodoUpdate.
+    external_ref: str | None = None
+    external_url: str | None = None
+    external_source: str | None = None
 
     model_config = {"from_attributes": True}
+
+
+_ALLOWED_DOCUMENT_URL_SCHEMES = ("http://", "https://", "mailto:")
+
+
+def _normalise_document_url(v: str | None) -> str | None:
+    """Strip a document link's URL and require an allowed scheme.
+
+    An empty or whitespace-only value means *no URL* and is stored as
+    ``None`` — the Resources tab already sends ``null`` for an empty field,
+    and on an update ``""`` is how a caller clears the URL. Anything else
+    must start with ``http://``, ``https://`` or ``mailto:``; the check is
+    shared by create and update so the two can never disagree (#1166).
+    """
+    if v is None:
+        return None
+    v = v.strip()
+    if not v:
+        return None
+    if not v.startswith(_ALLOWED_DOCUMENT_URL_SCHEMES):
+        raise ValueError("URL must use http://, https://, or mailto: scheme")
+    return v
 
 
 class DocumentCreate(BaseModel):
@@ -84,13 +161,64 @@ class DocumentCreate(BaseModel):
     @field_validator("url")
     @classmethod
     def validate_url_scheme(cls, v: str | None) -> str | None:
+        return _normalise_document_url(v)
+
+
+class DocumentUpdate(BaseModel):
+    """Partial update of a document link — omitted fields stay unchanged.
+
+    ``url`` may be set to ``null`` (or ``""``) to clear it; ``name`` and
+    ``type`` cannot be blanked.
+    """
+
+    name: str | None = None
+    url: str | None = None
+    type: str | None = None
+
+    @field_validator("url")
+    @classmethod
+    def validate_url_scheme(cls, v: str | None) -> str | None:
+        return _normalise_document_url(v)
+
+    @field_validator("name", "type")
+    @classmethod
+    def validate_not_blank(cls, v: str | None) -> str | None:
         if v is None:
-            return v
+            return None
         v = v.strip()
-        # Only allow http, https, and mailto schemes
-        if not (v.startswith("http://") or v.startswith("https://") or v.startswith("mailto:")):
-            raise ValueError("URL must use http://, https://, or mailto: scheme")
+        if not v:
+            raise ValueError("must not be empty")
         return v
+
+
+class FileAttachmentUpdate(BaseModel):
+    """Rename or re-categorise a file attachment — omitted fields stay as is.
+
+    The bytes are untouched (that is what ``PUT …/content`` is for), so a new
+    ``name`` must keep an extension that maps to the stored format; the route
+    checks that against the row. ``category`` set to ``""`` or ``null`` clears.
+    """
+
+    name: str | None = None
+    category: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def validate_not_blank(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if not v:
+            raise ValueError("must not be empty")
+        return v
+
+    @field_validator("category")
+    @classmethod
+    def normalise_category(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        return v or None
 
 
 class DocumentResponse(BaseModel):
@@ -229,6 +357,9 @@ class WebPortalCreate(BaseModel):
     display_fields: list | None = None
     card_config: dict | None = None
     is_published: bool = False
+    view: str | None = None  # "cards" | "ppm_portfolio"; None → "cards"
+    access_mode: str | None = None  # "public" | "sso"; None → "public"
+    allowed_email_domains: list[str] | None = None
 
 
 class WebPortalUpdate(BaseModel):
@@ -240,6 +371,9 @@ class WebPortalUpdate(BaseModel):
     display_fields: list | None = None
     card_config: dict | None = None
     is_published: bool | None = None
+    view: str | None = None
+    access_mode: str | None = None
+    allowed_email_domains: list[str] | None = None
 
 
 class SavedReportCreate(BaseModel):

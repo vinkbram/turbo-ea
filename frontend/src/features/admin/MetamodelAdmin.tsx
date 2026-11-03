@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
@@ -12,17 +12,12 @@ import DialogTitle from "@mui/material/DialogTitle";
 import DialogContent from "@mui/material/DialogContent";
 import DialogActions from "@mui/material/DialogActions";
 import TextField from "@mui/material/TextField";
-import FormControl from "@mui/material/FormControl";
-import InputLabel from "@mui/material/InputLabel";
-import Select from "@mui/material/Select";
-import MenuItem from "@mui/material/MenuItem";
 import FormControlLabel from "@mui/material/FormControlLabel";
 import Switch from "@mui/material/Switch";
 import Chip from "@mui/material/Chip";
 import IconButton from "@mui/material/IconButton";
 import Tooltip from "@mui/material/Tooltip";
 import Alert from "@mui/material/Alert";
-import CircularProgress from "@mui/material/CircularProgress";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import ColorPicker from "@/components/ColorPicker";
 import IconPicker from "@/components/IconPicker";
@@ -33,55 +28,62 @@ import RegulationsAdmin from "@/features/admin/RegulationsAdmin";
 import ResourceTypesAdmin from "@/features/admin/ResourceTypesAdmin";
 import TagsAdmin from "@/features/admin/TagsAdmin";
 import { useMetamodel } from "@/hooks/useMetamodel";
-import { useFieldLabel } from "@/hooks/useResolveLabel";
 import { api } from "@/api/client";
-import type {
-  CardType as FSType,
-  RelationType as RType,
-  MetamodelTranslations,
-  TranslationMap,
-} from "@/types";
-import { TypeDetailDrawer, MetamodelGraph, RelationTypeValuesDialog } from "./metamodel";
-import { CATEGORIES, CARDINALITY_OPTIONS } from "./metamodel/constants";
-
-/** Remove empty-string entries from a TranslationMap. Returns undefined if all empty. */
-function cleanTranslationMap(map: TranslationMap | undefined): TranslationMap | undefined {
-  if (!map) return undefined;
-  const cleaned: TranslationMap = {};
-  for (const [k, v] of Object.entries(map)) {
-    if (v && v.trim()) cleaned[k] = v.trim();
-  }
-  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
-}
-
-/** Clean a MetamodelTranslations object, removing empty maps. */
-function cleanTranslations(
-  trans: MetamodelTranslations | undefined,
-): MetamodelTranslations | undefined {
-  if (!trans) return undefined;
-  const cleaned: MetamodelTranslations = {};
-  for (const [key, map] of Object.entries(trans)) {
-    const c = cleanTranslationMap(map);
-    if (c) cleaned[key] = c;
-  }
-  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
-}
+import type { CardType as FSType, RelationType as RType } from "@/types";
+import { TypeDetailDrawer, MetamodelGraph } from "./metamodel";
+import RelationsTabContent from "./metamodel/RelationsTabContent";
+import CategoryCombobox from "./metamodel/CategoryCombobox";
+import ManageCategoriesDialog from "./metamodel/ManageCategoriesDialog";
+import { categoryErrorMessage } from "./metamodel/categoryErrors";
+import { useCardTypeCategories } from "@/hooks/useCardTypeCategories";
+import { categoryDisplayName, defaultNewTypeCategory } from "@/lib/cardTypeOrder";
+import { successorRelationKeys } from "@/lib/successorRelation";
+import { useTheme } from "@mui/material/styles";
+import { brand, RAG_COLORS } from "@/theme/tokens";
 
 /* ================================================================== */
 /*  Main Component                                                     */
 /* ================================================================== */
 
+type NewTypeDraft = {
+  key: string;
+  label: string;
+  icon: string;
+  color: string;
+  /** A category registry key, or `null` for uncategorized. */
+  category: string | null;
+  has_hierarchy: boolean;
+  has_successors: boolean;
+  description: string;
+};
+
+function emptyNewType(category: string | null): NewTypeDraft {
+  return {
+    key: "",
+    label: "",
+    icon: "category",
+    color: brand.primary,
+    category,
+    has_hierarchy: false,
+    has_successors: false,
+    description: "",
+  };
+}
+
 export default function MetamodelAdmin() {
-  const { t } = useTranslation(["admin", "common"]);
+  const theme = useTheme();
+  const { t, i18n } = useTranslation(["admin", "common"]);
   const { invalidateCache } = useMetamodel();
-  const fieldLabel = useFieldLabel();
+  const { categories } = useCardTypeCategories();
+  // A new type starts in "Application & Data" — the default before the
+  // registry existed — or, when an instance has none, the first layer.
+  const defaultCategory = defaultNewTypeCategory(categories);
 
   const [tab, setTab] = useState(0);
   const [types, setTypes] = useState<FSType[]>([]);
   const [relationTypes, setRelationTypes] = useState<RType[]>([]);
   const [loading, setLoading] = useState(true);
   const [showHidden, setShowHidden] = useState(false);
-  const [showHiddenRels, setShowHiddenRels] = useState(false);
 
   /* --- Drawer state --- */
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -89,44 +91,9 @@ export default function MetamodelAdmin() {
 
   /* --- Create type dialog --- */
   const [createTypeOpen, setCreateTypeOpen] = useState(false);
-  const [newType, setNewType] = useState({
-    key: "",
-    label: "",
-    icon: "category",
-    color: "#1976d2",
-    category: "Application & Data",
-    has_hierarchy: false,
-    has_successors: false,
-    description: "",
-  });
-
-  /* --- Create relation dialog --- */
-  const [createRelOpen, setCreateRelOpen] = useState(false);
-  const [newRel, setNewRel] = useState({
-    key: "",
-    label: "",
-    reverse_label: "",
-    source_type_key: "",
-    target_type_key: "",
-    cardinality: "1:n" as "1:1" | "1:n" | "n:m",
-    translations: {} as MetamodelTranslations,
-  });
-
-  /* --- Edit relation dialog --- */
-  const [editRelOpen, setEditRelOpen] = useState(false);
-  const [editRel, setEditRel] = useState<(RType & { translations?: MetamodelTranslations }) | null>(null);
-  const [relError, setRelError] = useState<string | null>(null);
-
-  /* --- Manage relation "type" values dialog --- */
-  const [valuesRel, setValuesRel] = useState<RType | null>(null);
-
-  /* --- Delete relation confirmation --- */
-  const [deleteRelConfirm, setDeleteRelConfirm] = useState<{
-    key: string;
-    label: string;
-    builtIn: boolean;
-    instanceCount: number | null; // null = not yet fetched
-  } | null>(null);
+  const [createTypeError, setCreateTypeError] = useState<string | null>(null);
+  const [manageCategoriesOpen, setManageCategoriesOpen] = useState(false);
+  const [newType, setNewType] = useState<NewTypeDraft>(() => emptyNewType(null));
 
   /* ---- Data fetching ---- */
   const fetchData = useCallback(async () => {
@@ -157,148 +124,38 @@ export default function MetamodelAdmin() {
     ? types
     : types.filter((ct) => !ct.is_hidden);
 
-  const displayRelationTypes = (showHiddenRels
-    ? relationTypes
-    : relationTypes.filter((r) => !r.is_hidden)
-  ).filter((r) => !r.key.endsWith("Successor"));
-
-  const autoRelKey =
-    newRel.source_type_key && newRel.target_type_key
-      ? `${newRel.source_type_key}To${newRel.target_type_key}`
-      : "";
-
   /* ---- Handlers ---- */
+  const openCreateType = () => {
+    setNewType(emptyNewType(defaultCategory));
+    setCreateTypeError(null);
+    setCreateTypeOpen(true);
+  };
+
   const handleCreateType = async () => {
-    await api.post("/metamodel/types", {
-      ...newType,
-      fields_schema: [],
-      built_in: false,
-    });
+    try {
+      await api.post("/metamodel/types", {
+        ...newType,
+        fields_schema: [],
+        built_in: false,
+      });
+    } catch (err) {
+      setCreateTypeError(categoryErrorMessage(err, t));
+      return;
+    }
     refresh();
     setCreateTypeOpen(false);
-    setNewType({
-      key: "",
-      label: "",
-      icon: "category",
-      color: "#1976d2",
-      category: "Application & Data",
-      has_hierarchy: false,
-      has_successors: false,
-      description: "",
-    });
+    setNewType(emptyNewType(defaultCategory));
   };
 
-  const handleCreateRelation = async () => {
-    const finalKey = newRel.key || autoRelKey;
-    const { translations: rawTrans, ...rest } = newRel;
-    try {
-      await api.post("/metamodel/relation-types", {
-        ...rest,
-        key: finalKey,
-        attributes_schema: [],
-        built_in: false,
-        translations: cleanTranslations(rawTrans) || undefined,
-      });
-    } catch (e) {
-      setRelError(e instanceof Error ? e.message : t("metamodel.relationSaveFailed"));
-      return;
-    }
-    refresh();
-    setCreateRelOpen(false);
-    setRelError(null);
-    setNewRel({
-      key: "",
-      label: "",
-      reverse_label: "",
-      source_type_key: "",
-      target_type_key: "",
-      cardinality: "1:n",
-      translations: {},
-    });
-  };
+  // Still needed by the card-types tab's per-type relation count: each type's
+  // ONE lineage relation is managed by its "Supports Lineage" toggle, not
+  // counted as an ordinary relation.
+  const successorRelKeys = useMemo(() => successorRelationKeys(relationTypes), [relationTypes]);
 
-  const handleUpdateRelation = async () => {
-    if (!editRel) return;
-    try {
-      await api.patch(`/metamodel/relation-types/${editRel.key}`, {
-        label: editRel.label,
-        reverse_label: editRel.reverse_label,
-        cardinality: editRel.cardinality,
-        translations: cleanTranslations(editRel.translations) || null,
-      });
-    } catch (e) {
-      setRelError(e instanceof Error ? e.message : t("metamodel.relationSaveFailed"));
-      return;
-    }
-    refresh();
-    setEditRelOpen(false);
-    setEditRel(null);
-    setRelError(null);
-  };
-
-  const promptDeleteRelation = (rt: RType) => {
-    setDeleteRelConfirm({
-      key: rt.key,
-      label: `${resolveType(rt.source_type_key)?.label ?? rt.source_type_key} → ${resolveType(rt.target_type_key)?.label ?? rt.target_type_key}`,
-      builtIn: rt.built_in,
-      instanceCount: null,
-    });
-    // Fetch instance count for the warning message
-    api
-      .get<{ instance_count: number }>(`/metamodel/relation-types/${rt.key}/instance-count`)
-      .then((resp) => {
-        setDeleteRelConfirm((prev) =>
-          prev ? { ...prev, instanceCount: resp.instance_count } : null
-        );
-      })
-      .catch(() => {
-        setDeleteRelConfirm((prev) =>
-          prev ? { ...prev, instanceCount: 0 } : null
-        );
-      });
-  };
-
-  const confirmDeleteRelation = async () => {
-    if (!deleteRelConfirm) return;
-    try {
-      const resp = await api.delete<{ status?: string }>(
-        `/metamodel/relation-types/${deleteRelConfirm.key}?force=true`
-      );
-      if (resp?.status === "hidden") {
-        setShowHiddenRels(true);
-      }
-      refresh();
-      setDeleteRelConfirm(null);
-    } catch {
-      // Shouldn't fail with force=true, but just in case
-    }
-  };
-
-  const handleRestoreRelation = async (key: string) => {
-    await api.post(`/metamodel/relation-types/${key}/restore`);
-    refresh();
-  };
-
-  const openCreateRelation = (preselectedTypeKey?: string) => {
-    setNewRel({
-      key: "",
-      label: "",
-      reverse_label: "",
-      source_type_key: preselectedTypeKey || "",
-      target_type_key: "",
-      cardinality: "1:n",
-      translations: {},
-    });
-    setRelError(null);
-    setCreateRelOpen(true);
-  };
-
-  const handleNodeClick = useCallback((key: string) => {
-    setSelectedTypeKey(key);
+  const handleNodeClick = (typeKey: string) => {
+    setSelectedTypeKey(typeKey);
     setDrawerOpen(true);
-  }, []);
-
-  const resolveType = (key: string) => types.find((ct) => ct.key === key);
+  };
 
   /* ================================================================ */
   /*  Render                                                           */
@@ -349,13 +206,22 @@ export default function MetamodelAdmin() {
               }
               label={t("metamodel.showHiddenTypes")}
             />
-            <Button
-              variant="contained"
-              startIcon={<MaterialSymbol icon="add" size={18} />}
-              onClick={() => setCreateTypeOpen(true)}
-            >
-              {t("metamodel.newType")}
-            </Button>
+            <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }}>
+              <Button
+                variant="outlined"
+                startIcon={<MaterialSymbol icon="layers" size={18} />}
+                onClick={() => setManageCategoriesOpen(true)}
+              >
+                {t("metamodel.categories.manage")}
+              </Button>
+              <Button
+                variant="contained"
+                startIcon={<MaterialSymbol icon="add" size={18} />}
+                onClick={openCreateType}
+              >
+                {t("metamodel.newType")}
+              </Button>
+            </Box>
           </Box>
 
           <Box
@@ -373,7 +239,7 @@ export default function MetamodelAdmin() {
               const subtypeCount = (ct.subtypes || []).length;
               const relCount = relationTypes.filter(
                 (r) =>
-                  !r.key.endsWith("Successor") &&
+                  !successorRelKeys.has(r.key) &&
                   (r.source_type_key === ct.key ||
                   r.target_type_key === ct.key),
               ).length;
@@ -416,7 +282,7 @@ export default function MetamodelAdmin() {
                         <MaterialSymbol
                           icon={ct.icon}
                           size={22}
-                          color="#fff"
+                          color={theme.palette.common.white}
                         />
                       </Box>
                       <Box sx={{ minWidth: 0, flex: 1 }}>
@@ -428,7 +294,8 @@ export default function MetamodelAdmin() {
                           color="text.secondary"
                           noWrap
                         >
-                          {ct.category || t("metamodel.uncategorized")}
+                          {categoryDisplayName(ct.category, categories, i18n.language) ??
+                            t("metamodel.uncategorized")}
                         </Typography>
                       </Box>
                       <Tooltip title={ct.is_hidden ? t("common:actions.restore") : t("metamodel.hidden")}>
@@ -444,7 +311,7 @@ export default function MetamodelAdmin() {
                           <MaterialSymbol
                             icon={ct.is_hidden ? "visibility_off" : "visibility"}
                             size={18}
-                            color={ct.is_hidden ? "#f57c00" : "#bbb"}
+                            color={ct.is_hidden ? RAG_COLORS.amber : theme.palette.action.disabled}
                           />
                         </IconButton>
                       </Tooltip>
@@ -525,228 +392,12 @@ export default function MetamodelAdmin() {
       {/* ============================================================ */}
       {tab === 1 && (
         <Box>
-          <Box
-            sx={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              mb: 2,
-            }}
-          >
-            <FormControlLabel
-              control={
-                <Switch
-                  checked={showHiddenRels}
-                  onChange={(e) => setShowHiddenRels(e.target.checked)}
-                />
-              }
-              label={t("metamodel.showHiddenRelations")}
-            />
-            <Button
-              variant="contained"
-              startIcon={<MaterialSymbol icon="add" size={18} />}
-              onClick={() => openCreateRelation()}
-            >
-              {t("metamodel.newRelation")}
-            </Button>
-          </Box>
-
-          {displayRelationTypes.map((rt) => {
-            const srcType = resolveType(rt.source_type_key);
-            const tgtType = resolveType(rt.target_type_key);
-            // "Type" dimensions = the single_select pickers managed via the
-            // Manage relation values dialog. Surface their count as a badge.
-            const typeDims = (rt.attributes_schema ?? []).filter(
-              (f) => f.type === "single_select",
-            );
-            return (
-              <Card key={rt.key} sx={{ mb: 1, opacity: rt.is_hidden ? 0.5 : 1 }}>
-                <CardContent sx={{ py: 1.5, "&:last-child": { pb: 1.5 } }}>
-                  <Box
-                    sx={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 1.5,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    {/* Source type */}
-                    <Box
-                      sx={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 0.5,
-                      }}
-                    >
-                      {srcType && (
-                        <>
-                          <Box
-                            sx={{
-                              width: 12,
-                              height: 12,
-                              borderRadius: "50%",
-                              bgcolor: srcType.color,
-                              flexShrink: 0,
-                            }}
-                          />
-                          <MaterialSymbol
-                            icon={srcType.icon}
-                            size={16}
-                            color={srcType.color}
-                          />
-                        </>
-                      )}
-                      <Typography variant="body2" fontWeight={500}>
-                        {srcType?.label || rt.source_type_key}
-                      </Typography>
-                    </Box>
-
-                    <MaterialSymbol
-                      icon="arrow_forward"
-                      size={16}
-                      color="#bbb"
-                    />
-
-                    {/* Verb */}
-                    <Typography
-                      variant="body2"
-                      fontWeight={600}
-                      color="primary.main"
-                    >
-                      {rt.label}
-                    </Typography>
-
-                    <MaterialSymbol
-                      icon="arrow_forward"
-                      size={16}
-                      color="#bbb"
-                    />
-
-                    {/* Target type */}
-                    <Box
-                      sx={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 0.5,
-                      }}
-                    >
-                      {tgtType && (
-                        <>
-                          <Box
-                            sx={{
-                              width: 12,
-                              height: 12,
-                              borderRadius: "50%",
-                              bgcolor: tgtType.color,
-                              flexShrink: 0,
-                            }}
-                          />
-                          <MaterialSymbol
-                            icon={tgtType.icon}
-                            size={16}
-                            color={tgtType.color}
-                          />
-                        </>
-                      )}
-                      <Typography variant="body2" fontWeight={500}>
-                        {tgtType?.label || rt.target_type_key}
-                      </Typography>
-                    </Box>
-
-                    <Box sx={{ flex: 1 }} />
-
-                    <Chip
-                      size="small"
-                      label={rt.cardinality}
-                      variant="outlined"
-                      sx={{ height: 22, fontSize: 11 }}
-                    />
-                    {rt.built_in && (
-                      <Chip
-                        size="small"
-                        label={t("metamodel.builtIn")}
-                        color="info"
-                        sx={{ height: 22, fontSize: 11 }}
-                      />
-                    )}
-                    {rt.is_hidden && (
-                      <Chip
-                        size="small"
-                        label={t("metamodel.hidden")}
-                        color="warning"
-                        sx={{ height: 22, fontSize: 11 }}
-                      />
-                    )}
-
-                    {typeDims.length > 0 && (
-                      <Tooltip
-                        title={typeDims
-                          .map((f) => fieldLabel(f))
-                          .join(", ")}
-                      >
-                        <Chip
-                          size="small"
-                          color="secondary"
-                          icon={<MaterialSymbol icon="sell" size={13} color="inherit" />}
-                          label={typeDims.length}
-                          sx={{ height: 22, fontSize: 11 }}
-                        />
-                      </Tooltip>
-                    )}
-
-                    {rt.is_hidden ? (
-                      <Tooltip title={t("common:actions.restore")}>
-                        <IconButton
-                          size="small"
-                          onClick={() => handleRestoreRelation(rt.key)}
-                        >
-                          <MaterialSymbol icon="restore" size={18} />
-                        </IconButton>
-                      </Tooltip>
-                    ) : (
-                      <>
-                        <Tooltip title={t("metamodel.manageRelationValues")}>
-                          <IconButton size="small" onClick={() => setValuesRel(rt)}>
-                            <MaterialSymbol icon="label" size={18} />
-                          </IconButton>
-                        </Tooltip>
-                        <Tooltip title={t("common:actions.edit")}>
-                          <IconButton
-                            size="small"
-                            onClick={() => {
-                              setEditRel({ ...rt });
-                              setRelError(null);
-                              setEditRelOpen(true);
-                            }}
-                          >
-                            <MaterialSymbol icon="edit" size={18} />
-                          </IconButton>
-                        </Tooltip>
-                        <Tooltip title={t("common:actions.delete")}>
-                          <IconButton
-                            size="small"
-                            onClick={() => promptDeleteRelation(rt)}
-                          >
-                            <MaterialSymbol icon="delete" size={18} />
-                          </IconButton>
-                        </Tooltip>
-                      </>
-                    )}
-                  </Box>
-                </CardContent>
-              </Card>
-            );
-          })}
-
-          {relationTypes.length === 0 && !loading && (
-            <Typography
-              variant="body2"
-              color="text.secondary"
-              sx={{ textAlign: "center", mt: 2 }}
-            >
-              {t("metamodel.noRelationTypes")}
-            </Typography>
-          )}
+          <RelationsTabContent
+            types={types}
+            relationTypes={relationTypes}
+            onRefresh={refresh}
+            loading={loading}
+          />
         </Box>
       )}
 
@@ -796,17 +447,17 @@ export default function MetamodelAdmin() {
         relationTypes={relationTypes}
         onClose={() => setDrawerOpen(false)}
         onRefresh={refresh}
-        onCreateRelation={(preKey) => openCreateRelation(preKey)}
+        onDeleted={() => {
+          setDrawerOpen(false);
+          setSelectedTypeKey(null);
+          refresh();
+        }}
       />
 
-      {/* ============================================================ */}
-      {/*  Manage Relation Values Dialog                               */}
-      {/* ============================================================ */}
-      <RelationTypeValuesDialog
-        open={!!valuesRel}
-        relationType={valuesRel}
-        onClose={() => setValuesRel(null)}
-        onSaved={refresh}
+      <ManageCategoriesDialog
+        open={manageCategoriesOpen}
+        onClose={() => setManageCategoriesOpen(false)}
+        types={types}
       />
 
       {/* ============================================================ */}
@@ -863,22 +514,19 @@ export default function MetamodelAdmin() {
               label={t("tags.color")}
             />
           </Box>
-          <FormControl fullWidth sx={{ mb: 2 }}>
-            <InputLabel>{t("metamodel.category")}</InputLabel>
-            <Select
-              value={newType.category}
+          <Box sx={{ mb: 2 }}>
+            <CategoryCombobox
               label={t("metamodel.category")}
-              onChange={(e) =>
-                setNewType({ ...newType, category: e.target.value })
-              }
-            >
-              {CATEGORIES.map((c) => (
-                <MenuItem key={c} value={c}>
-                  {c}
-                </MenuItem>
-              ))}
-            </Select>
-          </FormControl>
+              value={newType.category}
+              onChange={(key) => setNewType({ ...newType, category: key })}
+              helperText={t("metamodel.categories.helper")}
+            />
+          </Box>
+          {createTypeError && (
+            <Alert severity="error" sx={{ mb: 2 }}>
+              {createTypeError}
+            </Alert>
+          )}
           <FormControlLabel
             control={
               <Switch
@@ -914,313 +562,6 @@ export default function MetamodelAdmin() {
         </DialogActions>
       </Dialog>
 
-      {/* ============================================================ */}
-      {/*  Create Relation Dialog                                      */}
-      {/* ============================================================ */}
-      <Dialog
-        open={createRelOpen}
-        onClose={() => {
-          setCreateRelOpen(false);
-          setRelError(null);
-        }}
-        maxWidth="sm"
-        fullWidth
-        disableRestoreFocus
-      >
-        <DialogTitle>{t("metamodel.createRelationType")}</DialogTitle>
-        <DialogContent>
-          {relError && (
-            <Alert severity="error" sx={{ mt: 1, mb: 2 }} onClose={() => setRelError(null)}>
-              {relError}
-            </Alert>
-          )}
-          <FormControl fullWidth sx={{ mt: 1, mb: 2 }}>
-            <InputLabel>{t("metamodel.sourceType")}</InputLabel>
-            <Select
-              value={newRel.source_type_key}
-              label={t("metamodel.sourceType")}
-              onChange={(e) => {
-                const src = e.target.value;
-                setNewRel({
-                  ...newRel,
-                  source_type_key: src,
-                  key:
-                    src && newRel.target_type_key
-                      ? `${src}To${newRel.target_type_key}`
-                      : newRel.key,
-                });
-              }}
-            >
-              {types.map((ct) => (
-                <MenuItem key={ct.key} value={ct.key}>
-                  <Box
-                    sx={{ display: "flex", alignItems: "center", gap: 1 }}
-                  >
-                    <Box
-                      sx={{
-                        width: 12,
-                        height: 12,
-                        borderRadius: "50%",
-                        bgcolor: ct.color,
-                      }}
-                    />
-                    <MaterialSymbol icon={ct.icon} size={16} color={ct.color} />
-                    {ct.label}
-                  </Box>
-                </MenuItem>
-              ))}
-            </Select>
-          </FormControl>
-
-          <FormControl fullWidth sx={{ mb: 2 }}>
-            <InputLabel>{t("metamodel.targetType")}</InputLabel>
-            <Select
-              value={newRel.target_type_key}
-              label={t("metamodel.targetType")}
-              onChange={(e) => {
-                const tgt = e.target.value;
-                setNewRel({
-                  ...newRel,
-                  target_type_key: tgt,
-                  key:
-                    newRel.source_type_key && tgt
-                      ? `${newRel.source_type_key}To${tgt}`
-                      : newRel.key,
-                });
-              }}
-            >
-              {types.map((ct) => (
-                <MenuItem key={ct.key} value={ct.key}>
-                  <Box
-                    sx={{ display: "flex", alignItems: "center", gap: 1 }}
-                  >
-                    <Box
-                      sx={{
-                        width: 12,
-                        height: 12,
-                        borderRadius: "50%",
-                        bgcolor: ct.color,
-                      }}
-                    />
-                    <MaterialSymbol icon={ct.icon} size={16} color={ct.color} />
-                    {ct.label}
-                  </Box>
-                </MenuItem>
-              ))}
-            </Select>
-          </FormControl>
-
-          <KeyInput
-            fullWidth
-            label={t("metamodel.keyLabel")}
-            value={newRel.key || autoRelKey}
-            onChange={(v) => setNewRel({ ...newRel, key: v })}
-            sx={{ mb: 2 }}
-            size="small"
-            required={!!newRel.label.trim()}
-          />
-          <TextField
-            fullWidth
-            label={t("metamodel.labelVerb")}
-            value={newRel.label}
-            onChange={(e) => setNewRel({ ...newRel, label: e.target.value })}
-            sx={{ mb: 2 }}
-            error={!newRel.label.trim()}
-          />
-          <TextField
-            fullWidth
-            label={t("metamodel.reverseLabel")}
-            value={newRel.reverse_label}
-            onChange={(e) =>
-              setNewRel({ ...newRel, reverse_label: e.target.value })
-            }
-            sx={{ mb: 2 }}
-          />
-          <FormControl fullWidth>
-            <InputLabel>{t("metamodel.cardinality")}</InputLabel>
-            <Select
-              value={newRel.cardinality}
-              label={t("metamodel.cardinality")}
-              onChange={(e) =>
-                setNewRel({
-                  ...newRel,
-                  cardinality: e.target.value as "1:1" | "1:n" | "n:m",
-                })
-              }
-            >
-              {CARDINALITY_OPTIONS.map((c) => (
-                <MenuItem key={c} value={c}>
-                  {c}
-                </MenuItem>
-              ))}
-            </Select>
-          </FormControl>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setCreateRelOpen(false)}>{t("common:actions.cancel")}</Button>
-          <Button
-            variant="contained"
-            onClick={handleCreateRelation}
-            disabled={
-              !newRel.source_type_key ||
-              !newRel.target_type_key ||
-              !(newRel.key || autoRelKey) ||
-              !newRel.label ||
-              !isValidKey(newRel.key || autoRelKey)
-            }
-          >
-            {t("common:actions.create")}
-          </Button>
-        </DialogActions>
-      </Dialog>
-
-      {/* ============================================================ */}
-      {/*  Edit Relation Dialog                                        */}
-      {/* ============================================================ */}
-      <Dialog
-        open={editRelOpen}
-        onClose={() => {
-          setEditRelOpen(false);
-          setRelError(null);
-        }}
-        maxWidth="sm"
-        fullWidth
-        disableRestoreFocus
-      >
-        <DialogTitle>{t("metamodel.editRelationType")}</DialogTitle>
-        {editRel && (
-          <>
-            <DialogContent>
-              {relError && (
-                <Alert severity="error" sx={{ mt: 1, mb: 2 }} onClose={() => setRelError(null)}>
-                  {relError}
-                </Alert>
-              )}
-              <Box
-                sx={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 1,
-                  mb: 2,
-                  mt: 1,
-                }}
-              >
-                <Typography variant="body2" color="text.secondary">
-                  {resolveType(editRel.source_type_key)?.label ||
-                    editRel.source_type_key}
-                </Typography>
-                <MaterialSymbol
-                  icon="arrow_forward"
-                  size={16}
-                  color="#bbb"
-                />
-                <Typography variant="body2" color="text.secondary">
-                  {resolveType(editRel.target_type_key)?.label ||
-                    editRel.target_type_key}
-                </Typography>
-              </Box>
-              <TextField
-                fullWidth
-                label={t("common:labels.name")}
-                value={editRel.label}
-                onChange={(e) =>
-                  setEditRel({ ...editRel, label: e.target.value })
-                }
-                sx={{ mb: 2 }}
-              />
-              <TextField
-                fullWidth
-                label={t("metamodel.reverseLabel")}
-                value={editRel.reverse_label || ""}
-                onChange={(e) =>
-                  setEditRel({
-                    ...editRel,
-                    reverse_label: e.target.value,
-                  })
-                }
-                sx={{ mb: 2 }}
-              />
-              <FormControl fullWidth>
-                <InputLabel>{t("metamodel.cardinality")}</InputLabel>
-                <Select
-                  value={editRel.cardinality}
-                  label={t("metamodel.cardinality")}
-                  onChange={(e) =>
-                    setEditRel({
-                      ...editRel,
-                      cardinality: e.target.value as "1:1" | "1:n" | "n:m",
-                    })
-                  }
-                >
-                  {CARDINALITY_OPTIONS.map((c) => (
-                    <MenuItem key={c} value={c}>
-                      {c}
-                    </MenuItem>
-                  ))}
-                </Select>
-              </FormControl>
-            </DialogContent>
-            <DialogActions>
-              <Button onClick={() => setEditRelOpen(false)}>{t("common:actions.cancel")}</Button>
-              <Button variant="contained" onClick={handleUpdateRelation}>
-                {t("common:actions.save")}
-              </Button>
-            </DialogActions>
-          </>
-        )}
-      </Dialog>
-
-      {/* ============================================================ */}
-      {/*  Delete Relation Confirmation Dialog                          */}
-      {/* ============================================================ */}
-      <Dialog
-        open={!!deleteRelConfirm}
-        onClose={() => setDeleteRelConfirm(null)}
-        maxWidth="xs"
-        fullWidth
-        disableRestoreFocus
-      >
-        <DialogTitle>{t("metamodel.deleteRelationType")}</DialogTitle>
-        <DialogContent>
-          {deleteRelConfirm && (
-            <>
-              <Typography variant="body2" sx={{ mt: 1, mb: 1 }}>
-                <strong>{deleteRelConfirm.label}</strong>
-              </Typography>
-              {deleteRelConfirm.instanceCount === null ? (
-                <Box sx={{ display: "flex", justifyContent: "center", py: 2 }}>
-                  <CircularProgress size={24} />
-                </Box>
-              ) : deleteRelConfirm.instanceCount > 0 ? (
-                <Alert severity="warning">
-                  <span dangerouslySetInnerHTML={{ __html: t("metamodel.deleteRelHasInstances", { count: deleteRelConfirm.instanceCount }) }} />
-                </Alert>
-              ) : deleteRelConfirm.builtIn ? (
-                <Alert severity="info">
-                  {t("metamodel.deleteRelBuiltInHidden")}
-                </Alert>
-              ) : (
-                <Alert severity="info">
-                  {t("metamodel.deleteRelNoInstances")}
-                </Alert>
-              )}
-            </>
-          )}
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setDeleteRelConfirm(null)}>{t("common:actions.cancel")}</Button>
-          <Button
-            variant="contained"
-            color="error"
-            disabled={deleteRelConfirm?.instanceCount === null}
-            onClick={confirmDeleteRelation}
-          >
-            {deleteRelConfirm?.builtIn && deleteRelConfirm.instanceCount === 0
-              ? t("metamodel.hidden")
-              : t("common:actions.delete")}
-          </Button>
-        </DialogActions>
-      </Dialog>
     </Box>
   );
 }

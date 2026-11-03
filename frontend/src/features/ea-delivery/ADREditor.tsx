@@ -1,6 +1,6 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import { useParams, useNavigate, useSearchParams } from "react-router-dom";
+import { useParams, useNavigate, useSearchParams } from "react-router";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
 import Button from "@mui/material/Button";
@@ -22,12 +22,21 @@ import ListItemButton from "@mui/material/ListItemButton";
 import ListItemIcon from "@mui/material/ListItemIcon";
 import ListItemText from "@mui/material/ListItemText";
 import Link from "@mui/material/Link";
+import useMediaQuery from "@mui/material/useMediaQuery";
+import { useTheme } from "@mui/material/styles";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import RichTextEditor from "./RichTextEditor";
 import SignatureRequestDialog from "./SignatureRequestDialog";
 import { api } from "@/api/client";
+import { useSubmitOnce } from "@/hooks/useSubmitOnce";
 import { useDateFormat } from "@/hooks/useDateFormat";
+import { usePageSubject } from "@/hooks/usePageTitle";
+import { useAuth } from "@/hooks/useAuth";
+import { hasPermission } from "@/components/RequirePermission";
+import { ExtensionBoundary, ExtensionSlot, useExtensionAdrPanels } from "@/lib/extensionHost";
+import { printAdr } from "./adrPrint";
 import type { Card, ArchitectureDecision, SoAWSignatory } from "@/types";
+import { STATUS_COLORS as STATUS_HUES } from "@/theme/tokens";
 
 const STATUS_COLORS: Record<string, "default" | "warning" | "success"> = {
   draft: "default",
@@ -41,10 +50,19 @@ export default function ADREditor() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { formatDate } = useDateFormat();
+  const { user } = useAuth();
+  const adrPanels = useExtensionAdrPanels();
+  const theme = useTheme();
+  const compact = useMediaQuery(theme.breakpoints.down("sm"));
   const isNew = !id;
+  // The record as last loaded, so an export keeps the audit fields (creator,
+  // created / modified dates) the editor has no state for.
+  const loadedRef = useRef<ArchitectureDecision | null>(null);
 
   // ADR state
   const [title, setTitle] = useState("");
+  // Follows the draft title as it is typed, the way a document editor does.
+  usePageSubject(title);
   const [status, setStatus] = useState("draft");
   const [context, setContext] = useState("");
   const [decision, setDecision] = useState("");
@@ -54,6 +72,10 @@ export default function ADREditor() {
   const [revisionNumber, setRevisionNumber] = useState(1);
   const [signatories, setSignatories] = useState<SoAWSignatory[]>([]);
   const [signedAt, setSignedAt] = useState<string | null>(null);
+  // The ADR attributes bag (`ext.*` keys). Passed verbatim to the extension
+  // slots so a contribution can gate itself (e.g. show a jump button only when
+  // it has data) without an extra fetch. Core owns the bag; it is generic here.
+  const [attributes, setAttributes] = useState<Record<string, unknown>>({});
   const [linkedCards, setLinkedCards] = useState<
     { id: string; name: string; type: string }[]
   >([]);
@@ -63,6 +85,12 @@ export default function ADREditor() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [snackbar, setSnackbar] = useState("");
+  // One-shot workflow actions (sign, duplicate, revise, link a card) run one
+  // at a time: a double click must not send the same POST twice, and the
+  // buttons say so while one runs. Save has its own guard: it may not run
+  // twice either, but it must not be blocked by a sign in flight.
+  const action = useSubmitOnce();
+  const save = useSubmitOnce();
 
   // Sign dialog
   const [signDialogOpen, setSignDialogOpen] = useState(false);
@@ -111,6 +139,7 @@ export default function ADREditor() {
     api
       .get<ArchitectureDecision>(`/adr/${id}`)
       .then((adr) => {
+        loadedRef.current = adr;
         setTitle(adr.title);
         setStatus(adr.status);
         setContext(adr.context || "");
@@ -121,6 +150,7 @@ export default function ADREditor() {
         setRevisionNumber(adr.revision_number);
         setSignatories(adr.signatories || []);
         setSignedAt(adr.signed_at);
+        setAttributes(adr.attributes || {});
         setLinkedCards(adr.linked_cards || []);
       })
       .catch(() => setError(t("adr.editor.error.loadFailed")))
@@ -128,11 +158,48 @@ export default function ADREditor() {
   }, [id, t]);
 
   // Save
+  // Exports read the editor's live state, unsaved edits included — the SoAW
+  // editor does the same, so what you see is what you print.
+  const editorAdr = (): ArchitectureDecision => ({
+    related_decisions: [],
+    created_by: null,
+    parent_id: null,
+    created_at: null,
+    updated_at: null,
+    ...(loadedRef.current ?? {}),
+    id: id ?? "",
+    reference_number: referenceNumber,
+    title,
+    status: status as ArchitectureDecision["status"],
+    context,
+    decision,
+    consequences,
+    alternatives_considered: alternatives,
+    signatories,
+    signed_at: signedAt,
+    revision_number: revisionNumber,
+    attributes,
+    linked_cards: linkedCards,
+  });
+
+  const handleExportPdf = () => printAdr(editorAdr());
+
+  const handleExportWord = async () => {
+    try {
+      // Lazy: keeps the docx engine out of the editor chunk until asked for.
+      const { exportAdrsToDocx } = await import("./adrExport");
+      await exportAdrsToDocx([editorAdr()]);
+    } catch {
+      setError(t("adr.export.error"));
+    }
+  };
+
   const handleSave = useCallback(async () => {
     if (!title.trim()) {
       setError(t("adr.editor.titleRequired"));
       return;
     }
+    await save.run(async () => {
     setSaving(true);
     try {
       const payload = {
@@ -155,7 +222,9 @@ export default function ADREditor() {
     } finally {
       setSaving(false);
     }
+    });
   }, [
+    save,
     title,
     context,
     decision,
@@ -168,19 +237,20 @@ export default function ADREditor() {
   ]);
 
   // Duplicate
-  const handleDuplicate = async () => {
-    if (!id) return;
-    try {
-      const dup = await api.post<ArchitectureDecision>(
-        `/adr/${id}/duplicate`,
-        {},
-      );
-      navigate(`/ea-delivery/adr/${dup.id}`);
-      setSnackbar(t("adr.editor.duplicated"));
-    } catch {
-      setError(t("adr.editor.error.duplicateFailed"));
-    }
-  };
+  const handleDuplicate = () =>
+    action.run(async () => {
+      if (!id) return;
+      try {
+        const dup = await api.post<ArchitectureDecision>(
+          `/adr/${id}/duplicate`,
+          {},
+        );
+        navigate(`/ea-delivery/adr/${dup.id}`);
+        setSnackbar(t("adr.editor.duplicated"));
+      } catch {
+        setError(t("adr.editor.error.duplicateFailed"));
+      }
+    });
 
   // Request signatures
   const handleRequestSignatures = async (userIds: string[]) => {
@@ -203,40 +273,42 @@ export default function ADREditor() {
   };
 
   // Sign
-  const handleSign = async () => {
-    if (!id) return;
-    try {
-      const updated = await api.post<ArchitectureDecision>(
-        `/adr/${id}/sign`,
-        {},
-      );
-      setSignatories(updated.signatories || []);
-      setStatus(updated.status);
-      setSignedAt(updated.signed_at);
-      setSnackbar(
-        updated.status === "signed"
-          ? t("adr.editor.documentFullySigned")
-          : t("adr.editor.signatureRecorded"),
-      );
-    } catch {
-      setError(t("adr.editor.error.signFailed"));
-    }
-  };
+  const handleSign = () =>
+    action.run(async () => {
+      if (!id) return;
+      try {
+        const updated = await api.post<ArchitectureDecision>(
+          `/adr/${id}/sign`,
+          {},
+        );
+        setSignatories(updated.signatories || []);
+        setStatus(updated.status);
+        setSignedAt(updated.signed_at);
+        setSnackbar(
+          updated.status === "signed"
+            ? t("adr.editor.documentFullySigned")
+            : t("adr.editor.signatureRecorded"),
+        );
+      } catch {
+        setError(t("adr.editor.error.signFailed"));
+      }
+    });
 
   // Revise
-  const handleRevise = async () => {
-    if (!id) return;
-    try {
-      const rev = await api.post<ArchitectureDecision>(
-        `/adr/${id}/revise`,
-        {},
-      );
-      navigate(`/ea-delivery/adr/${rev.id}`);
-      setSnackbar(t("adr.editor.revised"));
-    } catch {
-      setError(t("adr.editor.error.reviseFailed"));
-    }
-  };
+  const handleRevise = () =>
+    action.run(async () => {
+      if (!id) return;
+      try {
+        const rev = await api.post<ArchitectureDecision>(
+          `/adr/${id}/revise`,
+          {},
+        );
+        navigate(`/ea-delivery/adr/${rev.id}`);
+        setSnackbar(t("adr.editor.revised"));
+      } catch {
+        setError(t("adr.editor.error.reviseFailed"));
+      }
+    });
 
   // Recall signatures
   const handleRecallSignatures = async () => {
@@ -288,7 +360,7 @@ export default function ADREditor() {
 
   const searchCards = async (q: string) => {
     setCardSearch(q);
-    if (q.length < 2) {
+    if (!q.trim()) {
       setSearchResults([]);
       return;
     }
@@ -302,19 +374,20 @@ export default function ADREditor() {
     }
   };
 
-  const handleLinkCard = async (cardId: string) => {
-    if (!id) return;
-    try {
-      const updated = await api.post<ArchitectureDecision>(
-        `/adr/${id}/cards`,
-        { card_id: cardId },
-      );
-      setLinkedCards(updated.linked_cards || []);
-      setCardLinkOpen(false);
-    } catch {
-      setError(t("resources.error.linkFailed"));
-    }
-  };
+  const handleLinkCard = (cardId: string) =>
+    action.run(async () => {
+      if (!id) return;
+      try {
+        const updated = await api.post<ArchitectureDecision>(
+          `/adr/${id}/cards`,
+          { card_id: cardId },
+        );
+        setLinkedCards(updated.linked_cards || []);
+        setCardLinkOpen(false);
+      } catch {
+        setError(t("cards:resources.error.linkFailed"));
+      }
+    });
 
   const handleUnlinkCard = async (cardId: string) => {
     if (!id) return;
@@ -322,7 +395,7 @@ export default function ADREditor() {
       await api.delete(`/adr/${id}/cards/${cardId}`);
       setLinkedCards((prev) => prev.filter((c) => c.id !== cardId));
     } catch {
-      setError(t("resources.error.unlinkFailed"));
+      setError(t("cards:resources.error.unlinkFailed"));
     }
   };
 
@@ -331,22 +404,41 @@ export default function ADREditor() {
   );
   const signedCount = signatories.filter((s) => s.status === "signed").length;
 
+  // Save (on a new decision), Duplicate and New Revision navigate to another
+  // decision and confirm in the same breath, so the page goes from the old
+  // decision to the spinner to the new one while the confirmation shows. Both
+  // returns below are the same two-slot fragment with the toast second, so it
+  // is ONE toast throughout: rendered inside each branch, it was remounted at
+  // every switch, re-animating and restarting its timer.
+  const snackbarEl = (
+    <Snackbar
+      open={!!snackbar}
+      autoHideDuration={3000}
+      onClose={() => setSnackbar("")}
+      message={snackbar}
+    />
+  );
+
   if (loading) {
     return (
-      <Box
-        sx={{
-          display: "flex",
-          justifyContent: "center",
-          alignItems: "center",
-          minHeight: 300,
-        }}
-      >
-        <CircularProgress />
-      </Box>
+      <>
+        <Box
+          sx={{
+            display: "flex",
+            justifyContent: "center",
+            alignItems: "center",
+            minHeight: 300,
+          }}
+        >
+          <CircularProgress />
+        </Box>
+        {snackbarEl}
+      </>
     );
   }
 
   return (
+    <>
     <Box sx={{ maxWidth: 900, mx: "auto", p: 2 }}>
       {/* ── Header ── */}
       <Box
@@ -390,6 +482,58 @@ export default function ADREditor() {
           color={STATUS_COLORS[status] || "default"}
           size="small"
         />
+
+        {/* Preview / PDF / Word — the SoAW editor's export trio, same shape. */}
+        {!isNew &&
+          (compact ? (
+            <Tooltip title={t("editor.preview")}>
+              <IconButton onClick={() => navigate(`/ea-delivery/adr/${id}/preview`)}>
+                <MaterialSymbol icon="visibility" size={20} />
+              </IconButton>
+            </Tooltip>
+          ) : (
+            <Button
+              size="small"
+              startIcon={<MaterialSymbol icon="visibility" size={18} />}
+              sx={{ textTransform: "none" }}
+              onClick={() => navigate(`/ea-delivery/adr/${id}/preview`)}
+            >
+              {t("editor.preview")}
+            </Button>
+          ))}
+        {compact ? (
+          <Tooltip title={t("editor.exportPdf")}>
+            <IconButton onClick={handleExportPdf}>
+              <MaterialSymbol icon="picture_as_pdf" size={20} />
+            </IconButton>
+          </Tooltip>
+        ) : (
+          <Button
+            size="small"
+            startIcon={<MaterialSymbol icon="picture_as_pdf" size={18} />}
+            sx={{ textTransform: "none" }}
+            onClick={handleExportPdf}
+          >
+            {t("editor.pdf")}
+          </Button>
+        )}
+        {!isSigned &&
+          (compact ? (
+            <Tooltip title={t("editor.exportWord")}>
+              <IconButton onClick={handleExportWord}>
+                <MaterialSymbol icon="article" size={20} />
+              </IconButton>
+            </Tooltip>
+          ) : (
+            <Button
+              size="small"
+              startIcon={<MaterialSymbol icon="article" size={18} />}
+              sx={{ textTransform: "none" }}
+              onClick={handleExportWord}
+            >
+              {t("editor.word")}
+            </Button>
+          ))}
       </Box>
 
       {/* ── Signed Banner ── */}
@@ -433,7 +577,7 @@ export default function ADREditor() {
           </Button>
         )}
         {!isNew && status === "in_review" && (
-          <Tooltip title={t("adr.editor.recallSignaturesTooltip")}>
+          <Tooltip title={t("adr.editor.recallSignaturesTooltip")} describeChild>
             <Button
               variant="outlined"
               color="warning"
@@ -453,6 +597,7 @@ export default function ADREditor() {
               color="success"
               startIcon={<MaterialSymbol icon="draw" size={18} />}
               onClick={handleSign}
+              disabled={action.busy}
               sx={{ textTransform: "none" }}
             >
               {t("adr.editor.sign")}
@@ -474,6 +619,7 @@ export default function ADREditor() {
             variant="outlined"
             startIcon={<MaterialSymbol icon="edit_note" size={18} />}
             onClick={handleRevise}
+            disabled={action.busy}
             sx={{ textTransform: "none" }}
           >
             {t("adr.editor.newRevision")}
@@ -484,10 +630,22 @@ export default function ADREditor() {
             variant="outlined"
             startIcon={<MaterialSymbol icon="content_copy" size={18} />}
             onClick={handleDuplicate}
+            disabled={action.busy}
             sx={{ textTransform: "none" }}
           >
             {t("adr.editor.duplicate")}
           </Button>
+        )}
+
+        {/* Generic extension slot in the action row — header-level affordances
+            in line with the buttons above (e.g. a jump to an extension section
+            lower on the page, with at-a-glance chips). Renders nothing when no
+            extension contributes. */}
+        {!isNew && id && (
+          <ExtensionSlot
+            name="adr.header"
+            context={{ adrId: id, status, signed: isSigned, attributes }}
+          />
         )}
       </Box>
 
@@ -605,7 +763,7 @@ export default function ADREditor() {
           </Box>
           {linkedCards.length === 0 ? (
             <Typography variant="body2" color="text.secondary">
-              {t("resources.emptyAdr")}
+              {t("adr.editor.noLinkedCards")}
             </Typography>
           ) : (
             <List dense>
@@ -646,6 +804,31 @@ export default function ADREditor() {
         </Paper>
       )}
 
+      {/* ── Extension ADR panels (SDK 1.3) ── */}
+      {!isNew &&
+        id &&
+        adrPanels
+          .filter(
+            ({ contribution }) =>
+              !contribution.permission ||
+              hasPermission(user?.permissions, contribution.permission),
+          )
+          .map(({ extKey, contribution }) => (
+            <ExtensionBoundary key={`adrpanel:${extKey}:${contribution.id}`} extensionKey={extKey}>
+              {/* Collapse the wrapper when the panel renders nothing (e.g. a
+                  phase-gated panel that hides itself once the ADR is signed) so
+                  it never leaves an empty card behind. */}
+              <Paper sx={{ p: 3, mb: 3, "&:empty": { display: "none" } }}>
+                <contribution.component
+                  adrId={id}
+                  status={status}
+                  signed={isSigned}
+                  readOnly={isSigned}
+                />
+              </Paper>
+            </ExtensionBoundary>
+          ))}
+
       {/* ── Signatories ── */}
       {signatories.length > 0 && (
         <Paper sx={{ p: 3, mb: 3 }}>
@@ -663,7 +846,7 @@ export default function ADREditor() {
                         : "radio_button_unchecked"
                     }
                     size={20}
-                    color={sig.status === "signed" ? "#4caf50" : "#ff9800"}
+                    color={sig.status === "signed" ? STATUS_HUES.success : STATUS_HUES.warning}
                   />
                 </ListItemIcon>
                 <ListItemText
@@ -680,6 +863,17 @@ export default function ADREditor() {
             ))}
           </List>
         </Paper>
+      )}
+
+      {/* Generic extension slot below the signature block: the sanctioned place
+          for post-decision, ADR-scoped content that belongs after sign-off
+          (e.g. value-realization tracking). Renders nothing when no extension
+          contributes. */}
+      {!isNew && id && (
+        <ExtensionSlot
+          name="adr.signature.footer"
+          context={{ adrId: id, status, signed: isSigned, readOnly: false, attributes }}
+        />
       )}
 
       {/* ── Sign Dialog ── */}
@@ -725,7 +919,7 @@ export default function ADREditor() {
                   />
                   {alreadyLinked && (
                     <Chip
-                      label={t("resources.linkAdrDialog.alreadyLinked")}
+                      label={t("adr.editor.alreadyLinked")}
                       size="small"
                       variant="outlined"
                     />
@@ -780,13 +974,9 @@ export default function ADREditor() {
         </DialogActions>
       </Dialog>
 
-      {/* ── Snackbar ── */}
-      <Snackbar
-        open={!!snackbar}
-        autoHideDuration={3000}
-        onClose={() => setSnackbar("")}
-        message={snackbar}
-      />
     </Box>
+    {/* ── Snackbar ── */}
+    {snackbarEl}
+    </>
   );
 }

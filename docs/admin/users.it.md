@@ -56,6 +56,9 @@ Cliccate sull'**icona di modifica** su qualsiasi riga utente per aprire la fines
 - **Password** (solo per utenti locali): Impostate una nuova password. Lasciate vuoto per mantenere la password corrente
 - **Ruolo**: Cambiate il ruolo a livello di applicazione dell'utente
 
+!!! note "Non puoi declassarti né disattivarti da solo"
+    Nella tua riga l'elenco **Ruolo** e il pulsante **Disattiva** sono disabilitati, e anche l'API rifiuta entrambe le modifiche. Un amministratore che abbandona il proprio ruolo perde le schermate di amministrazione con lo stesso clic, e solo un altro amministratore può restituirgliele. Per passare la mano, chiedi a un secondo amministratore di cambiarti il ruolo. Se nessuno riesce più ad accedere come amministratore, segui [Ripristinare l'accesso di amministratore](operations.md#recovering-administrator-access).
+
 #### Collegamento di un account locale esistente a SSO
 
 Se un utente ha già un account locale e la vostra organizzazione abilita SSO, l'utente vedrà l'errore "Un account locale con questa email esiste già" quando tenta di accedere tramite SSO. Per risolvere:
@@ -74,7 +77,7 @@ Usa le caselle di selezione delle righe nella tabella utenti per selezionare pi�
 - **Attiva** / **Disattiva** — inverti `is_active` per la selezione
 - **Elimina** — elimina definitivamente gli utenti selezionati (vengono rimossi solo gli utenti disattivati; gli utenti attivi nella selezione vengono saltati con una spiegazione)
 
-Si applica la protezione «ultimo amministratore»: le modifiche di ruolo in blocco che lascerebbero zero amministratori attivi vengono rifiutate. Lo stesso vale per la disattivazione o l'eliminazione dell'ultimo amministratore.
+Si applica la protezione «ultimo amministratore»: le modifiche di ruolo in blocco che lascerebbero zero amministratori attivi vengono rifiutate. Lo stesso vale per la disattivazione o l'eliminazione dell'ultimo amministratore. Per lo stesso motivo il tuo account viene ignorato dalle modifiche di ruolo e dalle disattivazioni in blocco.
 
 #### Importazione utenti da un foglio di calcolo
 
@@ -119,6 +122,11 @@ La scheda **Ruoli** consente di gestire i ruoli a livello di applicazione. Ogni 
 
 I ruoli personalizzati possono essere creati con controllo granulare dei permessi su inventario, relazioni, stakeholder, commenti, documenti, diagrammi, BPM, report e altro.
 
+Il permesso **Gestisci le dashboard della home page** (`admin.dashboards`, concesso per impostazione predefinita al ruolo Admin) consente a un ruolo di personalizzare la home page: modificare i widget e il layout di ogni dashboard, creare, duplicare, nascondere, riordinare, ripristinare ed eliminare dashboard e scegliere quali ruoli vedono ciascuna. Vedere una dashboard non richiede alcun permesso speciale: ogni widget al suo interno richiede comunque il proprio (per esempio `reports.ea_dashboard` per i grafici della Panoramica). Vedi [Personalizzare le dashboard](../guide/dashboard.md#customizing-dashboards).
+
+Le autorizzazioni valgono per la barra degli indirizzi come per il menu. Una pagina che un ruolo non può aprire mostra l'avviso **Accesso negato** con un collegamento alla dashboard, sia che vi si arrivi dalla navigazione, da un segnalibro o da un link condiviso: nascondere una voce di menu e bloccare la pagina sono sempre la stessa decisione.
+Le autorizzazioni di un ruolo si applicano per impostazione predefinita a ogni tipo di scheda. Un amministratore può restringerle per tipo di scheda — consentendo o negando **Visualizza**, **Crea**, **Modifica**, **Archivia** ed **Elimina** — nella scheda **Autorizzazioni** del tipo di scheda nel [Metamodello](metamodel.md#permissions). Negare **Visualizza** va oltre: le schede di quel tipo scompaiono ovunque per il ruolo, tranne quelle su cui i suoi utenti ricoprono un ruolo di stakeholder (vedi [Nascondere un tipo di scheda a un ruolo](metamodel.md#hiding-a-card-type-from-a-role)).
+
 #### Disattivazione di un utente
 
 Cliccate sull'**icona toggle** nella colonna Azioni per attivare o disattivare un utente. Gli utenti disattivati:
@@ -126,3 +134,9 @@ Cliccate sull'**icona toggle** nella colonna Azioni per attivare o disattivare u
 - Non possono effettuare il login
 - Mantengono i propri dati (card, commenti, cronologia) per scopi di audit
 - Possono essere riattivati in qualsiasi momento
+
+#### Blocco dell'account
+
+Cinque accessi con password falliti di seguito bloccano un account locale per **15 minuti**; fino ad allora viene rifiutata anche la password corretta. Il blocco si rimuove da solo allo scadere dei 15 minuti, e un accesso riuscito azzera il conteggio.
+
+Finché un account è bloccato, la sua riga nella tabella utenti mostra un chip **Bloccato** — passaci sopra con il mouse per vedere quando termina il blocco — e la colonna Azioni offre **Sblocca**. Sblocca rimuove il blocco e azzera subito il conteggio degli errori, così l'utente può accedere immediatamente. Ogni blocco viene registrato nel [registro di audit](audit-log.md) come `auth.login.locked`, e ogni sblocco come `admin.user.unlocked`.

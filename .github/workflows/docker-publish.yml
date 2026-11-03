@@ -31,27 +31,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The `ollama` target is intentionally excluded — it adds only a thin
-        # non-root patch on top of `ollama/ollama:latest` (mkdir + chown +
-        # USER), so rebuilding multi-arch on every main push is wasteful.
-        # Republish manually when upstream changes meaningfully:
-        #   docker buildx build --platform linux/amd64,linux/arm64 \
-        #     --target ollama \
-        #     -t ghcr.io/vincentmakes/turbo-ea/ollama:latest \
-        #     -t ghcr.io/vincentmakes/turbo-ea/ollama:0.70.0 \
-        #     --push .
-        image: [db, backend, frontend, nginx, mcp-server, combined]
+        # Every image docker-compose.yml pulls from GHCR. The optional Ollama
+        # container is not one of them: compose pins upstream's own
+        # `ollama/ollama` tag (2.155.0). Turbo EA published a thin non-root
+        # patch over it in 2.154.0 to 2.154.2 and stopped — the patch added
+        # nothing but a user, and in exchange this workflow was signing,
+        # gating and re-scanning a Go binary the repo cannot rebuild (75
+        # upstream-toolchain alerts on day one). Keep this list identical to
+        # security-scan-published.yml and trivy-reconcile.yml —
+        # backend/tests/services/test_publish_image_matrix.py pins the three.
+        image: [db, backend, frontend, nginx, mcp-server]
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@06116385d9baf250c9f4dcb4858b16962ea869c3 # v4.1.0
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GHCR
-        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -59,7 +59,7 @@ jobs:
 
       - name: Extract image metadata
         id: meta
-        uses: docker/metadata-action@80c7e94dd9b9319bd5eb7a0e0fe9291e23a2a2e9 # v6.1.0
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}/${{ matrix.image }}
           # `latest=auto` only retags `:latest` on push-to-default-branch and
@@ -82,7 +82,7 @@ jobs:
 
       - name: Build and push
         id: build
-        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: Dockerfile
@@ -97,6 +97,38 @@ jobs:
           # actually re-runs against fresh alpine repos. Regular push builds
           # keep the cache for speed (~1m vs ~14m).
           no-cache: ${{ github.event_name != 'push' }}
+          # ...but even on cached `push` builds, always rebuild the runtime
+          # stages so `apk upgrade --no-cache` re-runs against the live alpine
+          # repos. This matters most for RELEASES: a `v*.*.*` tag push is a
+          # `push` event, so `no-cache` above is false and the build is cached —
+          # yet a tag push is what publishes `:latest` (via `latest=auto`).
+          # Without this filter a release could ship `:latest` with a stale
+          # cached apk layer (the curl 8.19.0-r0 vs 8.20.0-r0 gap in July 2026).
+          # The expensive build stages (frontend-build npm ci/build,
+          # backend-build pip) are NOT listed on a branch push, so they stay
+          # cached and builds stay fast. A RELEASE tag adds `backend-build`:
+          # its `pip install` layer is keyed on backend/pyproject.toml alone,
+          # so a fix to a transitive Python dependency (certifi 2026.10.19 for
+          # GHSA-6q48-6c7w-9gw2, out a day before v2.172.0 was tagged) never
+          # reached a release image while that file was unchanged, and the
+          # CRITICAL gate below failed every re-run of the tag. The mcp-server
+          # stage installs in its runtime stage, which the list already covers.
+          #
+          # ⚠️ THE `push` GUARD BELOW IS LOAD-BEARING — DO NOT MAKE THIS
+          # UNCONDITIONAL. buildx hard-rejects `--no-cache` and
+          # `--no-cache-filter` in the same invocation ("cannot currently be
+          # used together"), so the filters may only be emitted on the events
+          # where `no-cache` above is false, i.e. `push`. On `schedule` /
+          # `workflow_dispatch` the full `--no-cache` already rebuilds every
+          # stage, so the filters would be redundant there anyway. Setting
+          # both broke every scheduled and manual run from 2026-07-15 (when
+          # the singular→plural typo fix in #837 made this input take effect)
+          # until it was caught three weeks later.
+          #
+          # NOTE: the input is `no-cache-filters` (plural) — build-push-action
+          # silently ignores the singular form. An empty string is parsed as an
+          # empty list, so no `--no-cache-filter` flag is emitted at all.
+          no-cache-filters: ${{ github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/') && 'backend-build,backend,db,frontend,nginx,mcp-server' || 'backend,db,frontend,nginx,mcp-server') || '' }}
           provenance: true
           sbom: true
 
@@ -104,6 +136,19 @@ jobs:
       # both linux/amd64 and linux/arm64, so one cosign call covers all
       # platforms transparently. Keyless OIDC signing — no cosign key to
       # rotate; verification uses the workflow identity certificate.
+      #
+      # ⚠️ THE SIGNATURE FORMAT IS DECIDED BY THE COSIGN VERSION THE INSTALLER
+      # SHIPS, NOT BY ANYTHING IN THIS FILE. cosign 3 (cosign-installer v4,
+      # Dependabot #631, 2026-06-02) stores the signature as a Sigstore
+      # *bundle*: an OCI 1.1 referrer that GHCR — which has no referrers API —
+      # keeps under the bare `sha256-<digest>` index tag. cosign 2.5 and older
+      # only look for the legacy `sha256-<digest>.sig` tag and report
+      # "no signatures found" on every image since 1.37.0 (#1136). The client
+      # floor documented in docs/admin/supply-chain.md is therefore cosign
+      # ≥ 2.6, and the verify step below runs with EXACTLY that client, so a
+      # future format change turns this job red instead of the next
+      # operator's deploy. Move the floor here and in the docs together —
+      # tests/services/test_publish_workflow_signing.py pins the two.
       - name: Install cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
@@ -112,6 +157,27 @@ jobs:
           IMAGE: ghcr.io/${{ github.repository }}/${{ matrix.image }}
           DIGEST: ${{ steps.build.outputs.digest }}
         run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      # Installed AFTER signing: the installer prepends its install-dir to
+      # PATH and would otherwise shadow the signing binary. The verify step
+      # calls it by absolute path for the same reason.
+      - name: Install cosign at the documented minimum client version
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: v2.6.3
+          install-dir: ${{ runner.temp }}/cosign-floor
+
+      - name: Verify signature with the documented minimum client
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}/${{ matrix.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/docker-publish.yml@${{ github.ref }}
+        run: |
+          "${RUNNER_TEMP}/cosign-floor/cosign" version
+          "${RUNNER_TEMP}/cosign-floor/cosign" verify \
+            --certificate-identity "${IDENTITY}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${IMAGE}@${DIGEST}"
 
       # Two-step Trivy strategy:
       #   1. Observe step (`severity: HIGH,CRITICAL`, `exit-code: 0`) — captures
@@ -141,9 +207,12 @@ jobs:
           # fail on the bare CVE lines.
           trivyignores: .github/trivy-allowlist
 
+      # Guarded on the file existing, not just `always()`: when the build step
+      # fails there is no SARIF, and an unguarded upload adds a second red
+      # "Path does not exist" error that buries the real build failure.
       - name: Upload Trivy SARIF to Security tab
-        if: always()
-        uses: github/codeql-action/upload-sarif@53e96ec3b35fce51c141c0d6f0e31028a448722d # v3
+        if: always() && hashFiles(format('trivy-{0}.sarif', matrix.image)) != ''
+        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
         with:
           sarif_file: trivy-${{ matrix.image }}.sarif
           category: trivy-${{ matrix.image }}
@@ -171,7 +240,7 @@ jobs:
         if: always() && env.DOCKERHUB_PAT != ''
         env:
           DOCKERHUB_PAT: ${{ secrets.DOCKERHUB_PAT }}
-        uses: docker/scout-action@v1
+        uses: docker/scout-action@e7e2a72bf1485d10a58f30696b6c513b261ce4fa # v1.29.0
         with:
           command: cves
           image: ghcr.io/${{ github.repository }}/${{ matrix.image }}@${{ steps.build.outputs.digest }}
@@ -184,7 +253,7 @@ jobs:
 
       - name: Upload Docker Scout SARIF to Security tab
         if: always() && hashFiles(format('scout-{0}.sarif', matrix.image)) != ''
-        uses: github/codeql-action/upload-sarif@53e96ec3b35fce51c141c0d6f0e31028a448722d # v3
+        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
         with:
           sarif_file: scout-${{ matrix.image }}.sarif
           category: scout-${{ matrix.image }}

@@ -1,5 +1,4 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
-import { useNavigate } from "react-router-dom";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
 import Accordion from "@mui/material/Accordion";
@@ -11,7 +10,6 @@ import Chip from "@mui/material/Chip";
 import IconButton from "@mui/material/IconButton";
 import List from "@mui/material/List";
 import ListItem from "@mui/material/ListItem";
-import ListItemText from "@mui/material/ListItemText";
 import Alert from "@mui/material/Alert";
 import LinearProgress from "@mui/material/LinearProgress";
 import Dialog from "@mui/material/Dialog";
@@ -21,27 +19,17 @@ import DialogActions from "@mui/material/DialogActions";
 import { useTranslation } from "react-i18next";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import CardPicker, { type CardOption } from "@/components/CardPicker";
+import ClickableCardName from "@/components/ClickableCardName";
 import { useMetamodel } from "@/hooks/useMetamodel";
+import { hasTypePermission } from "@/components/RequirePermission";
+import { useAuthContext } from "@/hooks/AuthContext";
 import { useTypeLabel } from "@/hooks/useResolveLabel";
-import { api } from "@/api/client";
-import type { Card, Relation, RelationType } from "@/types";
-
-/**
- * Find the successor relation type for a given card type.
- * Convention: key ends with "Successor" and source_type_key === target_type_key === typeKey.
- */
-function findSuccessorRelationType(
-  relationTypes: RelationType[],
-  typeKey: string,
-): RelationType | undefined {
-  return relationTypes.find(
-    (rt) =>
-      !rt.is_hidden &&
-      rt.source_type_key === typeKey &&
-      rt.target_type_key === typeKey &&
-      rt.key.endsWith("Successor"),
-  );
-}
+import { useSyncedExpanded } from "@/hooks/useSyncedExpanded";
+import { api, isAbortError } from "@/api/client";
+import { useLatestRequest } from "@/hooks/useLatestRequest";
+import type { Card, Relation } from "@/types";
+import { findSuccessorRelationType } from "@/lib/successorRelation";
+import { STATUS_COLORS } from "@/theme/tokens";
 
 function SuccessorsSection({
   card,
@@ -53,16 +41,18 @@ function SuccessorsSection({
   initialExpanded?: boolean;
 }) {
   const { t } = useTranslation(["cards", "common"]);
-  const navigate = useNavigate();
   const { getType, relationTypes } = useMetamodel();
   const resolveTypeLabel = useTypeLabel();
   const typeConfig = getType(card.type);
 
   const successorRT = findSuccessorRelationType(relationTypes, card.type);
 
+  const [expanded, setExpanded] = useSyncedExpanded(initialExpanded);
   const [relations, setRelations] = useState<Relation[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  // A failed load: shown instead of the lists, whose empty hints would lie.
+  const [loadError, setLoadError] = useState("");
 
   // Add dialog state
   const [addMode, setAddMode] = useState<"successor" | "predecessor" | null>(null);
@@ -71,22 +61,37 @@ function SuccessorsSection({
 
   // Inline create state
   const [createMode, setCreateMode] = useState(false);
+  // A successor is a new card of this card's own type (discussion #1068).
+  const { user } = useAuthContext();
+  const canCreateOwnType = hasTypePermission(user, "inventory.create", card.type);
   const [createName, setCreateName] = useState("");
   const [createLoading, setCreateLoading] = useState(false);
 
+  // Through the request hook, like the other sections' loads: a reload after a
+  // write that lands late must not overwrite the list a newer one fetched.
+  const listRequest = useLatestRequest();
   const loadRelations = useCallback(() => {
-    if (!successorRT) {
-      setLoading(false);
-      return;
-    }
-    api
-      .get<Relation[]>(`/relations?card_id=${card.id}&type=${successorRT.key}`)
-      .then((rels) => {
+    // Nothing is rendered without the relation type, and it may yet arrive
+    // with the metamodel: the lineage is still to be loaded then.
+    if (!successorRT) return;
+    void listRequest.run(async ({ signal, isCurrent }) => {
+      try {
+        const rels = await api.get<Relation[]>(
+          `/relations?card_id=${card.id}&type=${successorRT.key}`,
+          // Stryker disable next-line ObjectLiteral: the signal only cancels the request on the wire; the stale-reply guard, which is what the tests pin, is isCurrent()
+          { signal },
+        );
+        if (!isCurrent()) return;
         setRelations(rels);
-        setLoading(false);
-      })
-      .catch(() => setLoading(false));
-  }, [card.id, successorRT]);
+        setLoadError("");
+      } catch (err) {
+        if (!isCurrent() || isAbortError(err)) return;
+        setLoadError(err instanceof Error ? err.message : t("common:errors.generic"));
+      } finally {
+        if (isCurrent()) setLoading(false);
+      }
+    });
+  }, [listRequest, card.id, successorRT, t]);
 
   useEffect(loadRelations, [loadRelations]);
 
@@ -162,11 +167,17 @@ function SuccessorsSection({
   };
 
   const handleRemove = async (relId: string) => {
-    await api.delete(`/relations/${relId}`);
-    loadRelations();
+    try {
+      setError("");
+      await api.delete(`/relations/${relId}`);
+      loadRelations();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : t("common:errors.generic"));
+    }
   };
 
   const closeDialog = () => {
+    setError("");
     setAddMode(null);
     setSelected(null);
     setSearch("");
@@ -180,7 +191,7 @@ function SuccessorsSection({
   const totalCount = successors.length + predecessors.length;
 
   return (
-    <Accordion defaultExpanded={initialExpanded} disableGutters>
+    <Accordion expanded={expanded} onChange={(_, v) => setExpanded(v)} disableGutters>
       <AccordionSummary
         expandIcon={<MaterialSymbol icon="expand_more" size={20} />}
       >
@@ -204,6 +215,8 @@ function SuccessorsSection({
         )}
         {loading ? (
           <LinearProgress />
+        ) : loadError ? (
+          <Alert severity="error">{loadError}</Alert>
         ) : (
           <Box>
             {/* Predecessors */}
@@ -244,34 +257,18 @@ function SuccessorsSection({
                             <MaterialSymbol
                               icon="link_off"
                               size={16}
-                              color="#f44336"
+                              color={STATUS_COLORS.error}
                             />
                           </IconButton>
                         ) : undefined
                       }
                     >
-                      <Box
-                        component="div"
-                        onClick={() =>
-                          navigate(`/cards/${rel.target_id}`)
-                        }
-                        sx={{
-                          cursor: "pointer",
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 1,
-                          "&:hover": { textDecoration: "underline" },
-                        }}
-                      >
-                        <MaterialSymbol
-                          icon={typeConfig.icon || "category"}
-                          size={16}
-                          color={typeConfig.color}
-                        />
-                        <ListItemText
-                          primary={rel.target?.name || rel.target_id}
-                        />
-                      </Box>
+                      <ClickableCardName
+                        name={rel.target?.name || rel.target_id}
+                        to={`/cards/${rel.target_id}`}
+                        icon={typeConfig.icon || "category"}
+                        iconColor={typeConfig.color}
+                      />
                     </ListItem>
                   ))}
                 </List>
@@ -331,34 +328,18 @@ function SuccessorsSection({
                             <MaterialSymbol
                               icon="link_off"
                               size={16}
-                              color="#f44336"
+                              color={STATUS_COLORS.error}
                             />
                           </IconButton>
                         ) : undefined
                       }
                     >
-                      <Box
-                        component="div"
-                        onClick={() =>
-                          navigate(`/cards/${rel.source_id}`)
-                        }
-                        sx={{
-                          cursor: "pointer",
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 1,
-                          "&:hover": { textDecoration: "underline" },
-                        }}
-                      >
-                        <MaterialSymbol
-                          icon={typeConfig.icon || "category"}
-                          size={16}
-                          color={typeConfig.color}
-                        />
-                        <ListItemText
-                          primary={rel.source?.name || rel.source_id}
-                        />
-                      </Box>
+                      <ClickableCardName
+                        name={rel.source?.name || rel.source_id}
+                        to={`/cards/${rel.source_id}`}
+                        icon={typeConfig.icon || "category"}
+                        iconColor={typeConfig.color}
+                      />
                     </ListItem>
                   ))}
                 </List>
@@ -418,17 +399,19 @@ function SuccessorsSection({
                   sx={{ mt: 1 }}
                   label={t("successors.search", { type: typeLabel })}
                 />
-                <Button
-                  size="small"
-                  sx={{ mt: 1 }}
-                  startIcon={<MaterialSymbol icon="add" size={16} />}
-                  onClick={() => {
-                    setCreateMode(true);
-                    setCreateName(search);
-                  }}
-                >
-                  {t("successors.createNew", { type: typeLabel })}
-                </Button>
+                {canCreateOwnType && (
+                  <Button
+                    size="small"
+                    sx={{ mt: 1 }}
+                    startIcon={<MaterialSymbol icon="add" size={16} />}
+                    onClick={() => {
+                      setCreateMode(true);
+                      setCreateName(search);
+                    }}
+                  >
+                    {t("successors.createNew", { type: typeLabel })}
+                  </Button>
+                )}
               </>
             ) : (
               <Box

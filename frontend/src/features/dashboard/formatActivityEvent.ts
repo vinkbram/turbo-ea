@@ -1,7 +1,13 @@
 import type { TFunction } from "i18next";
 import type { EventEntry } from "@/types";
-import { STATUS_COLORS, SEVERITY_COLORS } from "@/theme/tokens";
+import {
+  BPM_CALLED_PROCESS_COLOR,
+  CARD_TYPE_COLORS,
+  STATUS_COLORS,
+  SEVERITY_COLORS,
+} from "@/theme/tokens";
 import { formatDateWith, getCachedDateFormat } from "@/hooks/useDateFormat";
+import { toIsoDate } from "@/lib/dates";
 
 export type ActivityCategory =
   | "create"
@@ -17,6 +23,7 @@ export type ActivityCategory =
   | "risk"
   | "document"
   | "comment"
+  | "tag"
   | "diagram"
   | "process"
   | "adr"
@@ -52,6 +59,7 @@ const CATEGORY_ICONS: Record<ActivityCategory, string> = {
   risk: "report",
   document: "attach_file",
   comment: "chat_bubble",
+  tag: "label",
   diagram: "schema",
   process: "account_tree",
   adr: "gavel",
@@ -69,15 +77,16 @@ const CATEGORY_COLORS: Record<ActivityCategory, string> = {
   archive: STATUS_COLORS.neutral,
   restore: STATUS_COLORS.success,
   delete: SEVERITY_COLORS.critical,
-  relation: "#774fcc",
-  stakeholder: "#2889ff",
+  relation: CARD_TYPE_COLORS.DataObject,
+  stakeholder: CARD_TYPE_COLORS.Organization,
   risk: STATUS_COLORS.warning,
-  document: "#0f7eb5",
-  comment: "#0f7eb5",
-  diagram: "#02afa4",
-  process: "#028f00",
-  adr: "#c7527d",
-  soaw: "#2889ff",
+  document: CARD_TYPE_COLORS.Application,
+  comment: CARD_TYPE_COLORS.Application,
+  tag: CARD_TYPE_COLORS.TechCategory,
+  diagram: CARD_TYPE_COLORS.Interface,
+  process: BPM_CALLED_PROCESS_COLOR,
+  adr: CARD_TYPE_COLORS.Objective,
+  soaw: CARD_TYPE_COLORS.Organization,
   notification: STATUS_COLORS.info,
   other: STATUS_COLORS.neutral,
 };
@@ -103,6 +112,7 @@ function categorize(eventType: string): ActivityCategory {
   if (eventType.startsWith("risk.")) return "risk";
   if (eventType.startsWith("document.") || eventType.startsWith("file.")) return "document";
   if (eventType.startsWith("comment.")) return "comment";
+  if (eventType.startsWith("tag.")) return "tag";
   if (eventType.startsWith("process_diagram.")) return "diagram";
   if (eventType.startsWith("process_flow.")) return "process";
   if (eventType.startsWith("adr.")) return "adr";
@@ -120,7 +130,7 @@ export type ActivityFilter = "all" | "cards" | "approvals" | "relations" | "comm
 export function matchesFilter(category: ActivityCategory, filter: ActivityFilter): boolean {
   if (filter === "all") return true;
   if (filter === "cards") {
-    return ["create", "update", "archive", "restore", "delete"].includes(category);
+    return ["create", "update", "archive", "restore", "delete", "tag"].includes(category);
   }
   if (filter === "approvals") {
     return ["approve", "reject", "reset"].includes(category);
@@ -207,7 +217,7 @@ export function dayBucket(
   const target = new Date(d);
   target.setHours(0, 0, 0, 0);
   const dayDiff = Math.round((today.getTime() - target.getTime()) / (1000 * 60 * 60 * 24));
-  const key = target.toISOString().slice(0, 10);
+  const key = toIsoDate(target);
   let label: string;
   if (dayDiff === 0) label = t("dashboard.activity.day.today");
   else if (dayDiff === 1) label = t("dashboard.activity.day.yesterday");

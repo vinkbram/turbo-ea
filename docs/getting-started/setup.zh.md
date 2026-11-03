@@ -51,7 +51,7 @@ docker compose up -d
 
 ## 第 3 步：加载演示数据（可选）
 
-Turbo EA 可以以空状态启动（仅内置元模型）或加载 **NexaTech Industries** 演示数据集，非常适合评估、培训和探索功能。
+Turbo EA 可以以空状态启动（仅内置元模型）或加载 **NexaTech Industries** 演示数据集，非常适合评估、培训和探索功能。该数据集包含应用程序和 IT 组件上的产品徽标、三个已发布的门户网站（应用程序目录、交付组合和流程屋）、一个已发布的图表、已分组和收藏的图表，以及从宏观层级开始的能力地图。
 
 在 `.env` 中**首次启动前**设置 seed 标志：
 
@@ -71,6 +71,11 @@ SEED_DEMO=true
 | `RESET_DB` | `false` | 启动时删除所有表并重新创建 |
 
 `SEED_DEMO=true` 已经包含 BPM 和 PPM 数据 — 您不需要单独设置子集标志。
+
+!!! note "演示数据只加载一次"
+    每个加载器**每次安装只运行一次**并记录该状态。删除演示内容（示例图表、演示问卷）
+    是永久性的：即使仍然设置了 `SEED_DEMO=true`，下次重启也不会恢复。若要重新获取
+    演示数据集，请重置数据库（参见下文的「重置并重新加载」）。
 
 ### 演示管理员账户
 
@@ -167,6 +172,31 @@ TLS_HOST_PORT=443
 
 对于位于现有反向代理（Caddy、Traefik、Cloudflare Tunnel）后的设置，保持 `TURBO_EA_TLS_ENABLED=false`，让代理处理 TLS。
 
+## 网络暴露面
+
+Turbo EA 保存着您整个 IT 版图的全景（应用、供应商、成本和风险），因此请将其作为内部应用运行。它不需要任何来自互联网的入站访问，其可选的出站调用（扩展商店、每日新版本检查、AI 提供商）通过您常规的出站网络发出。
+
+- **不要将其暴露在公共互联网上。** 将其发布在您的私有网络中，或置于内部负载均衡器或 Ingress 之后，而不是公网地址上。
+- **仅允许经批准的企业设备访问。** 通过您的 VPN 或零信任访问网关访问它（例如位于 Cloudflare Tunnel 之前的 Cloudflare Access、Microsoft Entra Private Access 或 Zscaler Private Access），并在身份提供商的条件访问策略中要求使用受管理且合规的设备。
+- **保留单点登录。** 网络限制是对 [SSO](../admin/sso.md) 和角色的补充，而不是替代。
+- **审查谁在登录。** [审计日志](../admin/audit-log.md)会连同客户端 IP 地址记录每一次登录、失败的尝试和账户锁定——这是内部威胁或账户被盗评审的起点。位于负载均衡器或 Ingress 之后时，请在边缘 nginx 上设置 `NGINX_TRUSTED_PROXIES`（并在后端保持 `TRUST_PROXY_HEADERS` 开启），使其记录每个用户的地址而不是负载均衡器的地址——参见[客户端 IP 地址](../admin/audit-log.md#client-ip-address)。
+
+有些功能本就是为了触达该边界之外的人：嵌入外部网站的[已发布图表](../guide/diagrams.md)、公开的[门户网站](../admin/web-portals.md)，以及从其厂商云端连接 [MCP 服务器](../admin/mcp.md)的 AI 助手。它们都需要一条通往 Turbo EA 的路径，因此请审慎启用：能留在内部网络的就留在内部网络，否则只开放它们所需的部分。
+
+[Kubernetes 与云](../admin/kubernetes.md)中的大多数云示例以及[托管容器服务](../admin/managed-containers.md)中的所有模板都会发布一个公共端点，以便首次部署可以访问。这两个页面都说明了如何在投入生产之前将其改为私有。
+
+## 允许嵌入图表（可选）
+
+[已发布的图表](../guide/diagrams.md)可以嵌入到其他站点，例如 Confluence 页面或内网门户，但前提是你先指定该站点。默认情况下，任何外部站点都不能将 Turbo EA 放入框架中。
+
+```dotenv
+TURBO_EA_EMBED_ALLOWED_ORIGINS=https://yourcompany.atlassian.net
+```
+
+多个来源用逗号分隔。重启服务后更改才会生效。
+
+该设置**仅**适用于已发布图表的页面。应用本身（包括图表编辑器）在任何情况下都不可被嵌入；即使不设置该项，已发布链接直接打开时依然可用。
+
 ## 锁定版本
 
 `docker compose pull` 默认拉取 `:latest`。要在生产中锁定特定版本，请设置 `TURBO_EA_TAG`：
@@ -180,6 +210,9 @@ TURBO_EA_TAG=1.0.0 docker compose up -d
 ## 使用现有 PostgreSQL
 
 如果您已经运行托管或共享的 PostgreSQL 实例，请将后端指向它并跳过捆绑的 `db` 服务。
+
+!!! tip "在 Kubernetes 上运行？"
+    [Helm chart](../admin/kubernetes.md) 可在 EKS、AKS、GKE 或任何集群上安装 Turbo EA，并连接到正是这种外部 PostgreSQL；同一页面逐一介绍各家云平台。 没有集群时，[托管容器服务](../admin/managed-containers.md)页面介绍了 Azure Container Apps、Cloud Run 和 ECS Fargate。
 
 在现有服务器上创建数据库和用户：
 
@@ -199,6 +232,32 @@ POSTGRES_PASSWORD=your-password
 ```
 
 然后照常启动：`docker compose up -d`。捆绑的 `db` 服务仍在 `docker-compose.yml` 中定义；您可以让它空闲运行，也可以显式停止它。
+
+### 连接预算
+
+后端以单个进程运行，最多打开 **`DB_POOL_SIZE + DB_MAX_OVERFLOW` 个连接（默认为 30）**。捆绑的 `db` 服务允许 100 个连接，因此默认值在那里从不会造成问题。低价套餐的托管实例通常会将数据库限制在远低于 30，此时 PostgreSQL 会返回：
+
+```
+too many connections for database "turboea"
+```
+
+切换前请检查您的限制：
+
+```sql
+SELECT datname, datconnlimit FROM pg_database WHERE datname = 'turboea';
+SELECT rolname, rolconnlimit FROM pg_roles    WHERE rolname = 'turboea';
+SHOW max_connections;
+```
+
+`datconnlimit` 或 `rolconnlimit` 为 `-1` 表示「无特定限制」；任何低于 30 的值都需要提高上限或缩小连接池：
+
+```dotenv
+DB_POOL_SIZE=8
+DB_MAX_OVERFLOW=2
+DB_POOL_TIMEOUT=30
+```
+
+连接池变小意味着并发处理的请求变少，而不是请求丢失：连接池占满后，请求最多等待 `DB_POOL_TIMEOUT` 秒以获得空闲连接。请为备份和您自己的 `psql` 会话留出几个连接。
 
 ## 验证镜像
 

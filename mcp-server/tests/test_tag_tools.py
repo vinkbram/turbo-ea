@@ -290,11 +290,18 @@ async def test_assign_requires_auth(monkeypatch):
 @pytest.mark.asyncio
 async def test_create_tag_group_dry_run(fake_token):
     get_mock = AsyncMock(return_value=GROUPS)  # dup-check read
-    with patch.object(server.TurboEAClient, "get", get_mock):
+    post_mock, writes = _batch_post_router(write_payload={})
+    with (
+        patch.object(server.TurboEAClient, "get", get_mock),
+        patch.object(server.TurboEAClient, "post", post_mock),
+    ):
         out = await server.create_tag_group("Env", mode="single", restrict_to_types=["Application"])
     data = _parse(out)
     assert data["dry_run"] is True
     assert data["would_create_group"]["mode"] == "single"
+    # The preview is a dry-run batch of its own, and writes nothing.
+    assert data["batch_id"]
+    assert writes == []
 
 
 @pytest.mark.asyncio

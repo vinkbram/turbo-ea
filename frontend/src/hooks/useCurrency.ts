@@ -29,7 +29,10 @@ function _fetchOnce(): Promise<void> {
   if (_inflight) return _inflight;
   _inflight = api
     .get<{ currency: string }>("/settings/currency")
-    .then((r) => notify(r.currency))
+    // Keep the "USD" default on a malformed/empty response: an undefined
+    // currency makes every Intl.NumberFormat below throw, which would take
+    // out every cost display on the page rather than one wrong symbol.
+    .then((r) => { if (r?.currency) notify(r.currency); })
     .catch(() => {
       /* keep default */
     })
@@ -87,9 +90,13 @@ export function useCurrency() {
     };
   }, [baseFmt, currency]);
 
-  /** Short format for tight spaces: e.g. $450k, €1.2M */
+  /** Short format for tight spaces: e.g. $450k, €1.2M. One decimal in the
+   * millions, none in the thousands; the symbol always leads. */
   const fmtShort = useCallback(
     (v: number) => {
+      if (Math.abs(v) >= 1_000_000) {
+        return `${symbol}${(v / 1_000_000).toFixed(1)}M`;
+      }
       if (Math.abs(v) >= 1_000) {
         return `${symbol}${(v / 1_000).toFixed(0)}k`;
       }

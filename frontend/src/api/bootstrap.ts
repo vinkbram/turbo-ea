@@ -25,33 +25,45 @@ import { invalidateCurrency } from "@/hooks/useCurrency";
 import { invalidateBpmEnabled } from "@/hooks/useBpmEnabled";
 import { invalidateComplianceRegulations } from "@/hooks/useComplianceRegulations";
 import { invalidateResourceTypes } from "@/hooks/useResourceTypes";
+import { invalidateCardTypeCategories } from "@/hooks/useCardTypeCategories";
 import { invalidateGrcEnabled } from "@/hooks/useGrcEnabled";
 import { invalidateSponsorButtonEnabled } from "@/hooks/useSponsorButtonEnabled";
+import { invalidateGamificationEnabled } from "@/hooks/useGamificationEnabled";
 import { invalidatePpmEnabled } from "@/hooks/usePpmEnabled";
 import { invalidateArchiveRetentionDays } from "@/hooks/useArchiveRetentionDays";
+import { invalidateAuditLogRetentionDays } from "@/hooks/useAuditLogRetentionDays";
+import { invalidateFiscalYearStart } from "@/hooks/useFiscalYearStart";
 import { invalidateFileUploadsEnabled } from "@/hooks/useFileUploadsEnabled";
 import { invalidateEnabledLocalesGlobal } from "@/hooks/useEnabledLocales";
 import { invalidateLoginBranding } from "@/hooks/useLoginBranding";
+import { invalidateNavbarStyle } from "@/hooks/useNavbarStyle";
 import { SUPPORTED_LOCALES, type SupportedLocale } from "@/i18n";
-import type { ComplianceRegulation, ResourceType } from "@/types";
+import type { CardTypeCategory, ComplianceRegulation, ResourceType } from "@/types";
 
 type BootstrapResponse = {
   currency: string;
   date_format: string;
   app_title: string;
+  navbar_bg: string;
+  navbar_fg: string;
   bpm_enabled: boolean;
   ppm_enabled: boolean;
   turbolens_enabled: boolean;
   grc_enabled: boolean;
   sponsor_button_enabled: boolean;
+  gamification_enabled: boolean;
   file_uploads_enabled: boolean;
   enabled_locales: string[];
   fiscal_year_start: number;
   archive_retention_days: number;
+  audit_log_retention_days: number;
+  mutation_batch_retention_days: number;
   bpm_row_order: string[];
   show_principles_tab: boolean;
   compliance_regulations: ComplianceRegulation[];
   resource_types: ResourceType[];
+  /** Absent on a backend older than the category registry. */
+  card_type_categories?: CardTypeCategory[];
   login_tagline: string;
   login_tagline_hidden: boolean;
   login_help_text: string;
@@ -83,14 +95,35 @@ export function primeBootstrap(): Promise<void> {
 
       invalidateAppTitle(r.app_title);
 
+      // invalidateNavbarStyle validates the hex values itself.
+      invalidateNavbarStyle({ bg: r.navbar_bg, fg: r.navbar_fg });
+
       invalidateBpmEnabled(r.bpm_enabled);
       invalidatePpmEnabled(r.ppm_enabled);
       invalidateGrcEnabled(r.grc_enabled);
       invalidateSponsorButtonEnabled(r.sponsor_button_enabled);
+      // Off unless the backend says true (an older backend omits the key).
+      invalidateGamificationEnabled(r.gamification_enabled === true);
       invalidateFileUploadsEnabled(r.file_uploads_enabled);
 
       if (typeof r.archive_retention_days === "number") {
         invalidateArchiveRetentionDays(r.archive_retention_days);
+      }
+
+      // The hook ignores whichever of the two is missing or non-numeric, so an
+      // older backend without these fields leaves the defaults in place.
+      if (
+        typeof r.audit_log_retention_days === "number" ||
+        typeof r.mutation_batch_retention_days === "number"
+      ) {
+        invalidateAuditLogRetentionDays({
+          auditLogRetentionDays: r.audit_log_retention_days,
+          mutationBatchRetentionDays: r.mutation_batch_retention_days,
+        });
+      }
+
+      if (typeof r.fiscal_year_start === "number") {
+        invalidateFiscalYearStart(r.fiscal_year_start);
       }
 
       const validLocales = r.enabled_locales.filter((l): l is SupportedLocale =>
@@ -107,6 +140,12 @@ export function primeBootstrap(): Promise<void> {
       invalidateResourceTypes(
         Array.isArray(r.resource_types) ? r.resource_types : [],
       );
+
+      // Only prime when the backend sent the list: an older backend has no
+      // registry, and an empty prime would stop the hook fetching it.
+      if (Array.isArray(r.card_type_categories)) {
+        invalidateCardTypeCategories(r.card_type_categories);
+      }
 
       invalidateLoginBranding({
         tagline: r.login_tagline || "",

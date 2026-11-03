@@ -70,16 +70,32 @@ async def stakeholders_env(db):
 # ---------------------------------------------------------------------------
 
 
+async def _viewer_headers(db) -> dict[str, str]:
+    """Headers for a fresh viewer, for tests that run without ``stakeholders_env``."""
+    await create_role(db, key="viewer", label="Viewer", permissions=VIEWER_PERMISSIONS)
+    viewer = await create_user(db, email="roles-viewer@test.com", role="viewer")
+    return auth_headers(viewer)
+
+
 class TestListStakeholderRoles:
+    async def test_list_roles_requires_auth(self, client, db):
+        """The role catalogue is for signed-in pickers only, like every other read here."""
+        resp = await client.get("/api/v1/stakeholder-roles")
+        assert resp.status_code == 401
+        resp = await client.get("/api/v1/stakeholder-roles", params={"type_key": "Application"})
+        assert resp.status_code == 401
+
     async def test_list_roles_empty(self, client, db):
         """Returns empty list when no role definitions exist."""
-        resp = await client.get("/api/v1/stakeholder-roles")
+        headers = await _viewer_headers(db)
+        resp = await client.get("/api/v1/stakeholder-roles", headers=headers)
         assert resp.status_code == 200
         assert resp.json() == []
 
     async def test_list_roles_with_definitions(self, client, db, stakeholders_env):
-        """Returns all unique roles across all types."""
-        resp = await client.get("/api/v1/stakeholder-roles")
+        """Returns all unique roles across all types — to any signed-in user."""
+        headers = auth_headers(stakeholders_env["viewer"])
+        resp = await client.get("/api/v1/stakeholder-roles", headers=headers)
         assert resp.status_code == 200
         data = resp.json()
         keys = {r["key"] for r in data}
@@ -94,20 +110,51 @@ class TestListStakeholderRoles:
         # Create a second type with a different role
         await create_card_type(db, key="ITComponent", label="IT Component")
         await create_stakeholder_role_def(
-            db, card_type_key="ITComponent", key="it_owner", label="IT Owner"
+            db, card_type_key="ITComponent", key="itOwner", label="IT Owner"
         )
 
-        resp = await client.get("/api/v1/stakeholder-roles", params={"type_key": "Application"})
+        resp = await client.get(
+            "/api/v1/stakeholder-roles",
+            params={"type_key": "Application"},
+            headers=auth_headers(stakeholders_env["viewer"]),
+        )
         assert resp.status_code == 200
         keys = {r["key"] for r in resp.json()}
         assert "responsible" in keys
         assert "observer" in keys
-        assert "it_owner" not in keys
+        assert "itOwner" not in keys
+
+    async def test_list_roles_expose_colour(self, client, db, stakeholders_env):
+        """Both branches carry `color` so pickers can render the role's dot."""
+        headers = auth_headers(stakeholders_env["viewer"])
+        for params in ({}, {"type_key": "Application"}):
+            resp = await client.get("/api/v1/stakeholder-roles", params=params, headers=headers)
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data, params
+            for role in data:
+                assert "color" in role, params
+            assert any(r["color"] for r in data), params
+
+    async def test_default_roles_have_no_colour_but_still_carry_the_key(self, client, db):
+        """The hardcoded fallback roles have no colour — the field must still be
+        present (as null) so the frontend can skip the dot rather than crash."""
+        await create_card_type(db, key="Application", label="Application")
+        headers = await _viewer_headers(db)
+        resp = await client.get(
+            "/api/v1/stakeholder-roles", params={"type_key": "Application"}, headers=headers
+        )
+        assert resp.status_code == 200
+        for role in resp.json():
+            assert role["color"] is None
 
     async def test_list_roles_filtered_by_type_key_with_no_defs(self, client, db):
         """Falls back to defaults when no definitions exist for a type."""
         await create_card_type(db, key="Application", label="Application")
-        resp = await client.get("/api/v1/stakeholder-roles", params={"type_key": "Application"})
+        headers = await _viewer_headers(db)
+        resp = await client.get(
+            "/api/v1/stakeholder-roles", params={"type_key": "Application"}, headers=headers
+        )
         assert resp.status_code == 200
         data = resp.json()
         # Should fall back to default roles
@@ -590,3 +637,208 @@ class TestSelfObserve:
             headers=auth_headers(viewer),
         )
         assert delete_resp.status_code == 204
+
+
+# ---------------------------------------------------------------------------
+# POST /stakeholders/bulk  (batched add/remove, spreadsheet importer)
+# ---------------------------------------------------------------------------
+
+
+class TestBulkStakeholders:
+    async def test_bulk_add_by_id_and_email(self, client, db, stakeholders_env):
+        """Ops may reference the user by user_id or (case-insensitive) email."""
+        admin = stakeholders_env["admin"]
+        member = stakeholders_env["member"]
+        viewer = stakeholders_env["viewer"]
+        card = stakeholders_env["card"]
+        resp = await client.post(
+            "/api/v1/stakeholders/bulk",
+            json={
+                "operations": [
+                    {"card_id": str(card.id), "user_id": str(member.id), "role": "responsible"},
+                    {"card_id": str(card.id), "user_email": "VIEWER@test.com", "role": "observer"},
+                ]
+            },
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["added"] == 2
+        assert data["removed"] == 0
+        assert data["failed"] == 0
+        assert data["dry_run"] is False
+        assert [r["status"] for r in data["results"]] == ["added", "added"]
+
+        list_resp = await client.get(
+            f"/api/v1/cards/{card.id}/stakeholders", headers=auth_headers(admin)
+        )
+        by_user = {s["user_id"]: s["role"] for s in list_resp.json()}
+        assert by_user[str(member.id)] == "responsible"
+        assert by_user[str(viewer.id)] == "observer"
+
+    async def test_bulk_add_duplicate_is_noop(self, client, db, stakeholders_env):
+        """Adding an assignment that already exists reports noop, not error."""
+        admin = stakeholders_env["admin"]
+        member = stakeholders_env["member"]
+        card = stakeholders_env["card"]
+        op = {"card_id": str(card.id), "user_id": str(member.id), "role": "responsible"}
+        first = await client.post(
+            "/api/v1/stakeholders/bulk",
+            json={"operations": [op]},
+            headers=auth_headers(admin),
+        )
+        assert first.json()["added"] == 1
+
+        second = await client.post(
+            "/api/v1/stakeholders/bulk",
+            json={"operations": [op]},
+            headers=auth_headers(admin),
+        )
+        data = second.json()
+        assert data["added"] == 0
+        assert data["results"][0]["status"] == "noop"
+
+    async def test_bulk_remove(self, client, db, stakeholders_env):
+        """Remove deletes an existing assignment; removing again is a noop."""
+        admin = stakeholders_env["admin"]
+        member = stakeholders_env["member"]
+        card = stakeholders_env["card"]
+        add = {"card_id": str(card.id), "user_id": str(member.id), "role": "responsible"}
+        await client.post(
+            "/api/v1/stakeholders/bulk",
+            json={"operations": [add]},
+            headers=auth_headers(admin),
+        )
+
+        remove = {**add, "action": "remove"}
+        resp = await client.post(
+            "/api/v1/stakeholders/bulk",
+            json={"operations": [remove]},
+            headers=auth_headers(admin),
+        )
+        data = resp.json()
+        assert data["removed"] == 1
+        assert data["results"][0]["status"] == "removed"
+
+        again = await client.post(
+            "/api/v1/stakeholders/bulk",
+            json={"operations": [remove]},
+            headers=auth_headers(admin),
+        )
+        assert again.json()["results"][0]["status"] == "noop"
+
+        list_resp = await client.get(
+            f"/api/v1/cards/{card.id}/stakeholders", headers=auth_headers(admin)
+        )
+        assert list_resp.json() == []
+
+    async def test_bulk_mixed_batch_partial_success(self, client, db, stakeholders_env):
+        """Bad rows fail individually without rolling back good rows."""
+        admin = stakeholders_env["admin"]
+        member = stakeholders_env["member"]
+        card = stakeholders_env["card"]
+        resp = await client.post(
+            "/api/v1/stakeholders/bulk",
+            json={
+                "operations": [
+                    {
+                        "row_index": 10,
+                        "card_id": str(card.id),
+                        "user_id": str(member.id),
+                        "role": "responsible",
+                    },
+                    {
+                        "row_index": 11,
+                        "card_id": str(card.id),
+                        "user_id": str(member.id),
+                        "role": "nonexistent_role",
+                    },
+                    {
+                        "row_index": 12,
+                        "card_id": str(card.id),
+                        "user_email": "ghost@test.com",
+                        "role": "observer",
+                    },
+                    {
+                        "row_index": 13,
+                        "card_id": str(uuid.uuid4()),
+                        "user_id": str(member.id),
+                        "role": "responsible",
+                    },
+                ]
+            },
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["added"] == 1
+        assert data["failed"] == 3
+        by_row = {r["row_index"]: r for r in data["results"]}
+        assert by_row[10]["status"] == "added"
+        assert "Invalid role" in by_row[11]["error"]
+        assert "User not found" in by_row[12]["error"]
+        assert by_row[13]["error"] == "Card not found"
+
+        list_resp = await client.get(
+            f"/api/v1/cards/{card.id}/stakeholders", headers=auth_headers(admin)
+        )
+        assert len(list_resp.json()) == 1
+
+    async def test_bulk_dry_run_persists_nothing(self, client, db, stakeholders_env):
+        """dry_run validates and reports but rolls everything back."""
+        admin = stakeholders_env["admin"]
+        member = stakeholders_env["member"]
+        card = stakeholders_env["card"]
+        resp = await client.post(
+            "/api/v1/stakeholders/bulk",
+            json={
+                "operations": [
+                    {"card_id": str(card.id), "user_id": str(member.id), "role": "responsible"}
+                ],
+                "dry_run": True,
+            },
+            headers=auth_headers(admin),
+        )
+        data = resp.json()
+        assert data["dry_run"] is True
+        assert data["added"] == 1
+
+        list_resp = await client.get(
+            f"/api/v1/cards/{card.id}/stakeholders", headers=auth_headers(admin)
+        )
+        assert list_resp.json() == []
+
+    async def test_bulk_viewer_gets_per_op_permission_errors(self, client, db, stakeholders_env):
+        """A caller without stakeholders.manage fails per-op, changes nothing."""
+        admin = stakeholders_env["admin"]
+        viewer = stakeholders_env["viewer"]
+        card = stakeholders_env["card"]
+        resp = await client.post(
+            "/api/v1/stakeholders/bulk",
+            json={
+                "operations": [
+                    {"card_id": str(card.id), "user_id": str(viewer.id), "role": "observer"}
+                ]
+            },
+            headers=auth_headers(viewer),
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["failed"] == 1
+        assert data["results"][0]["error"] == "Not enough permissions"
+
+        list_resp = await client.get(
+            f"/api/v1/cards/{card.id}/stakeholders", headers=auth_headers(admin)
+        )
+        assert list_resp.json() == []
+
+    async def test_bulk_requires_user_reference(self, client, db, stakeholders_env):
+        """An op with neither user_id nor user_email is rejected at validation."""
+        admin = stakeholders_env["admin"]
+        card = stakeholders_env["card"]
+        resp = await client.post(
+            "/api/v1/stakeholders/bulk",
+            json={"operations": [{"card_id": str(card.id), "role": "responsible"}]},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 422

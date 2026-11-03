@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
@@ -18,8 +18,11 @@ import Stack from "@mui/material/Stack";
 import TextField from "@mui/material/TextField";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
+import { useTheme } from "@mui/material/styles";
+import LinkifiedText from "@/components/LinkifiedText";
 import { api } from "@/api/client";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import { STATUS_CHIP_COLORS, brand } from "@/theme/tokens";
 import type {
   CataloguePrinciple,
   PrinciplesCataloguePayload,
@@ -38,7 +41,7 @@ function BulletList({ text }: { text: string }) {
           color="text.secondary"
           sx={{ py: 0.1 }}
         >
-          {line.replace(/^[-*•]\s*/, "")}
+          <LinkifiedText text={line.replace(/^[-*•]\s*/, "")} />
         </Typography>
       ))}
     </Box>
@@ -47,6 +50,7 @@ function BulletList({ text }: { text: string }) {
 
 export default function PrinciplesCataloguePage() {
   const { t } = useTranslation(["admin", "common"]);
+  const theme = useTheme();
   const navigate = useNavigate();
 
   const [payload, setPayload] = useState<PrinciplesCataloguePayload | null>(null);
@@ -123,6 +127,21 @@ export default function PrinciplesCataloguePage() {
       setImportResult(result);
       setSelected(new Set());
       setImportOpen(false);
+      // Mark what now exists straight from the response, so the list is right
+      // even if the reload below fails (its error then shows above the list).
+      // A row skipped as `unknown_id` carries an empty id, which the list
+      // already reads as "not imported".
+      const nowExisting = new Map(
+        [...result.created, ...result.skipped].map((r) => [r.catalogue_id, r.principle_id]),
+      );
+      setPayload((prev) =>
+        prev && {
+          ...prev,
+          principles: prev.principles.map((p) =>
+            nowExisting.has(p.id) ? { ...p, existing_principle_id: nowExisting.get(p.id)! } : p,
+          ),
+        },
+      );
       await reload();
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -137,7 +156,7 @@ export default function PrinciplesCataloguePage() {
   return (
     <Box sx={{ maxWidth: 1100, mx: "auto", px: { xs: 2, md: 3 }, py: 3 }}>
       <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 2 }}>
-        <MaterialSymbol icon="bookmark_star" size={28} color="#1976d2" />
+        <MaterialSymbol icon="bookmark_star" size={28} color={brand.primary} />
         <Box sx={{ flex: 1 }}>
           <Typography variant="h5" fontWeight={600}>
             {t("principlesCatalogue.pageTitle")}
@@ -184,7 +203,7 @@ export default function PrinciplesCataloguePage() {
             sx={{ flex: 1, minWidth: 240 }}
             InputProps={{
               startAdornment: (
-                <MaterialSymbol icon="search" size={18} color="#999" style={{ marginRight: 6 }} />
+                <MaterialSymbol icon="search" size={18} color={theme.palette.text.disabled} style={{ marginRight: 6 }} />
               ),
             }}
           />
@@ -207,13 +226,17 @@ export default function PrinciplesCataloguePage() {
             </Button>
           </Stack>
         </Stack>
-        <Typography variant="caption" color="text.secondary" sx={{ mt: 1, display: "block" }}>
-          {t("principlesCatalogue.matchCount", {
-            shown: filtered.length,
-            total: payload?.principles.length ?? 0,
-            importable: totalImportable,
-          })}
-        </Typography>
+        {/* No catalogue yet (loading, or the load failed): no count to give —
+            "0 of 0" would read as an empty catalogue. */}
+        {payload && (
+          <Typography variant="caption" color="text.secondary" sx={{ mt: 1, display: "block" }}>
+            {t("principlesCatalogue.matchCount", {
+              shown: filtered.length,
+              total: payload.principles.length,
+              importable: totalImportable,
+            })}
+          </Typography>
+        )}
       </Paper>
 
       {loading && (
@@ -222,7 +245,10 @@ export default function PrinciplesCataloguePage() {
         </Box>
       )}
 
-      {!loading && filtered.length === 0 && (
+      {/* No catalogue at all means the load failed, not that nothing matches —
+          even once its error has been dismissed. A failed reload keeps the
+          list it had, over which "no matches" stays true. */}
+      {!loading && payload && filtered.length === 0 && (
         <Box
           sx={{
             py: 6,
@@ -232,7 +258,7 @@ export default function PrinciplesCataloguePage() {
             borderRadius: 2,
           }}
         >
-          <MaterialSymbol icon="search_off" size={40} color="#bbb" />
+          <MaterialSymbol icon="search_off" size={40} color={theme.palette.action.disabled} />
           <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
             {t("principlesCatalogue.noMatches")}
           </Typography>
@@ -258,7 +284,7 @@ export default function PrinciplesCataloguePage() {
                   {isImported ? (
                     <Tooltip title={t("principlesCatalogue.alreadyExists")}>
                       <Box sx={{ p: "9px" }}>
-                        <MaterialSymbol icon="check_circle" size={22} color="#2e7d32" />
+                        <MaterialSymbol icon="check_circle" size={22} color={STATUS_CHIP_COLORS.success.text} />
                       </Box>
                     </Tooltip>
                   ) : (
@@ -287,7 +313,7 @@ export default function PrinciplesCataloguePage() {
                     </Stack>
                     {p.description && (
                       <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-                        {p.description}
+                        <LinkifiedText text={p.description} />
                       </Typography>
                     )}
                     <Box sx={{ display: "flex", gap: 3, flexWrap: "wrap" }}>

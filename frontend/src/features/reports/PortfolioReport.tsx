@@ -7,11 +7,7 @@ import MenuItem from "@mui/material/MenuItem";
 import CircularProgress from "@mui/material/CircularProgress";
 import Typography from "@mui/material/Typography";
 import Tooltip from "@mui/material/Tooltip";
-import Drawer from "@mui/material/Drawer";
 import IconButton from "@mui/material/IconButton";
-import List from "@mui/material/List";
-import ListItemButton from "@mui/material/ListItemButton";
-import ListItemText from "@mui/material/ListItemText";
 import Chip from "@mui/material/Chip";
 import Paper from "@mui/material/Paper";
 import Table from "@mui/material/Table";
@@ -28,15 +24,52 @@ import Switch from "@mui/material/Switch";
 import FormControlLabel from "@mui/material/FormControlLabel";
 import ReportShell from "./ReportShell";
 import SaveReportDialog from "./SaveReportDialog";
+import {
+  buildInventorySliceUrl,
+  type InventorySliceFilters,
+  type InventorySliceGroup,
+} from "./portfolioInventoryLink";
 import TimelineSlider from "@/components/TimelineSlider";
-import FilterSelect from "@/components/FilterSelect";
-import TagPicker from "@/components/TagPicker";
-import type { TagGroup } from "@/types";
+import { expandSides, parseSideKey, sideKey } from "@/lib/relationSort";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import {
+  CHART_LABEL_ON_DARK,
+  EOL_WARNING_COLOR,
+  PRINT_COLORS,
+  STATUS_COLORS,
+} from "@/theme";
 import CardDetailSidePanel from "@/components/CardDetailSidePanel";
-import { api } from "@/api/client";
+import { EMPTY_FILTER_KEY } from "@/components/FilterSelect";
+import ColumnCountPicker from "@/components/ColumnCountPicker";
+import {
+  columnGridProps,
+  isColumnCount,
+  nestedColumns,
+  nestedGridProps,
+  CARD_TITLE_MIN_WIDTH,
+  DEFAULT_COLUMNS,
+  type ColumnCount,
+} from "@/components/cardColumns";
+import ReportCardListPanel, { type ReportCardListItem } from "./ReportCardListPanel";
+import CardFilterSection from "./CardFilterSection";
+import {
+  buildRelationFilterOptions,
+  buildRelSubtypes,
+  countActiveFilters,
+  expandRelationFilters,
+  hasActiveFilters,
+  relationTypeKeys,
+  type CardFilterValue,
+} from "./cardFilters";
+import { api, isAbortError } from "@/api/client";
+import { readableTextColor } from "@/lib/color";
+import { toIsoDate } from "@/lib/dates";
 import { useMetamodel } from "@/hooks/useMetamodel";
+import { useReadableCardTypes } from "@/hooks/useReadableCardTypes";
+import { useCardSubtypeLabel } from "@/hooks/useCardSubtypeLabel";
 import { useSavedReport } from "@/hooks/useSavedReport";
+import { useAbortableEffect } from "@/hooks/useLatestRequest";
+import { useDateFormat } from "@/hooks/useDateFormat";
 import { useThumbnailCapture } from "@/hooks/useThumbnailCapture";
 import { useTimeline } from "@/hooks/useTimeline";
 import {
@@ -44,26 +77,46 @@ import {
   useRelationLabel,
   useFieldLabel,
   useOptionLabel,
+  useSubtypeLabel,
 } from "@/hooks/useResolveLabel";
 import { useAiStatus } from "@/hooks/useAiStatus";
 import type { PortfolioInsightsResponse, StructuredInsight } from "@/types";
 import {
+  defaultColorField,
+  facetValues,
+  isGroupableField,
+  rawValues,
+  resolveFacetField,
+} from "@/lib/fieldFacets";
+import {
   appColorBucket,
+  attributeLabel,
   buildColorLegend,
   buildColorSegments,
-  extractRelSubtypes,
+  DEFAULT_APP_COLOR,
   getAppColor,
   getAppColorLabel,
-  LIFECYCLE_PHASES,
-  matchesFilters,
-  parseDate,
+  isAppAliveAtDate,
+  isRetiredByDate,
+  matchesStaticFilters,
   pickSelectFields,
   relationMemberMatchesSubtypeFilters,
-  relSubtypeComposite,
+  relationOnSide,
   REL_SUBTYPE_PREFIX,
   resolveColorBy,
   UNSET_COLOR,
 } from "./portfolioHelpers";
+import {
+  classifyTimelineChange,
+  computeTimelineMilestones,
+  computeTimelineRange,
+} from "./timelineRange";
+import {
+  PULSE_COLORS,
+  TIMELINE_PULSE_KEYFRAMES,
+  useMilestoneSpotlight,
+} from "./useMilestoneSpotlight";
+import type { PulseKind } from "./useMilestoneSpotlight";
 import type {
   AppData,
   ColorLabels,
@@ -117,26 +170,26 @@ interface DrawerData {
   /** Per-app member ids for nested groups, where rolled-up cards belong to
    * different (deeper) members than the clicked node. */
   appMemberIds?: Record<string, string>;
+  /** The group this drawer shows, for the "View in inventory" deep-link.
+   * Unset for nested-hierarchy nodes — a rolled-up subtree slice is not
+   * representable as an inventory filter. */
+  groupRef?: InventorySliceGroup | "ungrouped";
 }
 
 /* ------------------------------------------------------------------ */
 /*  Helpers                                                            */
 /* ------------------------------------------------------------------ */
 
-function isLightColor(hex: string): boolean {
-  const c = hex.replace("#", "");
-  if (c.length < 6) return true;
-  const r = parseInt(c.substring(0, 2), 16);
-  const g = parseInt(c.substring(2, 4), 16);
-  const b = parseInt(c.substring(4, 6), 16);
-  return (r * 299 + g * 587 + b * 114) / 1000 > 160;
-}
-
 /* ------------------------------------------------------------------ */
 /*  Grouping logic                                                     */
 /* ------------------------------------------------------------------ */
 
-type GroupByMode = { kind: "attribute"; fieldKey: string } | { kind: "relation"; typeKey: string };
+type GroupByMode =
+  | { kind: "attribute"; fieldKey: string }
+  /** `relTypeKey` narrows the axis to ONE relation type; without it the axis
+   *  means "related to `typeKey` at all", which is what every saved report
+   *  carrying a `rel:<cardType>` key has always meant. */
+  | { kind: "relation"; typeKey: string; relTypeKey?: string };
 
 function groupApps(
   apps: AppData[],
@@ -156,7 +209,8 @@ function groupApps(
 
     for (const opt of options) buckets.set(opt.key, []);
     for (const app of apps) {
-      const val = (app.attributes || {})[mode.fieldKey] as string | undefined;
+      const raw = (app.attributes || {})[mode.fieldKey];
+      const val = field ? facetValues(field, raw)[0] : undefined;
       if (val && buckets.has(val)) {
         buckets.get(val)!.push(app);
       } else {
@@ -182,6 +236,7 @@ function groupApps(
     const seen = new Set<string>();
     for (const rel of app.relations) {
       if (rel.related_type !== mode.typeKey) continue;
+      if (mode.relTypeKey && !relationOnSide(rel, mode.relTypeKey)) continue;
       if (!buckets.has(rel.related_id) || seen.has(rel.related_id)) continue;
       if (memberMatch && !memberMatch(app, rel.related_id)) continue;
       seen.add(rel.related_id);
@@ -213,16 +268,23 @@ function AppChip({
   colorLabels,
   colorMemberId,
   onClick,
+  pulse,
+  dimmed,
 }: {
   app: AppData;
   colorRes: ColorResolution;
   colorLabels: ColorLabels;
   colorMemberId?: string;
   onClick: () => void;
+  /** Mark-click spotlight: this chip's card changes at the clicked mark. */
+  pulse?: PulseKind;
+  /** A spotlight is running and this chip is not part of it. */
+  dimmed?: boolean;
 }) {
   const color = getAppColor(app, colorRes, colorLabels, colorMemberId);
   const colorLabel = getAppColorLabel(app, colorRes, colorLabels, colorMemberId);
-  const light = isLightColor(color);
+  // `readableTextColor` answers white for a dark fill, so anything else is a light one.
+  const light = readableTextColor(color) !== CHART_LABEL_ON_DARK;
   const tip = colorLabel ? `${app.name} \u2014 ${colorLabel}` : app.name;
 
   return (
@@ -236,12 +298,17 @@ function AppChip({
         }}
         sx={{
           bgcolor: color,
-          color: light ? "#333" : "#fff",
+          color: light ? PRINT_COLORS.text : "common.white",
           fontWeight: 500,
           fontSize: "0.72rem",
           maxWidth: 180,
           cursor: "pointer",
           "&:hover": { opacity: 0.85 },
+          ...(dimmed && { opacity: 0.3, transition: "opacity 0.2s, box-shadow 0.2s" }),
+          ...(pulse && {
+            boxShadow: `0 0 0 3px ${PULSE_COLORS[pulse]}55`,
+            animation: `tl-pulse-${pulse} 0.65s ease-in-out 2`,
+          }),
         }}
       />
     </Tooltip>
@@ -256,6 +323,8 @@ function GroupCard({
   onGroupClick,
   onAppClick,
   countLabel,
+  pulseCards,
+  pulsing,
 }: {
   group: GroupData;
   colorRes: ColorResolution;
@@ -265,6 +334,8 @@ function GroupCard({
   onGroupClick: (g: GroupData) => void;
   onAppClick: (id: string) => void;
   countLabel: (count: number) => string;
+  pulseCards: Record<string, PulseKind>;
+  pulsing: boolean;
 }) {
   const count = group.apps.length;
 
@@ -298,13 +369,14 @@ function GroupCard({
           borderBottom: count > 0 ? 1 : "none",
           borderColor: "divider",
           display: "flex",
+          flexWrap: "wrap",
           alignItems: "center",
           gap: 1,
         }}
       >
         <Typography
           variant="subtitle2"
-          sx={{ fontWeight: 700, flex: 1 }}
+          sx={{ fontWeight: 700, flex: 1, minWidth: CARD_TITLE_MIN_WIDTH }}
           noWrap
         >
           {group.label}
@@ -350,7 +422,7 @@ function GroupCard({
       {/* App chips */}
       {count > 0 && (
         <Box sx={{ p: 1.5, display: "flex", flexWrap: "wrap", gap: 0.5, flex: 1 }}>
-          {group.apps
+          {[...group.apps]
             .sort((a, b) => a.name.localeCompare(b.name))
             .map((app) => (
               <AppChip
@@ -360,6 +432,8 @@ function GroupCard({
                 colorLabels={colorLabels}
                 colorMemberId={colorMemberId}
                 onClick={() => onAppClick(app.id)}
+                pulse={pulseCards[app.id]}
+                dimmed={pulsing && !pulseCards[app.id]}
               />
             ))}
         </Box>
@@ -371,15 +445,23 @@ function GroupCard({
 function NestedGroupCard({
   node,
   displayLevel,
+  columns,
+  depth = 1,
   colorRes,
   colorLabels,
   perMemberColor,
   onNodeClick,
   onAppClick,
   countLabel,
+  pulseCards,
+  pulsing,
 }: {
   node: GroupNode;
   displayLevel: number;
+  /** The toolbar's top-level pick; the children grid tapers from it. */
+  columns: ColumnCount;
+  /** 1-based depth of THIS card, relative to the rendered root. */
+  depth?: number;
   colorRes: ColorResolution;
   colorLabels: ColorLabels;
   /** When colouring by a relation subtype, each chip uses its own member. */
@@ -387,6 +469,8 @@ function NestedGroupCard({
   onNodeClick: (n: GroupNode) => void;
   onAppClick: (id: string) => void;
   countLabel: (count: number) => string;
+  pulseCards: Record<string, PulseKind>;
+  pulsing: boolean;
 }) {
   const isLeaf = isLeafAtDepth(node, displayLevel);
   const visibleApps = useMemo(
@@ -409,6 +493,7 @@ function NestedGroupCard({
         borderBottom: 1,
         borderColor: "divider",
         display: "flex",
+        flexWrap: "wrap",
         alignItems: "center",
         gap: 1,
         cursor: "pointer",
@@ -419,7 +504,11 @@ function NestedGroupCard({
         onNodeClick(node);
       }}
     >
-      <Typography variant="subtitle2" sx={{ fontWeight: 700, flex: 1 }} noWrap>
+      <Typography
+        variant="subtitle2"
+        sx={{ fontWeight: 700, flex: 1, minWidth: CARD_TITLE_MIN_WIDTH }}
+        noWrap
+      >
         {node.label}
       </Typography>
       <Chip
@@ -468,6 +557,8 @@ function NestedGroupCard({
           colorLabels={colorLabels}
           colorMemberId={perMemberColor ? entry.memberId : undefined}
           onClick={() => onAppClick(entry.app.id)}
+          pulse={pulseCards[entry.app.id]}
+          dimmed={pulsing && !pulseCards[entry.app.id]}
         />
       ))}
     </Box>
@@ -508,18 +599,27 @@ function NestedGroupCard({
       {header}
       {colorBar}
       {chips}
-      <Box sx={{ p: 1.5, display: "flex", flexWrap: "wrap", gap: 1.5, alignItems: "flex-start" }}>
+      <Box
+        {...nestedGridProps(nestedColumns(columns, depth + 1), {
+          gap: 1.5,
+          sx: { p: 1.5, alignItems: "start" },
+        })}
+      >
         {node.children.map((child) => (
-          <Box key={child.key} sx={{ flex: "1 1 220px", minWidth: 200 }}>
+          <Box key={child.key}>
             <NestedGroupCard
               node={child}
               displayLevel={displayLevel}
+              columns={columns}
+              depth={depth + 1}
               colorRes={colorRes}
               colorLabels={colorLabels}
               perMemberColor={perMemberColor}
               onNodeClick={onNodeClick}
               onAppClick={onAppClick}
               countLabel={countLabel}
+              pulseCards={pulseCards}
+              pulsing={pulsing}
             />
           </Box>
         ))}
@@ -554,12 +654,17 @@ export default function PortfolioReport({
   titleOverride,
 }: PortfolioReportProps = {}) {
   const { t } = useTranslation(["reports", "common"]);
+  const { formatDate } = useDateFormat();
   const theme = useTheme();
   const { types: metamodelTypes } = useMetamodel();
+  // The type selector offers only the types the user may see.
+  const readableTypes = useReadableCardTypes("module");
   const typeLabel = useTypeLabel();
   const relLabel = useRelationLabel();
   const fieldLabel = useFieldLabel();
   const optLabel = useOptionLabel();
+  const subtypeLabel = useCardSubtypeLabel();
+  const subtypeDefLabel = useSubtypeLabel();
   const saved = useSavedReport(savedReportKey);
   const { chartRef, thumbnail, captureAndSave } = useThumbnailCapture(() => saved.setSaveDialogOpen(true));
 
@@ -570,6 +675,7 @@ export default function PortfolioReport({
   // gate the defaults- and persist-effects so they don't fire while data is
   // stale (between picking a new type and the fresh fetch resolving).
   const [dataCardType, setDataCardType] = useState<string | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [drawer, setDrawer] = useState<DrawerData | null>(null);
   const [sidePanelCardId, setSidePanelCardId] = useState<string | null>(null);
   const [view, setView] = useState<"chart" | "table">("chart");
@@ -590,6 +696,7 @@ export default function PortfolioReport({
   // Nested groups (only offered when grouping by a hierarchical related type)
   const [nestedGroups, setNestedGroups] = useState(false);
   const [groupDepth, setGroupDepth] = useState(2);
+  const [columns, setColumns] = useState<ColumnCount>(DEFAULT_COLUMNS);
 
   // Filters
   const [attrFilters, setAttrFilters] = useState<Record<string, string[]>>({});
@@ -597,7 +704,13 @@ export default function PortfolioReport({
   // Keyed by RelSubtype.composite (`relTypeKey::fieldKey`).
   const [relSubtypeFilters, setRelSubtypeFilters] = useState<Record<string, string[]>>({});
   const [tagFilterIds, setTagFilterIds] = useState<string[]>([]);
-  const [showAllRelFilters, setShowAllRelFilters] = useState(false);
+  // The card's own subtype keys (#1294); EMPTY_FILTER_KEY means "no subtype".
+  const [subtypeFilters, setSubtypeFilters] = useState<string[]>([]);
+  // A related-card pick also covers the cards beneath it (#1305).
+  const [includeDescendants, setIncludeDescendants] = useState(false);
+  // Fold the (tall) filter block away. Expanded by default; persisted with
+  // the rest of the report config, so a missing key means expanded.
+  const [filtersCollapsed, setFiltersCollapsed] = useState(false);
 
   // Timeline
   const tl = useTimeline();
@@ -620,8 +733,12 @@ export default function PortfolioReport({
       if (cfg.relationFilters) setRelationFilters(cfg.relationFilters as Record<string, string[]>);
       if (cfg.relSubtypeFilters)
         setRelSubtypeFilters(cfg.relSubtypeFilters as Record<string, string[]>);
+      if (Array.isArray(cfg.subtypeFilters)) setSubtypeFilters(cfg.subtypeFilters as string[]);
+      if (cfg.includeDescendants != null) setIncludeDescendants(!!cfg.includeDescendants);
+      if (cfg.filtersCollapsed != null) setFiltersCollapsed(!!cfg.filtersCollapsed);
       if (cfg.nestedGroups != null) setNestedGroups(!!cfg.nestedGroups);
       if (cfg.groupDepth != null) setGroupDepth(cfg.groupDepth as number);
+      if (isColumnCount(cfg.columns)) setColumns(cfg.columns);
       // Migrate prior `{groupId: tagIds[]}` shape to a flat `string[]`
       if (cfg.tagFilterIds) {
         setTagFilterIds(cfg.tagFilterIds as string[]);
@@ -640,7 +757,7 @@ export default function PortfolioReport({
     }
   }, [saved.loadedConfig]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const getConfig = () => ({ cardType, view, groupByRaw, colorBy, search, attrFilters, relationFilters, relSubtypeFilters, tagFilterIds, timelineDate: tl.persistValue, sortK, sortD, nestedGroups, groupDepth });
+  const getConfig = () => ({ cardType, view, groupByRaw, colorBy, search, attrFilters, relationFilters, relSubtypeFilters, subtypeFilters, tagFilterIds, includeDescendants, timelineDate: tl.persistValue, sortK, sortD, nestedGroups, groupDepth, columns, filtersCollapsed });
 
   // Auto-persist config to localStorage. Skip the very first run so that on
   // mount we don't overwrite a previously-saved config with the initial
@@ -657,7 +774,7 @@ export default function PortfolioReport({
     }
     if (dataCardType !== cardType) return;
     saved.persistConfig(getConfig());
-  }, [cardType, dataCardType, view, groupByRaw, colorBy, search, attrFilters, relationFilters, relSubtypeFilters, tagFilterIds, tl.timelineDate, sortK, sortD, nestedGroups, groupDepth]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [cardType, dataCardType, view, groupByRaw, colorBy, search, attrFilters, relationFilters, relSubtypeFilters, subtypeFilters, tagFilterIds, includeDescendants, tl.timelineDate, sortK, sortD, nestedGroups, groupDepth, columns, filtersCollapsed]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Reset all parameters to defaults
   const handleReset = useCallback(() => {
@@ -670,35 +787,47 @@ export default function PortfolioReport({
     setAttrFilters({});
     setRelationFilters({});
     setRelSubtypeFilters({});
+    setSubtypeFilters([]);
     setTagFilterIds([]);
-    setShowAllRelFilters(false);
+    setIncludeDescendants(false);
+    setFiltersCollapsed(false);
     tl.reset();
     setSortK("name");
     setSortD("asc");
     setNestedGroups(false);
     setGroupDepth(2);
+    setColumns(DEFAULT_COLUMNS);
     setDefaultsApplied(false);
   }, [saved, initialCardType]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Fetch data — refetches whenever the user picks a different card type.
-  useEffect(() => {
-    let cancelled = false;
-    const fetchedFor = cardType;
-    setData(null);
-    setDataCardType(null);
-    setAiInsights(null);
-    setAiOpen(false);
-    api
-      .get<ApiResponse>(`/reports/app-portfolio?type=${encodeURIComponent(cardType)}`)
-      .then((r) => {
-        if (cancelled) return;
+  // A superseded request is aborted and its response discarded, so switching
+  // types quickly can't leave the chart showing the previous type (#882).
+  useAbortableEffect(
+    async ({ signal, isCurrent }) => {
+      const fetchedFor = cardType;
+      setData(null);
+      setDataCardType(null);
+      setLoadFailed(false);
+      setAiInsights(null);
+      setAiOpen(false);
+      try {
+        const r = await api.get<ApiResponse>(
+          `/reports/app-portfolio?type=${encodeURIComponent(cardType)}`,
+          { signal },
+        );
+        if (!isCurrent()) return;
         setData(r);
         setDataCardType(fetchedFor);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [cardType]);
+      } catch (err) {
+        if (!isCurrent() || isAbortError(err)) return;
+        // Without this the report spun forever: `data` stayed null and nothing
+        // ever reset it.
+        setLoadFailed(true);
+      }
+    },
+    [cardType],
+  );
 
   // Switching card types invalidates field/relation/tag selections because
   // the keys they reference don't exist on the new type. Clear them so the
@@ -711,78 +840,96 @@ export default function PortfolioReport({
     setAttrFilters({});
     setRelationFilters({});
     setRelSubtypeFilters({});
+    setSubtypeFilters([]);
     setTagFilterIds([]);
-    setShowAllRelFilters(false);
     setNestedGroups(false);
     setGroupDepth(2);
     setDefaultsApplied(false);
   }, [cardType]);
 
-  // Derived data — resolve field & option labels for the current locale
+  // Derived data — resolve field & option labels for the current locale. Every
+  // facet field (selects with options and booleans) is resolved once here:
+  // a boolean gains Yes / No options and an uncoloured option its palette
+  // colour, so everything downstream reads `options` the same way.
   const selectFields = useMemo(() => {
     const raw = data ? pickSelectFields(data.fields_schema) : [];
-    return raw.map((f) => ({
-      ...f,
-      label: fieldLabel(f),
-      options: f.options?.map((o) => ({
-        ...o,
-        label: optLabel(o),
-      })),
-    }));
-  }, [data, fieldLabel, optLabel]);
+    const yesNo = { yes: t("common:labels.yes"), no: t("common:labels.no") };
+    return raw.map((f) =>
+      resolveFacetField(
+        {
+          ...f,
+          label: fieldLabel(f),
+          options: f.options?.map((o) => ({
+            ...o,
+            label: optLabel(o),
+          })),
+        },
+        yesNo,
+      ),
+    );
+  }, [data, fieldLabel, optLabel, t]);
 
   // Relation subtypes — single_select attributes on relation types touching
   // the current card type (e.g. "is used by · Usage Type"), tagged with the
   // related card type they connect to. The active subset (scoped to the
   // current Group By, below) drives the Color By and filter controls.
-  const allRelSubtypes = useMemo<RelSubtype[]>(() => {
-    if (!data) return [];
-    return extractRelSubtypes(data.relation_types as RelTypeDef[], cardType).map(
-      ({ relType, field }) => {
-        const relVerb =
-          relType.source_type_key === cardType
-            ? relLabel(relType)
-            : relLabel(relType, true);
-        const fieldVerb = fieldLabel(field);
-        return {
-          composite: relSubtypeComposite(relType.key, field.key),
-          relTypeKey: relType.key,
-          fieldKey: field.key,
-          relatedTypeKey: relType.other_type_key,
-          comboLabel: `${relVerb} · ${fieldVerb}`,
-          options: (field.options ?? []).map((o) => ({
-            ...o,
-            label: optLabel(o),
-          })),
-        };
-      },
-    );
-  }, [data, cardType, relLabel, fieldLabel, optLabel]);
+  const allRelSubtypes = useMemo<RelSubtype[]>(
+    () =>
+      data
+        ? buildRelSubtypes(data.relation_types, cardType, {
+            relationVerb: (rt, reverse) => relLabel(rt, reverse),
+            fieldLabel,
+            optionLabel: optLabel,
+          })
+        : [],
+    [data, cardType, relLabel, fieldLabel, optLabel],
+  );
 
   // Build group-by options from schema + relation types
   const groupByOptions = useMemo(() => {
     if (!data) return [];
     const opts: { key: string; label: string; icon: string }[] = [];
 
-    // Attribute-based grouping (single_select fields)
+    // Attribute-based grouping (single_select and boolean fields — a
+    // multi-select cannot put a card in exactly one group)
     for (const f of selectFields) {
-      if (f.options && f.options.length > 0) {
+      if (isGroupableField(f)) {
         opts.push({ key: `attr:${f.key}`, label: f.label, icon: "tune" });
       }
     }
 
-    // Relation-based grouping
+    // Relation-based grouping. `rel:<cardType>` means "related to this card type
+    // at all" and is what every existing saved report carries, so it stays. When
+    // several relation types reach that card type they are genuinely different
+    // axes — "owned by" is not "used by" — so each also gets its own
+    // `relt:<relationType>` option, labelled with its verb.
     for (const [typeKey, members] of Object.entries(data.groupable_types)) {
-      if (members.length > 0) {
-        const typeMeta = metamodelTypes.find((t) => t.key === typeKey);
-        const label = typeLabel(typeMeta) || typeKey;
-        const icon = typeMeta?.icon || "link";
-        opts.push({ key: `rel:${typeKey}`, label, icon });
+      if (members.length === 0) continue;
+      const typeMeta = metamodelTypes.find((t) => t.key === typeKey);
+      const label = typeLabel(typeMeta) || typeKey;
+      const icon = typeMeta?.icon || "link";
+      opts.push({ key: `rel:${typeKey}`, label, icon });
+
+      // Per SIDE, not per type: a self-referencing type is two axes ("has
+      // site" / "is site of"), and its verb must be read from this card
+      // type's end of the row — not from "is the source the other type",
+      // which is true at both ends of such a type.
+      const reaching = expandSides(
+        (data.relation_types || []).filter((rt) => rt.other_type_key === typeKey),
+        // The type `data` was loaded for, not the picker's: on a switch the
+        // picker moves one render before the old data is cleared.
+        dataCardType ?? cardType,
+      );
+      if (reaching.length > 1) {
+        for (const { rt, isSource } of reaching) {
+          const verb = isSource ? relLabel(rt) : relLabel(rt, true);
+          opts.push({ key: `relt:${sideKey(rt, isSource)}`, label: `${label} · ${verb}`, icon });
+        }
       }
     }
 
     return opts;
-  }, [data, selectFields, metamodelTypes, typeLabel]);
+  }, [data, dataCardType, cardType, selectFields, metamodelTypes, typeLabel, relLabel]);
 
   // Apply defaults once data is available. Skip when `data` is stale (loaded
   // for a previous card type) — otherwise we'd pick options from the old
@@ -794,7 +941,7 @@ export default function PortfolioReport({
       setGroupByRaw(groupByOptions[0].key);
     }
     if (!colorBy && selectFields.length > 0) {
-      setColorBy(selectFields[0].key);
+      setColorBy(defaultColorField(selectFields));
     }
     setDefaultsApplied(true);
   }, [data, dataCardType, cardType, groupByOptions, selectFields, defaultsApplied]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -809,13 +956,22 @@ export default function PortfolioReport({
     if (groupByKey.startsWith("attr:")) {
       return { kind: "attribute", fieldKey: groupByKey.slice(5) };
     }
+    if (groupByKey.startsWith("relt:")) {
+      // One relation type. The axis still groups by cards of its other end, so
+      // `typeKey` is resolved from the relation type itself.
+      const relTypeKey = groupByKey.slice(5);
+      const bare = parseSideKey(relTypeKey).key;
+      const rt = (data?.relation_types || []).find((r) => r.key === bare);
+      return { kind: "relation", typeKey: rt?.other_type_key ?? "", relTypeKey };
+    }
     return { kind: "relation", typeKey: groupByKey.slice(4) };
-  }, [groupByKey]);
+  }, [groupByKey, data]);
 
   // Relation subtypes are only meaningful relative to a related card type, so
-  // we surface them only while grouping by that type. Each card chip then sits
-  // under exactly one related card (the group member), which lets us colour by
-  // that single relation rather than aggregating across all of them.
+  // we surface them only while grouping by that type. Each subtype stays scoped
+  // to its own relation type (`${relTypeKey}::${fieldKey}`), so when several
+  // relation types reach that card type each contributes its own options and a
+  // chip is coloured by the relation it actually came through.
   const relSubtypes = useMemo<RelSubtype[]>(() => {
     if (groupByMode.kind !== "relation") return [];
     return allRelSubtypes.filter((s) => s.relatedTypeKey === groupByMode.typeKey);
@@ -844,7 +1000,10 @@ export default function PortfolioReport({
   // Changing Group By changes which relation subtypes are in scope. Drop any
   // subtype filter that no longer applies, and reset a Color By that points at
   // a now-unavailable subtype, so a stale selection can't linger invisibly.
+  // Only once this card type's data has loaded: until then there are no
+  // subtypes at all, and a restored saved report would lose its filters.
   useEffect(() => {
+    if (dataCardType !== cardType) return;
     const valid = new Set(relSubtypes.map((s) => s.composite));
     setRelSubtypeFilters((prev) => {
       const next: Record<string, string[]> = {};
@@ -859,65 +1018,61 @@ export default function PortfolioReport({
       colorBy.startsWith(REL_SUBTYPE_PREFIX) &&
       !relSubtypes.some((s) => `${REL_SUBTYPE_PREFIX}${s.composite}` === colorBy)
     ) {
-      setColorBy(selectFields[0]?.key ?? "");
+      setColorBy(defaultColorField(selectFields));
     }
   }, [relSubtypes]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // The same for a Color By naming an own field this card type no longer has
+  // (a saved report outliving a metamodel change): the select would hold a
+  // value it has no option for, and the table a column of dashes. Also only
+  // once this type's fields have loaded, or every restored key looks unknown.
+  useEffect(() => {
+    if (dataCardType !== cardType) return;
+    if (!colorBy || colorBy.startsWith(REL_SUBTYPE_PREFIX)) return;
+    if (selectFields.some((f) => f.key === colorBy)) return;
+    setColorBy(defaultColorField(selectFields));
+  }, [dataCardType, cardType, colorBy, selectFields]);
+
   // Timeline range
-  const { dateRange, yearMarks, hasLifecycleData } = useMemo(() => {
-    const now = tl.todayMs;
-    const pad3y = 3 * 365.25 * 86400000;
-    const empty = {
-      dateRange: { min: now - pad3y, max: now + pad3y },
-      yearMarks: [] as { value: number; label: string }[],
-      hasLifecycleData: false,
-    };
-    if (!data) return empty;
+  const { dateRange, yearMarks, hasLifecycleData } = useMemo(
+    () => computeTimelineRange(data?.items.map((a) => a.lifecycle) ?? [], tl.todayMs),
+    [data, tl.todayMs],
+  );
 
-    let minD = Infinity;
-    let maxD = -Infinity;
-    let hasLC = false;
-    for (const app of data.items) {
-      const lc = app.lifecycle || {};
-      for (const p of LIFECYCLE_PHASES) {
-        const d = parseDate(lc[p]);
-        if (d != null) {
-          minD = Math.min(minD, d);
-          maxD = Math.max(maxD, d);
-          hasLC = true;
-        }
-      }
-    }
+  // Build filters state — the timeline date is deliberately kept OUT of this
+  // memo: the transition marks, delta and pills are computed from the
+  // statically-filtered set, and marks that churn while the slider is dragged
+  // can never be clicked.
+  /** Every relation-type key the payload knows, so a relation filter keyed by a
+   *  relation type is told apart from one keyed by a card type. */
+  // Bare keys plus, for a self-referencing type, its two side keys — the
+  // matcher tells a relation-type facet from a card-type one by this set.
+  const allRelTypeKeys = useMemo(() => relationTypeKeys(data?.relation_types || []), [data]);
 
-    if (!hasLC) return empty;
+  // With sub-cards included, a pick is widened to itself plus everything
+  // beneath it before matching, so the matcher's own rules are unchanged.
+  const matchedRelationFilters = useMemo(
+    () =>
+      includeDescendants && data
+        ? expandRelationFilters(relationFilters, data.groupable_types, data.relation_types || [])
+        : relationFilters,
+    [includeDescendants, data, relationFilters],
+  );
 
-    const pad = 365.25 * 86400000;
-    minD -= pad;
-    maxD += pad;
-    const marks: { value: number; label: string }[] = [];
-    const sy = new Date(minD).getFullYear();
-    const ey = new Date(maxD).getFullYear();
-    for (let y = sy; y <= ey + 1; y++) {
-      const t = new Date(y, 0, 1).getTime();
-      if (t >= minD && t <= maxD) marks.push({ value: t, label: String(y) });
-    }
-
-    return { dateRange: { min: minD, max: maxD }, yearMarks: marks, hasLifecycleData: hasLC };
-  }, [data, tl.todayMs]);
-
-  // Build filters state
-  const filters = useMemo<FilterState>(
+  const staticFilters = useMemo<Omit<FilterState, "timelineDate">>(
     () => ({
       attributeFilters: attrFilters,
-      relationFilters,
+      facetFields: selectFields,
+      relationFilters: matchedRelationFilters,
+      relTypeKeys: allRelTypeKeys,
       relSubtypeFilters,
       relSubtypes,
+      subtypeFilters,
       tagFilterIds,
       tagGroups: data?.tag_groups || [],
-      timelineDate: tl.timelineDate,
       search,
     }),
-    [attrFilters, relationFilters, relSubtypeFilters, relSubtypes, tagFilterIds, data, tl.timelineDate, search],
+    [attrFilters, selectFields, matchedRelationFilters, allRelTypeKeys, relSubtypeFilters, relSubtypes, subtypeFilters, tagFilterIds, data, search],
   );
 
   // Resolve the active Color By into a descriptor + shared bucket labels.
@@ -926,7 +1081,12 @@ export default function PortfolioReport({
     [colorBy, selectFields, relSubtypes],
   );
   const colorLabels = useMemo<ColorLabels>(
-    () => ({ notSet: t("portfolio.notSet"), multiple: t("portfolio.multiple") }),
+    () => ({
+      notSet: t("portfolio.notSet"),
+      multiple: t("portfolio.multiple"),
+      yes: t("common:labels.yes"),
+      no: t("common:labels.no"),
+    }),
     [t],
   );
   // When colouring by a relation subtype the report is, by construction,
@@ -934,11 +1094,66 @@ export default function PortfolioReport({
   // member and is coloured by that single relation (no false "Multiple").
   const perMemberColor = colorRes.kind === "rel";
 
-  // Filtered apps
+  // Transition marks, delta and pills are computed from the statically-
+  // filtered set (timeline filter NOT applied): what changes over time must
+  // not vanish from the track the moment the travelled date hides it.
+  const milestoneScope = useMemo(
+    () => (data ? data.items.filter((a) => matchesStaticFilters(a, staticFilters)) : []),
+    [data, staticFilters],
+  );
+  const milestones = useMemo(
+    () => computeTimelineMilestones(milestoneScope.map((a) => a.lifecycle)),
+    [milestoneScope],
+  );
+
+  // Pill accents reuse the report's own colour-by, so the pill row matches
+  // the chips it spotlights.
+  const appById = useMemo(() => new Map((data?.items ?? []).map((a) => [a.id, a])), [data]);
+  const milestoneCardColor = useCallback(
+    (id: string) => {
+      const app = appById.get(id);
+      return app ? getAppColor(app, colorRes, colorLabels) : undefined;
+    },
+    [appById, colorRes, colorLabels],
+  );
+
+  const {
+    pulseCards,
+    revealedForPulse,
+    pulsing,
+    handleMilestoneClick,
+    milestoneCards,
+    handleMilestoneCardClick,
+  } = useMilestoneSpotlight({ scope: milestoneScope, getColor: milestoneCardColor });
+
+  // The transformation between today and the selected date, over the same
+  // scope as the marks and computed BEFORE the alive-at-date filter — hiding
+  // retired cards must not make the count lie.
+  const timelineDelta = useMemo(() => {
+    const at = tl.timelineDate;
+    if (at <= tl.todayMs) return { arriving: 0, retiring: 0 };
+    let arriving = 0;
+    let retiring = 0;
+    for (const a of milestoneScope) {
+      if (classifyTimelineChange(a.lifecycle, tl.todayMs, at) === "arriving") arriving++;
+      else if (isRetiredByDate(a.lifecycle, at) && !isRetiredByDate(a.lifecycle, tl.todayMs))
+        retiring++;
+    }
+    return { arriving, retiring };
+  }, [milestoneScope, tl.timelineDate, tl.todayMs]);
+
+  // Filtered apps — static filters plus "alive at the travelled date", with
+  // retiring cards transiently revealed while a retirement mark's spotlight
+  // runs (the report hides retired cards, so the pulse needs a ghost to point
+  // at; the reveal ends with the pulse).
   const filteredApps = useMemo(() => {
     if (!data) return [];
-    return data.items.filter((a) => matchesFilters(a, filters));
-  }, [data, filters]);
+    return data.items.filter(
+      (a) =>
+        matchesStaticFilters(a, staticFilters) &&
+        (isAppAliveAtDate(a, tl.timelineDate) || revealedForPulse.has(a.id)),
+    );
+  }, [data, staticFilters, tl.timelineDate, revealedForPulse]);
 
   // When grouping by a related type, honour active relation-subtype filters
   // per group-member, so a card lands only under the related cards whose
@@ -973,6 +1188,7 @@ export default function PortfolioReport({
       groupByMode.typeKey,
       data.groupable_types[groupByMode.typeKey] || [],
       relMemberMatch,
+      groupByMode.relTypeKey,
     );
   }, [data, nestedActive, groupByMode, filteredApps, relMemberMatch]);
   const maxGroupLevel = useMemo(() => (groupTree ? getMaxGroupLevel(groupTree) : 0), [groupTree]);
@@ -998,21 +1214,29 @@ export default function PortfolioReport({
     [colorRes, colorLabels, filteredApps],
   );
 
-  const hasActiveFilters =
-    Object.values(attrFilters).some((v) => v.length > 0) ||
-    Object.values(relationFilters).some((v) => v.length > 0) ||
-    Object.values(relSubtypeFilters).some((v) => v.length > 0) ||
-    tagFilterIds.length > 0 ||
-    search.length > 0;
+  // The shared filter section edits these as one value.
+  const cardFilters = useMemo<CardFilterValue>(
+    () => ({ attrFilters, relationFilters, relSubtypeFilters, subtypeFilters, tagFilterIds, includeDescendants }),
+    [attrFilters, relationFilters, relSubtypeFilters, subtypeFilters, tagFilterIds, includeDescendants],
+  );
+  const setCardFilters = useCallback((next: CardFilterValue) => {
+    setAttrFilters(next.attrFilters);
+    setRelationFilters(next.relationFilters);
+    setRelSubtypeFilters(next.relSubtypeFilters);
+    setSubtypeFilters(next.subtypeFilters);
+    setTagFilterIds(next.tagFilterIds);
+    setIncludeDescendants(next.includeDescendants);
+  }, []);
 
   const clearFilters = useCallback(() => {
     setAttrFilters({});
     setRelationFilters({});
     setRelSubtypeFilters({});
+    setSubtypeFilters([]);
     setTagFilterIds([]);
     setSearch("");
     tl.reset();
-  }, [tl]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [tl]);
 
   const handleAppClick = useCallback((id: string) => {
     setDrawer(null);
@@ -1031,14 +1255,16 @@ export default function PortfolioReport({
       for (const f of selectFields) {
         const counts: Record<string, number> = {};
         for (const app of filteredApps) {
-          const v = (app.attributes || {})[f.key] as string | undefined;
-          const k = v || "Not set";
+          // Option keys, as before; `rawValues` keeps a boolean `false`
+          // from reading as "Not set" and a multi-select list readable.
+          const k = rawValues((app.attributes || {})[f.key]).join(", ") || "Not set";
           counts[k] = (counts[k] || 0) + 1;
         }
         attrDist[f.label] = counts;
       }
 
-      // Build lifecycle phase counts
+      // Build lifecycle phase counts — at the travelled date, the same date
+      // `filteredApps` was narrowed to.
       const lcCounts: Record<string, number> = {};
       for (const app of filteredApps) {
         const lc = app.lifecycle;
@@ -1046,12 +1272,12 @@ export default function PortfolioReport({
           lcCounts["No lifecycle"] = (lcCounts["No lifecycle"] || 0) + 1;
           continue;
         }
-        const now = Date.now();
+        const at = tl.timelineDate;
         const phases = ["plan", "phaseIn", "active", "phaseOut", "endOfLife"];
         let current = "Unknown";
         for (const p of phases) {
           const d = lc[p] ? new Date(lc[p]).getTime() : null;
-          if (d && d <= now) current = p;
+          if (d && d <= at) current = p;
         }
         lcCounts[current] = (lcCounts[current] || 0) + 1;
       }
@@ -1078,7 +1304,8 @@ export default function PortfolioReport({
           activeFilterDescs.push(`${field?.label || key}: ${vals.join(", ")}`);
         }
       }
-      if (tl.timelineDate) activeFilterDescs.push(`Timeline date: ${tl.timelineDate}`);
+      if (tl.isTimeTraveling)
+        activeFilterDescs.push(`Timeline date: ${toIsoDate(new Date(tl.timelineDate))}`);
 
       const res = await api.post<PortfolioInsightsResponse>("/ai/portfolio-insights", {
         total_apps: filteredApps.length,
@@ -1095,12 +1322,17 @@ export default function PortfolioReport({
     } finally {
       setAiLoading(false);
     }
-  }, [data, filteredApps, groups, selectFields, colorBy, colorRes, colorLabels, groupByRaw, attrFilters, search, tl.timelineDate, t]);
+  }, [data, filteredApps, groups, selectFields, colorBy, colorRes, colorLabels, groupByRaw, attrFilters, search, tl.timelineDate, tl.isTimeTraveling, t]);
 
   const handleGroupClick = useCallback((g: GroupData) => {
     // g.key is the related card id for relation groups — keep it so the drawer
     // can colour chips per group-member when colouring by a relation subtype.
-    setDrawer({ label: g.label, apps: g.apps, memberId: g.key });
+    setDrawer({
+      label: g.label,
+      apps: g.apps,
+      memberId: g.key,
+      groupRef: { key: g.key, label: g.label },
+    });
   }, []);
 
   const handleNodeClick = useCallback((node: GroupNode) => {
@@ -1115,26 +1347,53 @@ export default function PortfolioReport({
     });
   }, []);
 
-  // Build relation filter options from groupable_types
+  // Report filters the "View in inventory" deep-link carries over. Relation
+  // filters are translated member-id → name (the inventory's relation filter
+  // is name-based); relation-subtype filters and the timeline date have no
+  // inventory equivalent and are deliberately dropped.
+  const carriedLinkFilters = useMemo<InventorySliceFilters>(() => {
+    const relations: Record<string, string[]> = {};
+    if (data) {
+      for (const [key, memberIds] of Object.entries(relationFilters)) {
+        if (memberIds.length === 0) continue;
+        // A key is a card type or a relation type; the members to resolve names
+        // against always live under the CARD type at the relation's other end.
+        const relType = (data.relation_types || []).find((rt) => rt.key === key);
+        const members = data.groupable_types[relType?.other_type_key ?? key] || [];
+        const names = memberIds
+          .map((id) => members.find((m) => m.id === id)?.name)
+          .filter((n): n is string => !!n);
+        // The inventory keys relation filters the same way, so the key travels
+        // through unchanged and lands on exactly the relationship the user picked.
+        if (names.length > 0) relations[key] = names;
+      }
+    }
+    return {
+      search: search || undefined,
+      subtypes: subtypeFilters,
+      attributes: attrFilters,
+      relations,
+      tagIds: tagFilterIds,
+    };
+  }, [data, search, subtypeFilters, attrFilters, relationFilters, tagFilterIds]);
+
+  // "Related by" facets, from the related cards in the payload
   const relationFilterOptions = useMemo(() => {
     if (!data) return [];
-    const out: { typeKey: string; label: string; icon: string; options: { key: string; label: string }[] }[] = [];
-    for (const [typeKey, members] of Object.entries(data.groupable_types)) {
-      // Ancestor-only members exist purely to complete the nested-group
-      // hierarchy — they have no direct relations, so a filter on them could
-      // never match anything.
-      const directMembers = members.filter((m) => !m.ancestor_only);
-      if (directMembers.length === 0) continue;
-      const typeMeta = metamodelTypes.find((t) => t.key === typeKey);
-      out.push({
-        typeKey,
-        label: typeLabel(typeMeta) || typeKey,
-        icon: typeMeta?.icon || "link",
-        options: directMembers.map((m) => ({ key: m.id, label: m.name })),
-      });
-    }
-    return out;
-  }, [data, metamodelTypes, typeLabel]);
+    return buildRelationFilterOptions({
+      groupableTypes: data.groupable_types,
+      relationTypes: data.relation_types || [],
+      // The type `data` was loaded for, not the picker's: on a switch the
+      // picker moves one render before the old data is cleared.
+      cardType: dataCardType ?? cardType,
+      includeDescendants,
+      typeMeta: (typeKey) => {
+        const tm = metamodelTypes.find((tp) => tp.key === typeKey);
+        return { label: typeLabel(tm) || typeKey, icon: tm?.icon, hierarchical: !!tm?.has_hierarchy };
+      },
+      relationVerb: (rt, reverse) => relLabel(rt, reverse),
+    });
+  }, [data, dataCardType, cardType, includeDescendants, metamodelTypes, typeLabel, relLabel]);
 
   // Table helpers
   const tableSort = (k: string) => {
@@ -1146,25 +1405,38 @@ export default function PortfolioReport({
     const dir = sortD === "asc" ? 1 : -1;
     return [...filteredApps].sort((a, b) => {
       if (sortK === "name") return a.name.localeCompare(b.name) * dir;
+      // Compare the labels the column actually renders, so the sort order
+      // matches what the reader sees rather than the underlying keys.
       if (sortK === "subtype")
-        return (a.subtype || "").localeCompare(b.subtype || "") * dir;
-      // Attribute column
-      const av = ((a.attributes || {})[sortK] as string) || "";
-      const bv = ((b.attributes || {})[sortK] as string) || "";
+        return (
+          subtypeLabel(cardType, a.subtype).localeCompare(
+            subtypeLabel(cardType, b.subtype),
+          ) * dir
+        );
+      // Attribute column — by its rendered label (Yes / No for a boolean,
+      // whose raw value `localeCompare` cannot take).
+      const av = attributeLabel(a, sortK, selectFields, colorLabels);
+      const bv = attributeLabel(b, sortK, selectFields, colorLabels);
       return av.localeCompare(bv) * dir;
     });
-  }, [filteredApps, sortK, sortD]);
+  }, [filteredApps, sortK, sortD, cardType, subtypeLabel, selectFields, colorLabels]);
 
   const groupByLabel =
     groupByOptions.find((o) => o.key === groupByKey)?.label || t("common.group");
 
   const colorByLabel = colorByOptions.find((o) => o.key === colorBy)?.label || "";
-  const activeFilterCount = Object.values(attrFilters).flat().length + Object.values(relationFilters).flat().length + Object.values(relSubtypeFilters).flat().length + tagFilterIds.length;
+  const activeFilterCount = countActiveFilters(cardFilters);
+  const anyFilterActive = hasActiveFilters(cardFilters, search);
+  // A sub-card pick is a subtree the inventory's relation filter cannot
+  // express; "(empty)" is never widened, so it keeps the link.
+  const relationPicksWidened =
+    includeDescendants &&
+    Object.values(relationFilters).some((ids) => ids.some((id) => id !== EMPTY_FILTER_KEY));
 
   // Visible card types — populates the optional type selector and resolves
   // the localised label of the currently-selected type for dynamic strings.
   const cardTypeOptions = useMemo(() => {
-    return metamodelTypes
+    return readableTypes
       .filter((tp) => !tp.is_hidden)
       .map((tp) => ({
         key: tp.key,
@@ -1173,11 +1445,18 @@ export default function PortfolioReport({
         color: tp.color,
       }))
       .sort((a, b) => a.label.localeCompare(b.label));
-  }, [metamodelTypes, typeLabel]);
+  }, [readableTypes, typeLabel]);
   const currentType = metamodelTypes.find((tp) => tp.key === cardType);
   const currentTypeLabel = typeLabel(currentType) || cardType;
+  // The card type's own subtypes, for the Subtype filter (#1294). Empty for a
+  // type without subtypes, which hides the control.
+  const subtypeOptions = useMemo(
+    () =>
+      (currentType?.subtypes ?? []).map((st) => ({ key: st.key, label: subtypeDefLabel(st) })),
+    [currentType, subtypeDefLabel],
+  );
   const typeIcon = currentType?.icon || "dashboard";
-  const typeColor = currentType?.color || "#0f7eb5";
+  const typeColor = currentType?.color || DEFAULT_APP_COLOR;
 
   // Title falls back to the legacy hardcoded "Application Portfolio" string
   // when the type is Application so existing screenshots/tests stay valid.
@@ -1220,6 +1499,39 @@ export default function PortfolioReport({
       ? t("portfolio.noAppsInGroup")
       : t("portfolio.noItemsInGroup", { type: currentTypeLabel });
 
+  // Rows for the group drawer. `[...apps]` matters: this used to sort in
+  // place, mutating the array held in state — and, via handleGroupClick, the
+  // grouping memo's own `g.apps`.
+  const drawerItems = useMemo<ReportCardListItem[]>(() => {
+    if (!drawer) return [];
+    // Which group member colours this row: nested nodes roll up cards
+    // belonging to deeper members, so each keeps its own.
+    const memberOf = (id: string) =>
+      perMemberColor ? (drawer.appMemberIds?.[id] ?? drawer.memberId) : undefined;
+    return [...drawer.apps]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((a) => {
+        const parts: string[] = [];
+        const st = subtypeLabel(cardType, a.subtype);
+        if (st) parts.push(st);
+        if (colorBy) {
+          const label = getAppColorLabel(a, colorRes, colorLabels, memberOf(a.id));
+          if (label) parts.push(label);
+        }
+        if (a.lifecycle?.endOfLife)
+          parts.push(t("eol.endOfLifeDate", { date: formatDate(a.lifecycle.endOfLife) }));
+        return {
+          id: a.id,
+          name: a.name,
+          secondary: parts.join(" · ") || undefined,
+          dotColor: colorBy ? getAppColor(a, colorRes, colorLabels, memberOf(a.id)) : undefined,
+          warn: !!a.lifecycle?.endOfLife,
+        };
+      });
+  }, [drawer, colorBy, colorRes, colorLabels, perMemberColor, cardType, subtypeLabel, t]);
+
+  const drawerEolCount = drawer?.apps.filter((a) => a.lifecycle?.endOfLife).length ?? 0;
+
   // Depth options for the nested-groups selector — "Level 1..N" + "All levels"
   // (same pattern as the Capability Map's Display Depth control).
   const depthOptions = useMemo(() => {
@@ -1246,10 +1558,23 @@ export default function PortfolioReport({
     if (colorBy) params.push({ label: t("common.colorBy"), value: colorByLabel });
     if (search) params.push({ label: t("common.search"), value: search });
     if (tl.printParam) params.push(tl.printParam);
+    if (timelineDelta.arriving > 0 || timelineDelta.retiring > 0)
+      params.push({
+        label: t("common:timelineSlider.deltaLabel"),
+        value: `+${timelineDelta.arriving} / −${timelineDelta.retiring}`,
+      });
     if (view === "table") params.push({ label: t("common.view"), value: t("common.table") });
+    else params.push({ label: t("common:cardColumns.label"), value: String(columns) });
     if (activeFilterCount > 0) params.push({ label: t("common.filters"), value: t("common.filtersActive", { count: activeFilterCount }) });
     return params;
-  }, [groupByLabel, nestedActive, depthLabel, colorBy, colorByLabel, search, tl.printParam, view, activeFilterCount, t]);
+  }, [groupByLabel, nestedActive, depthLabel, colorBy, colorByLabel, search, tl.printParam, timelineDelta, view, columns, activeFilterCount, t]);
+
+  if (loadFailed)
+    return (
+      <Box sx={{ display: "flex", justifyContent: "center", py: 8 }}>
+        <Alert severity="error">{t("common:errors.occurred")}</Alert>
+      </Box>
+    );
 
   if (!data)
     return (
@@ -1288,7 +1613,7 @@ export default function PortfolioReport({
                   }
                 }}
                 disabled={aiLoading || filteredApps.length === 0}
-                sx={{ color: aiOpen ? "primary.main" : "#1976d2" }}
+                sx={{ color: "primary.main" }}
               >
                 {aiLoading ? (
                   <CircularProgress size={18} />
@@ -1350,8 +1675,10 @@ export default function PortfolioReport({
                 {t("portfolio.relatedTypes")}
               </MenuItem>
             )}
+            {/* Each card type, then — under it, in the order built above — one
+                option per relation type when several reach it. */}
             {groupByOptions
-              .filter((o) => o.key.startsWith("rel:"))
+              .filter((o) => o.key.startsWith("rel:") || o.key.startsWith("relt:"))
               .map((o) => (
                 <MenuItem key={o.key} value={o.key}>
                   <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
@@ -1395,6 +1722,10 @@ export default function PortfolioReport({
             </TextField>
           )}
 
+          {view === "chart" && (
+            <ColumnCountPicker value={columns} onChange={setColumns} />
+          )}
+
           <TextField
             select
             size="small"
@@ -1405,6 +1736,9 @@ export default function PortfolioReport({
             }
             value={colorBy}
             onChange={(e) => setColorBy(e.target.value)}
+            // "No color" is the "" option: without displayEmpty MUI renders
+            // that value as a blank field.
+            slotProps={{ select: { displayEmpty: true } }}
             sx={{ minWidth: 180 }}
           >
             {colorByOptions
@@ -1443,7 +1777,7 @@ export default function PortfolioReport({
                   <MaterialSymbol
                     icon="search"
                     size={18}
-                    color="#999"
+                    color={STATUS_COLORS.neutral}
                   />
                 ),
               },
@@ -1458,225 +1792,32 @@ export default function PortfolioReport({
               dateRange={dateRange}
               yearMarks={yearMarks}
               todayMs={tl.todayMs}
+              milestones={milestones}
+              delta={timelineDelta}
+              onMilestoneClick={handleMilestoneClick}
+              milestoneCards={milestoneCards}
+              onMilestoneCardClick={handleMilestoneCardClick}
             />
           )}
 
-          {/* Row 2: Filters */}
-          <Box sx={{ width: "100%", pt: 0.5 }}>
-            <Box
-              sx={{
-                display: "flex",
-                alignItems: "center",
-                gap: 1,
-                mb: 1,
-              }}
-            >
-              <MaterialSymbol icon="filter_alt" size={16} color="#999" />
-              <Typography
-                variant="caption"
-                color="text.secondary"
-                sx={{ fontWeight: 600 }}
-              >
-                {t("portfolio.typeFilters", { type: currentTypeLabel })}
-              </Typography>
-              {hasActiveFilters && (
-                <Chip
-                  size="small"
-                  label={t("portfolio.clearAll")}
-                  variant="outlined"
-                  onDelete={clearFilters}
-                  sx={{ fontSize: "0.7rem", height: 22, ml: 0.5 }}
-                />
-              )}
-            </Box>
-            <Box
-              sx={{
-                display: "flex",
-                gap: 2,
-                flexWrap: "wrap",
-              }}
-            >
-              {/* Related By section */}
-              {relationFilterOptions.length > 0 && (
-                <Box
-                  sx={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 1,
-                    flexWrap: "wrap",
-                    bgcolor: "action.hover",
-                    borderRadius: 1.5,
-                    px: 1.5,
-                    py: 0.75,
-                  }}
-                >
-                  <Typography
-                    variant="caption"
-                    sx={{ color: "text.secondary", fontWeight: 600, fontSize: "0.7rem", whiteSpace: "nowrap" }}
-                  >
-                    {t("portfolio.relatedBy")}
-                  </Typography>
-                  {relationFilterOptions.slice(0, showAllRelFilters ? undefined : 2).map((rf) => (
-                    <FilterSelect
-                      key={rf.typeKey}
-                      label={rf.label}
-                      options={rf.options}
-                      value={relationFilters[rf.typeKey] || []}
-                      onChange={(v) =>
-                        setRelationFilters((prev) => ({ ...prev, [rf.typeKey]: v }))
-                      }
-                    />
-                  ))}
-                  {!showAllRelFilters && relationFilterOptions.length > 2 && (
-                    <Tooltip title={t("portfolio.showMore", { count: relationFilterOptions.length - 2 })}>
-                      <Chip
-                        size="small"
-                        icon={<MaterialSymbol icon="add" size={14} />}
-                        label={t("portfolio.more", { count: relationFilterOptions.length - 2 })}
-                        onClick={() => setShowAllRelFilters(true)}
-                        sx={{
-                          height: 26,
-                          fontSize: "0.72rem",
-                          fontWeight: 500,
-                          cursor: "pointer",
-                          bgcolor: "background.paper",
-                          border: "1px dashed",
-                          borderColor: "divider",
-                          "&:hover": { bgcolor: "action.hover" },
-                        }}
-                      />
-                    </Tooltip>
-                  )}
-                  {showAllRelFilters && relationFilterOptions.length > 2 && (
-                    <Chip
-                      size="small"
-                      label={t("portfolio.less")}
-                      onClick={() => setShowAllRelFilters(false)}
-                      sx={{
-                        height: 26,
-                        fontSize: "0.72rem",
-                        cursor: "pointer",
-                        bgcolor: "background.paper",
-                        border: 1,
-                        borderColor: "divider",
-                      }}
-                    />
-                  )}
-                </Box>
-              )}
-
-              {/* Tags section */}
-              {(data?.tag_groups || []).length > 0 && (
-                <Box
-                  sx={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 1,
-                    flexWrap: "wrap",
-                    bgcolor: "action.hover",
-                    borderRadius: 1.5,
-                    px: 1.5,
-                    py: 0.75,
-                  }}
-                >
-                  <Typography
-                    variant="caption"
-                    sx={{ color: "text.secondary", fontWeight: 600, fontSize: "0.7rem", whiteSpace: "nowrap" }}
-                  >
-                    {t("portfolio.tags")}
-                  </Typography>
-                  <TagPicker
-                    groups={(data?.tag_groups || []) as unknown as TagGroup[]}
-                    value={tagFilterIds}
-                    onChange={setTagFilterIds}
-                    size="small"
-                    label={t("portfolio.tags")}
-                    placeholder=""
-                    sx={{ minWidth: 180, maxWidth: 320 }}
-                  />
-                </Box>
-              )}
-
-              {/* Own Fields section */}
-              {selectFields.filter((f) => f.options && f.options.length > 0).length > 0 && (
-                <Box
-                  sx={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 1,
-                    flexWrap: "wrap",
-                    bgcolor: "action.hover",
-                    borderRadius: 1.5,
-                    px: 1.5,
-                    py: 0.75,
-                  }}
-                >
-                  <Typography
-                    variant="caption"
-                    sx={{ color: "text.secondary", fontWeight: 600, fontSize: "0.7rem", whiteSpace: "nowrap" }}
-                  >
-                    {t("portfolio.fields")}
-                  </Typography>
-                  {selectFields
-                    .filter((f) => f.options && f.options.length > 0)
-                    .map((f) => (
-                      <FilterSelect
-                        key={f.key}
-                        label={f.label}
-                        options={(f.options || []).map((o) => ({
-                          key: o.key,
-                          label: o.label,
-                          color: o.color,
-                        }))}
-                        value={attrFilters[f.key] || []}
-                        onChange={(v) =>
-                          setAttrFilters((prev) => ({ ...prev, [f.key]: v }))
-                        }
-                      />
-                    ))}
-                </Box>
-              )}
-
-              {/* Relation Subtypes section — hidden when the card type's
-                  relations carry no single_select subtype attributes. */}
-              {relSubtypes.length > 0 && (
-                <Box
-                  sx={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 1,
-                    flexWrap: "wrap",
-                    bgcolor: "action.hover",
-                    borderRadius: 1.5,
-                    px: 1.5,
-                    py: 0.75,
-                  }}
-                >
-                  <Typography
-                    variant="caption"
-                    sx={{ color: "text.secondary", fontWeight: 600, fontSize: "0.7rem", whiteSpace: "nowrap" }}
-                  >
-                    {t("portfolio.relationSubtypes")}
-                  </Typography>
-                  {relSubtypes.map((sub) => (
-                    <FilterSelect
-                      key={sub.composite}
-                      label={sub.comboLabel}
-                      options={sub.options.map((o) => ({
-                        key: o.key,
-                        label: o.label,
-                        color: o.color,
-                      }))}
-                      value={relSubtypeFilters[sub.composite] || []}
-                      onChange={(v) =>
-                        setRelSubtypeFilters((prev) => ({ ...prev, [sub.composite]: v }))
-                      }
-                    />
-                  ))}
-                </Box>
-              )}
-            </Box>
-          </Box>
+          {/* Row 2: Filters — collapsible, state persisted as filtersCollapsed */}
+          {/* Keyed on the type: a switch remounts the section, which folds
+              the relation facets back the way the old inline state reset. */}
+          <CardFilterSection
+            key={cardType}
+            label={t("portfolio.typeFilters", { type: currentTypeLabel })}
+            collapsed={filtersCollapsed}
+            onToggle={() => setFiltersCollapsed((v) => !v)}
+            value={cardFilters}
+            onChange={setCardFilters}
+            relationOptions={relationFilterOptions}
+            tagGroups={data?.tag_groups || []}
+            subtypeOptions={subtypeOptions}
+            fields={selectFields}
+            relSubtypes={relSubtypes}
+            search={search}
+            onClearAll={clearFilters}
+          />
         </>
       }
       legend={
@@ -1698,7 +1839,7 @@ export default function PortfolioReport({
             </Box>
             {stats.withEol > 0 && (
               <Box sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
-                <MaterialSymbol icon="warning" size={16} color="#e65100" />
+                <MaterialSymbol icon="warning" size={16} color={EOL_WARNING_COLOR} />
                 <Typography variant="caption" color="text.secondary">
                   <strong>{stats.withEol}</strong> {t("portfolio.withEol")}
                 </Typography>
@@ -1770,6 +1911,7 @@ export default function PortfolioReport({
         </Box>
       }
     >
+      {pulsing && <style>{TIMELINE_PULSE_KEYFRAMES}</style>}
       {/* AI Insights panel */}
       <Collapse in={aiOpen}>
         <Paper
@@ -1865,57 +2007,35 @@ export default function PortfolioReport({
           ungrouped.length === 0 ? (
             <Box sx={{ py: 8, textAlign: "center" }}>
               <Typography color="text.secondary">
-                {hasActiveFilters ? noItemsFiltered : noItemsEmpty}
+                {anyFilterActive ? noItemsFiltered : noItemsEmpty}
               </Typography>
             </Box>
           ) : (
             <Box sx={{ display: "flex", flexDirection: "column", gap: 2 }}>
               {nestedActive && groupTree ? (
                 /* Nested group tree — boxes within boxes per hierarchy */
-                <Box
-                  className={groupDepth <= 1 ? "report-print-grid-4" : "report-print-grid-3"}
-                  sx={{
-                    display: "grid",
-                    gridTemplateColumns: {
-                      xs: "1fr",
-                      sm: "1fr 1fr",
-                      md: groupDepth <= 1 ? "1fr 1fr 1fr" : "1fr 1fr",
-                      lg: groupDepth <= 1 ? "1fr 1fr 1fr 1fr" : "1fr 1fr 1fr",
-                    },
-                    gap: 2,
-                    alignItems: "start",
-                  }}
-                >
+                <Box {...columnGridProps(columns, { sx: { alignItems: "start" } })}>
                   {groupTree.map((n) => (
                     <Box key={n.key} data-export-row>
                       <NestedGroupCard
                         node={n}
                         displayLevel={groupDepth}
+                        columns={columns}
                         colorRes={colorRes}
                         colorLabels={colorLabels}
                         perMemberColor={perMemberColor}
                         onNodeClick={handleNodeClick}
                         onAppClick={handleAppClick}
                         countLabel={countLabel}
+                        pulseCards={pulseCards}
+                        pulsing={pulsing}
                       />
                     </Box>
                   ))}
                 </Box>
               ) : (
                 /* Flat group cards grid */
-                <Box
-                  className="report-print-grid-4"
-                  sx={{
-                    display: "grid",
-                    gridTemplateColumns: {
-                      xs: "1fr",
-                      sm: "1fr 1fr",
-                      md: "1fr 1fr 1fr",
-                      lg: "1fr 1fr 1fr 1fr",
-                    },
-                    gap: 2,
-                  }}
-                >
+                <Box {...columnGridProps(columns)}>
                   {groups.map((g) => (
                     <Box key={g.key} data-export-row>
                       <GroupCard
@@ -1926,6 +2046,8 @@ export default function PortfolioReport({
                         onGroupClick={handleGroupClick}
                         onAppClick={handleAppClick}
                         countLabel={countLabel}
+                        pulseCards={pulseCards}
+                        pulsing={pulsing}
                       />
                     </Box>
                   ))}
@@ -1958,13 +2080,14 @@ export default function PortfolioReport({
                       setDrawer({
                         label: t("portfolio.ungroupedLabel", { groupBy: groupByLabel }),
                         apps: ungrouped,
+                        groupRef: "ungrouped",
                       })
                     }
                   >
                     <MaterialSymbol
                       icon="help_outline"
                       size={18}
-                      color="#999"
+                      color={STATUS_COLORS.neutral}
                     />
                     <Typography
                       variant="subtitle2"
@@ -2017,7 +2140,7 @@ export default function PortfolioReport({
                       gap: 0.5,
                     }}
                   >
-                    {ungrouped
+                    {[...ungrouped]
                       .sort((a, b) => a.name.localeCompare(b.name))
                       .map((app) => (
                         <AppChip
@@ -2026,6 +2149,8 @@ export default function PortfolioReport({
                           colorRes={colorRes}
                           colorLabels={colorLabels}
                           onClick={() => handleAppClick(app.id)}
+                          pulse={pulseCards[app.id]}
+                          dimmed={pulsing && !pulseCards[app.id]}
                         />
                       ))}
                   </Box>
@@ -2090,23 +2215,16 @@ export default function PortfolioReport({
             </TableHead>
             <TableBody>
               {tableSorted.map((app) => {
-                const attrs = app.attributes || {};
                 const groupVal =
                   groupByMode.kind === "attribute"
-                    ? (() => {
-                        const val = attrs[groupByMode.fieldKey] as string;
-                        const fd = selectFields.find(
-                          (f) => f.key === groupByMode.fieldKey,
-                        );
-                        return (
-                          fd?.options?.find((o) => o.key === val)?.label ||
-                          val ||
-                          "\u2014"
-                        );
-                      })()
+                    ? attributeLabel(app, groupByMode.fieldKey, selectFields, colorLabels) ||
+                      "\u2014"
                     : app.relations
                         .filter(
-                          (r) => r.related_type === groupByMode.typeKey,
+                          (r) =>
+                            r.related_type === groupByMode.typeKey &&
+                            (!groupByMode.relTypeKey ||
+                              relationOnSide(r, groupByMode.relTypeKey)),
                         )
                         .map((r) => r.related_name)
                         .join(", ") || "\u2014";
@@ -2117,17 +2235,28 @@ export default function PortfolioReport({
                   ? getAppColor(app, colorRes, colorLabels)
                   : null;
 
+                const pulsed = pulseCards[app.id];
                 return (
                   <TableRow
                     key={app.id}
                     hover
-                    sx={{ cursor: "pointer" }}
+                    sx={{
+                      cursor: "pointer",
+                      ...(pulsing && {
+                        opacity: pulsed ? 1 : 0.35,
+                        transition: "opacity 0.2s, background-color 0.2s",
+                        ...(pulsed && {
+                          bgcolor: `${PULSE_COLORS[pulsed]}1f`,
+                          animation: `tl-pulse-row-${pulsed} 0.65s ease-in-out 2`,
+                        }),
+                      }),
+                    }}
                     onClick={() => setSidePanelCardId(app.id)}
                   >
                     <TableCell sx={{ fontWeight: 500 }}>
                       {app.name}
                     </TableCell>
-                    <TableCell>{app.subtype || "\u2014"}</TableCell>
+                    <TableCell>{subtypeLabel(cardType, app.subtype) || "\u2014"}</TableCell>
                     <TableCell>{groupVal}</TableCell>
                     {colorBy && (
                       <TableCell>
@@ -2158,124 +2287,35 @@ export default function PortfolioReport({
         </Paper>
       )}
 
-      {/* Detail drawer */}
-      <Drawer
-        anchor="right"
+      {/* Group drawer — the cards behind one bubble/group */}
+      <ReportCardListPanel
         open={!!drawer}
+        title={drawer?.label ?? ""}
+        items={drawerItems}
+        metrics={[
+          { value: drawer?.apps.length ?? 0, label: typeNoun },
+          ...(drawerEolCount > 0
+            ? [{ value: drawerEolCount, label: t("portfolio.eolRisk"), color: EOL_WARNING_COLOR }]
+            : []),
+        ]}
+        listHeading={`${typeNoun} (${drawer?.apps.length ?? 0})`}
+        emptyLabel={noItemsInGroup}
+        inventoryHref={
+          // A rolled-up nested subtree is not expressible as an inventory
+          // filter, and neither is a related-card pick widened to its
+          // sub-cards, so those drawers deliberately carry no link.
+          drawer?.groupRef && !nestedActive && !relationPicksWidened
+            ? buildInventorySliceUrl({
+                cardType,
+                mode: groupByMode,
+                group: drawer.groupRef,
+                filters: carriedLinkFilters,
+              })
+            : undefined
+        }
+        onItemClick={handleAppClick}
         onClose={() => setDrawer(null)}
-        PaperProps={{ sx: { width: { xs: "100%", sm: 420 } } }}
-      >
-        {drawer && (
-          <Box sx={{ p: 2 }}>
-            <Box sx={{ display: "flex", alignItems: "center", mb: 2 }}>
-              <Typography variant="h6" sx={{ fontWeight: 700, flex: 1 }}>
-                {drawer.label}
-              </Typography>
-              <IconButton onClick={() => setDrawer(null)}>
-                <MaterialSymbol icon="close" size={20} />
-              </IconButton>
-            </Box>
-
-            {/* Summary metrics */}
-            <Box sx={{ display: "flex", gap: 3, mb: 2 }}>
-              <Box sx={{ textAlign: "center", minWidth: 80 }}>
-                <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                  {drawer.apps.length}
-                </Typography>
-                <Typography variant="caption" color="text.secondary">
-                  {typeNoun}
-                </Typography>
-              </Box>
-              {drawer.apps.filter((a) => a.lifecycle?.endOfLife).length > 0 && (
-                <Box sx={{ textAlign: "center", minWidth: 80 }}>
-                  <Typography variant="h6" sx={{ fontWeight: 700, color: "#e65100" }}>
-                    {drawer.apps.filter((a) => a.lifecycle?.endOfLife).length}
-                  </Typography>
-                  <Typography variant="caption" color="text.secondary">
-                    {t("portfolio.eolRisk")}
-                  </Typography>
-                </Box>
-              )}
-            </Box>
-
-            {/* Application list */}
-            <Typography
-              variant="subtitle2"
-              sx={{ fontWeight: 600, mb: 1 }}
-            >
-              {typeNoun} ({drawer.apps.length})
-            </Typography>
-            <List dense>
-              {drawer.apps
-                .sort((a, b) => a.name.localeCompare(b.name))
-                .map((a) => {
-                  // Build secondary text dynamically from active color/group fields
-                  const parts: string[] = [];
-                  if (a.subtype) parts.push(a.subtype);
-                  if (colorBy) {
-                    const lbl = getAppColorLabel(
-                      a,
-                      colorRes,
-                      colorLabels,
-                      perMemberColor
-                        ? (drawer.appMemberIds?.[a.id] ?? drawer.memberId)
-                        : undefined,
-                    );
-                    if (lbl) parts.push(lbl);
-                  }
-                  if (a.lifecycle?.endOfLife) parts.push(`EOL: ${a.lifecycle.endOfLife}`);
-
-                  return (
-                    <ListItemButton
-                      key={a.id}
-                      onClick={() => handleAppClick(a.id)}
-                    >
-                      <ListItemText
-                        primary={a.name}
-                        secondary={parts.join(" \u00B7 ") || undefined}
-                      />
-                      {colorBy && (
-                        <Box
-                          sx={{
-                            width: 12,
-                            height: 12,
-                            borderRadius: "50%",
-                            bgcolor: getAppColor(
-                              a,
-                              colorRes,
-                              colorLabels,
-                              perMemberColor
-                                ? (drawer.appMemberIds?.[a.id] ?? drawer.memberId)
-                                : undefined,
-                            ),
-                            flexShrink: 0,
-                            ml: 1,
-                          }}
-                        />
-                      )}
-                      {a.lifecycle?.endOfLife && (
-                        <MaterialSymbol
-                          icon="warning"
-                          size={16}
-                          color="#e65100"
-                        />
-                      )}
-                    </ListItemButton>
-                  );
-                })}
-              {drawer.apps.length === 0 && (
-                <Typography
-                  variant="body2"
-                  color="text.secondary"
-                  sx={{ py: 2, textAlign: "center" }}
-                >
-                  {noItemsInGroup}
-                </Typography>
-              )}
-            </List>
-          </Box>
-        )}
-      </Drawer>
+      />
       <CardDetailSidePanel
         cardId={sidePanelCardId}
         open={!!sidePanelCardId}

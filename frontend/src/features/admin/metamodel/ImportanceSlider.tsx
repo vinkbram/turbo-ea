@@ -44,6 +44,8 @@ export function useTierColor(): (tier: Tier) => string {
 interface ImportanceSliderProps {
   value: number | undefined;
   onChange: (weight: number) => void;
+  /** Locks the slider, e.g. while the parent's save of a previous change is in flight. */
+  disabled?: boolean;
 }
 
 /**
@@ -70,7 +72,7 @@ export function WeightBadge({ weight }: { weight: number | undefined }) {
           bgcolor: tier === 0 ? "transparent" : tierColor(tier),
           border: tier === 0 ? "1px dashed" : "none",
           borderColor: "text.disabled",
-          color: "#fff",
+          color: "common.white",
           fontSize: "0.6rem",
           fontWeight: 700,
           display: "flex",
@@ -84,7 +86,7 @@ export function WeightBadge({ weight }: { weight: number | undefined }) {
   );
 }
 
-export default function ImportanceSlider({ value, onChange }: ImportanceSliderProps) {
+export default function ImportanceSlider({ value, onChange, disabled = false }: ImportanceSliderProps) {
   const { t } = useTranslation("admin");
   const theme = useTheme();
   const tierColor = useTierColor();
@@ -109,6 +111,7 @@ export default function ImportanceSlider({ value, onChange }: ImportanceSliderPr
         value={tier}
         onChange={(_, v) => setTier(Number(v) as Tier)}
         onChangeCommitted={(_, v) => onChange(Number(v))}
+        disabled={disabled}
         min={0}
         max={3}
         step={1}

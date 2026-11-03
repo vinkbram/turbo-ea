@@ -6,7 +6,7 @@ These tests require a PostgreSQL test database and an HTTP test client.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -164,6 +164,74 @@ class TestGetCard:
         assert response.status_code == 404
 
 
+class TestPpmViewCardRead:
+    """ppm.view alone must open an Initiative card (#1043) — and nothing else."""
+
+    @pytest.fixture
+    async def ppm_view_env(self, db, cards_env):
+        await create_card_type(db, key="Initiative", label="Initiative")
+        await create_role(
+            db,
+            key="ppm_only",
+            label="PPM Only",
+            permissions={"ppm.view": True, "inventory.view": False},
+        )
+        await create_role(db, key="no_view", label="No View", permissions={})
+        ppm_user = await create_user(db, email="ppmonly@test.com", role="ppm_only")
+        no_view_user = await create_user(db, email="noview@test.com", role="no_view")
+        initiative = await create_card(db, card_type="Initiative", name="Init A")
+        application = await create_card(db, card_type="Application", name="App A")
+        return {
+            "ppm_user": ppm_user,
+            "no_view_user": no_view_user,
+            "initiative": initiative,
+            "application": application,
+        }
+
+    async def test_ppm_view_can_read_initiative(self, client, db, ppm_view_env):
+        resp = await client.get(
+            f"/api/v1/cards/{ppm_view_env['initiative'].id}",
+            headers=auth_headers(ppm_view_env["ppm_user"]),
+        )
+        assert resp.status_code == 200
+        assert resp.json()["name"] == "Init A"
+
+    async def test_ppm_view_cannot_read_other_types(self, client, db, ppm_view_env):
+        resp = await client.get(
+            f"/api/v1/cards/{ppm_view_env['application'].id}",
+            headers=auth_headers(ppm_view_env["ppm_user"]),
+        )
+        assert resp.status_code == 403
+
+    async def test_ppm_view_can_read_initiative_hierarchy_and_history(
+        self, client, db, ppm_view_env
+    ):
+        headers = auth_headers(ppm_view_env["ppm_user"])
+        initiative_id = ppm_view_env["initiative"].id
+        await create_card(db, card_type="Initiative", name="Init A child", parent_id=initiative_id)
+        resp = await client.get(f"/api/v1/cards/{initiative_id}/hierarchy", headers=headers)
+        assert resp.status_code == 200
+        # The tree is read in module mode: a role without the global
+        # `inventory.view` still sees the children of a card it may open.
+        assert [c["name"] for c in resp.json()["children"]] == ["Init A child"]
+        resp = await client.get(f"/api/v1/cards/{initiative_id}/history", headers=headers)
+        assert resp.status_code == 200
+
+    async def test_no_permission_still_denied_on_initiative(self, client, db, ppm_view_env):
+        resp = await client.get(
+            f"/api/v1/cards/{ppm_view_env['initiative'].id}",
+            headers=auth_headers(ppm_view_env["no_view_user"]),
+        )
+        assert resp.status_code == 403
+
+    async def test_inventory_view_still_reads_initiative(self, client, db, cards_env, ppm_view_env):
+        resp = await client.get(
+            f"/api/v1/cards/{ppm_view_env['initiative'].id}",
+            headers=auth_headers(cards_env["viewer"]),
+        )
+        assert resp.status_code == 200
+
+
 # ---------------------------------------------------------------------------
 # GET /cards  (list)
 # ---------------------------------------------------------------------------
@@ -225,6 +293,159 @@ class TestListCards:
         data = response.json()
         assert data["total"] == 1
         assert data["items"][0]["name"] == "Searchable App"
+
+    async def test_search_ranks_prefix_before_contains(self, client, db, cards_env):
+        """Typing `w` must surface names starting with W, not bury them (#918)."""
+        admin = cards_env["admin"]
+        for name in ("Network Monitor", "Cloud Work Hub", "Workday Adaptive", "Workday"):
+            await create_card(db, card_type="Application", name=name, user_id=admin.id)
+
+        response = await client.get(
+            "/api/v1/cards?search=work",
+            headers=auth_headers(admin),
+        )
+        assert response.status_code == 200
+        names = [item["name"] for item in response.json()["items"]]
+        # starts-with (alphabetical) → starts-a-word → plain substring
+        assert names == ["Workday", "Workday Adaptive", "Cloud Work Hub", "Network Monitor"]
+
+    async def test_search_exact_match_ranks_first(self, client, db, cards_env):
+        admin = cards_env["admin"]
+        await create_card(db, card_type="Application", name="Workflow", user_id=admin.id)
+        await create_card(db, card_type="Application", name="Work", user_id=admin.id)
+
+        response = await client.get(
+            "/api/v1/cards?search=Work",
+            headers=auth_headers(admin),
+        )
+        names = [item["name"] for item in response.json()["items"]]
+        assert names[0] == "Work"
+
+    async def test_search_ranks_word_boundary_on_punctuation(self, client, db, cards_env):
+        """A term after `-` or `/` starts a word just as much as after a space."""
+        admin = cards_env["admin"]
+        await create_card(db, card_type="Application", name="Reworked Portal", user_id=admin.id)
+        await create_card(db, card_type="Application", name="SAP/Workday", user_id=admin.id)
+
+        response = await client.get(
+            "/api/v1/cards?search=work",
+            headers=auth_headers(admin),
+        )
+        names = [item["name"] for item in response.json()["items"]]
+        assert names == ["SAP/Workday", "Reworked Portal"]
+
+    async def test_explicit_sort_overrides_relevance(self, client, db, cards_env):
+        admin = cards_env["admin"]
+        for name in ("Workday", "Cloud Work Hub", "Network Monitor"):
+            await create_card(db, card_type="Application", name=name, user_id=admin.id)
+
+        response = await client.get(
+            "/api/v1/cards?search=work&sort_by=name&sort_dir=desc",
+            headers=auth_headers(admin),
+        )
+        names = [item["name"] for item in response.json()["items"]]
+        assert names == ["Workday", "Network Monitor", "Cloud Work Hub"]
+
+    async def test_search_wildcards_are_literal(self, client, db, cards_env):
+        """`%` and `_` in a search term must not act as LIKE wildcards."""
+        admin = cards_env["admin"]
+        await create_card(db, card_type="Application", name="100% Uptime", user_id=admin.id)
+        await create_card(db, card_type="Application", name="100 Percent", user_id=admin.id)
+
+        response = await client.get(
+            "/api/v1/cards?search=100%25",
+            headers=auth_headers(admin),
+        )
+        data = response.json()
+        assert [item["name"] for item in data["items"]] == ["100% Uptime"]
+
+        response = await client.get(
+            "/api/v1/cards?search=a_b",
+            headers=auth_headers(admin),
+        )
+        assert response.json()["total"] == 0
+
+    async def test_search_matches_the_alias(self, client, db, cards_env):
+        """An alias IS a name — searching for one has to find the card (#1108)."""
+        admin = cards_env["admin"]
+        await create_card(
+            db,
+            card_type="Application",
+            name="Customer Relationship Suite",
+            alias="CRM-v2",
+            user_id=admin.id,
+        )
+        await create_card(db, card_type="Application", name="Unrelated", user_id=admin.id)
+
+        response = await client.get(
+            "/api/v1/cards?search=CRM-v2",
+            headers=auth_headers(admin),
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert [item["name"] for item in data["items"]] == ["Customer Relationship Suite"]
+        assert data["items"][0]["alias"] == "CRM-v2"
+
+    async def test_search_ranks_an_exact_alias_above_a_name_substring(self, client, db, cards_env):
+        """Relevance takes the better of name and alias, so the alias can win."""
+        admin = cards_env["admin"]
+        await create_card(
+            db, card_type="Application", name="Legacy Workday Bridge", user_id=admin.id
+        )
+        await create_card(
+            db,
+            card_type="Application",
+            name="Human Capital Suite",
+            alias="Workday",
+            user_id=admin.id,
+        )
+
+        response = await client.get(
+            "/api/v1/cards?search=Workday",
+            headers=auth_headers(admin),
+        )
+        names = [item["name"] for item in response.json()["items"]]
+        assert names == ["Human Capital Suite", "Legacy Workday Bridge"]
+
+    async def test_a_card_without_an_alias_ranks_as_before(self, client, db, cards_env):
+        """`least()` over a NULL alias must not disturb the name tiers (#918)."""
+        admin = cards_env["admin"]
+        for name in ("Network Monitor", "Cloud Work Hub", "Workday Adaptive", "Workday"):
+            await create_card(db, card_type="Application", name=name, user_id=admin.id)
+
+        response = await client.get(
+            "/api/v1/cards?search=work",
+            headers=auth_headers(admin),
+        )
+        names = [item["name"] for item in response.json()["items"]]
+        assert names == ["Workday", "Workday Adaptive", "Cloud Work Hub", "Network Monitor"]
+
+    async def test_explicit_sort_still_overrides_alias_relevance(self, client, db, cards_env):
+        admin = cards_env["admin"]
+        await create_card(db, card_type="Application", name="Alpha", alias="Zeta", user_id=admin.id)
+        await create_card(db, card_type="Application", name="Zeta Bridge", user_id=admin.id)
+
+        response = await client.get(
+            "/api/v1/cards?search=zeta&sort_by=name&sort_dir=desc",
+            headers=auth_headers(admin),
+        )
+        names = [item["name"] for item in response.json()["items"]]
+        assert names == ["Zeta Bridge", "Alpha"]
+
+    async def test_pagination_has_a_stable_tiebreaker(self, client, db, cards_env):
+        """Same-named cards must not duplicate or vanish across pages."""
+        admin = cards_env["admin"]
+        first = await create_card(db, card_type="Application", name="Twin", user_id=admin.id)
+        second = await create_card(db, card_type="DataObject", name="Twin", user_id=admin.id)
+
+        seen = []
+        for page in (1, 2):
+            response = await client.get(
+                f"/api/v1/cards?search=Twin&page={page}&page_size=1",
+                headers=auth_headers(admin),
+            )
+            seen.extend(item["id"] for item in response.json()["items"])
+        assert sorted(seen) == sorted([str(first.id), str(second.id)])
 
     async def test_viewer_can_list(self, client, db, cards_env):
         viewer = cards_env["viewer"]
@@ -748,3 +969,83 @@ class TestRelationSummary:
         # The Drill-Down menu must not lie about the number of children
         # it can actually fetch through /hierarchy.
         assert response.json()["hierarchy"]["children_count"] == 1
+
+
+class TestOrphanedAndStaleFilters:
+    """`?orphaned=` / `?stale=` — the inventory equivalents of the Data
+    Quality dashboard's two KPI tiles, so a tile can deep-link to a view
+    holding exactly the cards it counted."""
+
+    async def _names(self, client, admin, query):
+        response = await client.get(f"/api/v1/cards?{query}", headers=auth_headers(admin))
+        assert response.status_code == 200
+        return response.json(), [item["name"] for item in response.json()["items"]]
+
+    @pytest.fixture
+    async def related(self, db, cards_env):
+        """One connected pair plus one unconnected card."""
+        admin = cards_env["admin"]
+        await create_card_type(db, key="ITComponent", label="IT Component")
+        await create_relation_type(
+            db,
+            key="appUsesItc",
+            label="uses",
+            reverse_label="used by",
+            source_type_key="Application",
+            target_type_key="ITComponent",
+        )
+        source = await create_card(db, card_type="Application", name="Wired", user_id=admin.id)
+        target = await create_card(db, card_type="ITComponent", name="Pointed At", user_id=admin.id)
+        await create_relation(db, type_key="appUsesItc", source_id=source.id, target_id=target.id)
+        await create_card(db, card_type="Application", name="Alone", user_id=admin.id)
+        await db.flush()
+        return cards_env
+
+    async def test_orphaned_keeps_only_unconnected_cards(self, client, db, related):
+        _, names = await self._names(client, related["admin"], "orphaned=true")
+        assert names == ["Alone"]
+
+    async def test_orphaned_counts_a_relation_in_either_direction(self, client, db, related):
+        """The target of a relation is connected too — reporting it as
+        orphaned would send someone hunting a problem that isn't there."""
+        _, names = await self._names(client, related["admin"], "orphaned=true")
+        assert "Pointed At" not in names
+        assert "Wired" not in names
+
+    async def test_orphaned_total_matches_the_returned_rows(self, client, db, related):
+        # The count query must carry the same predicate, or the grid's
+        # "N cards" caption contradicts the rows under it.
+        data, names = await self._names(client, related["admin"], "orphaned=true")
+        assert data["total"] == len(names) == 1
+
+    async def test_off_by_default(self, client, db, related):
+        _, names = await self._names(client, related["admin"], "type=Application")
+        assert sorted(names) == ["Alone", "Wired"]
+
+    async def test_stale_honours_the_90_day_cutoff(self, client, db, cards_env):
+        admin = cards_env["admin"]
+        old = await create_card(db, card_type="Application", name="Dusty", user_id=admin.id)
+        old.updated_at = datetime.now(timezone.utc) - timedelta(days=91)
+        edge = await create_card(db, card_type="Application", name="JustInside", user_id=admin.id)
+        edge.updated_at = datetime.now(timezone.utc) - timedelta(days=89)
+        await create_card(db, card_type="Application", name="Fresh", user_id=admin.id)
+        await db.flush()
+
+        _, names = await self._names(client, admin, "stale=true")
+        assert names == ["Dusty"]
+
+    async def test_stale_composes_with_orphaned(self, client, db, related):
+        """Both tiles can be open at once; the filters must intersect."""
+        admin = related["admin"]
+        lonely_and_old = await create_card(
+            db, card_type="Application", name="OldAndAlone", user_id=admin.id
+        )
+        lonely_and_old.updated_at = datetime.now(timezone.utc) - timedelta(days=120)
+        await db.flush()
+
+        _, names = await self._names(client, admin, "orphaned=true&stale=true")
+        assert names == ["OldAndAlone"]
+
+    async def test_composes_with_the_type_filter(self, client, db, related):
+        _, names = await self._names(client, related["admin"], "type=ITComponent&orphaned=true")
+        assert names == []

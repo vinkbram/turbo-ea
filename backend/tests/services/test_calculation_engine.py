@@ -5,6 +5,8 @@ These tests do NOT require a database — they test the pure evaluation logic on
 
 from __future__ import annotations
 
+import math
+
 import pytest
 
 from app.services.calculation_engine import (
@@ -16,6 +18,7 @@ from app.services.calculation_engine import (
     _COUNT,
     _FILTER,
     _IF,
+    _LN,
     _LOWER,
     _MAP_SCORE,
     _MAX,
@@ -26,6 +29,7 @@ from app.services.calculation_engine import (
     _UPPER,
     _DotDict,
     _evaluate_formula,
+    base_context_roots,
 )
 
 # ---------------------------------------------------------------------------
@@ -262,6 +266,11 @@ class TestFILTER:
         result = _FILTER(items, "attributes.risk", "high")
         assert len(result) == 1
 
+    def test_filter_a_path_through_a_non_dict_reads_as_none(self):
+        items = [{"attributes": "flat"}]
+        assert _FILTER(items, "attributes.risk", None) == items
+        assert _FILTER(items, "attributes.risk", "") == []
+
 
 class TestMAPSCORE:
     def test_maps_value(self):
@@ -306,17 +315,49 @@ class TestDotDict:
 
 class TestEvaluateFormula:
     def _ctx(self, **data_fields):
-        """Build a minimal context with the given data fields."""
-        return {
-            "data": _DotDict(data_fields),
-            "relations": _DotDict(),
-            "relation_count": _DotDict(),
-            "children": [],
-            "children_count": 0,
-            "None": None,
-            "True": True,
-            "False": False,
-        }
+        """Build a minimal context with the given data fields.
+
+        Uses the engine's own root factory rather than a hand-written literal,
+        so adding a context root cannot leave these tests evaluating against a
+        shape production never sees.
+        """
+        return base_context_roots(data=_DotDict(data_fields))
+
+    def test_parent_none_short_circuits(self):
+        ctx = self._ctx(businessCriticality=5)
+        # A root card has parent=None; IF must short-circuit to the else branch.
+        assert (
+            _evaluate_formula(
+                "IF(parent, parent.attributes.businessCriticality, data.businessCriticality)",
+                ctx,
+            )
+            == 5
+        )
+
+    def test_parent_attribute_access(self):
+        ctx = self._ctx(businessCriticality=1)
+        ctx["parent"] = _DotDict(
+            {
+                "id": "x",
+                "name": "P",
+                "type": "Application",
+                "subtype": None,
+                "attributes": _DotDict({"businessCriticality": 9}),
+            }
+        )
+        assert (
+            _evaluate_formula(
+                "IF(parent, parent.attributes.businessCriticality, data.businessCriticality)",
+                ctx,
+            )
+            == 9
+        )
+
+    def test_hierarchy_level_arithmetic(self):
+        ctx = self._ctx()
+        ctx["hierarchy_level"] = 3
+        assert _evaluate_formula("hierarchy_level * 10", ctx) == 30
+        assert _evaluate_formula("IF(hierarchy_level == 1, 100, 0)", ctx) == 0
 
     def test_simple_expression(self):
         ctx = self._ctx(cost=100)
@@ -424,3 +465,25 @@ class TestEvaluateFormula:
         ctx = self._ctx()
         ctx["relation_count"] = _DotDict({"app_to_itc": 3})
         assert _evaluate_formula("relation_count.app_to_itc", ctx) == 3
+
+
+class TestLN:
+    def test_ln_positive(self):
+        assert _LN(1) == 0.0
+        assert _LN(math.e) == pytest.approx(1.0)
+        assert _LN(20.085536923187668) == pytest.approx(3.0)
+
+    def test_ln_non_positive_and_none_return_none(self):
+        assert _LN(0) is None
+        assert _LN(-1) is None
+        assert _LN(None) is None
+
+    def test_ln_non_numeric_returns_none(self):
+        assert _LN("abc") is None
+        assert _LN([2.0]) is None
+
+    def test_ln_inside_round_formula(self):
+        ctx = {"data": _DotDict({"x": 20.085536923187668, "zero": 0})}
+        assert _evaluate_formula("ROUND(LN(data.x), 2)", ctx) == pytest.approx(3.0)
+        # A zero field propagates None instead of crashing the formula.
+        assert _evaluate_formula("ROUND(LN(data.zero), 2)", ctx) is None

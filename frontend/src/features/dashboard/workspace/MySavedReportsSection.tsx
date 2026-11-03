@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import Box from "@mui/material/Box";
 import LinearProgress from "@mui/material/LinearProgress";
 import Tooltip from "@mui/material/Tooltip";
@@ -8,7 +8,13 @@ import Typography from "@mui/material/Typography";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { api } from "@/api/client";
 import type { SavedReport } from "@/types";
-import { REPORT_TYPE_STYLE } from "@/features/reports/savedReportStyles";
+import {
+  EXTENSION_REPORT_COLOR,
+  REPORT_TYPE_STYLE,
+  UNKNOWN_REPORT_COLOR,
+} from "@/features/reports/savedReportStyles";
+import { brand } from "@/theme/tokens";
+import { getExtensionRoutes, useExtensionUI } from "@/lib/extensionHost";
 import SectionPaper, { EmptyState, ViewAllLink } from "./SectionPaper";
 
 const MAX_VISIBLE = 6;
@@ -21,35 +27,31 @@ export default function MySavedReportsSection() {
   const [reports, setReports] = useState<SavedReport[]>([]);
 
   useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
     api
       .get<SavedReport[]>("/saved-reports?filter=my")
-      .then((data) => {
-        if (!cancelled) setReports(data.slice(0, MAX_VISIBLE));
-      })
-      .catch(() => {
-        if (!cancelled) setReports([]);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
+      .then((data) => setReports(data.slice(0, MAX_VISIBLE)))
+      // A failed load leaves the empty list the section starts with.
+      .catch(() => {})
+      .finally(() => setLoading(false));
   }, []);
 
-  const handleOpen = (report: SavedReport) => {
-    const style = REPORT_TYPE_STYLE[report.report_type];
-    if (style) {
-      navigate(`${style.path}?saved_report_id=${report.id}`);
-    }
+  // Re-render once extension bundles finish registering so ext:* saved
+  // reports resolve to their route/icon (same pattern as SavedReportsPage).
+  useExtensionUI();
+
+  // "ext:{extension key}:{route id}" -> the registered extension route, or
+  // null for core types and for extensions that are not installed/enabled.
+  const extRouteFor = (reportType: string) => {
+    if (!reportType.startsWith("ext:")) return null;
+    const [, extKey, routeId] = reportType.split(":");
+    const match = getExtensionRoutes().find((r) => r.extKey === extKey && r.route.id === routeId);
+    return match?.route ?? null;
   };
 
   return (
     <SectionPaper
       icon="bookmarks"
-      iconColor="#1976d2"
+      iconColor={brand.primary}
       title={t("common:dashboard.workspace.mySavedReports")}
       action={<ViewAllLink to="/reports/saved" label={t("common:actions.viewAll")} />}
     >
@@ -67,20 +69,23 @@ export default function MySavedReportsSection() {
         >
           {reports.map((report) => {
             const style = REPORT_TYPE_STYLE[report.report_type];
-            const fallbackColor = style?.color ?? "#9e9e9e";
-            const fallbackIcon = style?.icon ?? "analytics";
+            const extRoute = style ? null : extRouteFor(report.report_type);
+            const path = style?.path ?? extRoute?.path;
+            const openable = Boolean(path);
+            const fallbackColor = style?.color ?? (extRoute ? EXTENSION_REPORT_COLOR : UNKNOWN_REPORT_COLOR);
+            const fallbackIcon = style?.icon ?? extRoute?.icon ?? "analytics";
             return (
               <Tooltip key={report.id} title={report.name} placement="top" arrow>
                 <Box
-                  onClick={() => style && handleOpen(report)}
+                  onClick={() => path && navigate(`${path}?saved_report_id=${report.id}`)}
                   sx={{
-                    cursor: style ? "pointer" : "default",
+                    cursor: openable ? "pointer" : "default",
                     borderRadius: 1,
                     overflow: "hidden",
                     border: "1px solid",
                     borderColor: "divider",
                     transition: "border-color 120ms, transform 120ms",
-                    "&:hover": style
+                    "&:hover": openable
                       ? { borderColor: fallbackColor, transform: "translateY(-1px)" }
                       : undefined,
                   }}

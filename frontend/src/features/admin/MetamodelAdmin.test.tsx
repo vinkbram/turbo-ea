@@ -15,17 +15,77 @@ vi.mock("@/hooks/useMetamodel", () => ({
   useMetamodel: vi.fn(),
 }));
 
-// Stub complex sub-components
+// Stub complex sub-components. `RelationTypesPanel` is deliberately NOT stubbed
+// — the relation-type assertions below are its behaviour now, and running them
+// through the real panel is what proves the page still wires it up.
 vi.mock("./metamodel", () => ({
-  TypeDetailDrawer: () => <div data-testid="type-detail-drawer" />,
+  TypeDetailDrawer: ({ open, onDeleted }: { open: boolean; onDeleted?: () => void }) =>
+    open ? (
+      <div data-testid="type-detail-drawer">
+        <button onClick={onDeleted}>stub-type-deleted</button>
+      </div>
+    ) : null,
   MetamodelGraph: () => <div data-testid="metamodel-graph" />,
-  RelationTypeValuesDialog: () => <div data-testid="relation-type-values-dialog" />,
+}));
+
+vi.mock("./metamodel/RelationTypeValuesDialog", () => ({
+  default: () => <div data-testid="relation-type-values-dialog" />,
+}));
+
+vi.mock("./metamodel/RelationTranslationDialog", () => ({
+  default: () => <div data-testid="relation-translation-dialog" />,
+}));
+
+vi.mock("./metamodel/HierarchyLabelsDialog", () => ({
+  default: () => <div data-testid="hierarchy-labels-dialog" />,
 }));
 
 vi.mock("./metamodel/constants", () => ({
-  CATEGORIES: ["Application & Data", "Business Architecture", "Strategy & Transformation", "Technical Architecture"],
   CARDINALITY_OPTIONS: ["1:1", "1:n", "n:m"],
 }));
+
+// The category registry, as the singleton hook serves it. The page reads it
+// for the type cards' captions, the create dialog's default and combobox, and
+// the Manage categories dialog.
+vi.mock("@/hooks/useCardTypeCategories", () => {
+  const categories = [
+    {
+      id: "c1",
+      key: "Strategy & Transformation",
+      label: "Strategy & Transformation",
+      color: "#33cc58",
+      sort_order: 0,
+      built_in: true,
+      translations: {},
+    },
+    {
+      id: "c2",
+      key: "Application & Data",
+      label: "Application & Data",
+      color: "#0f7eb5",
+      sort_order: 1,
+      built_in: true,
+      translations: {},
+    },
+    {
+      id: "c3",
+      key: "Security",
+      label: "Security Layer",
+      color: "#ff0000",
+      sort_order: 2,
+      built_in: false,
+      translations: {},
+    },
+  ];
+  return {
+    useCardTypeCategories: () => ({
+      categories,
+      loaded: true,
+      refresh: () => Promise.resolve(),
+    }),
+    invalidateCardTypeCategories: vi.fn(),
+  };
+});
 
 vi.mock("@/features/admin/CalculationsAdmin", () => ({
   default: () => <div data-testid="calculations-admin" />,
@@ -150,7 +210,7 @@ describe("MetamodelAdmin", () => {
   it("renders 5 tabs", async () => {
     renderMetamodel();
     expect(screen.getByRole("tab", { name: /card types/i })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /relation types/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /^relations$/i })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /calculations/i })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /tags/i })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /metamodel graph/i })).toBeInTheDocument();
@@ -210,6 +270,70 @@ describe("MetamodelAdmin", () => {
     });
   });
 
+  it("names each type's category through the registry", async () => {
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.includes("/metamodel/types"))
+        return Promise.resolve([
+          { ...MOCK_TYPES[0], category: "Security" },
+          { ...MOCK_TYPES[1], category: null },
+        ]);
+      if (path.includes("/metamodel/relation-types")) return Promise.resolve([]);
+      return Promise.resolve({});
+    });
+    renderMetamodel();
+    // A renamed custom category shows its label, not the stored key.
+    expect(await screen.findByText("Security Layer")).toBeInTheDocument();
+    expect(screen.getByText("Uncategorized")).toBeInTheDocument();
+  });
+
+  it("starts a new type in Application & Data, not the first layer, and posts it", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.post).mockResolvedValueOnce({});
+    renderMetamodel();
+    await user.click(screen.getByRole("button", { name: /new type/i }));
+    const combo = await screen.findByRole("combobox", { name: "Category" });
+    // "Strategy & Transformation" sorts first; the default is still the
+    // pre-registry one.
+    expect(combo).toHaveValue("Application & Data");
+
+    await user.click(combo);
+    await user.click(await screen.findByRole("option", { name: "Security Layer" }));
+    await user.type(screen.getByTestId("key-input"), "widget");
+    await user.type(screen.getByRole("textbox", { name: "Name" }), "Widget");
+    await user.click(screen.getByRole("button", { name: "Create" }));
+
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(api.post).mock.calls[0]).toEqual([
+      "/metamodel/types",
+      expect.objectContaining({ key: "widget", label: "Widget", category: "Security" }),
+    ]);
+  });
+
+  it("keeps the create dialog open with a translated error on an unknown category", async () => {
+    const user = userEvent.setup();
+    const { ApiError } = await vi.importActual<typeof import("@/api/client")>("@/api/client");
+    vi.mocked(api.post).mockRejectedValueOnce(
+      new ApiError("Unknown category", 400, { error: "unknown_category", category: "Gone" }),
+    );
+    renderMetamodel();
+    await user.click(screen.getByRole("button", { name: /new type/i }));
+    await user.type(screen.getByTestId("key-input"), "widget");
+    await user.type(screen.getByRole("textbox", { name: "Name" }), "Widget");
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    expect(
+      await screen.findByText(/The category “Gone” does not exist/),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Create Card Type")).toBeInTheDocument();
+  });
+
+  it("opens the Manage categories dialog from the Card Types tab", async () => {
+    const user = userEvent.setup();
+    renderMetamodel();
+    await user.click(screen.getByRole("button", { name: /manage categories/i }));
+    expect(await screen.findByText("Categories (architecture layers)")).toBeInTheDocument();
+    expect(screen.getByTestId("category-row-Security")).toBeInTheDocument();
+  });
+
   it("shows Show hidden types toggle", async () => {
     renderMetamodel();
     expect(screen.getByText("Show hidden types")).toBeInTheDocument();
@@ -219,7 +343,7 @@ describe("MetamodelAdmin", () => {
     const user = userEvent.setup();
     renderMetamodel();
 
-    await user.click(screen.getByRole("tab", { name: /relation types/i }));
+    await user.click(screen.getByRole("tab", { name: /^relations$/i }));
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /new relation/i })).toBeInTheDocument();
@@ -230,7 +354,7 @@ describe("MetamodelAdmin", () => {
     const user = userEvent.setup();
     renderMetamodel();
 
-    await user.click(screen.getByRole("tab", { name: /relation types/i }));
+    await user.click(screen.getByRole("tab", { name: /^relations$/i }));
 
     await waitFor(() => {
       expect(screen.getByText("supports")).toBeInTheDocument();
@@ -271,6 +395,23 @@ describe("MetamodelAdmin", () => {
     });
   });
 
+  it("closes the type drawer and reloads the metamodel once a type was deleted", async () => {
+    renderMetamodel();
+    await waitFor(() => expect(screen.getByText("Application")).toBeInTheDocument());
+    expect(screen.queryByTestId("type-detail-drawer")).not.toBeInTheDocument();
+    const callsBefore = vi.mocked(api.get).mock.calls.length;
+
+    fireEvent.click(screen.getByText("Application"));
+    expect(screen.getByTestId("type-detail-drawer")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("stub-type-deleted"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("type-detail-drawer")).not.toBeInTheDocument();
+      expect(vi.mocked(api.get).mock.calls.length).toBeGreaterThan(callsBefore);
+    });
+    expect(api.get).toHaveBeenLastCalledWith(expect.stringContaining("/metamodel/relation-types"));
+  });
+
   it("fetches types and relation types on mount", async () => {
     renderMetamodel();
 
@@ -288,7 +429,7 @@ describe("MetamodelAdmin", () => {
     renderMetamodel();
 
     // Open the create-relation dialog.
-    await user.click(screen.getByRole("tab", { name: /relation types/i }));
+    await user.click(screen.getByRole("tab", { name: /^relations$/i }));
     await user.click(await screen.findByRole("button", { name: /new relation/i }));
     expect(await screen.findByText("Create Relation Type")).toBeInTheDocument();
 
@@ -313,5 +454,115 @@ describe("MetamodelAdmin", () => {
     expect(await screen.findByText(/already exists/i)).toBeInTheDocument();
     expect(screen.getByText("Create Relation Type")).toBeInTheDocument();
     expect(api.post).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Locale-aware relation verbs (#912)
+//
+// `translations[property][locale]` SHADOWS the raw `label` / `reverse_label`
+// columns everywhere relation verbs render (`relationLabel` in
+// useResolveLabel.ts), and every seeded relation type carries an `en` entry.
+// Editing only the column therefore renamed nothing a user could see.
+// ---------------------------------------------------------------------------
+
+describe("MetamodelAdmin — locale-aware relation verbs (#912)", () => {
+  // A relation type whose stored English translation has drifted from the
+  // column — exactly the state a pre-fix rename left behind.
+  const DRIFTED = [
+    {
+      ...MOCK_RELATION_TYPES[0],
+      label: "enables",
+      reverse_label: "is enabled by",
+      translations: {
+        label: { en: "supports", fr: "soutient" },
+        reverse_label: { en: "is supported by", fr: "est soutenu par" },
+      },
+    },
+  ];
+
+  function renderDrifted() {
+    vi.mocked(useMetamodel).mockReturnValue({
+      types: MOCK_TYPES,
+      relationTypes: DRIFTED,
+      loading: false,
+      getType: (key: string) => MOCK_TYPES.find((t) => t.key === key),
+      getRelationsForType: () => [],
+      invalidateCache: vi.fn(),
+    });
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.includes("/metamodel/types")) return Promise.resolve(MOCK_TYPES);
+      if (path.includes("/metamodel/relation-types")) return Promise.resolve(DRIFTED);
+      return Promise.resolve({});
+    });
+    return render(<MetamodelAdmin />);
+  }
+
+  async function openEditDialog(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(screen.getByRole("tab", { name: /^relations$/i }));
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    expect(await screen.findByText("Edit Relation Type")).toBeInTheDocument();
+  }
+
+  it("renders the resolved verb in the list, not the raw column", async () => {
+    const user = userEvent.setup();
+    renderDrifted();
+
+    await user.click(screen.getByRole("tab", { name: /^relations$/i }));
+
+    expect(await screen.findByText("supports")).toBeInTheDocument();
+    expect(screen.queryByText("enables")).not.toBeInTheDocument();
+  });
+
+  it("seeds the edit dialog from the current locale's translation", async () => {
+    const user = userEvent.setup();
+    renderDrifted();
+    await openEditDialog(user);
+
+    expect(screen.getByRole("textbox", { name: /^Name/ })).toHaveValue("supports");
+    expect(screen.getByRole("textbox", { name: /^Reverse Label/ })).toHaveValue(
+      "is supported by",
+    );
+  });
+
+  it("writes a rename to both the column and translations[locale]", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.patch).mockResolvedValueOnce({});
+    renderDrifted();
+    await openEditDialog(user);
+
+    const nameField = screen.getByRole("textbox", { name: /^Name/ });
+    await user.clear(nameField);
+    await user.type(nameField, "consumes");
+    await user.click(screen.getByRole("button", { name: /^save$/i }));
+
+    await waitFor(() => expect(api.patch).toHaveBeenCalledTimes(1));
+    const [path, body] = vi.mocked(api.patch).mock.calls[0] as [
+      string,
+      { label: string; translations: Record<string, Record<string, string>> },
+    ];
+    expect(path).toBe("/metamodel/relation-types/app_to_objective");
+    expect(body.label).toBe("consumes");
+    // The English translation moves with the column; other locales survive.
+    expect(body.translations.label).toEqual({ en: "consumes", fr: "soutient" });
+    expect(body.translations.reverse_label).toEqual({
+      en: "is supported by",
+      fr: "est soutenu par",
+    });
+  });
+
+  it("never sends translations: null (the column is NOT NULL)", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.patch).mockResolvedValueOnce({});
+    render(<MetamodelAdmin />); // stock mock — no translations at all
+
+    await user.click(screen.getByRole("tab", { name: /^relations$/i }));
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    await screen.findByText("Edit Relation Type");
+    await user.click(screen.getByRole("button", { name: /^save$/i }));
+
+    await waitFor(() => expect(api.patch).toHaveBeenCalledTimes(1));
+    const body = vi.mocked(api.patch).mock.calls[0][1] as { translations: unknown };
+    expect(body.translations).not.toBeNull();
   });
 });

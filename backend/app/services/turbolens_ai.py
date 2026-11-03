@@ -1,7 +1,7 @@
 """TurboLens shared AI caller — reuses Turbo EA's AI configuration.
 
 Reads provider settings from app_settings.general_settings.ai and calls
-the appropriate LLM API (Claude, OpenAI, DeepSeek, Gemini).
+the appropriate LLM API (Claude, OpenAI, DeepSeek, Gemini, Amazon Bedrock).
 """
 
 from __future__ import annotations
@@ -16,7 +16,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.encryption import decrypt_value
+from app.database import async_session
 from app.models.app_settings import AppSettings
+from app.services import bedrock, openai_chat
 from app.services.ai_service import DEFAULT_AZURE_API_VERSION
 
 logger = logging.getLogger("turboea.turbolens.ai")
@@ -56,6 +58,7 @@ async def get_ai_config(db: AsyncSession) -> dict[str, str]:
         "openai_compatible": "openai",
         "azure_openai": "azure",
         "ollama": "ollama",
+        "bedrock": "bedrock",
     }
     provider = provider_map.get(provider_type, provider_type)
 
@@ -83,6 +86,11 @@ def is_ai_configured(ai_config: dict[str, str]) -> bool:
         return True
     if provider == "ollama" and (provider_url or model):
         return True
+    if provider == "bedrock" and provider_url and model:
+        # provider_url is the AWS region. No API key requirement: Bedrock
+        # authenticates through the container's IAM role by default, so a key
+        # is the exception rather than the rule.
+        return True
     return False
 
 
@@ -91,24 +99,88 @@ def is_ai_configured(ai_config: dict[str, str]) -> bool:
 # ---------------------------------------------------------------------------
 
 
+async def _call_bedrock(
+    config: dict[str, str],
+    prompt: str,
+    max_tokens: int,
+    system_prompt: str,
+) -> dict[str, Any]:
+    """Bedrock branch of ``call_ai`` — same ``{text, truncated}`` contract.
+
+    Bedrock speaks the AWS SDK rather than a plain HTTP POST, so it cannot ride
+    the shared url/headers/body path below. The Converse call itself lives in
+    ``services/bedrock.py`` so ``ai_service`` and this module share one
+    implementation. Errors are translated into the tokens TurboLens callers
+    already understand.
+    """
+    model = config["model"]
+    if not model:
+        raise ValueError("bedrock model is not configured")
+
+    messages = [{"role": "user", "content": prompt}]
+    if system_prompt:
+        messages.insert(0, {"role": "system", "content": system_prompt})
+
+    try:
+        result = await bedrock.converse(
+            config["provider_url"],
+            model,
+            messages,
+            api_key=config["api_key"],
+            max_tokens=max_tokens,
+        )
+    except bedrock.BedrockError as exc:
+        if exc.kind == "credentials_missing":
+            raise ValueError("AI_KEY_MISSING") from exc
+        if exc.kind == "credentials_invalid":
+            raise ValueError("AI_KEY_INVALID:bedrock") from exc
+        if exc.kind == "quota":
+            raise ValueError("AI_QUOTA_EXCEEDED:bedrock") from exc
+        raise ValueError(f"bedrock API error {exc.code}: {exc}") from exc
+
+    if result["truncated"]:
+        logger.warning(
+            "AI response truncated (max_tokens=%d) — output may be incomplete",
+            max_tokens,
+        )
+    return result
+
+
 async def call_ai(
-    db: AsyncSession,
     prompt: str,
     max_tokens: int = 2048,
     system_prompt: str = "",
 ) -> dict[str, Any]:
     """Call the configured LLM and return {text, truncated}.
 
-    Supports Claude, OpenAI, DeepSeek, Gemini via direct HTTP.
+    Supports Claude, OpenAI, DeepSeek, Gemini via direct HTTP, and Amazon
+    Bedrock via the AWS SDK.
+
+    Deliberately takes **no** session. It used to read the AI config on the
+    caller's session, which left that session's pooled connection checked out —
+    in an open transaction — for the whole LLM round-trip. Callers are typically
+    background jobs looping over dozens of batches, so one connection stayed
+    pinned (and held back the vacuum horizon) for the entire analysis. It cannot
+    release the caller's session either: a helper must never commit or roll back
+    a session it was handed, since it cannot know what the caller has pending.
+    So it opens its own short-lived session for the config read and closes it
+    before any HTTP happens.
     """
-    config = await get_ai_config(db)
+    async with async_session() as cfg_db:
+        config = await get_ai_config(cfg_db)
     provider = config["provider"]
     api_key = config["api_key"]
     model = config["model"]
     provider_url = config["provider_url"]
 
-    if not api_key and provider != "ollama":
+    if not api_key and provider not in ("ollama", "bedrock"):
         raise ValueError("AI_KEY_MISSING")
+
+    # Bedrock goes through the AWS SDK, not the shared HTTP path below. The
+    # config session above has already closed, so this early return holds the
+    # no-session-across-the-call-out rule the docstring describes.
+    if provider == "bedrock":
+        return await _call_bedrock(config, prompt, max_tokens, system_prompt)
 
     messages = [{"role": "user", "content": prompt}]
     url: str
@@ -132,7 +204,9 @@ async def call_ai(
         msgs = (
             [{"role": "system", "content": system_prompt}, *messages] if system_prompt else messages
         )
-        body = {"model": model or "gpt-4o", "max_tokens": max_tokens, "messages": msgs}
+        # Sent in the current shape (``max_completion_tokens``); ``post_chat``
+        # falls back to ``max_tokens`` for a compatible server that wants it.
+        body = openai_chat.build_chat_payload(model or "gpt-4o", msgs, max_tokens=max_tokens)
     elif provider == "azure":
         # Azure Hosted OpenAI: deployment name goes in the URL (not the body),
         # auth is the `api-key` header, and an api-version query param is required.
@@ -143,7 +217,7 @@ async def call_ai(
         msgs = (
             [{"role": "system", "content": system_prompt}, *messages] if system_prompt else messages
         )
-        body = {"max_tokens": max_tokens, "messages": msgs}
+        body = openai_chat.build_chat_payload(None, msgs, max_tokens=max_tokens)
     elif provider == "deepseek":
         url = "https://api.deepseek.com/v1/chat/completions"
         headers = {"Authorization": f"Bearer {api_key}"}
@@ -182,15 +256,18 @@ async def call_ai(
         raise ValueError(f"Unknown AI provider: {provider}")
 
     client = await _get_llm_client()
-    resp = await client.post(
-        url,
-        json=body,
-        headers={"Content-Type": "application/json", **headers},
-    )
+    all_headers = {"Content-Type": "application/json", **headers}
+    if provider in ("openai", "azure"):
+        resp = await openai_chat.post_chat(client, url, headers=all_headers, payload=body)
+    else:
+        resp = await client.post(url, json=body, headers=all_headers)
 
     if not resp.is_success:
-        text = resp.text[:200]
-        if resp.status_code in (401, 403):
+        text = openai_chat.error_detail(resp)
+        # Only a 401 means the key is wrong. A 403 is the provider refusing
+        # something this key may not use — most often a model the project has
+        # no access to — and the provider's own message is what says which.
+        if resp.status_code == 401:
             raise ValueError(f"AI_KEY_INVALID:{provider}")
         if resp.status_code in (429, 402):
             raise ValueError(f"AI_QUOTA_EXCEEDED:{provider}")
@@ -237,8 +314,19 @@ def parse_json(raw: str) -> Any:
     except json.JSONDecodeError:
         pass
 
-    # 2. Extract outermost JSON
-    match = re.search(r"(\{[\s\S]*\}|\[[\s\S]*\])", text)
+    # 2. Extract outermost JSON. The text's own first bracket decides which
+    #    shape to look for: a response that opens with "[" is an array, and
+    #    the object alternative would otherwise lift the first complete
+    #    element out of a truncated array and hand the caller a dict for a
+    #    list. Only text with prose around the JSON may take either shape.
+    first = text[:1]
+    if first == "[":
+        pattern = r"(\[[\s\S]*\])"
+    elif first == "{":
+        pattern = r"(\{[\s\S]*\})"
+    else:
+        pattern = r"(\{[\s\S]*\}|\[[\s\S]*\])"
+    match = re.search(pattern, text)
     if match:
         try:
             return json.loads(match.group(1))

@@ -1,6 +1,8 @@
 import Chip from "@mui/material/Chip";
+import { useTheme } from "@mui/material/styles";
 import { useMetamodel } from "@/hooks/useMetamodel";
 import { useTypeLabel } from "@/hooks/useResolveLabel";
+import { readableTextColor } from "@/lib/color";
 
 interface Props {
   typeKey: string;
@@ -12,10 +14,11 @@ interface Props {
  * type isn't in the metamodel cache (e.g. soft-deleted types).
  */
 export default function CardTypePill({ typeKey }: Props) {
+  const theme = useTheme();
   const { getType } = useMetamodel();
   const typeLabel = useTypeLabel();
   const type = getType(typeKey);
-  const color = type?.color ?? "#757575";
+  const color = type?.color ?? theme.palette.grey[600];
   const label = type ? typeLabel(type) : typeKey;
 
   return (
@@ -24,7 +27,7 @@ export default function CardTypePill({ typeKey }: Props) {
       label={label}
       sx={{
         bgcolor: color,
-        color: "#fff",
+        color: readableTextColor(color),
         height: 20,
         fontSize: 11,
         fontWeight: 500,

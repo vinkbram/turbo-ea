@@ -5,10 +5,13 @@ import Chip from "@mui/material/Chip";
 import IconButton from "@mui/material/IconButton";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
+import LinkifiedText from "@/components/LinkifiedText";
 import CardDetailSidePanel from "@/components/CardDetailSidePanel";
 import MaterialSymbol from "@/components/MaterialSymbol";
-import { CARD_TYPE_COLORS } from "@/theme/tokens";
-import { INITIATIVE_STATUS_COLORS } from "./constants";
+import { useCardSubtypeLabel } from "@/hooks/useCardSubtypeLabel";
+import { CARD_TYPE_COLORS, DASHBOARD_KPI_COLORS, STATUS_COLORS } from "@/theme/tokens";
+import { selectOnKey } from "./selectOnKey";
+import { useInitiativeStatusColor, useInitiativeStatusLabel } from "./useInitiativeStatus";
 import DeliverableSection, {
   type DeliverableKind,
 } from "./DeliverableSection";
@@ -71,7 +74,7 @@ export default function InitiativeWorkspace({
     return (
       <Box sx={{ p: 2 }}>
         <Box sx={{ display: "flex", alignItems: "center", gap: 1.5, mb: 2 }}>
-          <MaterialSymbol icon="folder_open" size={28} color="#999" />
+          <MaterialSymbol icon="folder_open" size={28} color={STATUS_COLORS.neutral} />
           <Typography variant="h5" fontWeight={600}>
             {t("sidebar.unlinked")}
           </Typography>
@@ -126,6 +129,9 @@ function InitiativeView({
   onToggleFavorite: (id: string) => void;
 }) {
   const { t } = useTranslation(["delivery", "common"]);
+  const subtypeLabel = useCardSubtypeLabel();
+  const statusLabel = useInitiativeStatusLabel();
+  const statusColor = useInitiativeStatusColor();
   const [previewOpen, setPreviewOpen] = useState(false);
 
   const { initiative, children, soaws, diagrams, adrs } = node;
@@ -134,14 +140,6 @@ function InitiativeView({
   const isArchived = initiative.status === "ARCHIVED";
   const fav = isFavorite(initiative.id);
 
-  const statusLabels: Record<string, string> = {
-    onTrack: t("initiativeStatus.onTrack"),
-    atRisk: t("initiativeStatus.atRisk"),
-    offTrack: t("initiativeStatus.offTrack"),
-    onHold: t("initiativeStatus.onHold"),
-    completed: t("initiativeStatus.completed"),
-  };
-
   return (
     <Box sx={{ p: 2 }}>
       {/* Header strip */}
@@ -149,7 +147,7 @@ function InitiativeView({
         <MaterialSymbol
           icon="rocket_launch"
           size={32}
-          color={isArchived ? "#999" : CARD_TYPE_COLORS.Initiative}
+          color={isArchived ? STATUS_COLORS.neutral : CARD_TYPE_COLORS.Initiative}
         />
         <Typography variant="h5" fontWeight={600} sx={{ flex: 1, minWidth: 0 }} noWrap>
           {initiative.name}
@@ -161,7 +159,7 @@ function InitiativeView({
             <MaterialSymbol
               icon="cards_star"
               size={22}
-              color={fav ? "#f5a623" : "currentColor"}
+              color={fav ? DASHBOARD_KPI_COLORS.favorites : "currentColor"}
             />
           </IconButton>
         </Tooltip>
@@ -190,21 +188,21 @@ function InitiativeView({
         )}
         {initiative.subtype && (
           <Chip
-            label={initiative.subtype}
+            label={subtypeLabel("Initiative", initiative.subtype)}
             size="small"
-            sx={{ textTransform: "capitalize", height: 22 }}
+            sx={{ height: 22 }}
           />
         )}
         {initStatus && (
           <Chip
-            label={statusLabels[initStatus] ?? initStatus}
+            label={statusLabel(initStatus)}
             size="small"
-            sx={{
-              bgcolor: INITIATIVE_STATUS_COLORS[initStatus] ?? "#9e9e9e",
-              color: "#fff",
+            sx={(theme) => ({
+              bgcolor: statusColor(initStatus),
+              color: theme.palette.getContrastText(statusColor(initStatus)),
               fontWeight: 500,
               height: 22,
-            }}
+            })}
           />
         )}
       </Box>
@@ -255,7 +253,11 @@ function InitiativeView({
             {children.map((c) => (
               <Box
                 key={c.initiative.id}
+                role="button"
+                tabIndex={0}
+                aria-label={c.initiative.name}
                 onClick={() => onSelectInitiative(c.initiative.id)}
+                onKeyDown={selectOnKey(() => onSelectInitiative(c.initiative.id))}
                 sx={{
                   display: "flex",
                   alignItems: "center",
@@ -277,9 +279,9 @@ function InitiativeView({
                 </Typography>
                 {c.initiative.subtype && (
                   <Chip
-                    label={c.initiative.subtype}
+                    label={subtypeLabel("Initiative", c.initiative.subtype)}
                     size="small"
-                    sx={{ textTransform: "capitalize", height: 20 }}
+                    sx={{ height: 20 }}
                   />
                 )}
               </Box>
@@ -297,8 +299,7 @@ function InitiativeView({
           {initiative.subtype && (
             <DetailRow
               label={t("filter.subtype")}
-              value={initiative.subtype}
-              capitalize
+              value={subtypeLabel("Initiative", initiative.subtype)}
             />
           )}
           <DetailRow
@@ -321,7 +322,7 @@ function InitiativeView({
                   overflow: "hidden",
                 }}
               >
-                {initiative.description}
+                <LinkifiedText text={initiative.description} />
               </Typography>
             </Box>
           )}
@@ -331,15 +332,7 @@ function InitiativeView({
   );
 }
 
-function DetailRow({
-  label,
-  value,
-  capitalize,
-}: {
-  label: string;
-  value: string;
-  capitalize?: boolean;
-}) {
+function DetailRow({ label, value }: { label: string; value: string }) {
   return (
     <Box sx={{ display: "flex", gap: 1 }}>
       <Typography
@@ -349,12 +342,7 @@ function DetailRow({
       >
         {label}
       </Typography>
-      <Typography
-        variant="body2"
-        sx={{ textTransform: capitalize ? "capitalize" : "none" }}
-      >
-        {value}
-      </Typography>
+      <Typography variant="body2">{value}</Typography>
     </Box>
   );
 }

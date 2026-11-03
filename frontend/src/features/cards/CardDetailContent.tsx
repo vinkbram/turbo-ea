@@ -1,12 +1,15 @@
-import { useState, useEffect, useCallback, type ReactNode } from "react";
-import { useNavigate } from "react-router-dom";
+import { useState, useEffect, useCallback, useMemo, useRef, type ReactNode } from "react";
+import { useNavigate } from "react-router";
 import Box from "@mui/material/Box";
 import MuiCard from "@mui/material/Card";
 import CardContent from "@mui/material/CardContent";
 import Tabs from "@mui/material/Tabs";
 import Tab from "@mui/material/Tab";
 import Badge from "@mui/material/Badge";
+import Alert from "@mui/material/Alert";
 import { useTranslation } from "react-i18next";
+import { missingRequiredFields } from "@/features/cards/sections/cardDetailUtils";
+import { useFieldLabel } from "@/hooks/useResolveLabel";
 import ErrorBoundary from "@/components/ErrorBoundary";
 import EolLinkSection from "@/components/EolLinkSection";
 import ProcessFlowTab from "@/features/bpm/ProcessFlowTab";
@@ -30,6 +33,7 @@ import {
   TodosTab,
   StakeholdersTab,
   ResourcesTab,
+  AdrsTab,
   HistoryTab,
   RisksTab,
   ComplianceTab,
@@ -37,8 +41,41 @@ import {
 } from "@/features/cards/sections";
 import { useAuthContext } from "@/hooks/AuthContext";
 import { usePermissions } from "@/hooks/usePermissions";
+import { hasPermission } from "@/components/RequirePermission";
+import {
+  ExtensionBoundary,
+  ExtensionSlot,
+  useExtensionUI,
+  useExtensionFieldVisibilityProviders,
+} from "@/lib/extensionHost";
 import SoAWTab from "@/features/cards/sections/SoAWTab";
+import {
+  customSectionAnchor,
+  sectionAnchor,
+  tabAnchor,
+  type DataQualityJumpTarget,
+  type SectionEditRequest,
+} from "@/features/cards/dataQualityJump";
+import type { EditRequest } from "@/hooks/useEditRequest";
+import {
+  allFieldsHidden,
+  buildSectionOrder,
+  calculatedFieldKeys,
+  customSectionsOf,
+  hiddenFieldKeys as hiddenFieldKeysOf,
+  makeSectionConfigReader,
+  sectionDefaultExpanded,
+} from "@/features/cards/sectionConfig";
+import {
+  CARD_TAB_LABEL_KEYS,
+  cardTabKeys,
+  notesVisit,
+  resolveCardTab,
+  visibleExtensionTabs,
+  type CardTabKey,
+} from "@/features/cards/cardTabs";
 import type {
+  ArchitectureDecision,
   Card,
   CardEffectivePermissions,
   Risk,
@@ -53,8 +90,8 @@ interface Props {
   showBpmTabs?: boolean;
   /** Show PPM tab for Initiative cards (default true) */
   showPpmTab?: boolean;
-  /** Initial tab index (default 0) */
-  initialTab?: number;
+  /** Tab to open: its key (`"resources"`), or an index for older links (`1`). */
+  initialTab?: number | string;
   /** Initial sub-tab for Process Flow tab */
   initialSubTab?: number;
   /** Extra content rendered before tabs (e.g. archive banner, action buttons) */
@@ -67,7 +104,22 @@ interface Props {
   onAiSuggest?: () => void;
   /** Whether an AI suggestion is currently in flight (disables the button) */
   aiBusy?: boolean;
+  /** Notified when any editable section has unsaved changes (for a leave guard) */
+  onDirtyChange?: (dirty: boolean) => void;
+  /** Jump to where a data-quality gap is filled: each new `nonce` opens the
+   *  target's tab and, on the Card tab, expands and scrolls to its section
+   *  and asks it to open for editing (the Stakeholders tab: its add form) —
+   *  which a section does only for a user who may edit it. */
+  focusTarget?: { target: DataQualityJumpTarget; nonce: number } | null;
+  /** Where a save that rescored the card came from: the section's (or the
+   *  Stakeholders tab's) DOM id, reported just before `onCardUpdate`, in the
+   *  same tick, so gamified data quality can fly the gain from there. The End
+   *  of Life section reports nothing. */
+  onSaveOrigin?: (anchor: string) => void;
 }
+
+/** Long enough for the Card tab to mount and the section to start expanding. */
+const FOCUS_SCROLL_DELAY_MS = 250;
 
 export default function CardDetailContent({
   card,
@@ -82,6 +134,9 @@ export default function CardDetailContent({
   showLdvSection = true,
   onAiSuggest,
   aiBusy = false,
+  onDirtyChange,
+  focusTarget,
+  onSaveOrigin,
 }: Props) {
   const { t } = useTranslation("cards");
   const navigate = useNavigate();
@@ -140,52 +195,132 @@ export default function CardDetailContent({
     };
   }, [card.id, grcEnabled, canViewRisks, canViewCompliance]);
 
-  const showRisksTab = grcEnabled && canViewRisks && (risksCount === null || risksCount > 0);
-  const showComplianceTab =
-    grcEnabled && canViewCompliance && (complianceCount === null || complianceCount > 0);
+  // Card-scoped ADR count. Same `null = loading` convention as above, but ADRs
+  // are not GRC-gated so this lives in its own effect. Unlike Risks the tab
+  // also stays visible on an empty card for users who may link/create ADRs —
+  // otherwise there'd be no way to attach the first decision to a card.
+  const [adrCount, setAdrCount] = useState<number | null>(null);
+  const canViewAdr = can("adr.view");
 
-  const [tab, setTab] = useState(initialTab);
+  useEffect(() => {
+    if (!canViewAdr) {
+      setAdrCount(0);
+      return;
+    }
+    let cancelled = false;
+    setAdrCount(null);
+    api
+      .get<ArchitectureDecision[]>(`/adr/by-card/${card.id}`)
+      .then((rows) => {
+        if (!cancelled) setAdrCount(rows.length);
+      })
+      .catch(() => {
+        if (!cancelled) setAdrCount(0);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [card.id, canViewAdr]);
+
+  // The tab the user asked for: a key, or an index from an older deep link.
+  const [requestedTab, setRequestedTab] = useState<number | string>(initialTab);
   const [relRefresh, setRelRefresh] = useState(0);
 
   // Reset tab when card changes
   useEffect(() => {
-    setTab(initialTab);
+    setRequestedTab(initialTab);
   }, [card.id, initialTab]);
 
+  // A data-quality jump: open the tab, expand the section, then scroll to the
+  // anchor once the tab has mounted (falling back to the section when the
+  // anchor — a relation group still loading — is not there yet). The same
+  // jump asks the section to open for editing (`editOn`), or the Stakeholders
+  // tab to open its add form (`addRequest`): one object per jump, which the
+  // receiver acts on once (`useEditRequest`).
+  const [expandRequest, setExpandRequest] = useState<{ anchor: string; nonce: number } | null>(
+    null,
+  );
+  const [editRequest, setEditRequest] = useState<SectionEditRequest | null>(null);
+  const [addRequest, setAddRequest] = useState<EditRequest | null>(null);
+  const focusNonce = focusTarget?.nonce;
+  useEffect(() => {
+    if (!focusTarget) return;
+    const { target, nonce } = focusTarget;
+    setRequestedTab(target.tab);
+    if (target.tab !== "card") {
+      setAddRequest({ nonce });
+      return;
+    }
+    setExpandRequest({ anchor: target.sectionAnchor, nonce });
+    setEditRequest({
+      anchor: target.sectionAnchor,
+      nonce,
+      fieldKey: target.fieldKey,
+      tagGroupId: target.tagGroupId,
+      relation: target.relation,
+    });
+    const timer = setTimeout(() => {
+      const el =
+        document.getElementById(target.anchor) ?? document.getElementById(target.sectionAnchor);
+      el?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, FOCUS_SCROLL_DELAY_MS);
+    return () => clearTimeout(timer);
+    // Only a new jump (a new nonce) acts; the target object may be re-created.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusNonce]);
+  const expandOn = (anchor: string) =>
+    expandRequest?.anchor === anchor ? expandRequest.nonce : undefined;
+  const editOn = (anchor: string) =>
+    editRequest?.anchor === anchor ? editRequest : undefined;
+
   const typeConfig = getType(card.type);
+  const fieldLabel = useFieldLabel();
+
+  // Mandatory fields still empty on this card (respecting the subtype's hidden
+  // fields; boolean/readonly exempt) — while any exist, data quality is pinned
+  // to 0 server-side and a warning banner above the sections says what to fill.
+  // Calculated fields are excluded: the user cannot type those in by hand.
+  const missingMandatory = missingRequiredFields(
+    typeConfig,
+    card.subtype,
+    card.attributes,
+  ).filter((f) => !isCalculated(card.type, f.key) && !autoFieldKeys.includes(f.key));
 
   // Calculated field keys (includes auto-computed PPM fields)
-  let calcFieldKeys: string[] = [];
-  try {
-    for (const section of typeConfig?.fields_schema || []) {
-      for (const field of section.fields || []) {
-        if (isCalculated(card.type, field.key)) calcFieldKeys.push(field.key);
-      }
-    }
-  } catch (err) {
-    console.error("[CardDetailContent] calcFieldKeys error", err);
-    calcFieldKeys = [];
-  }
-  if (autoFieldKeys.length > 0) {
-    calcFieldKeys = [...new Set([...calcFieldKeys, ...autoFieldKeys])];
-  }
-
-  // Section config
-  const sc = typeConfig?.section_config || {};
-  const secExpanded = (key: string, fallback = true) =>
-    sc[key]?.defaultExpanded !== false ? fallback : false;
-  const secHidden = (key: string) => !!sc[key]?.hidden;
-
-  // Determine hidden fields based on card subtype
-  const hiddenFieldKeys: Set<string> = (() => {
-    if (!card.subtype || !typeConfig?.subtypes) return new Set<string>();
-    const st = typeConfig.subtypes.find((s) => s.key === card.subtype);
-    return new Set(st?.hidden_fields ?? []);
-  })();
-
-  const customSections = (typeConfig?.fields_schema || []).filter(
-    (s) => s.section !== "__description",
+  const calcFieldKeys = calculatedFieldKeys(
+    typeConfig?.fields_schema,
+    (key) => isCalculated(card.type, key),
+    autoFieldKeys,
   );
+
+  // Extensions may hide specific card fields at render time (display-only,
+  // ungated, never deletes stored values). Each registered provider renders as
+  // a headless slot below and reports its own hidden-key set, keyed by its
+  // extension. Stable provider list → each provider's own hooks keep a fixed
+  // order across re-renders.
+  const fieldVisibilityProviders = useExtensionFieldVisibilityProviders();
+  const [extHiddenByKey, setExtHiddenByKey] = useState<Record<string, string[]>>({});
+  const reportHiddenFields = useCallback((extKey: string, keys: string[]) => {
+    setExtHiddenByKey((prev) => {
+      const cur = prev[extKey];
+      if (cur && cur.length === keys.length && cur.every((k, i) => k === keys[i])) {
+        return prev; // no change — avoid needless re-render
+      }
+      return { ...prev, [extKey]: keys };
+    });
+  }, []);
+
+  // Determine hidden fields: subtype hidden_fields ∪ every currently-registered
+  // extension provider's reported keys. Reports from an extension that is no
+  // longer registered are ignored (its slot is gone).
+  const hiddenFieldKeys = hiddenFieldKeysOf(
+    typeConfig?.subtypes,
+    card.subtype,
+    extHiddenByKey,
+    fieldVisibilityProviders.map((p) => p.extKey),
+  );
+
+  const customSections = customSectionsOf(typeConfig?.fields_schema);
   const descExtraSection = (typeConfig?.fields_schema || []).find(
     (s) => s.section === "__description",
   );
@@ -193,61 +328,117 @@ export default function CardDetailContent({
     (f) => !hiddenFieldKeys.has(f.key),
   );
 
-  // Build section order from config or default
-  const sectionOrder = (() => {
-    const raw = (sc as Record<string, unknown>).__order as string[] | undefined;
-    if (raw && Array.isArray(raw) && raw.length > 0) {
-      const customKeys = customSections.map((_, i) => `custom:${i}`);
-      const existing = new Set(raw);
-      const result = [...raw];
-      for (const k of customKeys) {
-        if (!existing.has(k)) result.push(k);
-      }
-      // Inject "successors" before "relations" if not already present
-      if (!existing.has("successors") && typeConfig?.has_successors) {
-        const relIdx = result.indexOf("relations");
-        if (relIdx >= 0) result.splice(relIdx, 0, "successors");
-        else result.push("successors");
-      }
-      // Inject "tags" before "relations" if not already present
-      if (!existing.has("tags")) {
-        const relIdx = result.indexOf("relations");
-        if (relIdx >= 0) result.splice(relIdx, 0, "tags");
-        else result.push("tags");
-      }
-      return result.filter((k) => {
-        if (k === "hierarchy" && !typeConfig?.has_hierarchy) return false;
-        if (k === "successors" && !typeConfig?.has_successors) return false;
-        return true;
-      });
-    }
-    const order: string[] = ["description", "eol", "lifecycle"];
-    customSections.forEach((_, i) => order.push(`custom:${i}`));
-    if (typeConfig?.has_hierarchy) order.push("hierarchy");
-    if (typeConfig?.has_successors) order.push("successors");
-    order.push("tags");
-    order.push("relations");
-    return order;
-  })();
+  // Section config — see `sectionConfig.ts` for the explicit-boolean and
+  // legacy-key semantics this reader encapsulates.
+  const sc = typeConfig?.section_config || {};
+  const sectionCfg = makeSectionConfigReader(sc, customSections);
+  const secRaw = sectionCfg.raw;
+  const secExpanded = sectionCfg.expanded;
+  const secHidden = sectionCfg.hidden;
 
-  const handleUpdate = useCallback(
-    async (updates: Record<string, unknown>) => {
+  const sectionOrder = buildSectionOrder(sc as Record<string, unknown>, customSections.length, {
+    hierarchy: !!typeConfig?.has_hierarchy,
+    successors: !!typeConfig?.has_successors,
+  });
+
+  // Saves name the section they came from (`onSaveOrigin`) right before the
+  // card update, so both land in one render. Read through a ref so the per-
+  // section callbacks below keep a stable identity.
+  const onSaveOriginRef = useRef(onSaveOrigin);
+  useEffect(() => {
+    onSaveOriginRef.current = onSaveOrigin;
+  }, [onSaveOrigin]);
+  const patchCard = useCallback(
+    async (updates: Record<string, unknown>, anchor: string | null) => {
       const updated = await api.patch<Card>(`/cards/${card.id}`, updates);
+      if (anchor) onSaveOriginRef.current?.(anchor);
       onCardUpdate(updated);
     },
     [card.id, onCardUpdate],
   );
+  const refreshCard = useCallback(
+    async (anchor: string) => {
+      const updated = await api.get<Card>(`/cards/${card.id}`);
+      onSaveOriginRef.current?.(anchor);
+      onCardUpdate(updated);
+    },
+    [card.id, onCardUpdate],
+  );
+  // The End of Life section: no origin, the gain plays at the pill.
+  const handleUpdate = useCallback(
+    (updates: Record<string, unknown>) => patchCard(updates, null),
+    [patchCard],
+  );
+  // One stable callback per section and kind, rebuilt only with the card.
+  const { saveFrom, refreshFrom } = useMemo(() => {
+    const saves = new Map<string, (updates: Record<string, unknown>) => Promise<void>>();
+    const refreshes = new Map<string, () => Promise<void>>();
+    return {
+      /** A section's save: PATCH the card, then report `anchor` and update. */
+      saveFrom: (anchor: string) => {
+        let cb = saves.get(anchor);
+        if (!cb) {
+          cb = (updates: Record<string, unknown>) => patchCard(updates, anchor);
+          saves.set(anchor, cb);
+        }
+        return cb;
+      },
+      /** A section that saved on its own: refetch the card, report `anchor`. */
+      refreshFrom: (anchor: string) => {
+        let cb = refreshes.get(anchor);
+        if (!cb) {
+          cb = () => refreshCard(anchor);
+          refreshes.set(anchor, cb);
+        }
+        return cb;
+      },
+    };
+  }, [patchCard, refreshCard]);
+
+  // Track which sections have unsaved edits so the page can warn on navigation
+  // (#843). Each editable section reports its dirty state under a stable key;
+  // we bubble a single boolean up whenever the "any dirty" state flips.
+  // `onDirtyChange` is read through a ref so `registerDirty` (and the per-key
+  // callbacks derived from it) keep a stable identity and don't re-trigger each
+  // section's dirty-reporting effect on every render.
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  useEffect(() => {
+    onDirtyChangeRef.current = onDirtyChange;
+  }, [onDirtyChange]);
+  const dirtySectionsRef = useRef<Set<string>>(new Set());
+  const dirtyCbCacheRef = useRef<Map<string, (dirty: boolean) => void>>(
+    new Map(),
+  );
+  const registerDirty = useCallback((key: string, dirty: boolean) => {
+    const set = dirtySectionsRef.current;
+    const wasEmpty = set.size === 0;
+    if (dirty) set.add(key);
+    else set.delete(key);
+    const isEmpty = set.size === 0;
+    if (wasEmpty !== isEmpty) onDirtyChangeRef.current?.(!isEmpty);
+  }, []);
+  const dirtyCb = useCallback(
+    (key: string) => {
+      let cb = dirtyCbCacheRef.current.get(key);
+      if (!cb) {
+        cb = (dirty: boolean) => registerDirty(key, dirty);
+        dirtyCbCacheRef.current.set(key, cb);
+      }
+      return cb;
+    },
+    [registerDirty],
+  );
 
   const renderSection = (key: string) => {
     if (secHidden(key)) return null;
-    const exp = secExpanded(key, key === "relations" ? false : true);
+    const exp = secExpanded(key, sectionDefaultExpanded(key));
 
     if (key === "description") {
       return (
         <ErrorBoundary key={key} label="Description" inline>
           <DescriptionSection
             card={card}
-            onSave={handleUpdate}
+            onSave={saveFrom(sectionAnchor("description"))}
             canEdit={perms.can_edit}
             initialExpanded={exp}
             extraFields={
@@ -256,6 +447,10 @@ export default function CardDetailContent({
             currencyFmt={currencyFmt}
             onAiSuggest={onAiSuggest}
             aiBusy={aiBusy}
+            onDirtyChange={dirtyCb("description")}
+            calculatedFieldKeys={calcFieldKeys}
+            expandOn={expandOn(sectionAnchor("description"))}
+            editOn={editOn(sectionAnchor("description"))}
           />
         </ErrorBoundary>
       );
@@ -263,10 +458,12 @@ export default function CardDetailContent({
     if (key === "eol") {
       return (
         <ErrorBoundary key={key} label="End of Life" inline>
+          {/* `undefined` keeps EolLinkSection's own default (expand only when a
+              product is linked); an explicit setting overrides it. */}
           <EolLinkSection
             card={card}
             onSave={handleUpdate}
-            initialExpanded={exp ? undefined : false}
+            initialExpanded={secRaw("eol")}
           />
         </ErrorBoundary>
       );
@@ -276,9 +473,12 @@ export default function CardDetailContent({
         <ErrorBoundary key={key} label="Lifecycle" inline>
           <LifecycleSection
             card={card}
-            onSave={handleUpdate}
+            onSave={saveFrom(sectionAnchor("lifecycle"))}
             canEdit={perms.can_edit}
             initialExpanded={exp}
+            onDirtyChange={dirtyCb("lifecycle")}
+            expandOn={expandOn(sectionAnchor("lifecycle"))}
+            editOn={editOn(sectionAnchor("lifecycle"))}
           />
         </ErrorBoundary>
       );
@@ -288,9 +488,7 @@ export default function CardDetailContent({
         <ErrorBoundary key={key} label="Hierarchy" inline>
           <HierarchySection
             card={card}
-            onUpdate={() =>
-              api.get<Card>(`/cards/${card.id}`).then(onCardUpdate)
-            }
+            onUpdate={refreshFrom(sectionAnchor("hierarchy"))}
             canEdit={perms.can_edit}
             initialExpanded={exp}
           />
@@ -313,9 +511,11 @@ export default function CardDetailContent({
         <ErrorBoundary key={key} label="Tags" inline>
           <TagsSection
             card={card}
-            onUpdate={() => api.get<Card>(`/cards/${card.id}`).then(onCardUpdate)}
+            onUpdate={refreshFrom(sectionAnchor("tags"))}
             canEdit={perms.can_edit}
             initialExpanded={exp}
+            expandOn={expandOn(sectionAnchor("tags"))}
+            editOn={editOn(sectionAnchor("tags"))}
           />
         </ErrorBoundary>
       );
@@ -326,9 +526,13 @@ export default function CardDetailContent({
           <RelationsSection
             fsId={card.id}
             cardTypeKey={card.type}
+            cardSubtype={card.subtype}
             refreshKey={relRefresh}
             canManageRelations={perms.can_manage_relations}
             initialExpanded={exp}
+            onCardUpdate={refreshFrom(sectionAnchor("relations"))}
+            expandOn={expandOn(sectionAnchor("relations"))}
+            editOn={editOn(sectionAnchor("relations"))}
           />
         </ErrorBoundary>
       );
@@ -338,25 +542,22 @@ export default function CardDetailContent({
       const section = customSections[idx];
       if (!section) return null;
       // Skip section if all its fields are hidden for the active subtype
-      if (
-        hiddenFieldKeys.size > 0 &&
-        section.fields.length > 0 &&
-        section.fields.every((f) => hiddenFieldKeys.has(f.key))
-      ) {
-        return null;
-      }
+      if (allFieldsHidden(section, hiddenFieldKeys)) return null;
       return (
         <ErrorBoundary key={key} label={section.section}>
           <AttributeSection
             section={section}
             card={card}
-            onSave={handleUpdate}
+            onSave={saveFrom(customSectionAnchor(section.section))}
             onRelationChange={() => setRelRefresh((n) => n + 1)}
             canEdit={perms.can_edit}
             calculatedFieldKeys={calcFieldKeys}
             initialExpanded={exp}
             hiddenFieldKeys={hiddenFieldKeys}
             canViewCosts={perms.can_view_costs}
+            onDirtyChange={dirtyCb(key)}
+            expandOn={expandOn(customSectionAnchor(section.section))}
+            editOn={editOn(customSectionAnchor(section.section))}
           />
         </ErrorBoundary>
       );
@@ -364,58 +565,43 @@ export default function CardDetailContent({
     return null;
   };
 
-  const isBpm = showBpmTabs && card.type === "BusinessProcess";
-  const isPpm = showPpmTab && ppmEnabled && card.type === "Initiative";
-  const isSoaw = card.type === "Initiative";
+  const tabKeys = cardTabKeys({
+    cardType: card.type,
+    showBpmTabs,
+    showPpmTab,
+    ppmEnabled,
+    grcEnabled,
+    canViewRisks,
+    risksCount,
+    canViewCompliance,
+    complianceCount,
+    canViewAdr,
+    adrCount,
+    canManageAdrLinks: perms.can_manage_adr_links,
+  });
 
-  // BPM adds 2 tabs after Card; SoAW adds 1 tab after Card (only one of these
-  // ever fires — a card has exactly one type). PPM tab goes at the very end.
-  const bpmOffset = isBpm ? 2 : 0;
-  const soawOffset = isSoaw ? 1 : 0;
-  const extraOffset = bpmOffset + soawOffset;
-  const commentsIdx = 1 + extraOffset;
-  const todosIdx = 2 + extraOffset;
-  const stakeholdersIdx = 3 + extraOffset;
-  const resourcesIdx = 4 + extraOffset;
-  const risksTabOffset = showRisksTab ? 1 : 0;
-  const risksIdx = showRisksTab ? 5 + extraOffset : -1;
-  const complianceTabOffset = showComplianceTab ? 1 : 0;
-  const complianceIdx = showComplianceTab ? 5 + extraOffset + risksTabOffset : -1;
-  const historyIdx = 5 + extraOffset + risksTabOffset + complianceTabOffset;
-  const ppmTabIdx = isPpm ? historyIdx + 1 : -1;
-  // SoAW tab index = 1 when Initiative (no BPM); slots in right after Card.
-  const soawTabIdx = isSoaw ? 1 + bpmOffset : -1;
+  // Extension-contributed tabs render at the very end of the strip,
+  // filtered by card type (appliesTo) and app-level permission.
+  const uiExtensions = useExtensionUI();
+  const extensionTabs = visibleExtensionTabs(uiExtensions, card.type, (permission) =>
+    hasPermission(user?.permissions, permission),
+  );
+  // A tab that vanished (a count settled at 0) or never existed opens the
+  // Card tab rather than leaving the strip with no selection.
+  const tab = resolveCardTab(requestedTab, [
+    ...tabKeys,
+    ...extensionTabs.map((x) => x.value),
+  ]);
 
   const { hasUpdates, noteVisit } = useCardTabActivity(card.id, user?.id);
-
-  const tabKeyForIndex = (idx: number): string | null => {
-    if (idx === 0) return "card";
-    if (isBpm && idx === 1) return "processFlow";
-    if (isBpm && idx === 2) return "assessments";
-    if (isSoaw && idx === soawTabIdx) return "soaw";
-    if (idx === commentsIdx) return "comments";
-    if (idx === todosIdx) return "todos";
-    if (idx === stakeholdersIdx) return "stakeholders";
-    if (idx === resourcesIdx) return "resources";
-    if (showRisksTab && idx === risksIdx) return "risks";
-    if (showComplianceTab && idx === complianceIdx) return "compliance";
-    if (idx === historyIdx) return "history";
-    if (isPpm && idx === ppmTabIdx) return "ppm";
-    return null;
-  };
 
   // Note which tabs the user has opened during this visit. The dots stay
   // visible for the whole visit — noteVisit buffers the timestamps and the
   // hook flushes them to localStorage on unmount / beforeunload so the
-  // *next* visit starts fresh. PPM tab is excluded — clicking it navigates
-  // away rather than rendering inline.
+  // *next* visit starts fresh.
   useEffect(() => {
-    const key = tabKeyForIndex(tab);
-    if (key && key !== "ppm") noteVisit(key);
-    // tabKeyForIndex captures index offsets; re-running when any of them shift
-    // keeps the active key in sync.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, card.id, isBpm, isSoaw, showRisksTab, showComplianceTab, noteVisit]);
+    if (notesVisit(tab)) noteVisit(tab);
+  }, [tab, card.id, noteVisit]);
 
   const renderTabLabel = (key: string, label: string) => {
     if (!hasUpdates(key)) return label;
@@ -434,40 +620,81 @@ export default function CardDetailContent({
 
   return (
     <>
+      {/* Headless extension field-visibility providers (render null). Stable
+          list + stable key per extension so each provider's hooks keep order.
+          Each runs inside ExtensionBoundary so a crash can't blank the card. */}
+      {fieldVisibilityProviders.map(({ extKey, provider: Provider }) => (
+        <ExtensionBoundary key={`fv-${extKey}`} extensionKey={extKey}>
+          <Provider card={card} report={reportHiddenFields} />
+        </ExtensionBoundary>
+      ))}
+
+      {/* Generic extension slot (SDK 1.12): any extension can render header
+          content on any card without a dedicated SDK extension point. Core owns
+          the layout — one wrapping row, so several extensions' chips line up
+          instead of each inventing its own full-width band. `&:empty` keeps the
+          margin off a card nobody decorates (a contribution that has nothing to
+          say renders null, and ExtensionBoundary adds no wrapper of its own). */}
+      <Box
+        data-testid="card-header-slot"
+        sx={{
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 1,
+          mb: 1.5,
+          "&:empty": { display: "none" },
+          // `align-items: center` centres a flex item's MARGIN box, not its
+          // border box — so a contribution carrying its own bottom margin, as
+          // every extension built before this row does to space a band it no
+          // longer needs, renders visibly higher than a margin-less sibling.
+          // The row owns the spacing (its gap and its own bottom margin), so
+          // children contribute none, and core enforces that rather than
+          // waiting for every installed bundle to be rebuilt.
+          // Doubled parent selector for specificity: a single `& > *` ties with
+          // the child's own emotion class at (0,1,0) and loses on source order.
+          "&& > *": { margin: 0 },
+        }}
+      >
+        <ExtensionSlot
+          name="card.detail.header"
+          context={{ cardId: card.id, cardType: card.type }}
+        />
+      </Box>
+
       {beforeTabs}
 
       <Tabs
         value={tab}
-        onChange={(_, v) => {
-          if (isPpm && v === ppmTabIdx) {
+        onChange={(_, v: string) => {
+          if (v === "ppm") {
             navigate(`/ppm/${card.id}`);
             return;
           }
-          setTab(v);
+          setRequestedTab(v);
         }}
         variant="scrollable"
         scrollButtons="auto"
         allowScrollButtonsMobile
         sx={{ borderBottom: 1, borderColor: "divider", mb: 2 }}
       >
-        <Tab label={renderTabLabel("card", t("tabs.card"))} />
-        {isBpm && <Tab label={renderTabLabel("processFlow", t("tabs.processFlow"))} />}
-        {isBpm && <Tab label={renderTabLabel("assessments", t("tabs.assessments"))} />}
-        {isSoaw && <Tab label={renderTabLabel("soaw", t("tabs.soaw"))} />}
-        <Tab label={renderTabLabel("comments", t("tabs.comments"))} />
-        <Tab label={renderTabLabel("todos", t("tabs.todos"))} />
-        <Tab label={renderTabLabel("stakeholders", t("tabs.stakeholders"))} />
-        <Tab label={renderTabLabel("resources", t("tabs.resources"))} />
-        {showRisksTab && <Tab label={renderTabLabel("risks", t("tabs.risks"))} />}
-        {showComplianceTab && (
-          <Tab label={renderTabLabel("compliance", t("tabs.compliance"))} />
-        )}
-        <Tab label={renderTabLabel("history", t("tabs.history"))} />
-        {isPpm && <Tab label={renderTabLabel("ppm", t("tabs.ppm"))} />}
+        {tabKeys.map((key: CardTabKey) => (
+          <Tab key={key} value={key} label={renderTabLabel(key, t(CARD_TAB_LABEL_KEYS[key]))} />
+        ))}
+        {extensionTabs.map(({ def, value }) => (
+          <Tab key={value} value={value} label={def.label} />
+        ))}
       </Tabs>
 
-      {tab === 0 && (
+      {tab === "card" && (
         <Box sx={{ display: "flex", flexDirection: "column", gap: 1 }}>
+          {missingMandatory.length > 0 && (
+            <Alert severity="warning">
+              {t("requiredBanner", {
+                fields: missingMandatory.map((f) => fieldLabel(f)).join(", "),
+              })}
+            </Alert>
+          )}
           {sectionOrder.map(renderSection)}
           {showLdvSection && (
             <ErrorBoundary label="Dependencies" inline>
@@ -476,7 +703,7 @@ export default function CardDetailContent({
           )}
         </Box>
       )}
-      {isBpm && tab === 1 && (
+      {tab === "processFlow" && (
         <ErrorBoundary label="Process Flow">
           <MuiCard>
             <CardContent>
@@ -489,7 +716,7 @@ export default function CardDetailContent({
           </MuiCard>
         </ErrorBoundary>
       )}
-      {isSoaw && tab === soawTabIdx && (
+      {tab === "soaw" && (
         <ErrorBoundary label="SoAW">
           <MuiCard>
             <CardContent>
@@ -498,7 +725,7 @@ export default function CardDetailContent({
           </MuiCard>
         </ErrorBoundary>
       )}
-      {isBpm && tab === 2 && (
+      {tab === "assessments" && (
         <ErrorBoundary label="Assessments">
           <MuiCard>
             <CardContent>
@@ -507,7 +734,7 @@ export default function CardDetailContent({
           </MuiCard>
         </ErrorBoundary>
       )}
-      {tab === commentsIdx && (
+      {tab === "comments" && (
         <ErrorBoundary label="Comments">
           <MuiCard>
             <CardContent>
@@ -520,7 +747,7 @@ export default function CardDetailContent({
           </MuiCard>
         </ErrorBoundary>
       )}
-      {tab === todosIdx && (
+      {tab === "todos" && (
         <ErrorBoundary label="Todos">
           <MuiCard>
             <CardContent>
@@ -529,38 +756,48 @@ export default function CardDetailContent({
           </MuiCard>
         </ErrorBoundary>
       )}
-      {tab === stakeholdersIdx && (
+      {tab === "stakeholders" && (
         <ErrorBoundary label="Stakeholders">
-          <MuiCard>
+          <MuiCard id={tabAnchor("stakeholders")}>
             <CardContent>
               <StakeholdersTab
                 card={card}
-                onRefresh={() =>
-                  api.get<Card>(`/cards/${card.id}`).then(onCardUpdate)
-                }
+                onRefresh={refreshFrom(tabAnchor("stakeholders"))}
                 canManageStakeholders={perms.can_manage_stakeholders}
+                addOn={addRequest ?? undefined}
               />
             </CardContent>
           </MuiCard>
         </ErrorBoundary>
       )}
-      {tab === resourcesIdx && (
+      {tab === "resources" && (
         <ErrorBoundary label="Resources">
           <MuiCard>
             <CardContent>
               <ResourcesTab
                 fsId={card.id}
-                cardName={card.name}
-                cardType={card.type}
                 canManageDocuments={perms.can_manage_documents}
-                canManageAdrLinks={perms.can_manage_adr_links}
                 canManageDiagramLinks={perms.can_manage_diagram_links}
               />
             </CardContent>
           </MuiCard>
         </ErrorBoundary>
       )}
-      {showRisksTab && tab === risksIdx && (
+      {tab === "adrs" && (
+        <ErrorBoundary label="ADRs">
+          <MuiCard>
+            <CardContent>
+              <AdrsTab
+                cardId={card.id}
+                cardName={card.name}
+                cardType={card.type}
+                canManageAdrLinks={perms.can_manage_adr_links}
+              />
+            </CardContent>
+          </MuiCard>
+        </ErrorBoundary>
+      )}
+      {tab === "risks" && (
         <ErrorBoundary label="Risks">
           <MuiCard>
             <CardContent>
@@ -569,7 +806,7 @@ export default function CardDetailContent({
           </MuiCard>
         </ErrorBoundary>
       )}
-      {showComplianceTab && tab === complianceIdx && (
+      {tab === "compliance" && (
         <ErrorBoundary label="Compliance">
           <MuiCard>
             <CardContent>
@@ -578,7 +815,7 @@ export default function CardDetailContent({
           </MuiCard>
         </ErrorBoundary>
       )}
-      {tab === historyIdx && (
+      {tab === "history" && (
         <ErrorBoundary label="History">
           <MuiCard>
             <CardContent>
@@ -586,6 +823,17 @@ export default function CardDetailContent({
             </CardContent>
           </MuiCard>
         </ErrorBoundary>
+      )}
+      {extensionTabs.map(({ extKey, def, value }) =>
+        tab === value ? (
+          <ExtensionBoundary key={value} extensionKey={extKey}>
+            <MuiCard>
+              <CardContent>
+                <def.component cardId={card.id} cardType={card.type} />
+              </CardContent>
+            </MuiCard>
+          </ExtensionBoundary>
+        ) : null,
       )}
     </>
   );

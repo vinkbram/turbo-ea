@@ -1,17 +1,26 @@
 from __future__ import annotations
 
+import copy
 import json
+import logging
 import re
 import uuid
+from dataclasses import dataclass, field
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.types import Text
 
 from app.api.deps import get_current_user
+from app.api.v1.auth import _is_secure_request
+from app.core.rate_limit import limiter
+from app.core.security import create_portal_token, decode_portal_token, portal_token_matches
 from app.database import get_db
+from app.models.app_settings import AppSettings
 from app.models.card import Card
+from app.models.card_logo import CardLogo
 from app.models.card_type import CardType
 from app.models.relation import Relation
 from app.models.relation_type import RelationType
@@ -19,13 +28,165 @@ from app.models.stakeholder import Stakeholder
 from app.models.tag import CardTag, Tag, TagGroup
 from app.models.user import User
 from app.models.web_portal import WebPortal
+from app.schemas.bpm_public import BpmPublicFlow, BpmPublicProcessMap
 from app.schemas.common import WebPortalCreate, WebPortalUpdate
+from app.schemas.ppm_public import PpmPublicPortfolio
+from app.services import (
+    audit_changes,
+    audit_labels,
+    audit_log,
+    portal_card_filters,
+    portal_visibility,
+    sso_service,
+)
+from app.services import ppm_portfolio_service as ppm_portfolio
+from app.services import process_map_service as process_map
+from app.services.card_read_scope import CardReadScope
+from app.services.card_search import card_search_filter, card_search_rank
 from app.services.cost_field_filter import cost_field_keys_from_card_schema
 from app.services.permission_service import PermissionService
+from app.services.portfolio_payload import build_portfolio_payload
+from app.services.public_access import (
+    PUBLIC_ACCESS_COOKIE,
+    build_sso_gate_config,
+    resolve_sso_visitor_email,
+    set_access_cookie,
+)
 
 router = APIRouter(prefix="/web-portals", tags=["web-portals"])
+logger = logging.getLogger(__name__)
 
 _SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_ACCESS_MODES = ("public", "sso")
+
+# Which board a portal publishes. "cards" is the card-list grid every portal
+# rendered before this existed; "ppm_portfolio" is the read-only PPM portfolio
+# board, always scoped to Initiative cards; "process_navigator" is the read-only
+# Process House, always scoped to BusinessProcess cards.
+_VIEWS = ("cards", "ppm_portfolio", "process_navigator")
+PPM_PORTAL_CARD_TYPE = "Initiative"
+BPM_PORTAL_CARD_TYPE = "BusinessProcess"
+
+# The card type each non-"cards" view is pinned to. Pinning happens in
+# ``_validate_view`` rather than at the call sites so ``update_portal``'s bare
+# ``setattr`` loop can never repoint a board portal at another type.
+_VIEW_CARD_TYPES = {
+    "ppm_portfolio": PPM_PORTAL_CARD_TYPE,
+    "process_navigator": BPM_PORTAL_CARD_TYPE,
+}
+
+# Ephemeral portal-session cookie. Path-scoped per portal (see
+# ``_portal_cookie_path``) so a visitor's session for one portal is never sent
+# to another and never clobbers it.
+PORTAL_COOKIE = PUBLIC_ACCESS_COOKIE
+
+
+def _portal_cookie_path(slug: str) -> str:
+    return f"/api/v1/web-portals/public/{slug}"
+
+
+def _set_portal_cookie(response: Response, token: str, *, slug: str, secure: bool) -> None:
+    """Set the httpOnly, per-portal session cookie (see ``public_access``)."""
+    set_access_cookie(response, token, path=_portal_cookie_path(slug), secure=secure)
+
+
+async def _validate_access(
+    db: AsyncSession, access_mode: str | None, allowed_email_domains: list[str] | None
+) -> tuple[str, list[str] | None]:
+    """Normalise + validate the portal access config.
+
+    Returns ``(mode, domains)``. ``domains`` is a cleaned lowercase list for
+    ``sso`` mode, or ``None`` (public mode always yields ``None``). Rejects an
+    ``sso`` mode when org SSO is not enabled.
+    """
+    mode = access_mode or "public"
+    if mode not in _ACCESS_MODES:
+        raise HTTPException(400, f"Invalid access_mode: {mode!r}")
+    if mode != "sso":
+        return mode, None
+    sso = await sso_service.get_sso_config(db)
+    if not sso.get("enabled"):
+        raise HTTPException(
+            400,
+            "SSO is not enabled. Configure single sign-on before creating an SSO-gated portal.",
+        )
+    domains = None
+    if allowed_email_domains:
+        cleaned = [d.lower().strip() for d in allowed_email_domains if d and d.strip()]
+        domains = cleaned or None
+    return mode, domains
+
+
+async def _module_enabled(db: AsyncSession, key: str, default: bool) -> bool:
+    """Whether an optional module is switched on for this instance.
+
+    The default differs per module and is not cosmetic: ``ppmEnabled`` is opt-in
+    (absent means off) while ``bpmEnabled`` is opt-out (absent means on, matching
+    ``GET /settings/bpm-enabled``). Getting the BPM default backwards would make
+    navigator portals uncreatable on every install that never touched the toggle.
+    """
+    result = await db.execute(select(AppSettings).where(AppSettings.id == "default"))
+    row = result.scalar_one_or_none()
+    return bool(((row.general_settings if row else None) or {}).get(key, default))
+
+
+async def _ppm_enabled(db: AsyncSession) -> bool:
+    """Whether the PPM module is switched on for this instance."""
+    return await _module_enabled(db, "ppmEnabled", False)
+
+
+async def _bpm_enabled(db: AsyncSession) -> bool:
+    """Whether the BPM module is switched on for this instance."""
+    return await _module_enabled(db, "bpmEnabled", True)
+
+
+async def _validate_view(
+    db: AsyncSession, view: str | None, card_type: str | None
+) -> tuple[str, str | None]:
+    """Normalise + validate the portal view, returning ``(view, card_type)``.
+
+    A board portal is always scoped to one card type, so the card type is pinned
+    rather than trusted from the request — the filters, subtype picker and tag
+    picker downstream all key off it.
+    """
+    v = view or "cards"
+    if v not in _VIEWS:
+        raise HTTPException(400, f"Invalid view: {v!r}")
+    if v == "cards":
+        return v, card_type
+    if v == "ppm_portfolio" and not await _ppm_enabled(db):
+        raise HTTPException(
+            400,
+            "The PPM module is not enabled. Enable it before creating a portfolio portal.",
+        )
+    if v == "process_navigator" and not await _bpm_enabled(db):
+        raise HTTPException(
+            400,
+            "The BPM module is not enabled. Enable it before creating a process portal.",
+        )
+    return v, _VIEW_CARD_TYPES[v]
+
+
+def _normalise_filters(filters: object, view: str) -> object:
+    """A portal's ``filters`` as stored: ``card_filters`` (the shared card
+    filter set) only on a card-list portal, only in its canonical shape and
+    only when it says something — an empty one would otherwise sit beside a
+    legacy preset it does not replace. A board portal has its own scope and
+    never reads it."""
+    if not isinstance(filters, dict) or "card_filters" not in filters:
+        return filters
+    out = dict(filters)
+    card_filters = portal_card_filters.normalise_card_filters(out.pop("card_filters"))
+    if (
+        view == "cards"
+        and card_filters is not None
+        and (
+            portal_card_filters.has_active_card_filters(card_filters)
+            or card_filters["includeDescendants"]
+        )
+    ):
+        out["card_filters"] = card_filters
+    return out
 
 
 def _portal_to_dict(p: WebPortal) -> dict:
@@ -39,6 +200,9 @@ def _portal_to_dict(p: WebPortal) -> dict:
         "display_fields": p.display_fields,
         "card_config": p.card_config,
         "is_published": p.is_published,
+        "view": p.view or "cards",
+        "access_mode": p.access_mode or "public",
+        "allowed_email_domains": p.allowed_email_domains,
         "created_by": str(p.created_by) if p.created_by else None,
         "created_at": p.created_at.isoformat() if p.created_at else None,
         "updated_at": p.updated_at.isoformat() if p.updated_at else None,
@@ -58,6 +222,268 @@ async def list_portals(
     return [_portal_to_dict(p) for p in result.scalars().all()]
 
 
+# A portal is public exposure of inventory data, so every create / edit /
+# delete is an ``admin.web_portal.*`` row in the Security log. Exposure-shaping
+# columns are diffed as old/new pairs (the card type by its label); the
+# configuration blobs become semantic change items — a filter's subtypes and
+# tags by label, a per-item exposure switch by the item's label — and the
+# description is kept as text, clipped.
+_PORTAL_AUDIT_FIELDS = (
+    "name",
+    "slug",
+    "card_type",
+    "is_published",
+    "view",
+    "access_mode",
+    "allowed_email_domains",
+)
+_PORTAL_AUDIT_BLOBS = ("filters", "display_fields", "card_config")
+
+
+def _portal_audit_snapshot(portal: WebPortal) -> dict:
+    snap = {f: getattr(portal, f) for f in _PORTAL_AUDIT_FIELDS}
+    snap["description"] = portal.description
+    for f in _PORTAL_AUDIT_BLOBS:
+        snap[f] = copy.deepcopy(getattr(portal, f))
+    return snap
+
+
+def _clip_text(value: object) -> object:
+    """A long string clipped (``audit_labels.clip_text``); anything else as is."""
+    return audit_labels.clip_text(value) if isinstance(value, str) else value
+
+
+@dataclass
+class _PortalAuditLabels:
+    """Display names for the keys a portal stores."""
+
+    types: dict[str, str] = field(default_factory=dict)
+    subtypes: dict[str, str] = field(default_factory=dict)
+    tags: dict[str, str] = field(default_factory=dict)
+    fields: dict[str, str] = field(default_factory=dict)
+    relations: dict[str, str] = field(default_factory=dict)
+    #: The shared card filter set: a related card's name by id, a facet's
+    #: label by its key, an option's label by ``<facet key>:<option key>``.
+    cards: dict[str, str] = field(default_factory=dict)
+    facets: dict[str, str] = field(default_factory=dict)
+    options: dict[str, str] = field(default_factory=dict)
+    #: A picked tag's group id, by tag id.
+    tag_groups: dict[str, str] = field(default_factory=dict)
+
+    def type_label(self, key: object) -> object:
+        return self.types.get(key, key) if isinstance(key, str) else key
+
+    def field_labels(self, keys: object) -> object:
+        if not isinstance(keys, list):
+            return keys
+        return [self.fields.get(k, k) if isinstance(k, str) else k for k in keys]
+
+    def item_labels(self) -> dict[str, str]:
+        """``card_config.toggles`` key → label: a field key → its label,
+        ``rel:<key>`` → the relation type's label; a built-in property keeps its
+        key, a code the Security log translates."""
+        labels = dict(self.fields)
+        labels.update({f"rel:{k}": v for k, v in self.relations.items()})
+        labels.update({k: k for k in portal_visibility.BUILT_IN_TOGGLES.values()})
+        return labels
+
+
+def _schema_field_labels(fields_schema: object) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for section in fields_schema if isinstance(fields_schema, list) else []:
+        if not isinstance(section, dict):
+            continue
+        for f in section.get("fields") or []:
+            if isinstance(f, dict) and isinstance(f.get("key"), str):
+                out.setdefault(f["key"], f.get("label") or f["key"])
+    return out
+
+
+def _filter_tag_ids(*filters: object) -> set[uuid.UUID]:
+    ids: set[uuid.UUID] = set()
+    for value in filters:
+        if not isinstance(value, dict):
+            continue
+        # The same reading the audit items make: card filters' tags when the
+        # portal has card filters, the legacy ``tag_ids`` otherwise.
+        card_filters = value.get("card_filters")
+        if isinstance(card_filters, dict):
+            raw = card_filters.get("tagFilterIds")
+        else:
+            raw = value.get("tag_ids")
+        for tag_id in raw if isinstance(raw, list) else []:
+            try:
+                ids.add(uuid.UUID(str(tag_id)))
+            except ValueError:
+                continue
+    return ids
+
+
+def _card_filter_values(*filters: object) -> list[dict]:
+    """Each snapshot's ``card_filters``, normalised; absent ones skipped."""
+    out = []
+    for value in filters:
+        raw = value.get("card_filters") if isinstance(value, dict) else None
+        cf = portal_card_filters.normalise_card_filters(raw)
+        if cf is not None:
+            out.append(cf)
+    return out
+
+
+def _option_labels(prefix: str, fdef: dict) -> dict[str, str]:
+    return {
+        f"{prefix}:{o['key']}": o.get("label") or o["key"]
+        for o in fdef.get("options") or []
+        if isinstance(o, dict) and isinstance(o.get("key"), str)
+    }
+
+
+async def _card_filter_labels(
+    db: AsyncSession, labels: _PortalAuditLabels, portal_types: set, values: list[dict]
+) -> None:
+    """Fill ``labels.cards`` / ``facets`` / ``options`` for every pick the
+    snapshots' card filters name, a few queries in all."""
+    rel_keys = {k for cf in values for k in cf["relationFilters"]}
+    sub_keys = {k for cf in values for k in cf["relSubtypeFilters"]}
+    bare = {portal_card_filters.parse_side_key(k)[0] for k in rel_keys}
+    bare |= {k.partition("::")[0] for k in sub_keys}
+    rows = await db.execute(select(RelationType).where(RelationType.key.in_(bare)))
+    rts = {rt.key: rt for rt in rows.scalars().all()}
+
+    def verb(rt: RelationType, is_source: bool | None) -> str:
+        if is_source is None:
+            is_source = rt.source_type_key in portal_types
+        return (rt.label if is_source else rt.reverse_label) or rt.label or rt.key
+
+    type_keys = {k for k in rel_keys if portal_card_filters.parse_side_key(k)[0] not in rts}
+    if type_keys - set(labels.types):
+        rows = await db.execute(
+            select(CardType.key, CardType.label).where(CardType.key.in_(type_keys))
+        )
+        labels.types.update({key: label or key for key, label in rows.all()})
+    # A key with no label is left out: the audit builder falls back to the key.
+    for key in rel_keys:
+        rel_key, is_source = portal_card_filters.parse_side_key(key)
+        rt = rts.get(rel_key)
+        if rt:
+            labels.facets[key] = verb(rt, is_source)
+        elif key in labels.types:
+            labels.facets[key] = labels.types[key]
+    for composite in sub_keys:
+        rel_key, _, field_key = composite.partition("::")
+        rt = rts.get(rel_key)
+        fdef = next(
+            (
+                f
+                for f in (rt.attributes_schema if rt else None) or []
+                if isinstance(f, dict) and f.get("key") == field_key
+            ),
+            {},
+        )
+        rel_label = verb(rt, None) if rt else rel_key
+        labels.facets[composite] = f"{rel_label} · {fdef.get('label') or field_key}"
+        labels.options.update(_option_labels(composite, fdef))
+    for cf in values:
+        labels.facets.update({k: labels.fields[k] for k in cf["attrFilters"] if k in labels.fields})
+
+    card_ids = portal_card_filters.uuids(
+        v for cf in values for vals in cf["relationFilters"].values() for v in vals
+    )
+    if card_ids:
+        rows = await db.execute(select(Card.id, Card.name).where(Card.id.in_(card_ids)))
+        labels.cards = {str(card_id): name for card_id, name in rows.all()}
+
+
+def _toggle_relation_keys(*configs: object) -> set[str]:
+    keys: set[str] = set()
+    for config in configs:
+        keys.update(
+            k.removeprefix("rel:")
+            for k in portal_visibility.portal_toggles(config)
+            if isinstance(k, str) and k.startswith("rel:")
+        )
+    return keys
+
+
+async def _portal_audit_labels(db: AsyncSession, *snapshots: dict) -> _PortalAuditLabels:
+    """Resolve every key the snapshots name to its label, one query per kind."""
+    labels = _PortalAuditLabels()
+    type_keys = {s.get("card_type") for s in snapshots} - {None}
+    if type_keys:
+        rows = await db.execute(select(CardType).where(CardType.key.in_(type_keys)))
+        for ct in rows.scalars().all():
+            labels.types[ct.key] = ct.label or ct.key
+            for sub in ct.subtypes or []:
+                if isinstance(sub, dict) and isinstance(sub.get("key"), str):
+                    labels.subtypes.setdefault(sub["key"], sub.get("label") or sub["key"])
+            for key, label in _schema_field_labels(ct.fields_schema).items():
+                labels.fields.setdefault(key, label)
+            for section in ct.fields_schema or []:
+                if not isinstance(section, dict):
+                    continue
+                for fdef in section.get("fields") or []:
+                    if isinstance(fdef, dict) and isinstance(fdef.get("key"), str):
+                        labels.options.update(_option_labels(fdef["key"], fdef))
+    filter_values = _card_filter_values(*(s.get("filters") for s in snapshots))
+    if filter_values:
+        await _card_filter_labels(db, labels, type_keys, filter_values)
+    tag_ids = _filter_tag_ids(*(s.get("filters") for s in snapshots))
+    if tag_ids:
+        rows = await db.execute(
+            select(Tag.id, Tag.name, Tag.tag_group_id).where(Tag.id.in_(tag_ids))
+        )
+        for tag_id, name, group_id in rows.all():
+            labels.tags[str(tag_id)] = name
+            labels.tag_groups[str(tag_id)] = str(group_id)
+    rel_keys = _toggle_relation_keys(*(s.get("card_config") for s in snapshots))
+    if rel_keys:
+        rows = await db.execute(
+            select(RelationType.key, RelationType.label).where(RelationType.key.in_(rel_keys))
+        )
+        labels.relations = {key: label or key for key, label in rows.all()}
+    return labels
+
+
+def _portal_audit_changes(
+    before: dict, after: dict, labels: _PortalAuditLabels
+) -> tuple[dict, list]:
+    """``(changes, items)`` between two snapshots: plain columns as old/new
+    pairs (the card type and ``display_fields`` as labels, the description as
+    clipped text), the configuration blobs as semantic change items."""
+    plain = (*_PORTAL_AUDIT_FIELDS, "description", "display_fields")
+    changes = audit_log.diff(before, after, keys=plain)
+    if "card_type" in changes:
+        changes["card_type"] = {
+            side: labels.type_label(changes["card_type"][side]) for side in ("old", "new")
+        }
+    if "description" in changes:
+        changes["description"] = {
+            side: _clip_text(changes["description"][side]) for side in ("old", "new")
+        }
+    if "display_fields" in changes:
+        changes["display_fields"] = {
+            side: labels.field_labels(changes["display_fields"][side]) for side in ("old", "new")
+        }
+    items = [
+        *audit_changes.portal_filter_items(
+            before.get("filters"),
+            after.get("filters"),
+            subtype_labels=labels.subtypes,
+            tag_labels=labels.tags,
+            card_labels=labels.cards,
+            facet_labels=labels.facets,
+            option_labels=labels.options,
+            tag_groups=labels.tag_groups,
+        ),
+        *audit_changes.portal_card_config_items(
+            before.get("card_config"),
+            after.get("card_config"),
+            item_labels=labels.item_labels(),
+        ),
+    ]
+    return changes, audit_changes.cap_items(items)
+
+
 @router.post("", status_code=201)
 async def create_portal(
     body: WebPortalCreate,
@@ -74,26 +500,80 @@ async def create_portal(
     existing = await db.execute(select(WebPortal).where(WebPortal.slug == body.slug))
     if existing.scalar_one_or_none():
         raise HTTPException(400, "A portal with this slug already exists")
-    # Validate card type exists
-    fst = await db.execute(select(CardType).where(CardType.key == body.card_type))
+    view, card_type = await _validate_view(db, body.view, body.card_type)
+    # Validate card type exists (the pinned one, for a portfolio portal)
+    fst = await db.execute(select(CardType).where(CardType.key == card_type))
     if not fst.scalar_one_or_none():
-        raise HTTPException(400, f"Card type '{body.card_type}' not found")
+        raise HTTPException(400, f"Card type '{card_type}' not found")
+
+    access_mode, allowed_domains = await _validate_access(
+        db, body.access_mode, body.allowed_email_domains
+    )
 
     portal = WebPortal(
         name=body.name,
         slug=body.slug,
         description=body.description,
-        card_type=body.card_type,
-        filters=body.filters,
+        card_type=card_type,
+        filters=_normalise_filters(body.filters, view),
         display_fields=body.display_fields,
         card_config=body.card_config,
         is_published=body.is_published,
+        view=view,
+        access_mode=access_mode,
+        allowed_email_domains=allowed_domains,
         created_by=user.id,
     )
     db.add(portal)
+    await db.flush()
+    labels = await _portal_audit_labels(db, _portal_audit_snapshot(portal))
+    await audit_log.record(
+        db,
+        action="admin.web_portal.created",
+        category="admin",
+        actor=user,
+        target=("web_portal", str(portal.id), portal.name),
+        context={
+            "slug": portal.slug,
+            "card_type": labels.type_label(portal.card_type),
+            "is_published": portal.is_published,
+            "view": portal.view,
+            "access_mode": portal.access_mode,
+            "allowed_email_domains": portal.allowed_email_domains,
+        },
+    )
     await db.commit()
     await db.refresh(portal)
     return _portal_to_dict(portal)
+
+
+@router.get("/filter-options")
+async def get_portal_filter_options(
+    type: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """What the portal dialog's card filters offer for one card type.
+
+    The same relation types, related cards, fields and tag groups the
+    portfolio reports filter on (``build_portfolio_payload``), without the
+    cards themselves, and gated on the portal permission rather than the
+    report one: configuring a portal must not depend on reading reports. The
+    related cards stay inside the admin's own read scope.
+    """
+    await PermissionService.require_permission(db, user, "web_portals.manage")
+    all_types = (await db.execute(select(CardType))).scalars().all()
+    target_type = next((t for t in all_types if t.key == type), None)
+    if target_type is None or target_type.is_hidden:
+        raise HTTPException(404, f"Card type '{type}' not found")
+    read_scope = await CardReadScope.load(db, user)
+    payload = await build_portfolio_payload(db, read_scope, target_type, all_types)
+    return {
+        "fields_schema": payload["fields_schema"],
+        "relation_types": payload["relation_types"],
+        "groupable_types": payload["groupable_types"],
+        "tag_groups": payload["tag_groups"],
+    }
 
 
 @router.get("/{portal_id}")
@@ -140,9 +620,61 @@ async def update_portal(
         if dup.scalar_one_or_none():
             raise HTTPException(400, "A portal with this slug already exists")
 
-    for field, value in updates.items():
-        setattr(portal, field, value)
+    # Re-validate access whenever the mode or the domain list is touched. Compute
+    # the effective mode/domains from the incoming patch layered over the current
+    # row, then normalise (clears the allowlist when switching away from sso).
+    # Re-validate the view whenever it or the card type is touched; a portfolio
+    # portal re-pins its card type so a patch can never point it elsewhere.
+    if "view" in updates or "card_type" in updates:
+        eff_view = updates.get("view", portal.view)
+        eff_card_type = updates.get("card_type", portal.card_type)
+        view, card_type = await _validate_view(db, eff_view, eff_card_type)
+        updates["view"] = view
+        if card_type is not None:
+            updates["card_type"] = card_type
 
+    if "filters" in updates or "view" in updates or "card_type" in updates:
+        eff_view = updates.get("view", portal.view) or "cards"
+        filters = updates.get("filters", portal.filters)
+        if (
+            "filters" not in updates
+            and updates.get("card_type", portal.card_type) != portal.card_type
+            and isinstance(filters, dict)
+        ):
+            # Card filters name the old type's fields, relations and options.
+            filters = {k: v for k, v in filters.items() if k != "card_filters"}
+        updates["filters"] = _normalise_filters(filters, eff_view)
+        if "filters" not in body.model_fields_set and updates["filters"] == portal.filters:
+            del updates["filters"]
+
+    if "access_mode" in updates or "allowed_email_domains" in updates:
+        eff_mode = updates.get("access_mode", portal.access_mode)
+        eff_domains = updates.get("allowed_email_domains", portal.allowed_email_domains)
+        mode, domains = await _validate_access(db, eff_mode, eff_domains)
+        updates["access_mode"] = mode
+        updates["allowed_email_domains"] = domains
+
+    audit_before = _portal_audit_snapshot(portal)
+    for field_name, value in updates.items():
+        setattr(portal, field_name, value)
+
+    audit_after = _portal_audit_snapshot(portal)
+    labels = await _portal_audit_labels(db, audit_before, audit_after)
+    changes, items = _portal_audit_changes(audit_before, audit_after, labels)
+    if changes or items:
+        await audit_log.record(
+            db,
+            action="admin.web_portal.updated",
+            category="admin",
+            actor=user,
+            target=("web_portal", str(portal.id), portal.name),
+            changes=changes,
+            items=items,
+            # The portal's current slug and publication state: the two facts a
+            # reviewer needs to judge what the change exposed — whether it hit
+            # a live portal — even when the edit left them alone.
+            context={"slug": portal.slug, "is_published": portal.is_published},
+        )
     await db.commit()
     await db.refresh(portal)
     return _portal_to_dict(portal)
@@ -159,25 +691,125 @@ async def delete_portal(
     portal = result.scalar_one_or_none()
     if not portal:
         raise HTTPException(404, "Portal not found")
+    await audit_log.record(
+        db,
+        action="admin.web_portal.deleted",
+        category="admin",
+        actor=user,
+        target=("web_portal", str(portal.id), portal.name),
+        context={
+            "slug": portal.slug,
+            "is_published": portal.is_published,
+            "access_mode": portal.access_mode,
+        },
+    )
     await db.delete(portal)
     await db.commit()
 
 
-# ── Public endpoints (no auth) ──────────────────────────────────────────
+# ── Public endpoints ────────────────────────────────────────────────────
+#
+# A published portal is either `public` (world-readable, historical behaviour)
+# or `sso` (visitor must authenticate against the org IdP for an account-less
+# session). The `/gate` endpoint is always public and leaks only name + mode +
+# SSO-initiation config; every data endpoint sits behind `require_portal_access`
+# so nothing else serves data pre-auth.
 
 
-@router.get("/public/{slug}")
-async def get_public_portal(
-    slug: str,
-    db: AsyncSession = Depends(get_db),
-):
+async def _load_published_portal(slug: str, db: AsyncSession) -> WebPortal:
     result = await db.execute(
         select(WebPortal).where(WebPortal.slug == slug, WebPortal.is_published == True)  # noqa: E712
     )
     portal = result.scalar_one_or_none()
     if not portal:
         raise HTTPException(404, "Portal not found")
+    return portal
 
+
+async def require_portal_access(
+    slug: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> WebPortal:
+    """Resolve a published portal and enforce its access mode.
+
+    Public portals pass straight through. SSO-gated portals require a valid
+    portal-session cookie bound to this portal (``psid``); otherwise raise a
+    machine-readable ``401 portal_locked`` so the frontend shows the sign-in
+    gate instead of a generic error.
+    """
+    portal = await _load_published_portal(slug, db)
+    if (portal.access_mode or "public") != "sso":
+        return portal
+    token = request.cookies.get(PORTAL_COOKIE, "")
+    claims = decode_portal_token(token) if token else None
+    if not portal_token_matches(claims, "portal", portal.id):
+        raise HTTPException(401, detail="portal_locked")
+    return portal
+
+
+@router.get("/public/{slug}/gate")
+async def get_portal_gate(
+    slug: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """Always-public gate metadata: which access mode a portal uses, and — for
+    SSO — the config the viewer needs to start the IdP redirect. Returns only
+    name + mode + SSO-initiation fields; never description, filters, or cards."""
+    portal = await _load_published_portal(slug, db)
+    out: dict = {"access_mode": portal.access_mode or "public", "name": portal.name}
+
+    if (portal.access_mode or "public") == "sso":
+        sso_out = await build_sso_gate_config(db, context=f"portal {slug}")
+        if sso_out:
+            out["sso"] = sso_out
+
+    return out
+
+
+class PortalSsoCallbackRequest(BaseModel):
+    code: str
+    redirect_uri: str
+
+
+@router.post("/public/{slug}/sso/callback")
+@limiter.limit("20/minute")
+async def portal_sso_callback(
+    slug: str,
+    request: Request,
+    response: Response,
+    body: PortalSsoCallbackRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Exchange an SSO authorization code for an account-less portal session.
+
+    Verifies the id_token against the org IdP, enforces email verification, the
+    Google hosted-domain rule, and the portal's optional email-domain allowlist,
+    then mints a portal-session cookie. Creates NO user account.
+    """
+    portal = await _load_published_portal(slug, db)
+    if (portal.access_mode or "public") != "sso":
+        raise HTTPException(400, "This portal does not use SSO access")
+
+    email = await resolve_sso_visitor_email(
+        db,
+        code=body.code,
+        redirect_uri=body.redirect_uri,
+        allowed_email_domains=portal.allowed_email_domains,
+        denied_message="Your account is not allowed to access this portal.",
+    )
+
+    token = create_portal_token(portal.id, slug, email, resource="portal")
+    _set_portal_cookie(response, token, slug=slug, secure=_is_secure_request(request))
+    return {"ok": True}
+
+
+@router.get("/public/{slug}")
+async def get_public_portal(
+    slug: str,
+    portal: WebPortal = Depends(require_portal_access),
+    db: AsyncSession = Depends(get_db),
+):
     # Also return the type metadata so frontend can render properly
     fst_result = await db.execute(select(CardType).where(CardType.key == portal.card_type))
     fst = fst_result.scalar_one_or_none()
@@ -186,20 +818,9 @@ async def get_public_portal(
     if fst:
         # Public portals are unauthenticated — always strip cost fields from the
         # exposed schema so the rendered form/columns never reference them.
-        cost_keys = cost_field_keys_from_card_schema(fst.fields_schema)
-        public_schema = fst.fields_schema
-        if cost_keys:
-            public_schema = []
-            for section in fst.fields_schema or []:
-                if not isinstance(section, dict):
-                    public_schema.append(section)
-                    continue
-                fields = [
-                    f
-                    for f in (section.get("fields") or [])
-                    if not (isinstance(f, dict) and f.get("key") in cost_keys)
-                ]
-                public_schema.append({**section, "fields": fields})
+        public_schema = portal_visibility.public_fields_schema(
+            fst.fields_schema, cost_field_keys_from_card_schema(fst.fields_schema)
+        )
         type_info = {
             "key": fst.key,
             "label": fst.label,
@@ -291,7 +912,8 @@ async def get_public_portal(
         "slug": portal.slug,
         "description": portal.description,
         "card_type": portal.card_type,
-        "filters": portal.filters,
+        "view": portal.view or "cards",
+        "filters": portal_card_filters.public_filters(portal.filters),
         "display_fields": portal.display_fields,
         "card_config": portal.card_config,
         "type_info": type_info,
@@ -304,44 +926,40 @@ async def get_public_portal(
 async def get_public_portal_relation_options(
     slug: str,
     type_key: str = Query(...),
+    portal: WebPortal = Depends(require_portal_access),
     db: AsyncSession = Depends(get_db),
 ):
     """Return card name/id pairs for a given type, for filter dropdowns.
 
     M-7: Only returns cards that are actually related to at least one card
-    visible through the portal (matching the portal's card_type and filters).
+    visible through the portal (matching the portal's card_type and filters),
+    and only through a relation type the portal shows: the page offers this
+    filter for those alone, and any other answer would publish the names of
+    cards the portal hides.
     """
-    result = await db.execute(
-        select(WebPortal).where(WebPortal.slug == slug, WebPortal.is_published == True)  # noqa: E712
+    visibility = await portal_visibility.load_portal_visibility(
+        db, portal.card_type, portal.card_config
     )
-    portal = result.scalar_one_or_none()
-    if not portal:
-        raise HTTPException(404, "Portal not found")
+    rel_keys = visibility.relation_types_reaching(type_key)
+    if not rel_keys:
+        return []
 
     # Build a subquery for portal-visible card IDs (apply portal filters)
     visible_q = select(Card.id).where(
         Card.type == portal.card_type,
         Card.status == "ACTIVE",
+        *await portal_card_filters.preset_conditions(db, portal.card_type, portal.filters),
     )
-    portal_filters = portal.filters or {}
-    if portal_filters.get("subtypes"):
-        visible_q = visible_q.where(Card.subtype.in_(portal_filters["subtypes"]))
-    if portal_filters.get("approval_statuses"):
-        visible_q = visible_q.where(Card.approval_status.in_(portal_filters["approval_statuses"]))
-    preset_tag_ids = portal_filters.get("tag_ids") or []
-    if preset_tag_ids:
-        try:
-            preset_uuids = [uuid.UUID(str(tid)) for tid in preset_tag_ids]
-            preset_cards = select(CardTag.card_id).where(CardTag.tag_id.in_(preset_uuids))
-            visible_q = visible_q.where(Card.id.in_(preset_cards))
-        except ValueError:
-            pass
 
     # Only return cards of type_key that are related to a portal-visible card
     related_ids = (
         select(Relation.target_id)
-        .where(Relation.source_id.in_(visible_q))
-        .union(select(Relation.source_id).where(Relation.target_id.in_(visible_q)))
+        .where(Relation.type.in_(rel_keys), Relation.source_id.in_(visible_q))
+        .union(
+            select(Relation.source_id).where(
+                Relation.type.in_(rel_keys), Relation.target_id.in_(visible_q)
+            )
+        )
     )
 
     card_result = await db.execute(
@@ -370,16 +988,18 @@ async def get_public_portal_cards(
     page_size: int = Query(24, ge=1, le=100),
     sort_by: str = Query("name"),
     sort_dir: str = Query("asc"),
+    portal: WebPortal = Depends(require_portal_access),
     db: AsyncSession = Depends(get_db),
 ):
-    """Public endpoint: returns cards for a published portal with optional filtering."""
-    result = await db.execute(
-        select(WebPortal).where(WebPortal.slug == slug, WebPortal.is_published == True)  # noqa: E712
-    )
-    portal = result.scalar_one_or_none()
-    if not portal:
-        raise HTTPException(404, "Portal not found")
+    """Public endpoint: returns cards for a published portal with optional filtering.
 
+    Each card carries only what the portal's page shows (``card_config.toggles``),
+    and a filter or sort on anything else is ignored: a filtered ``total`` would
+    otherwise reveal the value the page hides.
+    """
+    visibility = await portal_visibility.load_portal_visibility(
+        db, portal.card_type, portal.card_config
+    )
     q = select(Card).where(
         Card.type == portal.card_type,
         Card.status == "ACTIVE",
@@ -389,30 +1009,18 @@ async def get_public_portal_cards(
         Card.status == "ACTIVE",
     )
 
-    # Apply portal-level preset filters
-    portal_filters = portal.filters or {}
-    if portal_filters.get("subtypes"):
-        q = q.where(Card.subtype.in_(portal_filters["subtypes"]))
-        count_q = count_q.where(Card.subtype.in_(portal_filters["subtypes"]))
-    if portal_filters.get("approval_statuses"):
-        q = q.where(Card.approval_status.in_(portal_filters["approval_statuses"]))
-        count_q = count_q.where(Card.approval_status.in_(portal_filters["approval_statuses"]))
-    preset_tag_ids = portal_filters.get("tag_ids") or []
-    if preset_tag_ids:
-        try:
-            preset_uuids = [uuid.UUID(str(tid)) for tid in preset_tag_ids]
-            preset_cards = select(CardTag.card_id).where(CardTag.tag_id.in_(preset_uuids))
-            q = q.where(Card.id.in_(preset_cards))
-            count_q = count_q.where(Card.id.in_(preset_cards))
-        except ValueError:
-            # Malformed preset — ignore rather than 500 on a public endpoint
-            pass
+    # Apply the portal's preset: what the admin narrowed the page to, which no
+    # visitor filter below can widen.
+    preset = await portal_card_filters.preset_conditions(db, portal.card_type, portal.filters)
+    if preset:
+        q = q.where(*preset)
+        count_q = count_q.where(*preset)
 
     # Apply user-supplied search
     if search:
-        like = f"%{search}%"
-        q = q.where(or_(Card.name.ilike(like), Card.description.ilike(like)))
-        count_q = count_q.where(or_(Card.name.ilike(like), Card.description.ilike(like)))
+        match = card_search_filter(search)
+        q = q.where(match)
+        count_q = count_q.where(match)
 
     # Filter by subtype (user)
     if subtype:
@@ -434,7 +1042,7 @@ async def get_public_portal_cards(
             parsed = json.loads(attr_filters)
             if isinstance(parsed, dict):
                 for attr_key, attr_val in parsed.items():
-                    if not isinstance(attr_key, str) or not attr_key:
+                    if attr_key not in visibility.exposed_fields:
                         continue
                     cond = Card.attributes[attr_key].astext.cast(Text) == str(attr_val)
                     q = q.where(cond)
@@ -443,7 +1051,7 @@ async def get_public_portal_cards(
             pass  # Ignore malformed attr_filters
 
     # Filter by relationship to a specific card (single, legacy)
-    if related_type and related_id:
+    if related_type in visibility.relation_types and related_id:
         rid = uuid.UUID(related_id)
         related_fs = (
             select(Relation.target_id)
@@ -467,7 +1075,7 @@ async def get_public_portal_cards(
             parsed_rf = json.loads(relation_filters)
             if isinstance(parsed_rf, dict):
                 for rel_key, card_id in parsed_rf.items():
-                    if not rel_key or not card_id:
+                    if rel_key not in visibility.relation_types or not card_id:
                         continue
                     rid = uuid.UUID(str(card_id))
                     sub = (
@@ -501,8 +1109,18 @@ async def get_public_portal_cards(
     }
     if sort_by not in _allowed_sorts:
         sort_by = "name"
+    # The order of a hidden property would reveal its values.
+    if sort_by in portal_visibility.BUILT_IN_TOGGLES and not visibility.shows_built_in(sort_by):
+        sort_by = "name"
     sort_col = getattr(Card, sort_by, Card.name)
-    q = q.order_by(sort_col.desc() if sort_dir == "desc" else sort_col.asc())
+    order = [sort_col.desc() if sort_dir == "desc" else sort_col.asc()]
+    # Best matches first when searching — but only while the ordering would
+    # otherwise be name-ascending, which relevance *refines* (each tier is
+    # still name-ascending) rather than contradicts. A visitor who picked a
+    # different column or direction keeps exactly what they asked for (#918).
+    if search and sort_by == "name" and sort_dir != "desc":
+        order.insert(0, card_search_rank(search).asc())
+    q = q.order_by(*order)
     q = q.offset((page - 1) * page_size).limit(page_size)
 
     total_result = await db.execute(count_q)
@@ -514,7 +1132,7 @@ async def get_public_portal_cards(
     # Collect tag data for the result cards
     card_ids = [card.id for card in cards]
     tags_map: dict[str, list] = {}
-    if card_ids:
+    if card_ids and visibility.shows_built_in("tags"):
         tag_rows = await db.execute(
             select(
                 CardTag.card_id,
@@ -538,9 +1156,12 @@ async def get_public_portal_cards(
                 }
             )
 
-    # Collect relations for the result cards (to show related items)
+    # Collect relations for the result cards (to show related items): only the
+    # relation types the page shows, and only to cards that are still active —
+    # an archived card's name is not published.
     relations_map: dict[str, list] = {}
-    if card_ids:
+    rel_keys = visibility.relation_types
+    if card_ids and rel_keys:
         # Source relations
         src_rows = await db.execute(
             select(
@@ -551,7 +1172,11 @@ async def get_public_portal_cards(
                 Card.type.label("target_type"),
             )
             .join(Card, Card.id == Relation.target_id)
-            .where(Relation.source_id.in_(card_ids))
+            .where(
+                Relation.source_id.in_(card_ids),
+                Relation.type.in_(rel_keys),
+                Card.status == "ACTIVE",
+            )
         )
         for row in src_rows.all():
             fsid = str(row[0])
@@ -574,7 +1199,11 @@ async def get_public_portal_cards(
                 Card.type.label("source_type"),
             )
             .join(Card, Card.id == Relation.source_id)
-            .where(Relation.target_id.in_(card_ids))
+            .where(
+                Relation.target_id.in_(card_ids),
+                Relation.type.in_(rel_keys),
+                Card.status == "ACTIVE",
+            )
         )
         for row in tgt_rows.all():
             fsid = str(row[0])
@@ -590,7 +1219,7 @@ async def get_public_portal_cards(
 
     # Collect stakeholders for the result cards
     subs_map: dict[str, list] = {}
-    if card_ids:
+    if card_ids and visibility.shows_built_in("stakeholders"):
         sub_rows = await db.execute(
             select(
                 Stakeholder.card_id,
@@ -609,35 +1238,50 @@ async def get_public_portal_cards(
                 }
             )
 
-    # Public portal: always strip cost fields — there is no authenticated user
-    # to evaluate, so default to "no costs.view".
-    portal_type_row = await db.execute(
-        select(CardType.fields_schema).where(CardType.key == portal.card_type)
-    )
-    portal_cost_keys = cost_field_keys_from_card_schema(portal_type_row.scalar_one_or_none())
+    # Custom logos, when this portal's card type has them switched on. The
+    # image itself is served by the unauthenticated /cards/{id}/logo route, so
+    # an anonymous visitor renders it with no further plumbing.
+    allow_card_logo = (
+        await db.execute(select(CardType.allow_card_logo).where(CardType.key == portal.card_type))
+    ).scalar_one_or_none()
+    logo_map: dict[str, str] = {}
+    if card_ids and allow_card_logo:
+        logo_rows = await db.execute(
+            select(CardLogo.card_id, CardLogo.updated_at).where(CardLogo.card_id.in_(card_ids))
+        )
+        logo_map = {
+            str(cid): updated_at.isoformat() for cid, updated_at in logo_rows.all() if updated_at
+        }
 
+    # Every item goes through the portal's visibility: attributes are cut to
+    # the fields the page shows (cost fields are never among them, as there is
+    # no authenticated user to evaluate costs.view for) and hidden built-in
+    # properties are blanked.
     items = []
     for card in cards:
         fsid = str(card.id)
-        attrs = card.attributes
-        if attrs and portal_cost_keys:
-            attrs = {k: v for k, v in attrs.items() if k not in portal_cost_keys}
         items.append(
-            {
-                "id": fsid,
-                "name": card.name,
-                "type": card.type,
-                "subtype": card.subtype,
-                "description": card.description,
-                "lifecycle": card.lifecycle,
-                "attributes": attrs,
-                "approval_status": card.approval_status,
-                "data_quality": card.data_quality,
-                "tags": tags_map.get(fsid, []),
-                "relations": relations_map.get(fsid, []),
-                "stakeholders": subs_map.get(fsid, []),
-                "updated_at": card.updated_at.isoformat() if card.updated_at else None,
-            }
+            portal_visibility.shape_public_item(
+                {
+                    "id": fsid,
+                    "name": card.name,
+                    "type": card.type,
+                    "subtype": card.subtype,
+                    "description": card.description,
+                    "lifecycle": card.lifecycle,
+                    "attributes": card.attributes,
+                    "approval_status": card.approval_status,
+                    "data_quality": card.data_quality,
+                    "tags": tags_map.get(fsid, []),
+                    "relations": relations_map.get(fsid, []),
+                    "stakeholders": subs_map.get(fsid, []),
+                    "updated_at": card.updated_at.isoformat() if card.updated_at else None,
+                    "logo_updated_at": logo_map.get(fsid),
+                },
+                exposed_fields=visibility.exposed_fields,
+                built_ins=visibility.built_ins,
+                visible_relation_types=visibility.relation_types,
+            )
         )
 
     return {
@@ -646,3 +1290,170 @@ async def get_public_portal_cards(
         "page": page,
         "page_size": page_size,
     }
+
+
+@router.get("/public/{slug}/ppm/portfolio", response_model=PpmPublicPortfolio)
+@limiter.limit("60/minute")
+async def get_public_portal_ppm_portfolio(
+    slug: str,
+    request: Request,
+    group_by: str | None = Query(
+        None,
+        description=(
+            "Card type key to group by, or subtype:<key> to group every initiative "
+            "under the top-most initiative of that Initiative subtype above it"
+        ),
+    ),
+    portal: WebPortal = Depends(require_portal_access),
+    db: AsyncSession = Depends(get_db),
+):
+    """The read-only PPM portfolio board, for a portal published with that view.
+
+    Shares one builder with the authenticated ``/reports/ppm/*`` routes so the two
+    boards cannot drift, then projects the result onto a separate, opt-in public
+    shape (``to_public_portfolio``) rather than filtering fields out of the
+    internal one — a subtractive filter would publish whatever field someone adds
+    to ``PpmGanttItem`` next.
+
+    On what may be published: ``show_costs`` governs the capex/opex aggregates and
+    the portfolio budget total, which are sums over ``ppm_cost_lines`` /
+    ``ppm_budget_lines``. It does **not** reach the Initiative card's own
+    ``costBudget`` / ``costActual`` attributes — those are ``type: "cost"``
+    metamodel fields, and public portals strip cost-typed fields unconditionally
+    (see ``get_public_portal``). This is not an exemption from that invariant; the
+    PPM tables simply sit outside it, and the board renders the two card
+    attributes nowhere.
+
+    A 404 (never a 400) is returned when the portal is not a portfolio portal or
+    the module is off, so a card-portal slug never confirms that this route exists.
+    """
+    if (portal.view or "cards") != "ppm_portfolio":
+        raise HTTPException(404, "Portal not found")
+    # Defence in depth: switching the PPM module off must take every portfolio
+    # portal dark, without an admin having to remember to unpublish each one.
+    if not await _ppm_enabled(db):
+        raise HTTPException(404, "Portal not found")
+
+    scope = ppm_portfolio.PortfolioScope.from_portal_filters(portal.filters)
+    initiatives = await ppm_portfolio.load_initiatives(db, scope)
+    init_ids = [c.id for c in initiatives]
+    latest = await ppm_portfolio.latest_reports(db, init_ids)
+
+    items = await ppm_portfolio.build_gantt_items(
+        db,
+        initiatives,
+        latest,
+        group_by=group_by,
+        role_keys=ppm_portfolio.BOARD_ROLE_KEYS,
+        # An unnamed user must never be published by email address.
+        allow_email_fallback=False,
+    )
+    dashboard = ppm_portfolio.build_dashboard(
+        initiatives, latest, await ppm_portfolio.sum_budget_actual(db, init_ids)
+    )
+    group_options = await ppm_portfolio.build_group_options(db)
+
+    return ppm_portfolio.to_public_portfolio(
+        items,
+        dashboard,
+        group_options,
+        cfg=ppm_portfolio.PpmPortalConfig.from_card_config(portal.card_config),
+        group_by=group_by,
+    )
+
+
+async def _require_navigator_portal(portal: WebPortal, db: AsyncSession) -> None:
+    """Guard shared by both Process Navigator routes.
+
+    A 404 (never a 400) is returned when the portal does not carry that view, so
+    a card-portal slug never confirms these routes exist. The module check is
+    defence in depth: switching BPM off must take every navigator portal dark
+    without an admin having to remember to unpublish each one.
+
+    Factored out rather than repeated so the second route cannot be added with
+    only half the guard.
+    """
+    if (portal.view or "cards") != "process_navigator":
+        raise HTTPException(404, "Portal not found")
+    if not await _bpm_enabled(db):
+        raise HTTPException(404, "Portal not found")
+
+
+@router.get("/public/{slug}/bpm/process-map", response_model=BpmPublicProcessMap)
+@limiter.limit("60/minute")
+async def get_public_portal_process_map(
+    slug: str,
+    request: Request,
+    portal: WebPortal = Depends(require_portal_access),
+    db: AsyncSession = Depends(get_db),
+):
+    """The read-only Process House, for a portal published with that view.
+
+    Shares one builder with the authenticated ``/reports/bpm/process-map`` route
+    so the two houses cannot drift, then projects the result onto a separate,
+    opt-in public shape (``to_public_process_map``) rather than filtering fields
+    out of the internal one — a subtractive filter would publish whatever field
+    someone adds to the internal item next.
+
+    On what is *not* published: the internal item carries every linked
+    Application with its full attributes (costs included), every linked
+    DataObject, an application count and a cost rollup. None of it is here, and
+    there is no switch to turn it on — a navigator portal publishes how the
+    organisation works, not which systems run it. See ``app/schemas/bpm_public.py``.
+    """
+    await _require_navigator_portal(portal, db)
+
+    scope = process_map.ProcessScope.from_portal_filters(portal.filters)
+    # The landscape behind a process is not published, so it is not loaded:
+    # only the Organization links the house's own filter needs.
+    data = await process_map.build_process_map(db, scope, include_landscape=False)
+    row_order = await process_map.load_row_order(db)
+    return process_map.to_public_process_map(data, row_order)
+
+
+@router.get("/public/{slug}/bpm/processes/{process_id}/flow", response_model=BpmPublicFlow)
+@limiter.limit("120/minute")
+async def get_public_portal_process_flow(
+    slug: str,
+    process_id: str,
+    request: Request,
+    portal: WebPortal = Depends(require_portal_access),
+    db: AsyncSession = Depends(get_db),
+):
+    """The published BPMN flow and its steps for one in-scope process.
+
+    One route rather than two because the Steps tab, the flow thumbnail and the
+    fullscreen preview are three renderings of the same published artefact; the
+    authenticated navigator fetches it three times over two endpoints today. One
+    route means one scope check and one rate-limit bucket.
+
+    **The scope check is the security of this route.** A portal narrowed by
+    ``filters`` publishes a subset of processes, and process ids are handed out
+    freely by other portals' maps — so without re-running the portal's own
+    predicate against the requested id, a portal scoped to one branch of the
+    house would serve every other process's BPMN to anyone who asks.
+
+    Only a ``published`` version is ever served. A process with only drafts, only
+    archived or withdrawn revisions, or only a legacy ``process_diagrams`` row
+    returns an empty flow — and its steps stay empty too, because that legacy
+    save path populates ``process_elements`` with no approval involved.
+    """
+    await _require_navigator_portal(portal, db)
+
+    try:
+        pid = uuid.UUID(process_id)
+    except (ValueError, AttributeError, TypeError):
+        # A malformed id is a miss, not a server error — this is a public path.
+        raise HTTPException(404, "Process not found") from None
+
+    scope = process_map.ProcessScope.from_portal_filters(portal.filters)
+    if not await process_map.process_in_scope(db, scope, pid):
+        raise HTTPException(404, "Process not found")
+
+    version = await process_map.load_published_version(db, pid)
+    elements = await process_map.load_elements(db, pid) if version else []
+    return process_map.to_public_flow(
+        version,
+        elements,
+        cfg=process_map.BpmPortalConfig.from_card_config(portal.card_config),
+    )

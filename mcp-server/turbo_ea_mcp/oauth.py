@@ -17,8 +17,12 @@ Flow:
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
+import json
 import logging
+import re
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -28,7 +32,12 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from turbo_ea_mcp import api_client
-from turbo_ea_mcp.config import MCP_OAUTH_ALLOWED_REDIRECT_URIS, MCP_PUBLIC_URL
+from turbo_ea_mcp.api_client import RefreshUnavailable
+from turbo_ea_mcp.config import (
+    MCP_OAUTH_ALLOWED_REDIRECT_URIS,
+    MCP_OAUTH_CLIENT_KEY,
+    MCP_PUBLIC_URL,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +47,26 @@ REFRESH_TOKEN_TTL = 30 * 24 * 3600  # 30 days
 AUTH_CODE_TTL = 600  # 10 minutes
 # Proactive refresh: renew the Turbo EA JWT when less than this much TTL remains
 TURBO_JWT_REFRESH_BUFFER = 3600  # 1 hour
+
+# Registration bounds. A client id carries its redirect URIs (see
+# ``mint_client_id``), and it travels in the /oauth/authorize query string
+# beside a percent-encoded redirect_uri, so the id is capped well inside the
+# edge nginx's 8 KB request line: an id the server accepted must stay usable.
+MAX_REDIRECT_URIS = 10
+MAX_REDIRECT_URI_LENGTH = 1024
+MAX_CLIENT_ID_LENGTH = 2048
+MAX_CLIENT_NAME_LENGTH = 200
+# Registrations kept in memory. Only ``client_name`` is lost when one falls
+# out — the id itself still authorizes — so the cache is bounded rather than
+# letting open registration grow memory without limit.
+MAX_CACHED_CLIENTS = 1000
+
+# A module constant rather than a literal at the call: header names are
+# case-insensitive, so a mutated spelling could never fail a test.
+RETRY_AFTER = "Retry-After"  # pragma: no mutate, header names are case-insensitive
+
+# RFC 6749 §5.1: a response carrying tokens must not be cached.
+_TOKEN_RESPONSE_HEADERS = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 
 
 @dataclass
@@ -121,6 +150,73 @@ class OAuthStore:
 
 store = OAuthStore()
 
+# ── Self-describing client ids ─────────────────────────────────────────────
+#
+# Copilot Studio registers once and stores the client id in its connector; it
+# never registers again. A registration that lived only in ``store.clients``
+# was therefore gone after any restart of this process, and the connector was
+# left failing at /oauth/authorize for good. The id now carries the client's
+# redirect URIs, signed, so ``authorize`` can rebuild the registration from
+# the id alone and the exact-match check below is unchanged.
+
+_CLIENT_ID_PREFIX = "tea1."
+
+# True when no SECRET_KEY reached this process: ids are then signed with a
+# key that dies with it. ``create_app`` warns; stdio mode never registers.
+CLIENT_KEY_IS_EPHEMERAL = MCP_OAUTH_CLIENT_KEY is None
+_client_id_key: bytes = MCP_OAUTH_CLIENT_KEY or secrets.token_bytes(32)
+
+
+def _b64encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _client_id_signature(payload: str) -> str:
+    digest = hmac.new(_client_id_key, payload.encode(), hashlib.sha256).digest()
+    return _b64encode(digest)
+
+
+def mint_client_id(redirect_uris: list[str]) -> str:
+    """A client id that names its own redirect URIs under a signature.
+
+    The nonce keeps two registrations of the same URIs apart."""
+    claims = {"r": redirect_uris, "n": secrets.token_urlsafe(8)}
+    payload = _b64encode(json.dumps(claims, separators=(",", ":")).encode())
+    return f"{_CLIENT_ID_PREFIX}{payload}.{_client_id_signature(payload)}"
+
+
+def client_from_id(client_id: str) -> RegisteredClient | None:
+    """The registration a minted client id describes, or ``None`` for an id
+    that was not minted here with the current key."""
+    if len(client_id) > MAX_CLIENT_ID_LENGTH or not client_id.startswith(_CLIENT_ID_PREFIX):
+        return None
+    payload, _, signature = client_id[len(_CLIENT_ID_PREFIX) :].partition(".")
+    expected = _client_id_signature(payload)
+    if not hmac.compare_digest(expected.encode(), signature.encode()):
+        return None
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=="))
+    except ValueError:
+        return None
+    uris = claims.get("r") if isinstance(claims, dict) else None
+    if not _valid_redirect_uris(uris):
+        return None
+    return RegisteredClient(client_id=client_id, redirect_uris=list(uris))
+
+
+def _lookup_client(client_id: str) -> RegisteredClient | None:
+    """The registration behind ``client_id``: this process's record first,
+    else the one the id itself carries."""
+    return store.clients.get(client_id) or client_from_id(client_id)
+
+
+def _valid_redirect_uris(uris: object) -> bool:
+    return (
+        isinstance(uris, list)
+        and 0 < len(uris) <= MAX_REDIRECT_URIS
+        and all(isinstance(u, str) and 0 < len(u) <= MAX_REDIRECT_URI_LENGTH for u in uris)
+    )
+
 # ── SSO config cache (refreshed periodically) ──────────────────────────────
 
 _sso_config_cache: dict | None = None
@@ -184,8 +280,13 @@ async def register_client(request: Request) -> Response:
         body = await request.json()
     except Exception:
         return JSONResponse({"error": "invalid_request"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "invalid_request"}, status_code=400)
 
-    client_name = body.get("client_name", "MCP Client")
+    client_name = body.get("client_name")
+    if not isinstance(client_name, str) or not client_name.strip():
+        client_name = "MCP Client"
+    client_name = client_name[:MAX_CLIENT_NAME_LENGTH]
     redirect_uris = body.get("redirect_uris", [])
 
     # A client with no valid redirect URIs can never pass authorize-time
@@ -208,17 +309,43 @@ async def register_client(request: Request) -> Response:
             },
             status_code=400,
         )
+    if len(redirect_uris) > MAX_REDIRECT_URIS or any(
+        len(u) > MAX_REDIRECT_URI_LENGTH for u in redirect_uris
+    ):
+        return JSONResponse(
+            {
+                "error": "invalid_client_metadata",
+                "error_description": (
+                    f"at most {MAX_REDIRECT_URIS} redirect_uris of at most "
+                    f"{MAX_REDIRECT_URI_LENGTH} characters each"
+                ),
+            },
+            status_code=400,
+        )
 
-    client_id = secrets.token_urlsafe(24)
+    issued_at = time.time()
+    client_id = mint_client_id(list(redirect_uris))
+    if len(client_id) > MAX_CLIENT_ID_LENGTH:
+        return JSONResponse(
+            {
+                "error": "invalid_client_metadata",
+                "error_description": "redirect_uris are too long in total",
+            },
+            status_code=400,
+        )
+    while len(store.clients) >= MAX_CACHED_CLIENTS:
+        del store.clients[next(iter(store.clients))]
     store.clients[client_id] = RegisteredClient(
         client_id=client_id,
         redirect_uris=list(redirect_uris),
         client_name=client_name,
+        created_at=issued_at,
     )
 
     return JSONResponse(
         {
             "client_id": client_id,
+            "client_id_issued_at": int(issued_at),
             "client_name": client_name,
             "redirect_uris": redirect_uris,
             "grant_types": ["authorization_code", "refresh_token"],
@@ -230,7 +357,7 @@ async def register_client(request: Request) -> Response:
 
 
 def _redirect_uri_registered(
-    client: RegisteredClient | None, redirect_uri: str
+    client: RegisteredClient | None, redirect_uri: str | None
 ) -> bool:
     """True iff ``redirect_uri`` is an exact match of a URI the client
     registered, or of an operator-configured static allowlist entry.
@@ -249,17 +376,19 @@ def _redirect_uri_registered(
 
 
 async def authorize(request: Request) -> Response:
-    """Start the authorization flow — redirect user to SSO provider."""
+    """Start the authorization flow — redirect to the SSO provider, or to the
+    local email/password form when SSO is not configured."""
     store.cleanup_expired()
 
     params = request.query_params
-    response_type = params.get("response_type", "")
+    # An absent parameter fails the same checks an empty one would.
+    response_type = params.get("response_type")
     client_id = params.get("client_id", "")
-    redirect_uri = params.get("redirect_uri", "")
+    redirect_uri = params.get("redirect_uri")
     scope = params.get("scope", "mcp:read")
     state = params.get("state", "")
-    code_challenge = params.get("code_challenge", "")
-    code_challenge_method = params.get("code_challenge_method", "")
+    code_challenge = params.get("code_challenge")
+    code_challenge_method = params.get("code_challenge_method")
 
     if response_type != "code":
         return JSONResponse({"error": "unsupported_response_type"}, status_code=400)
@@ -274,7 +403,7 @@ async def authorize(request: Request) -> Response:
     # never issue a redirect to the supplied URI — redirecting an unvalidated
     # redirect_uri is exactly the flaw this guards against (an attacker could
     # otherwise have a victim's authorization code delivered to their own URI).
-    client = store.clients.get(client_id)
+    client = _lookup_client(client_id)
     if not _redirect_uri_registered(client, redirect_uri):
         return JSONResponse(
             {
@@ -284,8 +413,8 @@ async def authorize(request: Request) -> Response:
             status_code=400,
         )
 
-    # Store pending auth
-    internal_state = secrets.token_urlsafe(32)
+    # Store pending auth (token_urlsafe's default is 32 random bytes)
+    internal_state = secrets.token_urlsafe()
     store.pending[internal_state] = PendingAuth(
         client_id=client_id,
         redirect_uri=redirect_uri,
@@ -316,7 +445,8 @@ async def authorize(request: Request) -> Response:
         )
 
     # No SSO — show local login form
-    login_url = f"{MCP_PUBLIC_URL.rstrip('/')}/oauth/local-login?state={internal_state}"
+    query = urlencode({"state": internal_state})
+    login_url = f"{MCP_PUBLIC_URL.rstrip('/')}/oauth/local-login?{query}"
     return RedirectResponse(login_url, status_code=302)
 
 
@@ -324,19 +454,13 @@ async def authorize(request: Request) -> Response:
 
 
 def _estimate_jwt_expiry(token: str) -> float:
-    """Decode the Turbo EA JWT payload (without verification) to extract exp."""
-    import base64
-    import json
-
+    """The ``exp`` of a Turbo EA JWT, read without verification; an hour from
+    now when the token has none or cannot be read at all."""
     try:
-        parts = token.split(".")
-        if len(parts) != 3:
-            return time.time() + 3600
-        # Pad the base64 payload
-        payload_b64 = parts[1] + "=" * (4 - len(parts[1]) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(payload_b64))
-        return float(payload.get("exp", time.time() + 3600))
-    except Exception:
+        _, payload, _ = token.split(".")
+        # base64url drops its padding; the decoder ignores any surplus "=".
+        return float(json.loads(base64.urlsafe_b64decode(payload + "=="))["exp"])
+    except Exception:  # noqa: BLE001 — any unreadable token gets the default
         return time.time() + 3600
 
 
@@ -356,8 +480,8 @@ async def sso_callback(request: Request) -> Response:
             status_code=403,
         )
 
-    sso_code = params.get("code", "")
-    internal_state = params.get("state", "")
+    sso_code = params.get("code")
+    internal_state = params.get("state")
 
     if not sso_code or not internal_state:
         return JSONResponse({"error": "invalid_request"}, status_code=400)
@@ -390,7 +514,7 @@ async def sso_callback(request: Request) -> Response:
             f"{pending.redirect_uri}?{error_params}", status_code=302
         )
 
-    turbo_jwt = data.get("access_token", "")
+    turbo_jwt = data.get("access_token")
     if not turbo_jwt:
         error_params = urlencode(
             {
@@ -503,10 +627,8 @@ async def local_login_submit(request: Request) -> Response:
         turbo_jwt = await api_client.login(str(email), str(password))
     except ValueError:
         logger.warning("Local login failed for %s (invalid credentials)", email)
-        login_url = (
-            f"{MCP_PUBLIC_URL.rstrip('/')}/oauth/local-login"
-            f"?state={state}&error=Invalid+email+or+password"
-        )
+        query = urlencode({"state": str(state), "error": "Invalid email or password"})
+        login_url = f"{MCP_PUBLIC_URL.rstrip('/')}/oauth/local-login?{query}"
         return RedirectResponse(login_url, status_code=302)
     except Exception:
         logger.exception("Backend error during local login for %s", email)
@@ -538,27 +660,56 @@ async def local_login_submit(request: Request) -> Response:
 # ── Token endpoint ──────────────────────────────────────────────────────────
 
 
-def _verify_pkce(code_verifier: str, code_challenge: str) -> bool:
-    """Verify PKCE S256: SHA256(verifier) == challenge."""
-    digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
-    import base64
+# RFC 7636 §4.1: a code verifier is made of the unreserved characters only.
+_VERIFIER_ALPHABET = re.compile(r"[A-Za-z0-9\-._~]+")
 
-    computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-    return secrets.compare_digest(computed, code_challenge)
+
+def _verify_pkce(code_verifier: str, code_challenge: str) -> bool:
+    """Verify PKCE S256: SHA256(verifier) == challenge.
+
+    A verifier with a character outside RFC 7636's alphabet — a non-ASCII one
+    among them — never matches, whatever challenge was computed for it; and the
+    challenge is compared as bytes, so one outside ASCII fails rather than
+    raising."""
+    if not _VERIFIER_ALPHABET.fullmatch(code_verifier):
+        return False
+    digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+    encoded = base64.urlsafe_b64encode(digest)
+    # A SHA-256 digest's last base64url character is never an X (its low two
+    # bits are always zero), so a strip set that gained an X strips the same.
+    computed = encoded.rstrip(b"=").decode()  # pragma: no mutate, never ends in X
+    return secrets.compare_digest(computed.encode(), code_challenge.encode())
+
+
+async def _read_token_body(request: Request) -> dict | None:
+    """The token request's parameters: a JSON object when the client says it
+    sent JSON, else the form (RFC 6749's encoding), falling back to JSON when
+    the form cannot be parsed. ``None`` when neither yields an object.
+
+    The content type is read first because ``request.form()`` does not raise
+    on a JSON body — it returns an empty form, so a JSON request used to be
+    answered ``unsupported_grant_type``."""
+    content_type = request.headers.get("content-type", "")  # pragma: no mutate, header names are case-insensitive and any non-JSON default reads as form
+    media_type = content_type.split(";")[0].strip().lower()
+    if media_type != "application/json":
+        try:
+            return dict(await request.form())
+        except Exception:  # noqa: BLE001, S110 — an unparseable form tries JSON next
+            pass
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 — anything unreadable is a bad request
+        return None
+    return body if isinstance(body, dict) else None
 
 
 async def token_endpoint(request: Request) -> Response:
     """Exchange authorization code or refresh token for access token."""
-    try:
-        form = await request.form()
-        body = dict(form)
-    except Exception:
-        try:
-            body = await request.json()
-        except Exception:
-            return JSONResponse({"error": "invalid_request"}, status_code=400)
+    body = await _read_token_body(request)
+    if body is None:
+        return JSONResponse({"error": "invalid_request"}, status_code=400)
 
-    grant_type = body.get("grant_type", "")
+    grant_type = body.get("grant_type")
 
     if grant_type == "authorization_code":
         return await _handle_code_exchange(body)
@@ -571,7 +722,7 @@ async def token_endpoint(request: Request) -> Response:
 async def _handle_code_exchange(body: dict) -> Response:
     """Exchange authorization code for access + refresh tokens."""
     code = body.get("code", "")
-    code_verifier = body.get("code_verifier", "")
+    code_verifier = body.get("code_verifier")
     redirect_uri = body.get("redirect_uri", "")
 
     auth_code = store.codes.get(code)
@@ -583,7 +734,7 @@ async def _handle_code_exchange(body: dict) -> Response:
 
     if auth_code.used:
         # Code replay — revoke any tokens issued from this code
-        store.codes.pop(code, None)
+        del store.codes[code]
         return JSONResponse(
             {"error": "invalid_grant", "error_description": "Code already used"},
             status_code=400,
@@ -597,7 +748,7 @@ async def _handle_code_exchange(body: dict) -> Response:
     # §4.1.3). Combined with PKCE, this means an intercepted code is useless to
     # anyone who did not initiate the original, validated authorize request.
     if redirect_uri != auth_code.redirect_uri:
-        store.codes.pop(code, None)
+        del store.codes[code]
         return JSONResponse(
             {
                 "error": "invalid_grant",
@@ -607,9 +758,9 @@ async def _handle_code_exchange(body: dict) -> Response:
         )
 
     # If the client identified itself, it must match the code's client.
-    req_client_id = body.get("client_id", "")
+    req_client_id = body.get("client_id")
     if req_client_id and req_client_id != auth_code.client_id:
-        store.codes.pop(code, None)
+        del store.codes[code]
         return JSONResponse(
             {
                 "error": "invalid_grant",
@@ -620,14 +771,14 @@ async def _handle_code_exchange(body: dict) -> Response:
 
     # Validate PKCE
     if not code_verifier or not _verify_pkce(code_verifier, auth_code.code_challenge):
-        store.codes.pop(code, None)
+        del store.codes[code]
         return JSONResponse(
             {"error": "invalid_grant", "error_description": "PKCE verification failed"},
             status_code=400,
         )
 
     # Clean up the code
-    store.codes.pop(code, None)
+    del store.codes[code]
 
     # Issue our tokens
     access_token = secrets.token_urlsafe(48)
@@ -648,7 +799,8 @@ async def _handle_code_exchange(body: dict) -> Response:
             "expires_in": ACCESS_TOKEN_TTL,
             "refresh_token": refresh_token,
             "scope": auth_code.scope,
-        }
+        },
+        headers=_TOKEN_RESPONSE_HEADERS,
     )
 
 
@@ -665,7 +817,7 @@ async def _handle_refresh(body: dict) -> Response:
 
     old_entry = store.tokens.get(old_access)
     if not old_entry:
-        store.refresh_tokens.pop(refresh_token, None)
+        del store.refresh_tokens[refresh_token]
         return JSONResponse(
             {"error": "invalid_grant", "error_description": "Token entry not found"},
             status_code=400,
@@ -675,7 +827,20 @@ async def _handle_refresh(body: dict) -> Response:
     from turbo_ea_mcp.api_client import TurboEAClient
 
     client = TurboEAClient(old_entry.turbo_jwt)
-    new_jwt = await client.refresh_token()
+    try:
+        new_jwt = await client.refresh_token()
+    except RefreshUnavailable:
+        # The backend could not answer; the session is fine. Keep both tokens
+        # so the client's retry can succeed once the backend is back.
+        logger.warning("Turbo EA backend unavailable during token refresh", exc_info=True)
+        return JSONResponse(
+            {
+                "error": "temporarily_unavailable",
+                "error_description": "Turbo EA is not reachable, retry shortly",
+            },
+            status_code=503,
+            headers={RETRY_AFTER: "5"},
+        )
 
     if new_jwt:
         turbo_jwt = new_jwt
@@ -715,7 +880,8 @@ async def _handle_refresh(body: dict) -> Response:
             "expires_in": ACCESS_TOKEN_TTL,
             "refresh_token": new_refresh,
             "scope": old_entry.scope,
-        }
+        },
+        headers=_TOKEN_RESPONSE_HEADERS,
     )
 
 
@@ -724,7 +890,13 @@ async def _handle_refresh(body: dict) -> Response:
 
 async def resolve_token(access_token: str) -> str | None:
     """Resolve an MCP access token to a Turbo EA JWT.  Proactively
-    refreshes the JWT if it's close to expiry."""
+    refreshes the JWT if it's close to expiry.
+
+    ``None`` means the token is unknown or its session was refused. When the
+    backend cannot be reached the session is kept: a JWT that is still valid
+    is returned as is (the refresh is retried on the next call), and an
+    expired one raises ``RefreshUnavailable`` so the caller can answer
+    "try again" rather than "sign in again"."""
     entry = store.tokens.get(access_token)
     if not entry:
         return None
@@ -736,7 +908,12 @@ async def resolve_token(access_token: str) -> str | None:
         from turbo_ea_mcp.api_client import TurboEAClient
 
         client = TurboEAClient(entry.turbo_jwt)
-        new_jwt = await client.refresh_token()
+        try:
+            new_jwt = await client.refresh_token()
+        except RefreshUnavailable:
+            if entry.turbo_jwt_exp > now:
+                return entry.turbo_jwt
+            raise
         if new_jwt:
             entry.turbo_jwt = new_jwt
             entry.turbo_jwt_exp = _estimate_jwt_expiry(new_jwt)

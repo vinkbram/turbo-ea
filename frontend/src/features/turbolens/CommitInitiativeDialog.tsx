@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { DateField } from "@/components/DateField";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
@@ -17,6 +18,8 @@ import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { useMetamodel } from "@/hooks/useMetamodel";
+import { useTypeLabel } from "@/hooks/useResolveLabel";
+import { useCardSubtypeLabel } from "@/hooks/useCardSubtypeLabel";
 import { api } from "@/api/client";
 import type {
   TurboLensAnalysisRun,
@@ -26,6 +29,7 @@ import type {
   ProposedCard,
   ProposedRelation,
 } from "@/types";
+import { CARD_TYPE_COLORS, STATUS_COLORS } from "@/theme/tokens";
 
 interface Props {
   open: boolean;
@@ -60,6 +64,8 @@ export default function CommitInitiativeDialog({
 }: Props) {
   const { t } = useTranslation("admin");
   const { types } = useMetamodel();
+  const subtypeLabel = useCardSubtypeLabel();
+  const typeLabel = useTypeLabel();
 
   const [name, setName] = useState(
     buildInitiativeName(requirement, selectedOption),
@@ -80,11 +86,12 @@ export default function CommitInitiativeDialog({
     null,
   );
   const [error, setError] = useState("");
-  const pollRef = useRef<ReturnType<typeof setInterval>>();
+  const pollRef = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
 
-  // Only show non-disabled new cards
+  // Only show non-disabled new cards. One that came back without an id
+  // cannot be selected, renamed or committed — all of that goes by id.
   const newCards = useMemo(
-    () => capabilityMapping.proposedCards.filter((c) => c.isNew && !c.disabled),
+    () => capabilityMapping.proposedCards.filter((c) => c.isNew && !c.disabled && c.id),
     [capabilityMapping],
   );
 
@@ -98,14 +105,24 @@ export default function CommitInitiativeDialog({
     [capabilityMapping],
   );
 
+  // A relation missing an end is not a relation: like the target
+  // architecture's list, the dialog neither lists, counts nor commits it.
+  // Each keeps its index in the mapping, which is what the commit sends.
+  const listedRels = useMemo(
+    () =>
+      capabilityMapping.proposedRelations
+        .map((rel, i) => ({ rel, i }))
+        .filter(({ rel }) => rel.sourceId && rel.targetId),
+    [capabilityMapping.proposedRelations],
+  );
+
   // Initialise selection + names from Phase 5 state
   useEffect(() => {
     setSelectedCards(new Set(newCards.map((c) => c.id)));
     // Pre-select relations not involving disabled cards
     setSelectedRels(
       new Set(
-        capabilityMapping.proposedRelations
-          .map((rel, i) => ({ rel, i }))
+        listedRels
           .filter(
             ({ rel }) =>
               !disabledCardIds.has(rel.sourceId) &&
@@ -120,7 +137,7 @@ export default function CommitInitiativeDialog({
       names.set(card.id, card.name);
     }
     setCardNames(names);
-  }, [newCards, capabilityMapping.proposedRelations, disabledCardIds, capabilityMapping.proposedCards]);
+  }, [newCards, listedRels, disabledCardIds, capabilityMapping.proposedCards]);
 
   const toggleCard = (id: string) => {
     setSelectedCards((prev) => {
@@ -134,7 +151,7 @@ export default function CommitInitiativeDialog({
       // Auto-toggle relations involving this card
       setSelectedRels((prevRels) => {
         const nextRels = new Set(prevRels);
-        capabilityMapping.proposedRelations.forEach((rel, i) => {
+        listedRels.forEach(({ rel, i }) => {
           if (rel.sourceId === id || rel.targetId === id) {
             if (wasSelected) {
               nextRels.delete(i);
@@ -266,9 +283,7 @@ export default function CommitInitiativeDialog({
   };
 
   const openInitiative = () => {
-    const initId =
-      resultData?.initiative_id ||
-      (resultData as Record<string, unknown>)?.initiative_id;
+    const initId = resultData?.initiative_id;
     if (initId) {
       window.open(`/cards/${initId}`, "_blank");
     }
@@ -312,22 +327,20 @@ export default function CommitInitiativeDialog({
       <DialogContent dividers>
         {done ? (
           <Box sx={{ textAlign: "center", py: 4 }}>
-            <MaterialSymbol icon="check_circle" size={48} color="#4caf50" />
+            <MaterialSymbol icon="check_circle" size={48} color={STATUS_COLORS.success} />
             <Typography variant="h6" sx={{ mt: 2, mb: 1 }}>
               {t("turbolens_commit_success")}
             </Typography>
             {resultData && (
               <Typography variant="body2" color="text.secondary">
-                {
-                  (resultData as Record<string, unknown>)
-                    .card_count as number
-                }{" "}
-                {t("turbolens_architect_proposed_cards").toLowerCase()},{" "}
-                {
-                  (resultData as Record<string, unknown>)
-                    .relation_count as number
-                }{" "}
-                {t("turbolens_architect_proposed_relations").toLowerCase()}
+                {t("turbolens_commit_result_summary", {
+                  cards: t("turbolens_commit_result_cards", {
+                    count: resultData.card_count as number,
+                  }),
+                  relations: t("turbolens_commit_result_relations", {
+                    count: resultData.relation_count as number,
+                  }),
+                })}
               </Typography>
             )}
             <Button
@@ -381,21 +394,17 @@ export default function CommitInitiativeDialog({
             />
 
             <Stack direction="row" spacing={2}>
-              <TextField
+              <DateField
                 label={t("turbolens_commit_start_date")}
-                type="date"
                 value={startDate}
-                onChange={(e) => setStartDate(e.target.value)}
-                InputLabelProps={{ shrink: true }}
+                onChange={(v) => setStartDate(v)}
                 fullWidth
                 required
               />
-              <TextField
+              <DateField
                 label={t("turbolens_commit_end_date")}
-                type="date"
                 value={endDate}
-                onChange={(e) => setEndDate(e.target.value)}
-                InputLabelProps={{ shrink: true }}
+                onChange={(v) => setEndDate(v)}
                 fullWidth
                 required
               />
@@ -421,7 +430,7 @@ export default function CommitInitiativeDialog({
                       <MaterialSymbol
                         icon="flag"
                         size={16}
-                        color={typeInfo("Objective")?.color || "#c7527d"}
+                        color={typeInfo("Objective")?.color || CARD_TYPE_COLORS.Objective}
                       />
                       <Typography variant="body2">
                         {resolveName(oid)}
@@ -570,11 +579,11 @@ export default function CommitInitiativeDialog({
                       )}
                       {card.subtype && (
                         <Typography variant="caption" color="text.secondary">
-                          ({card.subtype})
+                          ({subtypeLabel(card.cardTypeKey, card.subtype)})
                         </Typography>
                       )}
                       <Chip
-                        label={card.cardTypeKey}
+                        label={ti ? typeLabel(ti) : card.cardTypeKey}
                         size="small"
                         variant="outlined"
                         sx={{ fontSize: 10, height: 18 }}
@@ -586,7 +595,7 @@ export default function CommitInitiativeDialog({
             </Box>
 
             {/* --- Proposed Relations --- */}
-            {capabilityMapping.proposedRelations.length > 0 && (
+            {listedRels.length > 0 && (
               <Box>
                 <Typography
                   variant="subtitle2"
@@ -595,11 +604,11 @@ export default function CommitInitiativeDialog({
                 >
                   {t("turbolens_commit_select_relations")} (
                   {selectedRels.size}/
-                  {capabilityMapping.proposedRelations.length})
+                  {listedRels.length})
                 </Typography>
                 <Stack spacing={0.3}>
-                  {capabilityMapping.proposedRelations.map(
-                    (rel: ProposedRelation, i: number) => {
+                  {listedRels.map(
+                    ({ rel, i }: { rel: ProposedRelation; i: number }) => {
                       // Check if either endpoint is a deselected new card
                       const srcNewCard = newCards.find(
                         (c) => c.id === rel.sourceId,
@@ -646,7 +655,7 @@ export default function CommitInitiativeDialog({
                           <MaterialSymbol
                             icon="arrow_forward"
                             size={12}
-                            color="#999"
+                            color={STATUS_COLORS.neutral}
                           />
                           <Typography
                             variant="caption"

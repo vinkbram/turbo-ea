@@ -1,8 +1,9 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import { Trans, useTranslation } from "react-i18next";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
+import LinkifiedText from "@/components/LinkifiedText";
 import Card from "@mui/material/Card";
 import CardContent from "@mui/material/CardContent";
 import CardActionArea from "@mui/material/CardActionArea";
@@ -22,14 +23,19 @@ import DialogActions from "@mui/material/DialogActions";
 import Button from "@mui/material/Button";
 import Alert from "@mui/material/Alert";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import { alpha } from "@mui/material/styles";
+import { RAG_COLORS, brand } from "@/theme/tokens";
 import EditReportDialog from "./EditReportDialog";
 import { api } from "@/api/client";
+import { getExtensionRoutes, useExtensionUI } from "@/lib/extensionHost";
 import type { SavedReport } from "@/types";
 import {
   REPORT_TYPE_STYLE,
   VISIBILITY_STYLE,
   getReportTypeLabels,
   getVisibilityLabels,
+  EXTENSION_REPORT_COLOR,
+  UNKNOWN_REPORT_COLOR,
 } from "./savedReportStyles";
 
 export default function SavedReportsPage() {
@@ -62,10 +68,29 @@ export default function SavedReportsPage() {
     fetchReports();
   }, [fetchReports]);
 
+  // Re-render when extension bundles finish loading (they register async after
+  // login) so ext:* saved reports resolve to their route/icon/label.
+  useExtensionUI();
+
+  // Extension reports save with report_type "ext:{extension key}:{route id}";
+  // resolve that back to the registered route. Null for core types, and for an
+  // extension that is not installed/enabled (its card degrades gracefully).
+  const extRouteFor = (reportType: string) => {
+    if (!reportType.startsWith("ext:")) return null;
+    const [, extKey, routeId] = reportType.split(":");
+    const match = getExtensionRoutes().find((r) => r.extKey === extKey && r.route.id === routeId);
+    return match?.route ?? null;
+  };
+
   const handleOpen = (report: SavedReport) => {
     const style = REPORT_TYPE_STYLE[report.report_type];
     if (style) {
       navigate(`${style.path}?saved_report_id=${report.id}`);
+      return;
+    }
+    const extRoute = extRouteFor(report.report_type);
+    if (extRoute) {
+      navigate(`${extRoute.path}?saved_report_id=${report.id}`);
     }
   };
 
@@ -84,7 +109,7 @@ export default function SavedReportsPage() {
     <Box sx={{ maxWidth: 1200, mx: "auto" }}>
       {/* Header */}
       <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: 2 }}>
-        <MaterialSymbol icon="bookmarks" size={26} color="#1976d2" />
+        <MaterialSymbol icon="bookmarks" size={26} color={brand.primary} />
         <Typography variant="h5" sx={{ fontWeight: 700, flex: 1 }}>
           {t("saved.title")}
         </Typography>
@@ -128,12 +153,13 @@ export default function SavedReportsPage() {
       ) : (
         <Box sx={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(320px, 1fr))", gap: 2 }}>
           {reports.map((report) => {
-            const style = REPORT_TYPE_STYLE[report.report_type] || {
-              icon: "analytics",
-              color: "text.secondary",
-              path: "#",
-            };
-            const metaLabel = REPORT_TYPE_LABELS[report.report_type] || report.report_type;
+            const extRoute = extRouteFor(report.report_type);
+            const style = REPORT_TYPE_STYLE[report.report_type] ||
+              (extRoute
+                ? { icon: extRoute.icon, color: EXTENSION_REPORT_COLOR, path: extRoute.path }
+                : { icon: "analytics", color: UNKNOWN_REPORT_COLOR, path: "#" });
+            const metaLabel =
+              REPORT_TYPE_LABELS[report.report_type] || extRoute?.label || report.report_type;
             const visStyle = VISIBILITY_STYLE[report.visibility] || VISIBILITY_STYLE.private;
             const visLabel = VISIBILITY_LABELS[report.visibility] || VISIBILITY_LABELS.private;
 
@@ -179,7 +205,7 @@ export default function SavedReportsPage() {
                     </Box>
                     {report.description && (
                       <Typography variant="body2" color="text.secondary" sx={{ mb: 1, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
-                        {report.description}
+                        <LinkifiedText text={report.description} />
                       </Typography>
                     )}
                     <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
@@ -213,7 +239,7 @@ export default function SavedReportsPage() {
                       e.stopPropagation();
                       setMenuAnchor({ el: e.currentTarget, report });
                     }}
-                    sx={{ position: "absolute", top: 8, right: 8, bgcolor: "rgba(255,255,255,0.85)", "&:hover": { bgcolor: "rgba(255,255,255,0.95)" } }}
+                    sx={{ position: "absolute", top: 8, right: 8, bgcolor: (th) => alpha(th.palette.common.white, 0.85), "&:hover": { bgcolor: (th) => alpha(th.palette.common.white, 0.95) } }}
                   >
                     <MaterialSymbol icon="more_vert" size={18} />
                   </IconButton>
@@ -246,7 +272,7 @@ export default function SavedReportsPage() {
           }}
           sx={{ color: "error.main" }}
         >
-          <ListItemIcon><MaterialSymbol icon="delete" size={18} color="#d32f2f" /></ListItemIcon>
+          <ListItemIcon><MaterialSymbol icon="delete" size={18} color={RAG_COLORS.red} /></ListItemIcon>
           <ListItemText>{t("common:actions.delete")}</ListItemText>
         </MenuItem>
       </Menu>

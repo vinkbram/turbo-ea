@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useParams, useNavigate } from "react-router-dom";
-import DOMPurify from "dompurify";
+import { useParams, useNavigate } from "react-router";
+import { sanitizeRichHtml } from "@/lib/richHtml";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
 import Button from "@mui/material/Button";
@@ -13,11 +13,17 @@ import Snackbar from "@mui/material/Snackbar";
 import CircularProgress from "@mui/material/CircularProgress";
 import Divider from "@mui/material/Divider";
 import useMediaQuery from "@mui/material/useMediaQuery";
-import { useTheme } from "@mui/material/styles";
+import { alpha, useTheme } from "@mui/material/styles";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { api } from "@/api/client";
 import { useDateFormat } from "@/hooks/useDateFormat";
+import { usePageSubject } from "@/hooks/usePageTitle";
+import { useAuth } from "@/hooks/useAuth";
+import { hasPermission } from "@/components/RequirePermission";
+import { ExtensionBoundary, ExtensionSlot, useExtensionAdrPanels } from "@/lib/extensionHost";
+import { printAdr } from "./adrPrint";
 import type { ArchitectureDecision } from "@/types";
+import { RAG_COLORS, WARNING_STRONG_COLOR, brand } from "@/theme/tokens";
 
 const STATUS_COLORS: Record<string, "default" | "warning" | "success" | "info"> = {
   draft: "default",
@@ -32,6 +38,8 @@ export default function ADRPreview() {
   const { formatDateTime } = useDateFormat();
   const theme = useTheme();
   const compact = useMediaQuery(theme.breakpoints.down("sm"));
+  const { user } = useAuth();
+  const adrPanels = useExtensionAdrPanels();
 
   const STATUS_LABELS: Record<string, string> = {
     draft: t("status.draft"),
@@ -40,6 +48,7 @@ export default function ADRPreview() {
   };
 
   const [adr, setAdr] = useState<ArchitectureDecision | null>(null);
+  usePageSubject(adr?.title);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [snack, setSnack] = useState("");
@@ -77,7 +86,7 @@ export default function ADRPreview() {
   if (error || !adr) {
     return (
       <Box sx={{ maxWidth: 960, mx: "auto", py: 4 }}>
-        <Alert severity="error">{error || t("preview.notFound")}</Alert>
+        <Alert severity="error">{error || t("adr.editor.error.notFound")}</Alert>
       </Box>
     );
   }
@@ -109,7 +118,7 @@ export default function ADRPreview() {
             <MaterialSymbol icon="arrow_back" size={22} />
           </IconButton>
         </Tooltip>
-        {!compact && <MaterialSymbol icon="gavel" size={26} color="#1976d2" />}
+        {!compact && <MaterialSymbol icon="gavel" size={26} color={brand.primary} />}
         <Typography
           variant={compact ? "subtitle1" : "h5"}
           sx={{ fontWeight: 700, flex: 1, minWidth: 0 }}
@@ -128,11 +137,38 @@ export default function ADRPreview() {
           size="small"
           color={STATUS_COLORS[adr.status] ?? "default"}
         />
+        {id && (
+          <ExtensionSlot
+            name="adr.header"
+            context={{
+              adrId: id,
+              status: adr.status,
+              signed: adr.status === "signed",
+              attributes: adr.attributes ?? {},
+            }}
+          />
+        )}
         <Tooltip title={t("preview.copyLink")}>
           <IconButton onClick={handleCopyLink}>
             <MaterialSymbol icon="link" size={20} />
           </IconButton>
         </Tooltip>
+        {compact ? (
+          <Tooltip title={t("editor.exportPdf")}>
+            <IconButton onClick={() => printAdr(adr)}>
+              <MaterialSymbol icon="picture_as_pdf" size={20} />
+            </IconButton>
+          </Tooltip>
+        ) : (
+          <Button
+            size="small"
+            startIcon={<MaterialSymbol icon="picture_as_pdf" size={18} />}
+            sx={{ textTransform: "none" }}
+            onClick={() => printAdr(adr)}
+          >
+            {t("editor.pdf")}
+          </Button>
+        )}
         {compact ? (
           <Tooltip title={t("common:actions.edit")}>
             <IconButton onClick={() => navigate(`/ea-delivery/adr/${id}`)}>
@@ -180,7 +216,7 @@ export default function ADRPreview() {
             </Typography>
             {content ? (
               <Box
-                dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(content) }}
+                dangerouslySetInnerHTML={{ __html: sanitizeRichHtml(content) }}
                 sx={{
                   "& p": { mt: 0, mb: 1 },
                   "& ul, & ol": { pl: 3 },
@@ -216,6 +252,30 @@ export default function ADRPreview() {
           </Box>
         )}
 
+        {/* Extension ADR panels (SDK 1.3) — read-only on the preview page */}
+        {id &&
+          adrPanels
+            .filter(
+              ({ contribution }) =>
+                !contribution.permission ||
+                hasPermission(user?.permissions, contribution.permission),
+            )
+            .map(({ extKey, contribution }) => (
+              <Box
+                key={`adrpanel:${extKey}:${contribution.id}`}
+                sx={{ mb: 4, "&:empty": { display: "none" } }}
+              >
+                <ExtensionBoundary extensionKey={extKey}>
+                  <contribution.component
+                    adrId={id}
+                    status={adr.status}
+                    signed={adr.status === "signed"}
+                    readOnly
+                  />
+                </ExtensionBoundary>
+              </Box>
+            ))}
+
         {/* Signatories */}
         {(adr.signatories ?? []).length > 0 && (
           <>
@@ -224,7 +284,7 @@ export default function ADRPreview() {
               <MaterialSymbol
                 icon={adr.status === "signed" ? "verified" : "draw"}
                 size={24}
-                color={adr.status === "signed" ? "#2e7d32" : "#ed6c02"}
+                color={adr.status === "signed" ? RAG_COLORS.green : WARNING_STRONG_COLOR}
               />
               <Typography variant="h6" sx={{ fontWeight: 700 }}>
                 {t("adr.editor.signatures")}
@@ -248,13 +308,16 @@ export default function ADRPreview() {
                     border: "1px solid",
                     borderColor: sig.status === "signed" ? "success.light" : "divider",
                     borderRadius: 1,
-                    bgcolor: sig.status === "signed" ? "success.50" : "action.hover",
+                    bgcolor:
+                      sig.status === "signed"
+                        ? alpha(theme.palette.success.main, 0.08)
+                        : "action.hover",
                   }}
                 >
                   {sig.status === "signed" ? (
                     <>
                       <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: 1 }}>
-                        <MaterialSymbol icon="verified" size={20} color="#2e7d32" />
+                        <MaterialSymbol icon="verified" size={20} color={RAG_COLORS.green} />
                         <Typography variant="subtitle2" sx={{ fontWeight: 700, color: "success.dark" }}>
                           {t("adr.editor.sigApproved")}
                         </Typography>
@@ -276,7 +339,7 @@ export default function ADRPreview() {
                   ) : (
                     <>
                       <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: 1 }}>
-                        <MaterialSymbol icon="pending" size={20} color="#ed6c02" />
+                        <MaterialSymbol icon="pending" size={20} color={WARNING_STRONG_COLOR} />
                         <Typography variant="subtitle2" sx={{ fontWeight: 700, color: "warning.dark" }}>
                           {t("adr.editor.sigPending")}
                         </Typography>
@@ -295,6 +358,22 @@ export default function ADRPreview() {
               ))}
             </Box>
           </>
+        )}
+
+        {/* Generic extension slot below the signature block — post-decision,
+            ADR-scoped content (e.g. value-realization tracking). Read-only on
+            the preview page. Renders nothing when no extension contributes. */}
+        {id && (
+          <ExtensionSlot
+            name="adr.signature.footer"
+            context={{
+              adrId: id,
+              status: adr.status,
+              signed: adr.status === "signed",
+              readOnly: true,
+              attributes: adr.attributes ?? {},
+            }}
+          />
         )}
       </Box>
 

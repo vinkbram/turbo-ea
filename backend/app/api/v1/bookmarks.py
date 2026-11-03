@@ -14,6 +14,8 @@ from app.models.card import Card
 from app.models.card_type import CardType
 from app.models.user import User
 from app.schemas.common import BookmarkCreate, BookmarkUpdate
+from app.services.card_read_scope import require_inventory_browse
+from app.services.card_search import card_search_filter
 from app.services.cost_field_filter import cost_field_keys_from_card_schema
 from app.services.permission_service import PermissionService
 
@@ -23,10 +25,14 @@ VALID_VISIBILITY = {"private", "public", "shared"}
 
 
 async def _load_bookmark(db: AsyncSession, bookmark_id: uuid.UUID) -> Bookmark | None:
+    # ``populate_existing``: the share rows are written through the junction
+    # table, so a bookmark already in the session would otherwise keep the
+    # share list it was loaded with and the response would repeat it.
     result = await db.execute(
         select(Bookmark)
         .options(selectinload(Bookmark.shared_with_users))
         .where(Bookmark.id == bookmark_id)
+        .execution_options(populate_existing=True)
     )
     bm = result.scalar_one_or_none()
     if bm:
@@ -377,8 +383,13 @@ async def bookmark_odata_feed(
     page_size: int = Query(1000, ge=1, le=10000),
 ):
     """OData-style JSON feed for a bookmark's filtered cards.
-    Requires authentication. Returns data matching the bookmark's saved filters."""
-    await PermissionService.require_permission(db, user, "inventory.view")
+    Requires authentication. Returns data matching the bookmark's saved filters,
+    limited to the cards the *caller* may read — a shared bookmark never hands
+    over a card type the reader is denied."""
+    # Deliberately not recorded in the audit log (unlike the CSV/JSON/workspace
+    # exports): Excel and Power BI poll this feed on a schedule, so a row per
+    # refresh would bury every deliberate export under connector noise.
+    read_scope = await require_inventory_browse(db, user)
 
     bid = uuid.UUID(bm_id)
     result = await db.execute(
@@ -407,6 +418,7 @@ async def bookmark_odata_feed(
     # Exclude hidden types
     hidden_types_sq = select(CardType.key).where(CardType.is_hidden == True)  # noqa: E712
     q = q.where(Card.type.not_in(hidden_types_sq))
+    q = q.where(*read_scope.where(Card, mode="inventory"))
 
     # Type filter
     bm_types = filters.get("types", [])
@@ -423,8 +435,11 @@ async def bookmark_odata_feed(
     # Search
     search = filters.get("search", "")
     if search:
-        like = f"%{search}%"
-        q = q.where(or_(Card.name.ilike(like), Card.description.ilike(like)))
+        # Deliberately not relevance-ranked: this is a machine-readable feed
+        # for BI tools, where a stable, predictable order beats "best match
+        # first". The escaping matters either way — unescaped, a saved view
+        # searching for `100%` matched every row.
+        q = q.where(card_search_filter(search))
 
     # Approval statuses
     approval_statuses = filters.get("approvalStatuses", [])

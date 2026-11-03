@@ -11,6 +11,8 @@ Funktionen **Beregninger** (**Admin > Metamodel > Beregninger**-fanebladet) lade
 
 ## Oprettelse af en beregning
 
+![Beregningseditoren](../assets/img/da/83_admin_calculation_editor.png)
+
 Klik på **+ Ny beregning** og konfigurer:
 
 | Felt | Beskrivelse |
@@ -24,91 +26,305 @@ Klik på **+ Ny beregning** og konfigurer:
 
 ## Formel-syntaks
 
-Formler bruger et sikkert, sandboxet udtrykssprog. Du kan referere til kortegenskaber, relaterede kortdata og livscyklusinformation.
+Formler bruger et sikkert, sandboxet udtrykssprog. Du kan referere til det aktuelle korts felter, relaterede kort og underkort, det overordnede kort samt livscyklusdatoer.
+
+!!! warning "Brug feltets nøgle, ikke feltets etiket"
+    Felter refereres via deres **nøgle**, typisk i camelCase (`costTotalAnnual`), ikke via den
+    etiket, der vises på kortet (`Samlede årlige omkostninger`). Et navn, der ikke findes,
+    opløses til `None`, og enhver regneoperation på `None` fejler med en generisk
+    **evalueringsfejl**.
+
+    Du finder nøglen under **Admin > Metamodel >** *(korttype)* ved at åbne feltet og aflæse
+    dets **Nøgle**. Nemmere: I formeleditoren viser chipsene under formelfeltet
+    `data.<nøgle>` for hvert felt i den valgte type, og når du skriver `data.`, åbner
+    autofuldførelsen.
 
 ### Kontekstvariabler
 
 | Variabel | Beskrivelse | Eksempel |
 |----------|-------------|---------|
-| `fieldKey` | Enhver egenskab fra det nuværende kort | `businessCriticality` |
-| `related_{type_key}` | Array af relaterede kort af en given type | `related_applications` |
-| `lifecycle_plan`, `lifecycle_active`, osv. | Livscyklus-datoværdier | `lifecycle_endOfLife` |
+| `data.<feltNøgle>` | Ethvert brugerdefineret felt på det aktuelle kort, via dets nøgle | `data.costTotalAnnual` |
+| `data.name`, `data.description`, `data.status`, `data.subtype`, `data.approval_status`, `data.reference` | Indbyggede kortegenskaber | `data.subtype` |
+| `data.lifecycle.<fase>` | Livscyklusdatoer, hvor fasen er `plan`, `phaseIn`, `active`, `phaseOut` eller `endOfLife` | `data.lifecycle.endOfLife` |
+| `relations.<relationstypeNøgle>` | Array af kort forbundet via den relationstype, i begge retninger | `relations.relAppToITC` |
+| `relation_count.<relationstypeNøgle>` | Antal kort forbundet via den relationstype | `relation_count.relAppToITC` |
+| `children` | Array af direkte underkort (hierarkiske typer) | `SUM(PLUCK(children, "attributes.costTotalAnnual"))` |
+| `children_count` | Antal direkte underkort | `children_count` |
+| `parent` | Overordnet kort (objekt med `id`, `name`, `type`, `subtype`, `attributes`) eller `None` for et rodkort | `IF(parent, parent.attributes.businessCriticality, data.businessCriticality)` |
+| `hierarchy_level` | Dybden af det aktuelle kort i dets forælder-barn-hierarki (`1` = rod, ikke begrænset). `1` for ikke-hierarkiske korttyper | `hierarchy_level * 10` |
+
+Relationstypens nøgle er nøglen fra **Admin > Metamodel > Relationer**, for eksempel
+`relAppToITC` eller `relInitiativeToApp`. Retningen betyder ingenting: Et kort finder en
+relationstype under den samme nøgle, uanset om det står i kilde- eller målenden. Arkiverede
+kort er udeladt af `relations`, `relation_count` og `children`.
+
+### Læsning af felter på et relateret kort
+
+Hvert element i `relations.<relationstypeNøgle>` og i `children` er et indpakningsobjekt, ikke
+det relaterede korts felter direkte:
+
+```json
+{
+  "id": "8f1c…",
+  "name": "NexaCore ERP",
+  "type": "Application",
+  "attributes":     { "costTotalAnnual": 45000, "businessCriticality": "missionCritical" },
+  "rel_attributes": { "costTotalAnnual": 12000 }
+}
+```
+
+* `attributes` indeholder det relaterede korts egne feltværdier.
+* `rel_attributes` indeholder værdier, der er gemt **på selve forbindelsen**, hvis
+  relationstypen definerer et attributskema. `relAppToITC` bærer for eksempel sit eget
+  `costTotalAnnual`, så du kan registrere, hvad én applikation bruger på én IT-komponent.
+
+Det har betydning for `PLUCK` og `FILTER`, som tager en nøglesti og derfor har brug for
+præfikset `attributes.` for at nå et felt:
+
+```
+# Summér de årlige omkostninger for de IT-komponenter, denne applikation bruger
+SUM(PLUCK(relations.relAppToITC, "attributes.costTotalAnnual"))
+
+# Summér i stedet den omkostning, der er registreret på hver applikation-komponent-forbindelse
+SUM(PLUCK(relations.relAppToITC, "rel_attributes.costTotalAnnual"))
+```
+
+En bar nøgle som `"costTotalAnnual"` bliver søgt på indpakningsobjektet, findes ikke og giver
+en liste af `None`, som `SUM` rapporterer som `0`. En relationsformel, der stædigt returnerer
+`0`, mangler næsten altid præfikset `attributes.`.
+
+### Håndtering af tomme værdier
+
+Et felt uden værdi opløses til `None`, og `None` i et regneudtryk udløser en fejl. Pak hvert
+felt, der kan være tomt, ind i `COALESCE`:
+
+```
+COALESCE(data.licenseCost, 0) + COALESCE(data.supportCost, 0) + COALESCE(data.infraCost, 0)
+```
+
+`SUM`, `AVG`, `MIN` og `MAX` springer allerede ikke-numeriske poster over og behøver derfor
+ingen beskyttelse.
+
+### PPM-data på Initiative-kort { #ppm-data-on-initiative-cards }
+
+Roden `ppm` gør PPM-modulets data tilgængelige for formler: budget- og omkostningslinjerne, opdelt i capex og opex og fordelt på regnskabsår — detaljer, som de sammenlagte attributter `data.costBudget` / `data.costActual` på kortet ikke kan give — samt initiativets leverancetal: dets samlede fuldførelse, dets arbejdspakker, opgaver og risici og den seneste statusrapport.
+
+| Variabel | Beskrivelse |
+|----------|-------------|
+| `ppm.capexBudget`, `ppm.opexBudget`, `ppm.totalBudget` | Planlagt budget, fra PPM-budgetlinjerne |
+| `ppm.capexPlanned`, `ppm.opexPlanned`, `ppm.totalPlanned` | Planlagte beløb på PPM-omkostningslinjerne |
+| `ppm.capexActual`, `ppm.opexActual`, `ppm.totalActual` | Faktiske beløb på PPM-omkostningslinjerne |
+| `ppm.byYear` | De samme ni mål pr. regnskabsår, som en liste `{year, capexBudget, …}` |
+| `ppm.currentFiscalYear` | Det regnskabsår, dagens dato falder i |
+| `ppm.unscheduledPlanned`, `ppm.unscheduledActual` | Omkostningslinjer uden dato: tæller med i totalerne, men hører til intet år |
+| `ppm.unscheduledCapexActual` | Det realiserede CapEx for disse omkostningslinjer uden dato |
+| `ppm.unscheduledOpexActual` | Det realiserede OpEx for disse omkostningslinjer uden dato |
+| `ppm.completion` | Samlet fuldførelse i % — gennemsnittet af arbejdspakkerne på øverste niveau, præcis det tal, initiativets Overview-fane viser |
+| `ppm.wbsCount`, `ppm.milestoneCount` | Antal arbejdspakker og antal milepæle |
+| `ppm.taskCount`, `ppm.tasksTodo`, `ppm.tasksInProgress`, `ppm.tasksDone`, `ppm.tasksBlocked` | Antal opgaver, i alt og pr. status |
+| `ppm.tasksOverdue` | Opgaver, hvis forfaldsdato er overskredet, og som ikke er udført |
+| `ppm.riskCount`, `ppm.risksOpen`, `ppm.riskScoreMax` | PPM-risici: alle, stadig åbne og den højeste risikoscore |
+| `ppm.reportCount`, `ppm.reportDate` | Hvor mange statusrapporter der findes, og datoen for den seneste (`None`, indtil der findes én) |
+| `ppm.scheduleHealth`, `ppm.costHealth`, `ppm.scopeHealth` | Den seneste statusrapports sundhedsflag: `onTrack`, `atRisk` eller `offTrack` (`None`, indtil der findes én) |
+
+`byYear` er en liste og ikke et objekt indekseret efter år, så de sædvanlige funktioner `FILTER` og `PLUCK` virker på den:
+
+```
+# Samlet capex-budget på tvaers af alle aar
+ppm.capexBudget
+
+# Kun indevaerende regnskabsaars capex-budget
+SUM(PLUCK(FILTER(ppm.byYear, "year", ppm.currentFiscalYear), "capexBudget"))
+
+# Capex-budget for hvert initiativ, der er knyttet til dette kort
+SUM(PLUCK(relations.relInitiativeToApp, "ppm.capexBudget"))
+
+# Samlet fremdrift og et leveranceflag fra den seneste statusrapport
+ppm.completion
+IF(ppm.tasksOverdue > 0, "At risk", COALESCE(ppm.scheduleHealth, "No report"))
+```
+
+* **Et regnskabsår har navn efter det kalenderår, det slutter i.** Med start i oktober falder 15. okt. 2025 i RÅ2026 og 30. sep. 2025 i RÅ2025. Med standardstarten i januar er regnskabsåret blot kalenderåret.
+* **Budgetlinjer og omkostningslinjer henter deres år fra hver sin kilde.** En budgetlinje bærer det regnskabsår, du har indtastet; en omkostningslinjes år udledes af dens dato. Navngiver din organisation regnskabsår efter *startåret*, vil de to være uenige.
+* `total*` er summen af alle linjer, ikke `capex + opex`. En linje med en anden kategori (fra en import, for eksempel) tæller stadig med i totalen.
+* Et kort, der ikke er et initiativ, læser alle `ppm`-mål som `0` med et tomt `byYear`, så en formel på den forkerte korttype returnerer nul i stedet for at fejle. Felterne fra den seneste rapport læses som `None` og ikke `0` — "ingen rapport endnu" og "på sporet" er to forskellige ting — så beskyt dem med `COALESCE`.
+
+Redigering af en PPM-budget- eller omkostningslinje, en arbejdspakke, en opgave, en risiko eller en statusrapport kører initiativets beregninger igen, så alt afledt af disse data opdateres med det samme, og ændringen vises på kortets **History**-fane. Kort, der læser et *andet* korts PPM-data via en relation, opdateres ikke — se [Hvornår beregninger kører](#when-calculations-run).
+
+#### Vis initiativets fremdrift på et kort eller en portal { #show-initiative-progress-on-a-card-or-a-portal }
+
+Et initiativs fremdrift bor på dets Overview-fane; kort og udgivne portaler viser kun attributter. Sådan får du det samme tal frem på kortet og i en [webportal](web-portals.md):
+
+1. Tilføj under **Admin → Metamodel** et felt af typen **Procent** til Initiative-typen — fx `progress` med etiketten *Fremdrift*. Det vises som en fremgangsbjælke.
+2. Tilføj under **Admin → Beregninger** en beregning på Initiative med formlen `ppm.completion`, vælg feltet som mål, og aktivér den.
+3. Markér feltet i portalens egenskaber for både kortlisten og detaljevisningen.
+
+Fra da af flytter bjælken sig, overalt hvor kortet vises, når en opgave markeres som udført, en arbejdspakkes fuldførelse redigeres, eller en af dem slettes.
+
+#### Summér PPM-tal op gennem initiativhierarkiet { #rolling-ppm-figures-up-the-initiative-hierarchy }
+
+PPM-porteføljen viser et overordnet initiativ uden egne budget- eller omkostningslinjer summen af initiativerne under det, men det tal findes kun på tavlen. For at vise budgettet for alt under et program på selve programmet — i inventaret, rapporter og portaler — bruger du én beregning, der læser resultatet fra de underordnede:
+
+1. Tilføj under **Admin → Metamodel** et felt af typen **Omkostning** til Initiative-typen — fx `rolledUpBudget` med etiketten *Summeret budget*.
+2. Tilføj under **Admin → Beregninger** en beregning på Initiative med formlen `ppm.totalBudget + SUM(PLUCK(children, "attributes.rolledUpBudget"))`, vælg feltet som mål, og aktivér den.
+3. Kør den én gang fra listen for at udfylde de initiativer, der allerede findes.
+
+Den samme formel gælder for alle niveauer: et projekt lægger sit eget budget til ingenting, et program lægger sit til sine projekters totaler, og så videre opad. Fordi hvert niveau læser det, de underordnede indeholder, har rækkefølgen betydning, og det sørger Turbo EA for: en manuel kørsel behandler hierarkiet fra det dybeste niveau, og en ændring af en budgetlinje, omkostningslinje, arbejdspakke, opgave, risiko eller statusrapport kører initiativets forfædre igen, startende med det nærmeste overordnede. Udskift `ppm.totalBudget` med `ppm.totalActual`, `ppm.capexBudget` eller en anden `ppm`-måling for at summere et andet tal — ét felt pr. tal.
 
 ### Indbyggede funktioner
 
 | Funktion | Beskrivelse | Eksempel |
 |----------|-------------|---------|
-| `IF(condition, true_val, false_val)` | Betinget logik | `IF(riskLevel == "critical", 100, 25)` |
-| `SUM(array)` | Sum af numeriske værdier | `SUM(PLUCK(related_applications, "costTotalAnnual"))` |
-| `AVG(array)` | Gennemsnit af numeriske værdier | `AVG(PLUCK(related_applications, "dataQuality"))` |
-| `MIN(array)` | Minimumværdi | `MIN(PLUCK(related_itcomponents, "riskScore"))` |
-| `MAX(array)` | Maksimumværdi | `MAX(PLUCK(related_itcomponents, "costAnnual"))` |
-| `COUNT(array)` | Antal elementer | `COUNT(related_interfaces)` |
-| `ROUND(value, decimals)` | Afrund et tal | `ROUND(avgCost, 2)` |
-| `ABS(value)` | Absolut værdi | `ABS(delta)` |
-| `COALESCE(a, b, ...)` | Første ikke-null værdi | `COALESCE(customScore, 0)` |
-| `LOWER(text)` | Små bogstaver | `LOWER(status)` |
-| `UPPER(text)` | Store bogstaver | `UPPER(category)` |
-| `CONCAT(a, b, ...)` | Sammensæt strenge | `CONCAT(firstName, " ", lastName)` |
-| `CONTAINS(text, search)` | Tjek om tekst indeholder delstreng | `CONTAINS(description, "legacy")` |
-| `PLUCK(array, key)` | Udtræk et felt fra hvert element | `PLUCK(related_applications, "name")` |
-| `FILTER(array, key, value)` | Filtrer elementer efter feltværdi | `FILTER(related_interfaces, "status", "ACTIVE")` |
-| `MAP_SCORE(value, mapping)` | Map kategoriske værdier til scores | `MAP_SCORE(criticality, {"high": 3, "medium": 2, "low": 1})` |
+| `IF(condition, true_val, false_val)` | Betinget logik. Kun den valgte gren evalueres | `IF(data.businessCriticality == "missionCritical", 100, 25)` |
+| `SUM(array)` | Sum af numeriske værdier | `SUM(PLUCK(relations.relAppToITC, "attributes.costTotalAnnual"))` |
+| `AVG(array)` | Gennemsnit af numeriske værdier | `AVG(PLUCK(children, "attributes.numberOfUsers"))` |
+| `MIN(array)` | Minimumværdi | `MIN(PLUCK(relations.relAppToITC, "attributes.costTotalAnnual"))` |
+| `MAX(array)` | Maksimumværdi | `MAX(PLUCK(relations.relAppToITC, "attributes.costTotalAnnual"))` |
+| `COUNT(array)` | Antal elementer | `COUNT(relations.relAppToInterface)` |
+| `ROUND(value, decimals)` | Afrund et tal | `ROUND(data.costTotalAnnual / 12, 2)` |
+| `ABS(value)` | Absolut værdi | `ABS(data.budgetVariance)` |
+| `LN(value)` | Naturlig logaritme. Returnerer `None` for nul, negative og ikke-numeriske input | `LN(data.numberOfUsers)` |
+| `COALESCE(a, b, ...)` | Første ikke-null værdi | `COALESCE(data.customScore, 0)` |
+| `LOWER(text)` | Små bogstaver | `LOWER(data.productName)` |
+| `UPPER(text)` | Store bogstaver | `UPPER(data.subtype)` |
+| `CONCAT(a, b, ...)` | Sammensæt strenge | `CONCAT(data.name, " (", data.subtype, ")")` |
+| `CONTAINS(text, search)` | Tjek om tekst indeholder delstreng | `CONTAINS(data.description, "legacy")` |
+| `PLUCK(array, nøglesti)` | Udtræk en nøglesti fra hvert element | `PLUCK(relations.relAppToITC, "attributes.costTotalAnnual")` |
+| `FILTER(array, nøglesti, value)` | Behold de elementer, hvis nøglesti er lig en værdi | `FILTER(relations.relOrgToApp, "attributes.hostingType", "onPremise")` |
+| `MAP_SCORE(value, mapping)` | Map kategoriske værdier til scores | `MAP_SCORE(data.businessCriticality, {"missionCritical": 3, "businessCritical": 2})` |
+
+De sikre Python-indbyggede funktioner `len`, `str`, `int`, `float`, `bool`, `abs`, `round`,
+`min`, `max` og `sum` er også tilgængelige sammen med de sædvanlige operatorer og
+sammenligninger.
 
 ### Eksempelformler { #example-formulas }
 
-**Samlede årlige omkostninger fra relaterede applikationer:**
+**Sum af flere omkostningsfelter på samme kort:**
 ```
-SUM(PLUCK(related_applications, "costTotalAnnual"))
+COALESCE(data.licenseCost, 0) + COALESCE(data.supportCost, 0) + COALESCE(data.infraCost, 0)
+```
+
+**Samlede årlige omkostninger for de IT-komponenter, en applikation bruger:**
+```
+SUM(PLUCK(relations.relAppToITC, "attributes.costTotalAnnual"))
 ```
 
 **Risikoscore baseret på kritikalitet:**
 ```
-IF(riskLevel == "critical", 100, IF(riskLevel == "high", 75, IF(riskLevel == "medium", 50, 25)))
+IF(data.businessCriticality == "missionCritical", 100, IF(data.businessCriticality == "businessCritical", 75, 25))
 ```
 
-**Antal aktive grænseflader:**
+**Antal relaterede grænseflader:**
 ```
-COUNT(FILTER(related_interfaces, "status", "ACTIVE"))
+relation_count.relAppToInterface
 ```
 
-**TIME Model-placering (Tolerate / Invest / Migrate / Eliminate)** — det samme eksempel, som du vil se i panelet **Formula Reference** inde i **Admin → Metamodel → Beregninger**, når du opretter en ny beregning. Måltype = `Application`, målfelt = `timeModel`. Antager, at du har tilføjet to `single_select`-felter med navn `businessFit` og `technicalFit` med indstillinger `excellent`, `adequate`, `insufficient`, `unreasonable`:
+**Antal on-premise-applikationer i en organisation:**
+```
+COUNT(FILTER(relations.relOrgToApp, "attributes.hostingType", "onPremise"))
+```
+
+**Rul en omkostning op fra underkort:**
+```
+SUM(PLUCK(children, "attributes.costTotalAnnual"))
+```
+
+**TIME Model-placering (Tolerate / Invest / Migrate / Eliminate)**, det samme eksempel, som du vil se i panelet **Formelreference** inde i **Admin → Metamodel → Beregninger**, når du opretter en ny beregning. Måltype = `Application`, målfelt = `timeModel`. Den læser de indbyggede felter **Funktionel egnethed** og **Teknisk egnethed**, så den virker på en standardinstallation uden at tilføje noget felt:
 ```
 # ── TIME Model (Tolerate / Invest / Migrate / Eliminate) ──
-# Assumes single_select fields: businessFit and technicalFit
-# with options: excellent, adequate, insufficient, unreasonable.
+# Target: Application → TIME Model. Uses the built-in fields
+# functionalSuitability and technicalSuitability.
 #
-# Scoring: Map each dimension to 1-4 numeric scale.
-# Business Fit  = Y-axis (how well does it serve the business?)
-# Technical Fit = X-axis (how healthy is the technology?)
+# Each rating maps to a 1-4 score (4 = best); threshold 2.5:
+#   Invest    = high functional + high technical
+#   Migrate   = high functional + low technical
+#   Tolerate  = low functional  + high technical
+#   Eliminate = low functional  + low technical
 #
-# Quadrant logic (threshold at score 2.5):
-#   Invest    = high business + high technical
-#   Migrate   = high business + low technical
-#   Tolerate  = low business  + high technical
-#   Eliminate = low business  + low technical
-#
-bf = MAP_SCORE(data.businessFit, {"excellent": 4, "adequate": 3, "insufficient": 2, "unreasonable": 1})
-tf = MAP_SCORE(data.technicalFit, {"excellent": 4, "adequate": 3, "insufficient": 2, "unreasonable": 1})
-IF(bf is None or tf is None, None, IF(bf >= 2.5, IF(tf >= 2.5, "invest", "migrate"), IF(tf >= 2.5, "tolerate", "eliminate")))
+ff = MAP_SCORE(data.functionalSuitability, {"perfect": 4, "appropriate": 3, "insufficient": 2, "unreasonable": 1})
+tf = MAP_SCORE(data.technicalSuitability, {"fullyAppropriate": 4, "adequate": 3, "unreasonable": 2, "inappropriate": 1})
+IF(ff is None or tf is None, None, IF(ff >= 2.5, IF(tf >= 2.5, "invest", "migrate"), IF(tf >= 2.5, "tolerate", "eliminate")))
 ```
+
+Som eksemplet viser, kan en formel strække sig over flere linjer. En linje på formen
+`navn = udtryk` gemmer en mellemværdi, som senere linjer kan genbruge, og værdien af den
+sidste linje er det, der skrives til målfeltet.
 
 Dette er også det gennemarbejdede eksempel, der henvises til af [EA Beginner's Guide](../beginners-guide/customise-the-metamodel.md#option-derive-a-field-automatically-with-a-calculation).
 
 **Kommentarer** understøttes ved hjælp af `#`:
 ```
 # Calculate weighted risk score
-IF(businessCriticality == "missionCritical", riskScore * 2, riskScore)
+IF(data.businessCriticality == "missionCritical", data.riskScore * 2, data.riskScore)
 ```
 
-## Kørsel af beregninger
+## Validering og test
 
-Beregninger kører automatisk, når et kort gemmes. Du kan også manuelt udløse en beregning til at køre på tværs af alle kort af måltypen:
+Formeleditoren tilbyder to forskellige kontroller, og de opfører sig ikke ens:
 
-1. Find beregningen på listen
-2. Klik på knappen **Kør**
-3. Formlen evalueres for hvert matchende kort, og resultaterne gemmes
+* **Validér** kører formlen mod et syntetisk kort. Hvert numerisk felt får dummyværdien `1`,
+  og kortet har **ingen relationer, ingen underkort og ingen egne forælderdata**. Det
+  bekræfter, at syntaksen kan fortolkes, og at de anvendte navne findes, men en formel, der
+  aggregerer over `relations` eller `children`, vil altid vise `0` eller et tomt resultat her.
+  Det er forventet og ikke tegn på en defekt formel.
+* **Test**, som er tilgængelig på en gemt beregning, kører mod et rigtigt kort, du vælger. Det
+  er den kontrol, du skal bruge til alt, der involverer relationer, underkort eller det
+  overordnede kort. Der skrives intet til kortet, resultatet vises kun for dig.
+
+## Sådan læser du resultatet af en manuel kørsel
+
+At køre en beregning fra listen evaluerer den for hvert kort af måltypen og rapporterer, hvad
+der skete — ikke bare hvor mange kort den berørte. **Vis detaljer** i resultatbanneret åbner
+opdelingen:
+
+* **Én blok pr. beregning**, med antallet af kort der blev beregnet uden fejl og antallet der
+  mislykkedes. Alle aktive beregninger på typen kører sammen, så det er her, du kan se hvilken
+  der fejler.
+* **Én række pr. distinkt fejl**, med antallet af kort den optrådte på. En forkert formel er
+  forkert på samme måde overalt, så enogtyve fejl er som regel én rettelse, ikke enogtyve.
+* **Selve kortene**, angivet under hver fejl som links, så du kan åbne et og se de data der fik
+  det til at fejle. Højst ti angives pr. fejl; er der flere, vises resten som et antal.
+
+**Kopiér rapport** lægger hele opdelingen i udklipsholderen som almindelig tekst.
+
+Statusmarkeringen på beregningslisten afspejler samme kørsel: rød hvis blot ét kort mislykkedes,
+grøn kun når alle blev beregnet.
+
+## Hvornår beregninger kører { #when-calculations-run }
+
+Et korts beregninger evalueres igen, når:
+
+* kortet oprettes eller gemmes;
+* en relation, der berører kortet, oprettes, opdateres eller slettes (begge ender af
+  relationen genberegnes);
+* kortet får en ny forælder, hvilket genberegner hele dets undertræ;
+* du kører beregningen manuelt fra listen, hvilket evaluerer den for hvert kort af måltypen og
+  gemmer resultaterne.
+
+* en PPM-budgetlinje, omkostningslinje, arbejdspakke, opgave, risiko eller statusrapport på
+  kortet ændres, for et Initiative.
+* ændringen ovenfor sker på et Initiative længere nede i hierarkiet: hvert Initiative over
+  det genberegnes også, startende med det nærmeste overordnede, så en [summering](#rolling-ppm-figures-up-the-initiative-hierarchy)
+  følger ændringen.
+
+En manuel kørsel evaluerer kortene af en hierarkisk type fra det dybeste niveau, de
+underordnede før deres overordnede, så en formel, der læser de underordnedes beregnede værdier,
+når sit resultat i én kørsel.
+
+De evalueres **ikke** igen, når et andet kort, som formlen læser fra, redigeres. Ændrer du en
+omkostning på en IT-komponent, flytter en applikation, der aggregerer den, sig ikke, før den
+applikation gemmes, en af dens relationer ændres, eller du kører beregningen for typen. For
+aggregeringer over data, som andre vedligeholder, bør du køre beregningen med jævne mellemrum
+eller efter en masseimport.
+
+!!! note "Bemærk"
+    Det samme gælder værdier afledt af `parent` og `hierarchy_level`: De opdateres, når kortet
+    får en ny forælder, og ved en manuel kørsel, ikke ved hver redigering af det overordnede
+    kort. Beskyt altid en `parent`-reference med `IF(parent, …)`, så rodkort, hvor `parent` er
+    `None`, ikke giver fejl.
 
 ## Udførelsesrækkefølge
 
-Når flere beregninger er rettet mod den samme korttype, kører de i den rækkefølge, der er specificeret af deres **udførelsesrækkefølge**-værdi. Dette er vigtigt, når én beregning afhænger af resultatet af en anden — sæt afhængigheden til at køre først (lavere nummer).
+Når flere beregninger er rettet mod den samme korttype, kører de i den rækkefølge, der er specificeret af deres **udførelsesrækkefølge**-værdi. Dette er vigtigt, når én beregning afhænger af resultatet af en anden: Sæt afhængigheden til at køre først (lavere nummer).
+
+Turbo EA afviser et sæt beregninger, der ville danne en cyklus, for eksempel et felt A, der beregnes ud fra felt B, mens B beregnes ud fra A.

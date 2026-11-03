@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import uuid
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +22,7 @@ from app.models.relation_type import RelationType
 from app.models.resource_type import ResourceType
 from app.models.role import Role
 from app.models.stakeholder_role_definition import StakeholderRoleDefinition
+from app.services.hierarchy import HIERARCHY_LEVEL_KEY, hierarchy_level_field_def
 
 # ── Reusable option lists ──────────────────────────────────────────────
 
@@ -1161,6 +1163,146 @@ PROCESS_FREQUENCY_OPTIONS = [
 ]
 
 
+# ── Card type categories (the EA layers) ─────────────────────────────
+#
+# The four built-in architecture layers, seeded insert-only into
+# ``card_type_categories`` on every boot (``seed_default_categories``). Each is
+# keyed by its historical name — the exact string the built-in types below carry
+# in ``category`` — so introducing the registry changed no card-type row. Built-in
+# rows are locked (label, colour, translations, delete); admins add their own
+# layers beside them. Colours match ``LAYER_COLORS`` in ``frontend/src/theme/tokens.ts``.
+
+CARD_TYPE_CATEGORIES: list[dict[str, Any]] = [
+    {
+        "key": "Strategy & Transformation",
+        "label": "Strategy & Transformation",
+        "color": "#33cc58",
+        "sort_order": 0,
+        "translations": {
+            "de": "Strategie & Transformation",
+            "fr": "Stratégie et transformation",
+            "es": "Estrategia y Transformación",
+            "it": "Strategia e trasformazione",
+            "pt": "Estratégia e Transformação",
+            "zh": "战略与转型",
+            "ru": "Стратегия и трансформация",
+            "da": "Strategi og transformation",
+            "ar": "الاستراتيجية والتحول",
+        },
+    },
+    {
+        "key": "Business Architecture",
+        "label": "Business Architecture",
+        "color": "#2889ff",
+        "sort_order": 1,
+        "translations": {
+            "de": "Geschäftsarchitektur",
+            "fr": "Architecture métier",
+            "es": "Arquitectura de Negocio",
+            "it": "Architettura aziendale",
+            "pt": "Arquitetura de Negócio",
+            "zh": "业务架构",
+            "ru": "Бизнес-архитектура",
+            "da": "Forretningsarkitektur",
+            "ar": "بنية الأعمال",
+        },
+    },
+    {
+        "key": "Application & Data",
+        "label": "Application & Data",
+        "color": "#0f7eb5",
+        "sort_order": 2,
+        "translations": {
+            "de": "Anwendung & Daten",
+            "fr": "Application et données",
+            "es": "Aplicación y Datos",
+            "it": "Applicazioni e dati",
+            "pt": "Aplicação e Dados",
+            "zh": "应用与数据",
+            "ru": "Приложения и данные",
+            "da": "Applikationer og data",
+            "ar": "التطبيقات والبيانات",
+        },
+    },
+    {
+        "key": "Technical Architecture",
+        "label": "Technical Architecture",
+        "color": "#d29270",
+        "sort_order": 3,
+        "translations": {
+            "de": "Technische Architektur",
+            "fr": "Architecture technique",
+            "es": "Arquitectura Técnica",
+            "it": "Architettura tecnologica",
+            "pt": "Arquitetura Técnica",
+            "zh": "技术架构",
+            "ru": "Техническая архитектура",
+            "da": "Teknisk arkitektur",
+            "ar": "البنية التقنية",
+        },
+    },
+]
+
+# The keys above — the strings that are never adopted as a custom category.
+DEFAULT_CATEGORY_KEYS = frozenset(c["key"] for c in CARD_TYPE_CATEGORIES)
+
+# ── Built-in homepage dashboards ─────────────────────────────────────
+#
+# The names of the three dashboards the homepage opens with, seeded insert-only
+# into ``dashboards`` by ``seed_dashboards`` (``services/dashboard_service.py``).
+# Their widget layouts live in ``services/dashboard_defaults.py``; the names live
+# here so the ``/translate`` seed pass and ``test_i18n_seed.py`` find them. The
+# frontend shows ``translations[locale]`` and falls back to ``label``.
+
+DASHBOARD_NAMES: list[dict[str, Any]] = [
+    {
+        "key": "overview",
+        "label": "Overview",
+        "translations": {
+            "de": "Übersicht",
+            "fr": "Vue d'ensemble",
+            "es": "Resumen",
+            "it": "Panoramica",
+            "pt": "Visão geral",
+            "zh": "概览",
+            "ru": "Обзор",
+            "da": "Oversigt",
+            "ar": "نظرة عامة",
+        },
+    },
+    {
+        "key": "workspace",
+        "label": "My Workspace",
+        "translations": {
+            "de": "Mein Arbeitsbereich",
+            "fr": "Mon espace",
+            "es": "Mi espacio de trabajo",
+            "it": "Il mio spazio",
+            "pt": "Meu espaço",
+            "zh": "我的工作区",
+            "ru": "Моё рабочее пространство",
+            "da": "Mit arbejdsområde",
+            "ar": "مساحة عملي",
+        },
+    },
+    {
+        "key": "admin",
+        "label": "Admin",
+        "translations": {
+            "de": "Administration",
+            "fr": "Administration",
+            "es": "Administración",
+            "it": "Amministrazione",
+            "pt": "Administração",
+            "zh": "管理",
+            "ru": "Администрирование",
+            "da": "Administration",
+            "ar": "المسؤول",
+        },
+    },
+]
+
+
 # ── 14 Card Types (from Meta_Model.xml + BPM) ────────────────────────
 
 TYPES = [
@@ -1186,7 +1328,7 @@ TYPES = [
                     "pt": "Informações do objetivo",
                     "zh": "目标信息",
                     "ru": "Информация о цели",
-                    "da": "Mål",
+                    "da": "Målinformation",
                     "ar": "معلومات الهدف",
                 },
                 "fields": [
@@ -1250,7 +1392,7 @@ TYPES = [
                             "pt": "Tipo de objetivo",
                             "zh": "目标类型",
                             "ru": "Тип цели",
-                            "da": "Operationel",
+                            "da": "Måltype",
                             "ar": "نوع الهدف",
                         },
                     },
@@ -1300,7 +1442,7 @@ TYPES = [
                 "pt": "Objetivo",
                 "zh": "目标",
                 "ru": "Цель",
-                "da": "Fremskridt (%)",
+                "da": "Mål",
                 "ar": "هدف",
             },
             "description": {
@@ -1371,7 +1513,7 @@ TYPES = [
                     "pt": "Informações da plataforma",
                     "zh": "平台信息",
                     "ru": "Информация о платформе",
-                    "da": "Teknisk",
+                    "da": "Platformsinformation",
                     "ar": "معلومات المنصّة",
                 },
                 "fields": [
@@ -1422,7 +1564,7 @@ TYPES = [
                             "pt": "Tipo de plataforma",
                             "zh": "平台类型",
                             "ru": "Тип платформы",
-                            "da": "Teknisk",
+                            "da": "Platformstype",
                             "ar": "نوع المنصّة",
                         },
                     },
@@ -1438,7 +1580,7 @@ TYPES = [
                 "pt": "Plataforma",
                 "zh": "平台",
                 "ru": "Платформа",
-                "da": "Teknisk",
+                "da": "Platform",
                 "ar": "منصّة",
             },
             "description": {
@@ -1541,7 +1683,7 @@ TYPES = [
                     "pt": "Informações da iniciativa",
                     "zh": "举措信息",
                     "ru": "Информация об инициативе",
-                    "da": "Epic",
+                    "da": "Initiativinformation",
                     "ar": "معلومات المبادرة",
                 },
                 "fields": [
@@ -1626,7 +1768,7 @@ TYPES = [
                             "pt": "Valor de negócio",
                             "zh": "业务价值",
                             "ru": "Бизнес-ценность",
-                            "da": "Lav",
+                            "da": "Forretningsværdi",
                             "ar": "القيمة التجارية",
                         },
                     },
@@ -1693,7 +1835,7 @@ TYPES = [
                             "pt": "Esforço",
                             "zh": "工作量",
                             "ru": "Трудозатраты",
-                            "da": "Lav",
+                            "da": "Indsats",
                             "ar": "الجهد",
                         },
                     },
@@ -1709,7 +1851,7 @@ TYPES = [
                     "pt": "Custos e cronograma",
                     "zh": "成本与时间表",
                     "ru": "Стоимость и сроки",
-                    "da": "Lav",
+                    "da": "Omkostninger & tidsplan",
                     "ar": "التكلفة والجدول الزمني",
                 },
                 "fields": [
@@ -1803,7 +1945,7 @@ TYPES = [
                 },
             },
             {
-                "key": "it_project_manager",
+                "key": "itProjectManager",
                 "label": "IT Project Manager",
                 "translations": {
                     "label": {
@@ -1846,7 +1988,7 @@ TYPES = [
                 "pt": "Iniciativa",
                 "zh": "举措",
                 "ru": "Инициатива",
-                "da": "Observatør",
+                "da": "Initiativ",
                 "ar": "مبادرة",
             },
             "description": {
@@ -1965,7 +2107,7 @@ TYPES = [
                     "pt": "Informações da organização",
                     "zh": "组织信息",
                     "ru": "Информация об организации",
-                    "da": "Kunde",
+                    "da": "Organisationsinformation",
                     "ar": "معلومات المؤسسة",
                 },
                 "fields": [
@@ -2015,7 +2157,7 @@ TYPES = [
                 "pt": "Organização",
                 "zh": "组织",
                 "ru": "Организация",
-                "da": "Lokation",
+                "da": "Organisation",
                 "ar": "مؤسسة",
             },
             "description": {
@@ -2052,7 +2194,7 @@ TYPES = [
                     "pt": "Informações da capacidade",
                     "zh": "能力信息",
                     "ru": "Информация о возможности",
-                    "da": "Forretningskompetence",
+                    "da": "Kompetenceinformation",
                     "ar": "معلومات القدرة",
                 },
                 "fields": [
@@ -2168,7 +2310,7 @@ TYPES = [
                             "pt": "Nível de capacidade",
                             "zh": "能力级别",
                             "ru": "Уровень возможности",
-                            "da": "Niveau 5",
+                            "da": "Kompetenceniveau",
                             "ar": "مستوى القدرة",
                         },
                     },
@@ -2201,7 +2343,7 @@ TYPES = [
                     "pt": "Avaliação BPM",
                     "zh": "BPM评估",
                     "ru": "Оценка BPM",
-                    "da": "Kernekompetence",
+                    "da": "BPM-vurdering",
                     "ar": "تقييم BPM",
                 },
                 "fields": [
@@ -2284,7 +2426,7 @@ TYPES = [
                             "pt": "Importância estratégica",
                             "zh": "战略重要性",
                             "ru": "Стратегическая значимость",
-                            "da": "Kritisk",
+                            "da": "Strategisk betydning",
                             "ar": "الأهمية الاستراتيجية",
                         },
                     },
@@ -2318,7 +2460,7 @@ TYPES = [
                 "pt": "Capacidade de negócio",
                 "zh": "业务能力",
                 "ru": "Бизнес-возможность",
-                "da": "Kompetencemodenhed",
+                "da": "Forretningskompetence",
                 "ar": "قدرة تجارية",
             },
             "description": {
@@ -2436,7 +2578,7 @@ TYPES = [
                     "pt": "Informações do contexto de negócio",
                     "zh": "业务上下文信息",
                     "ru": "Информация о бизнес-контексте",
-                    "da": "ESG-kompetence",
+                    "da": "Forretningskontekstinformation",
                     "ar": "معلومات السياق التجاري",
                 },
                 "fields": [
@@ -2519,7 +2661,7 @@ TYPES = [
                             "pt": "Maturidade",
                             "zh": "成熟度",
                             "ru": "Зрелость",
-                            "da": "Optimeret",
+                            "da": "Modenhed",
                             "ar": "مستوى النضج",
                         },
                     },
@@ -2535,7 +2677,7 @@ TYPES = [
                 "pt": "Contexto de negócio",
                 "zh": "业务上下文",
                 "ru": "Бизнес-контекст",
-                "da": "Optimeret",
+                "da": "Forretningskontekst",
                 "ar": "سياق تجاري",
             },
             "description": {
@@ -2639,7 +2781,7 @@ TYPES = [
                     "pt": "Classificação do processo",
                     "zh": "流程分类",
                     "ru": "Классификация процесса",
-                    "da": "Procesvariant",
+                    "da": "Procesklassifikation",
                     "ar": "تصنيف العملية",
                 },
                 "fields": [
@@ -2728,7 +2870,7 @@ TYPES = [
                     "pt": "Detalhes operacionais",
                     "zh": "运营详情",
                     "ru": "Операционные детали",
-                    "da": "Risikoniveau",
+                    "da": "Driftsdetaljer",
                     "ar": "التفاصيل التشغيلية",
                 },
                 "fields": [
@@ -2806,7 +2948,7 @@ TYPES = [
                 },
             },
             {
-                "key": "process_owner",
+                "key": "processOwner",
                 "label": "Process Owner",
                 "translations": {
                     "label": {
@@ -2849,7 +2991,7 @@ TYPES = [
                 "pt": "Processo de negócio",
                 "zh": "业务流程",
                 "ru": "Бизнес-процесс",
-                "da": "Observatør",
+                "da": "Forretningsproces",
                 "ar": "عملية تجارية",
             },
             "description": {
@@ -2875,6 +3017,7 @@ TYPES = [
         "category": "Application & Data",
         "has_hierarchy": True,
         "has_successors": True,
+        "allow_card_logo": True,
         "subtypes": [
             {
                 "key": "businessApplication",
@@ -3178,7 +3321,7 @@ TYPES = [
                 "pt": "Aplicação",
                 "zh": "应用程序",
                 "ru": "Приложение",
-                "da": "Produktnavn",
+                "da": "Applikation",
                 "ar": "تطبيق",
             },
             "description": {
@@ -3265,7 +3408,7 @@ TYPES = [
                     "pt": "Informações da interface",
                     "zh": "接口信息",
                     "ru": "Информация об интерфейсе",
-                    "da": "MCP-server",
+                    "da": "Grænsefladeinformation",
                     "ar": "معلومات الواجهة",
                 },
                 "fields": [
@@ -3333,7 +3476,7 @@ TYPES = [
                 "pt": "Interface",
                 "zh": "接口",
                 "ru": "Интерфейс",
-                "da": "Protokol",
+                "da": "Grænseflade",
                 "ar": "واجهة",
             },
             "description": {
@@ -3371,7 +3514,7 @@ TYPES = [
                     "pt": "Informações de dados",
                     "zh": "数据信息",
                     "ru": "Информация о данных",
-                    "da": "Dataobjekt",
+                    "da": "Datainformation",
                     "ar": "معلومات البيانات",
                 },
                 "fields": [
@@ -3439,7 +3582,7 @@ TYPES = [
                 "pt": "Objeto de dados",
                 "zh": "数据对象",
                 "ru": "Объект данных",
-                "da": "Indeholder personoplysninger",
+                "da": "Dataobjekt",
                 "ar": "كائن بيانات",
             },
             "description": {
@@ -3465,6 +3608,7 @@ TYPES = [
         "category": "Technical Architecture",
         "has_hierarchy": True,
         "has_successors": True,
+        "allow_card_logo": True,
         "subtypes": [
             {
                 "key": "software",
@@ -3591,7 +3735,7 @@ TYPES = [
                     "pt": "Informações do componente",
                     "zh": "组件信息",
                     "ru": "Информация о компоненте",
-                    "da": "AI-model",
+                    "da": "Komponentinformation",
                     "ar": "معلومات المكوّن",
                 },
                 "fields": [
@@ -3677,7 +3821,7 @@ TYPES = [
                     "pt": "Custos",
                     "zh": "成本",
                     "ru": "Стоимость",
-                    "da": "Har AI-funktioner",
+                    "da": "Omkostninger",
                     "ar": "التكلفة",
                 },
                 "fields": [
@@ -3727,7 +3871,7 @@ TYPES = [
                 "pt": "Componente de TI",
                 "zh": "IT组件",
                 "ru": "ИТ-компонент",
-                "da": "Licenstype",
+                "da": "IT-komponent",
                 "ar": "مكوّن تقني",
             },
             "description": {
@@ -3800,7 +3944,7 @@ TYPES = [
                     "pt": "Informações do fornecedor",
                     "zh": "供应商信息",
                     "ru": "Информация о поставщике",
-                    "da": "Udbyder",
+                    "da": "Udbyderinformation",
                     "ar": "معلومات المزوّد",
                 },
                 "fields": [
@@ -3864,7 +4008,7 @@ TYPES = [
                             "pt": "Tipo de fornecedor",
                             "zh": "供应商类型",
                             "ru": "Тип поставщика",
-                            "da": "Intern udbyder",
+                            "da": "Udbydertype",
                             "ar": "نوع المزوّد",
                         },
                     },
@@ -3914,7 +4058,7 @@ TYPES = [
                 "pt": "Fornecedor",
                 "zh": "供应商",
                 "ru": "Поставщик",
-                "da": "Kontraktslutdato",
+                "da": "Udbyder",
                 "ar": "مزوّد",
             },
             "description": {
@@ -3931,6 +4075,11 @@ TYPES = [
         },
     },
 ]
+
+# Canonical default color per built-in card type, derived from TYPES so it can
+# never drift from the seed. Serialized as `default_color` on metamodel types to
+# power the admin "reset to default color" affordance (custom types have none).
+DEFAULT_TYPE_COLORS: dict[str, str] = {t["key"]: t.get("color", "#1976d2") for t in TYPES}
 
 
 # ── Relations (from Meta_Model.xml — verbs are the edge labels) ────────
@@ -3991,6 +4140,75 @@ FLOW_DIRECTION_OPTIONS = [
     },
 ]
 
+# The CRUD flags shared by Application → Data Object and Business Process →
+# Data Object. Stamped ``built_in`` per relation by ``_mark_builtin_attributes_schema``.
+CRUD_RELATION_ATTRIBUTES = [
+    {
+        "key": "crudCreate",
+        "label": "Create",
+        "type": "boolean",
+        "translations": {
+            "de": "Erstellen",
+            "fr": "Créer",
+            "es": "Crear",
+            "it": "Crea",
+            "pt": "Criar",
+            "zh": "创建",
+            "ru": "Создание",
+            "da": "Opret",
+            "ar": "إنشاء",
+        },
+    },
+    {
+        "key": "crudRead",
+        "label": "Read",
+        "type": "boolean",
+        "translations": {
+            "de": "Lesen",
+            "fr": "Lire",
+            "es": "Leer",
+            "it": "Leggi",
+            "pt": "Ler",
+            "zh": "读取",
+            "ru": "Чтение",
+            "da": "Læs",
+            "ar": "قراءة",
+        },
+    },
+    {
+        "key": "crudUpdate",
+        "label": "Update",
+        "type": "boolean",
+        "translations": {
+            "de": "Aktualisieren",
+            "fr": "Mettre à jour",
+            "es": "Actualizar",
+            "it": "Aggiorna",
+            "pt": "Atualizar",
+            "zh": "更新",
+            "ru": "Обновление",
+            "da": "Opdater",
+            "ar": "تحديث",
+        },
+    },
+    {
+        "key": "crudDelete",
+        "label": "Delete",
+        "type": "boolean",
+        "translations": {
+            "de": "Löschen",
+            "fr": "Supprimer",
+            "es": "Eliminar",
+            "it": "Elimina",
+            "pt": "Eliminar",
+            "zh": "删除",
+            "ru": "Удаление",
+            "da": "Slet",
+            "ar": "حذف",
+        },
+    },
+]
+
 FLOW_DIRECTION_FIELD = {
     "key": "flowDirection",
     "label": "Flow direction",
@@ -4028,6 +4246,71 @@ def _mark_builtin_attributes_schema(schema: list[dict]) -> list[dict]:
         for opt in field.get("options", []) or []:
             opt["built_in"] = True
     return out
+
+
+# ── Lineage (successor) relation types ─────────────────────────────────
+# One self-referencing relation type per card type that supports lineage. The
+# direction convention is **source succeeds target**: in a row (A, X), A comes
+# AFTER X — which is why card detail lists X's *Successors* as the rows where X
+# is the target (`SuccessorsSection.tsx`).
+#
+# The reverse verb therefore has to read "is succeeded by". It used to read
+# "is preceded by", which means the same thing as "succeeds" — so both
+# directions read identically wherever a relation verb is shown, and the survey
+# builder offered two rows nobody could tell apart (#1091).
+#
+# These constants are the ONE definition: the seven entries in `RELATIONS`
+# below are built from them, and `app/api/v1/metamodel.py` imports them for the
+# relation type it auto-provisions when an admin enables "Supports Lineage".
+# Seven hand-copied literals is how the wrong verb survived in seven places.
+SUCCESSOR_LABEL = "succeeds"
+SUCCESSOR_REVERSE_LABEL = "is succeeded by"
+# No "en" entry here on purpose — `_inject_english_translations_relation` is the
+# single place English is stamped into a relation type's translations.
+SUCCESSOR_TRANSLATIONS: dict = {
+    "label": {
+        "de": "folgt auf",
+        "fr": "succède à",
+        "es": "sucede a",
+        "it": "succede a",
+        "pt": "sucede a",
+        "zh": "继承",
+        "ru": "следует за",
+        "da": "efterfølger",
+        "ar": "يخلف",
+    },
+    "reverse_label": {
+        "de": "wird abgelöst durch",
+        "fr": "a pour successeur",
+        "es": "es sucedido por",
+        "it": "ha come successore",
+        "pt": "é sucedido por",
+        "zh": "被继承",
+        "ru": "предшествует",
+        "da": "efterfølges af",
+        "ar": "يُخلَف بواسطة",
+    },
+}
+
+
+def _successor_relation(key: str, type_key: str, sort_order: int) -> dict:
+    """One card type's lineage relation type.
+
+    ``translations`` is deep-copied per entry because
+    ``_inject_english_translations_relation`` mutates it IN PLACE at seed time
+    and ``seed_metamodel`` assigns the very same dict onto the row — a shared
+    object would be corrupted process-wide.
+    """
+    return {
+        "key": key,
+        "label": SUCCESSOR_LABEL,
+        "reverse_label": SUCCESSOR_REVERSE_LABEL,
+        "source_type_key": type_key,
+        "target_type_key": type_key,
+        "cardinality": "n:m",
+        "sort_order": sort_order,
+        "translations": copy.deepcopy(SUCCESSOR_TRANSLATIONS),
+    }
 
 
 RELATIONS = [
@@ -4509,6 +4792,17 @@ RELATIONS = [
                 "label": "Usage Type",
                 "type": "single_select",
                 "options": USAGE_TYPE_OPTIONS,
+                "translations": {
+                    "de": "Nutzungsart",
+                    "fr": "Type d'utilisation",
+                    "es": "Tipo de uso",
+                    "it": "Tipo di utilizzo",
+                    "pt": "Tipo de utilização",
+                    "zh": "使用类型",
+                    "ru": "Тип использования",
+                    "da": "Brugstype",
+                    "ar": "نوع الاستخدام",
+                },
             },
         ],
         "translations": {
@@ -4520,8 +4814,8 @@ RELATIONS = [
                 "pt": "utiliza",
                 "zh": "使用",
                 "ru": "использует",
-                "da": "Brugstype",
-                "ar": "نوع الاستخدام",
+                "da": "bruger",
+                "ar": "يستخدم",
             },
             "reverse_label": {
                 "de": "wird genutzt von",
@@ -4584,6 +4878,17 @@ RELATIONS = [
                 "label": "Support Type",
                 "type": "single_select",
                 "options": SUPPORT_TYPE_OPTIONS,
+                "translations": {
+                    "de": "Unterstützungsart",
+                    "fr": "Type de support",
+                    "es": "Tipo de soporte",
+                    "it": "Tipo di supporto",
+                    "pt": "Tipo de suporte",
+                    "zh": "支持类型",
+                    "ru": "Тип поддержки",
+                    "da": "Støttetype",
+                    "ar": "نوع الدعم",
+                },
             },
         ],
         "translations": {
@@ -4595,8 +4900,8 @@ RELATIONS = [
                 "pt": "suporta",
                 "zh": "支持",
                 "ru": "поддерживает",
-                "da": "Supporttype",
-                "ar": "نوع الدعم",
+                "da": "understøtter",
+                "ar": "يدعم",
             },
             "reverse_label": {
                 "de": "wird unterstützt von",
@@ -4686,12 +4991,7 @@ RELATIONS = [
         "target_type_key": "DataObject",
         "cardinality": "n:m",
         "sort_order": 20,
-        "attributes_schema": [
-            {"key": "crudCreate", "label": "Create", "type": "boolean"},
-            {"key": "crudRead", "label": "Read", "type": "boolean"},
-            {"key": "crudUpdate", "label": "Update", "type": "boolean"},
-            {"key": "crudDelete", "label": "Delete", "type": "boolean"},
-        ],
+        "attributes_schema": CRUD_RELATION_ATTRIBUTES,
         "translations": {
             "label": {
                 "de": "CRUD",
@@ -4701,7 +5001,7 @@ RELATIONS = [
                 "pt": "CRUD",
                 "zh": "CRUD",
                 "ru": "CRUD",
-                "da": "Slet",
+                "da": "CRUD",
                 "ar": "CRUD",
             },
             "reverse_label": {
@@ -4726,7 +5026,22 @@ RELATIONS = [
         "cardinality": "n:m",
         "sort_order": 21,
         "attributes_schema": [
-            {"key": "costTotalAnnual", "label": "Annual Cost", "type": "cost"},
+            {
+                "key": "costTotalAnnual",
+                "label": "Annual Cost",
+                "type": "cost",
+                "translations": {
+                    "de": "Jährliche Kosten",
+                    "fr": "Coût annuel",
+                    "es": "Coste anual",
+                    "it": "Costo annuale",
+                    "pt": "Custo anual",
+                    "zh": "年度成本",
+                    "ru": "Годовая стоимость",
+                    "da": "Årlig omkostning",
+                    "ar": "التكلفة السنوية",
+                },
+            },
         ],
         "translations": {
             "label": {
@@ -4737,7 +5052,7 @@ RELATIONS = [
                 "pt": "utiliza",
                 "zh": "使用",
                 "ru": "использует",
-                "da": "Årlig omkostning",
+                "da": "bruger",
                 "ar": "يستخدم",
             },
             "reverse_label": {
@@ -4771,7 +5086,7 @@ RELATIONS = [
                 "pt": "pertence a",
                 "zh": "属于",
                 "ru": "принадлежит",
-                "da": "Ressourceklassifikation",
+                "da": "tilhører",
                 "ar": "ينتمي إلى",
             },
             "reverse_label": {
@@ -5036,6 +5351,17 @@ RELATIONS = [
                 "label": "Support Type",
                 "type": "single_select",
                 "options": SUPPORT_TYPE_OPTIONS,
+                "translations": {
+                    "de": "Unterstützungsart",
+                    "fr": "Type de support",
+                    "es": "Tipo de soporte",
+                    "it": "Tipo di supporto",
+                    "pt": "Tipo de suporte",
+                    "zh": "支持类型",
+                    "ru": "Тип поддержки",
+                    "da": "Støttetype",
+                    "ar": "نوع الدعم",
+                },
             },
         ],
         "translations": {
@@ -5047,8 +5373,8 @@ RELATIONS = [
                 "pt": "suporta",
                 "zh": "支持",
                 "ru": "поддерживает",
-                "da": "Supporttype",
-                "ar": "نوع الدعم",
+                "da": "understøtter",
+                "ar": "يدعم",
             },
             "reverse_label": {
                 "de": "wird unterstützt von",
@@ -5077,12 +5403,93 @@ RELATIONS = [
                 "label": "Usage",
                 "type": "single_select",
                 "options": [
-                    {"key": "creates", "label": "Creates"},
-                    {"key": "reads", "label": "Reads"},
-                    {"key": "updates", "label": "Updates"},
-                    {"key": "deletes", "label": "Deletes"},
-                    {"key": "orchestrates", "label": "Orchestrates"},
+                    {
+                        "key": "creates",
+                        "label": "Creates",
+                        "translations": {
+                            "de": "Erstellt",
+                            "fr": "Crée",
+                            "es": "Crea",
+                            "it": "Crea",
+                            "pt": "Cria",
+                            "zh": "创建",
+                            "ru": "Создаёт",
+                            "da": "Opretter",
+                            "ar": "ينشئ",
+                        },
+                    },
+                    {
+                        "key": "reads",
+                        "label": "Reads",
+                        "translations": {
+                            "de": "Liest",
+                            "fr": "Lit",
+                            "es": "Lee",
+                            "it": "Legge",
+                            "pt": "Lê",
+                            "zh": "读取",
+                            "ru": "Читает",
+                            "da": "Læser",
+                            "ar": "يقرأ",
+                        },
+                    },
+                    {
+                        "key": "updates",
+                        "label": "Updates",
+                        "translations": {
+                            "de": "Aktualisiert",
+                            "fr": "Met à jour",
+                            "es": "Actualiza",
+                            "it": "Aggiorna",
+                            "pt": "Atualiza",
+                            "zh": "更新",
+                            "ru": "Обновляет",
+                            "da": "Opdaterer",
+                            "ar": "يحدّث",
+                        },
+                    },
+                    {
+                        "key": "deletes",
+                        "label": "Deletes",
+                        "translations": {
+                            "de": "Löscht",
+                            "fr": "Supprime",
+                            "es": "Elimina",
+                            "it": "Elimina",
+                            "pt": "Elimina",
+                            "zh": "删除",
+                            "ru": "Удаляет",
+                            "da": "Sletter",
+                            "ar": "يحذف",
+                        },
+                    },
+                    {
+                        "key": "orchestrates",
+                        "label": "Orchestrates",
+                        "translations": {
+                            "de": "Orchestriert",
+                            "fr": "Orchestre",
+                            "es": "Orquesta",
+                            "it": "Orchestra",
+                            "pt": "Orquestra",
+                            "zh": "编排",
+                            "ru": "Оркестрирует",
+                            "da": "Orkestrerer",
+                            "ar": "ينسّق",
+                        },
+                    },
                 ],
+                "translations": {
+                    "de": "Nutzung",
+                    "fr": "Utilisation",
+                    "es": "Uso",
+                    "it": "Utilizzo",
+                    "pt": "Utilização",
+                    "zh": "使用方式",
+                    "ru": "Использование",
+                    "da": "Brug",
+                    "ar": "الاستخدام",
+                },
             },
         ],
         "translations": {
@@ -5095,7 +5502,7 @@ RELATIONS = [
                 "zh": "被支持",
                 "ru": "поддерживается",
                 "da": "understøttes af",
-                "ar": "الاستخدام",
+                "ar": "مدعوم بواسطة",
             },
             "reverse_label": {
                 "de": "unterstützt",
@@ -5118,12 +5525,7 @@ RELATIONS = [
         "target_type_key": "DataObject",
         "cardinality": "n:m",
         "sort_order": 33,
-        "attributes_schema": [
-            {"key": "crudCreate", "label": "Create", "type": "boolean"},
-            {"key": "crudRead", "label": "Read", "type": "boolean"},
-            {"key": "crudUpdate", "label": "Update", "type": "boolean"},
-            {"key": "crudDelete", "label": "Delete", "type": "boolean"},
-        ],
+        "attributes_schema": CRUD_RELATION_ATTRIBUTES,
         "translations": {
             "label": {
                 "de": "nutzt",
@@ -5133,7 +5535,7 @@ RELATIONS = [
                 "pt": "utiliza",
                 "zh": "使用",
                 "ru": "использует",
-                "da": "Slet",
+                "da": "bruger",
                 "ar": "يستخدم",
             },
             "reverse_label": {
@@ -5212,6 +5614,39 @@ RELATIONS = [
                 "ru": "от него зависит",
                 "da": "der afhænges af",
                 "ar": "يُعتمَد عليه بواسطة",
+            },
+        },
+    },
+    {
+        "key": "relProcessCalls",
+        "label": "calls",
+        "reverse_label": "is called by",
+        "source_type_key": "BusinessProcess",
+        "target_type_key": "BusinessProcess",
+        "cardinality": "n:m",
+        "sort_order": 47,
+        "translations": {
+            "label": {
+                "de": "ruft auf",
+                "fr": "appelle",
+                "es": "invoca",
+                "it": "richiama",
+                "pt": "invoca",
+                "zh": "调用",
+                "ru": "вызывает",
+                "da": "kalder",
+                "ar": "يستدعي",
+            },
+            "reverse_label": {
+                "de": "wird aufgerufen von",
+                "fr": "est appelé par",
+                "es": "es invocado por",
+                "it": "è richiamato da",
+                "pt": "é invocado por",
+                "zh": "被调用",
+                "ru": "вызывается",
+                "da": "kaldes af",
+                "ar": "يُستدعى بواسطة",
             },
         },
     },
@@ -5348,237 +5783,14 @@ RELATIONS = [
         },
     },
     # ── Successor / Predecessor (self-referencing, per card type) ───
-    {
-        "key": "relAppSuccessor",
-        "label": "succeeds",
-        "reverse_label": "is preceded by",
-        "source_type_key": "Application",
-        "target_type_key": "Application",
-        "cardinality": "n:m",
-        "sort_order": 40,
-        "translations": {
-            "label": {
-                "de": "folgt auf",
-                "fr": "succède à",
-                "es": "sucede a",
-                "it": "succede a",
-                "pt": "sucede a",
-                "zh": "继承",
-                "ru": "предшествует",
-                "da": "efterfølger",
-                "ar": "يخلف",
-            },
-            "reverse_label": {
-                "de": "wird abgelöst durch",
-                "fr": "est précédé par",
-                "es": "es precedido por",
-                "it": "è preceduto da",
-                "pt": "é precedido por",
-                "zh": "被继承",
-                "ru": "следует за",
-                "da": "efterfølges af",
-                "ar": "مسبوق بـ",
-            },
-        },
-    },
-    {
-        "key": "relITCSuccessor",
-        "label": "succeeds",
-        "reverse_label": "is preceded by",
-        "source_type_key": "ITComponent",
-        "target_type_key": "ITComponent",
-        "cardinality": "n:m",
-        "sort_order": 41,
-        "translations": {
-            "label": {
-                "de": "folgt auf",
-                "fr": "succède à",
-                "es": "sucede a",
-                "it": "succede a",
-                "pt": "sucede a",
-                "zh": "继承",
-                "ru": "предшествует",
-                "da": "efterfølger",
-                "ar": "يخلف",
-            },
-            "reverse_label": {
-                "de": "wird abgelöst durch",
-                "fr": "est précédé par",
-                "es": "es precedido por",
-                "it": "è preceduto da",
-                "pt": "é precedido por",
-                "zh": "被继承",
-                "ru": "следует за",
-                "da": "efterfølges af",
-                "ar": "مسبوق بـ",
-            },
-        },
-    },
-    {
-        "key": "relInitiativeSuccessor",
-        "label": "succeeds",
-        "reverse_label": "is preceded by",
-        "source_type_key": "Initiative",
-        "target_type_key": "Initiative",
-        "cardinality": "n:m",
-        "sort_order": 42,
-        "translations": {
-            "label": {
-                "de": "folgt auf",
-                "fr": "succède à",
-                "es": "sucede a",
-                "it": "succede a",
-                "pt": "sucede a",
-                "zh": "继承",
-                "ru": "предшествует",
-                "da": "efterfølger",
-                "ar": "يخلف",
-            },
-            "reverse_label": {
-                "de": "wird abgelöst durch",
-                "fr": "est précédé par",
-                "es": "es precedido por",
-                "it": "è preceduto da",
-                "pt": "é precedido por",
-                "zh": "被继承",
-                "ru": "следует за",
-                "da": "efterfølges af",
-                "ar": "مسبوق بـ",
-            },
-        },
-    },
-    {
-        "key": "relPlatformSuccessor",
-        "label": "succeeds",
-        "reverse_label": "is preceded by",
-        "source_type_key": "Platform",
-        "target_type_key": "Platform",
-        "cardinality": "n:m",
-        "sort_order": 43,
-        "translations": {
-            "label": {
-                "de": "folgt auf",
-                "fr": "succède à",
-                "es": "sucede a",
-                "it": "succede a",
-                "pt": "sucede a",
-                "zh": "继承",
-                "ru": "предшествует",
-                "da": "efterfølger",
-                "ar": "يخلف",
-            },
-            "reverse_label": {
-                "de": "wird abgelöst durch",
-                "fr": "est précédé par",
-                "es": "es precedido por",
-                "it": "è preceduto da",
-                "pt": "é precedido por",
-                "zh": "被继承",
-                "ru": "следует за",
-                "da": "efterfølges af",
-                "ar": "مسبوق بـ",
-            },
-        },
-    },
-    {
-        "key": "relProcessSuccessor",
-        "label": "succeeds",
-        "reverse_label": "is preceded by",
-        "source_type_key": "BusinessProcess",
-        "target_type_key": "BusinessProcess",
-        "cardinality": "n:m",
-        "sort_order": 44,
-        "translations": {
-            "label": {
-                "de": "folgt auf",
-                "fr": "succède à",
-                "es": "sucede a",
-                "it": "succede a",
-                "pt": "sucede a",
-                "zh": "继承",
-                "ru": "предшествует",
-                "da": "efterfølger",
-                "ar": "يخلف",
-            },
-            "reverse_label": {
-                "de": "wird abgelöst durch",
-                "fr": "est précédé par",
-                "es": "es precedido por",
-                "it": "è preceduto da",
-                "pt": "é precedido por",
-                "zh": "被继承",
-                "ru": "следует за",
-                "da": "efterfølges af",
-                "ar": "مسبوق بـ",
-            },
-        },
-    },
-    {
-        "key": "relInterfaceSuccessor",
-        "label": "succeeds",
-        "reverse_label": "is preceded by",
-        "source_type_key": "Interface",
-        "target_type_key": "Interface",
-        "cardinality": "n:m",
-        "sort_order": 45,
-        "translations": {
-            "label": {
-                "de": "folgt auf",
-                "fr": "succède à",
-                "es": "sucede a",
-                "it": "succede a",
-                "pt": "sucede a",
-                "zh": "继承",
-                "ru": "предшествует",
-                "da": "efterfølger",
-                "ar": "يخلف",
-            },
-            "reverse_label": {
-                "de": "wird abgelöst durch",
-                "fr": "est précédé par",
-                "es": "es precedido por",
-                "it": "è preceduto da",
-                "pt": "é precedido por",
-                "zh": "被继承",
-                "ru": "следует за",
-                "da": "efterfølges af",
-                "ar": "مسبوق بـ",
-            },
-        },
-    },
-    {
-        "key": "relDataObjectSuccessor",
-        "label": "succeeds",
-        "reverse_label": "is preceded by",
-        "source_type_key": "DataObject",
-        "target_type_key": "DataObject",
-        "cardinality": "n:m",
-        "sort_order": 46,
-        "translations": {
-            "label": {
-                "de": "folgt auf",
-                "fr": "succède à",
-                "es": "sucede a",
-                "it": "succede a",
-                "pt": "sucede a",
-                "zh": "继承",
-                "ru": "предшествует",
-                "da": "efterfølger",
-                "ar": "يخلف",
-            },
-            "reverse_label": {
-                "de": "wird abgelöst durch",
-                "fr": "est précédé par",
-                "es": "es precedido por",
-                "it": "è preceduto da",
-                "pt": "é precedido por",
-                "zh": "被继承",
-                "ru": "следует за",
-                "da": "efterfølges af",
-                "ar": "مسبوق بـ",
-            },
-        },
-    },
+    # Built by ``_successor_relation`` — see the constants above ``RELATIONS``.
+    _successor_relation("relAppSuccessor", "Application", 40),
+    _successor_relation("relITCSuccessor", "ITComponent", 41),
+    _successor_relation("relInitiativeSuccessor", "Initiative", 42),
+    _successor_relation("relPlatformSuccessor", "Platform", 43),
+    _successor_relation("relProcessSuccessor", "BusinessProcess", 44),
+    _successor_relation("relInterfaceSuccessor", "Interface", 45),
+    _successor_relation("relDataObjectSuccessor", "DataObject", 46),
 ]
 
 
@@ -5613,6 +5825,125 @@ def _inject_english_translations_type(type_def: dict) -> dict:
                 option.setdefault("translations", {})["en"] = option["label"]
 
     return t
+
+
+def _inject_hierarchy_level_into_type(type_def: dict) -> dict:
+    """Append the readonly ``hierarchyLevel`` field to a hierarchical type.
+
+    No-op for non-hierarchical types and for types that already carry a
+    ``hierarchyLevel`` field (never hijack an existing key). Appends to the
+    first section, creating a ``General`` section when the schema is empty.
+    """
+    if not type_def.get("has_hierarchy"):
+        return type_def
+    schema = type_def.get("fields_schema") or []
+    already = any(
+        f.get("key") == HIERARCHY_LEVEL_KEY
+        for s in schema
+        if isinstance(s, dict)
+        for f in s.get("fields", [])
+    )
+    if already:
+        return type_def
+    if schema:
+        schema[0].setdefault("fields", []).append(hierarchy_level_field_def())
+    else:
+        schema = [
+            {
+                "section": "General",
+                "translations": {
+                    "de": "Allgemein",
+                    "fr": "Général",
+                    "es": "General",
+                    "it": "Generale",
+                    "pt": "Geral",
+                    "zh": "常规",
+                    "ru": "Общие",
+                    "da": "Generelt",
+                    "ar": "عام",
+                },
+                "fields": [hierarchy_level_field_def()],
+            }
+        ]
+    type_def["fields_schema"] = schema
+    return type_def
+
+
+def _fill_missing_locales(existing: dict | None, seed: dict | None) -> dict:
+    """Merge a flat ``{locale: text}`` map, **existing wins**.
+
+    On an existing install the seed's job is to *fill gaps*, not to re-assert
+    defaults: ``seed_metamodel`` runs on every startup, so a seed-wins merge
+    silently reverted every translation an admin had entered through the
+    Translations dialog on the next restart. Re-asserting a changed built-in
+    default is what a guarded migration is for (see ``072_restore_business_process_color``).
+    """
+    return {**(seed or {}), **(existing or {})}
+
+
+def _fill_missing_meta_locales(existing: dict | None, seed: dict | None) -> dict:
+    """Same as :func:`_fill_missing_locales` for a two-level ``MetamodelTranslations``.
+
+    The merge has to descend one level: a flat spread would replace a whole
+    ``label`` map as soon as the row carried any property the seed also ships.
+    """
+    merged = {**(existing or {})}
+    for prop, locales in (seed or {}).items():
+        if isinstance(locales, dict):
+            merged[prop] = _fill_missing_locales(merged.get(prop), locales)
+        else:
+            merged.setdefault(prop, locales)
+    return merged
+
+
+def _fill_builtin_attribute_translations(stored: object, seed: list[dict]) -> list | None:
+    """Fill missing locales on a built-in relation type's attribute definitions.
+
+    Walks the stored ``attributes_schema``, matches each field marked
+    ``built_in`` to the seed by key (options likewise within the field) and adds
+    only the locales it lacks. Custom fields and values, and everything but
+    ``translations`` (order, ``hidden``, colour), are left as stored. Built-in
+    labels and translations are locked in the API, so no admin wording can be
+    overwritten. Returns the new schema, or ``None`` when nothing was missing.
+    """
+    if not isinstance(stored, list):
+        return None
+    seed_fields = {f["key"]: f for f in seed or [] if isinstance(f, dict) and "key" in f}
+    changed = False
+
+    def filled(entry: dict, seed_entry: dict | None) -> dict:
+        nonlocal changed
+        seed_tr = (seed_entry or {}).get("translations")
+        if not entry.get("built_in") or not seed_tr:
+            return entry
+        merged = _fill_missing_locales(entry.get("translations"), seed_tr)
+        if merged == entry.get("translations"):
+            return entry
+        changed = True
+        return {**entry, "translations": merged}
+
+    out: list = []
+    for field in stored:
+        if not isinstance(field, dict):
+            out.append(field)
+            continue
+        seed_field = seed_fields.get(field.get("key"))
+        new_field = filled(field, seed_field)
+        options = field.get("options")
+        if field.get("built_in") and seed_field and isinstance(options, list):
+            seed_opts = {
+                o["key"]: o
+                for o in seed_field.get("options") or []
+                if isinstance(o, dict) and "key" in o
+            }
+            new_opts = [
+                filled(o, seed_opts.get(o.get("key"))) if isinstance(o, dict) else o
+                for o in options
+            ]
+            if any(a is not b for a, b in zip(new_opts, options)):
+                new_field = {**new_field, "options": new_opts}
+        out.append(new_field)
+    return out if changed else None
 
 
 def _inject_english_translations_relation(rel_def: dict) -> dict:
@@ -5654,6 +5985,9 @@ async def seed_metamodel(db: AsyncSession) -> None:
         {
             "key": "observer",
             "label": "Observer",
+            # Watching a card is passive — it must not fill the card's
+            # "stakeholders" data-quality slot on someone else's behalf.
+            "counts_for_quality": False,
             "translations": {
                 "label": {
                     "de": "Beobachter",
@@ -5671,7 +6005,7 @@ async def seed_metamodel(db: AsyncSession) -> None:
     ]
     _app_roles = _default_roles + [
         {
-            "key": "technical_application_owner",
+            "key": "technicalApplicationOwner",
             "label": "Technical Application Owner",
             "translations": {
                 "label": {
@@ -5688,7 +6022,7 @@ async def seed_metamodel(db: AsyncSession) -> None:
             },
         },
         {
-            "key": "business_application_owner",
+            "key": "businessApplicationOwner",
             "label": "Business Application Owner",
             "translations": {
                 "label": {
@@ -5714,13 +6048,26 @@ async def seed_metamodel(db: AsyncSession) -> None:
     existing_rels_list = existing_rels_result.scalars().all()
     existing_rels = {r.key for r in existing_rels_list}
 
+    # Work on copies: the injections below rewrite every type and relation, and
+    # TYPES / RELATIONS are module constants that the demo seeders and tests
+    # read too, so injecting into them in place made those readers depend on
+    # whether a seed had already run in the same process.
+    types = copy.deepcopy(TYPES)
+    relations = copy.deepcopy(RELATIONS)
+
+    # Inject the built-in hierarchyLevel field into every hierarchical type
+    # (before English-translation injection so the field's "en" label is stamped
+    # like any other field). Existing installs pick it up via migration 123.
+    for t in types:
+        _inject_hierarchy_level_into_type(t)
+
     # Ensure English labels are present in all translation dicts
-    for t in TYPES:
+    for t in types:
         _inject_english_translations_type(t)
-    for r in RELATIONS:
+    for r in relations:
         _inject_english_translations_relation(r)
 
-    for i, t in enumerate(TYPES):
+    for i, t in enumerate(types):
         key = t["key"]
         if key in existing_types:
             # Update built-in types: add new sections & merge translations
@@ -5733,10 +6080,9 @@ async def seed_metamodel(db: AsyncSession) -> None:
                 # Merge type-level translations
                 seed_translations = t.get("translations", {})
                 if seed_translations:
-                    existing.translations = {
-                        **(existing.translations or {}),
-                        **seed_translations,
-                    }
+                    existing.translations = _fill_missing_meta_locales(
+                        existing.translations, seed_translations
+                    )
 
                 # Merge subtype translations + backfill hidden_fields
                 seed_subtypes = t.get("subtypes", [])
@@ -5747,10 +6093,9 @@ async def seed_metamodel(db: AsyncSession) -> None:
                         merged = dict(sub)
                         seed_sub = seed_sub_map.get(sub["key"])
                         if seed_sub and "translations" in seed_sub:
-                            merged["translations"] = {
-                                **merged.get("translations", {}),
-                                **seed_sub["translations"],
-                            }
+                            merged["translations"] = _fill_missing_locales(
+                                merged.get("translations"), seed_sub["translations"]
+                            )
                         # Backfill hidden_fields for existing subtypes
                         merged.setdefault("hidden_fields", [])
                         updated_subtypes.append(merged)
@@ -5772,10 +6117,9 @@ async def seed_metamodel(db: AsyncSession) -> None:
                         merged_sec = dict(sec)
                         # Merge section-level translations
                         if "translations" in seed_sec:
-                            merged_sec["translations"] = {
-                                **merged_sec.get("translations", {}),
-                                **seed_sec["translations"],
-                            }
+                            merged_sec["translations"] = _fill_missing_locales(
+                                merged_sec.get("translations"), seed_sec["translations"]
+                            )
                         # Merge field-level translations
                         seed_field_map = {f["key"]: f for f in seed_sec.get("fields", [])}
                         merged_fields = []
@@ -5784,10 +6128,9 @@ async def seed_metamodel(db: AsyncSession) -> None:
                             if seed_field:
                                 mf = dict(field)
                                 if "translations" in seed_field:
-                                    mf["translations"] = {
-                                        **mf.get("translations", {}),
-                                        **seed_field["translations"],
-                                    }
+                                    mf["translations"] = _fill_missing_locales(
+                                        mf.get("translations"), seed_field["translations"]
+                                    )
                                 # Merge option translations
                                 seed_opts = seed_field.get("options", [])
                                 if seed_opts and mf.get("options"):
@@ -5797,10 +6140,9 @@ async def seed_metamodel(db: AsyncSession) -> None:
                                         seed_opt = seed_opt_map.get(opt["key"])
                                         if seed_opt and "translations" in seed_opt:
                                             mo = dict(opt)
-                                            mo["translations"] = {
-                                                **mo.get("translations", {}),
-                                                **seed_opt["translations"],
-                                            }
+                                            mo["translations"] = _fill_missing_locales(
+                                                mo.get("translations"), seed_opt["translations"]
+                                            )
                                             merged_opts.append(mo)
                                         else:
                                             merged_opts.append(opt)
@@ -5831,6 +6173,7 @@ async def seed_metamodel(db: AsyncSession) -> None:
             category=t.get("category"),
             has_hierarchy=t.get("has_hierarchy", False),
             has_successors=t.get("has_successors", False),
+            allow_card_logo=t.get("allow_card_logo", False),
             subtypes=t.get("subtypes", []),
             fields_schema=t.get("fields_schema", []),
             stakeholder_roles=t.get("stakeholder_roles", roles),
@@ -5841,8 +6184,28 @@ async def seed_metamodel(db: AsyncSession) -> None:
         )
         db.add(fst)
 
-    for i, r in enumerate(RELATIONS):
+    existing_rels_by_key = {r.key: r for r in existing_rels_list}
+
+    for i, r in enumerate(relations):
         if r["key"] in existing_rels:
+            # Translations-only backfill for built-in relation types. Verbs,
+            # cardinality and the attributes schema stay as the admin left them —
+            # only locales the row does not already carry are added, which is how
+            # an install seeded before a locale existed (Danish, Arabic) finally
+            # receives its relation verbs, and how a built-in attribute shipped
+            # without translations receives them later (#1327).
+            existing_rel = existing_rels_by_key[r["key"]]
+            seed_rel_translations = r.get("translations", {})
+            if existing_rel.built_in and seed_rel_translations:
+                existing_rel.translations = _fill_missing_meta_locales(
+                    existing_rel.translations, seed_rel_translations
+                )
+            if existing_rel.built_in:
+                filled_schema = _fill_builtin_attribute_translations(
+                    existing_rel.attributes_schema, r.get("attributes_schema", [])
+                )
+                if filled_schema is not None:
+                    existing_rel.attributes_schema = filled_schema
             continue
 
         rt = RelationType(
@@ -5920,7 +6283,7 @@ async def seed_metamodel(db: AsyncSession) -> None:
     existing_srd_result = await db.execute(select(StakeholderRoleDefinition))
     existing_srd_map = {(s.card_type_key, s.key): s for s in existing_srd_result.scalars().all()}
 
-    for t in TYPES:
+    for t in types:
         type_key = t["key"]
         # Use the type's explicit stakeholder_roles if provided,
         # otherwise fall back to the same defaults used when creating
@@ -5952,6 +6315,7 @@ async def seed_metamodel(db: AsyncSession) -> None:
                     label=sr["label"],
                     permissions=permissions,
                     sort_order=idx,
+                    counts_for_quality=sr.get("counts_for_quality", True),
                     translations=sr.get("translations", {}),
                 )
             )
@@ -6352,5 +6716,15 @@ async def seed_metamodel(db: AsyncSession) -> None:
                 translations=rt["translations"],
             )
         )
+
+    # ── Built-in card type categories (the four EA layers, insert-only) ──
+    from app.services.card_type_categories import seed_default_categories
+
+    await seed_default_categories(db)
+
+    # ── Built-in homepage dashboards (Overview, My Workspace, Admin; insert-only) ──
+    from app.services.dashboard_service import seed_dashboards
+
+    await seed_dashboards(db)
 
     await db.commit()

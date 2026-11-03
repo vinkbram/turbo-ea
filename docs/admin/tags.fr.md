@@ -4,6 +4,8 @@ La fonctionnalité **Tags** (**Admin > Métamodèle > onglet Tags**) vous permet
 
 ## Groupes de tags
 
+![L'onglet d'administration des étiquettes](../assets/img/fr/84_admin_etiquettes.png)
+
 Un groupe de tags est une catégorie de tags. Par exemple, vous pouvez créer des groupes comme « Domaine Métier », « Cadre de Conformité » ou « Propriété par Équipe ».
 
 ### Créer un groupe de tags
@@ -59,7 +61,7 @@ Les groupes obligatoires applicables alimentent également le score de qualité 
 
 ### Indicateurs visuels
 
-Les groupes obligatoires portent un chip **Obligatoire** dans la liste d'administration et dans la section Tags du détail de la fiche. Les tags obligatoires manquants apparaissent dans la bannière d'état d'approbation et dans l'info-bulle de l'anneau de qualité des données, pour que les utilisateurs sachent exactement quoi ajouter.
+Les groupes obligatoires portent un chip **Obligatoire** dans la liste d'administration et dans la section Tags du détail de la fiche. Les tags obligatoires manquants apparaissent dans la bannière d'état d'approbation et dans le détail de l'anneau de qualité des données — survolez l'anneau pour les principales suggestions, cliquez dessus pour la liste complète —, pour que les utilisateurs sachent exactement quoi ajouter.
 
 ## Permissions
 

@@ -26,6 +26,8 @@ I LeanIX skal du åbne **Administration → Export → Full Snapshot**. Dette pr
 
 ## Arbejdsprocessen
 
+![Start en LeanIX-migrering under Indstillinger → Migrering](../assets/img/da/94_admin_migration_leanix.png)
+
 1. **Upload** snapshottet på **Indstillinger → Migrering → Ny migrering**. Vælg kildeplatformen (LeanIX er den eneste mulighed i dag), giv migreringen en etiket, og vedhæft snapshot-filen. Filen forbliver på serverens disk; databasen indeholder kun metadata. Parsing kører i baggrunden, og statussen flytter automatisk gennem `uploaded → parsed`.
 
 2. **Gennemgå** hver entitets-art i per-faneblad-visningen. Hver staged række bærer en handling:
@@ -46,7 +48,7 @@ I LeanIX skal du åbne **Administration → Export → Full Snapshot**. Dette pr
 
     Mappingen er per-migrering og kan redigeres når som helst, statussen er `parsed` eller `previewed`. Kildeplatform-kernekolonner, som adapteren ruter direkte ind i Turbo EA-standardslots (f.eks. LeanIX `name`, `displayName`, `description`, `status`, `category → subtype`, `lifecycle:*`, `qualitySeal`, `completion`), er listet øverst på fanebladet i et skrivebeskyttet info-banner — disse har ingen mapping-beslutning at træffe.
 
-4. **Anvend**, når du er tilfreds. Apply-pipelinen kører 12 afhængighedsordrede passes (metamodel-typer → metamodel-felter → metamodel-relationstyper → brugere → kort → tag-grupper → tags → kort-tag-links → relationer → abonnementer → dokumenter → kommentarer) inden i individuelle savepoints — én fejlende række forgifter ikke resten af importen. Status flytter gennem `applying → applied` (eller `failed`, hvis fejl krydser sikkerhedstærsklen).
+4. **Anvend**, når du er tilfreds. Apply-pipelinen kører 12 afhængighedsordrede passes (metamodel-typer → metamodel-felter → metamodel-relationstyper → brugere → kort → tag-grupper → tags → kort-tag-links → relationer → abonnementer → dokumenter → kommentarer); en række, pipelinen ikke kan placere, registreres med sin årsag og stopper ikke resten af importen. Status flytter gennem `applying → applied` (eller `failed`, hvis fejl krydser sikkerhedstærsklen).
 
     Hvis det parsede snapshot indeholder **konflikt**-rækker, vises et advarselsbanner over staging-fanebladene (med klikbare chips, der springer til det berørte faneblad), og et klik på **Anvend** åbner en bekræftelsesdialog, der staver ud, hvilke arter der bærer konflikter. Du skal eksplicit anerkende, at de konfliktende rækker vil blive sprunget over, før anvendelsen kører. *Anvendelsesresultatet* efter anvendelse viser en dedikeret *konflikter*-chip ved siden af *oprettet / opdateret / sprunget over / fejl* — konflikter er ikke tavse spring, de er et førsteklasses resultat, som admin'en ser i migrerings-historikken.
 
@@ -83,9 +85,24 @@ Snapshottet bærer ikke disse — importøren viser, hvad der mangler i per-ræk
 - **Revisionshistorik** før importen — Turbo EA's historik starter ved apply-tidsstemplet.
 - **Diagrammer / poster views / dashboards / gemte søgninger / notifikationspræferencer / API-tokens / webhooks** — ingen ækvivalent i Turbo EA eller ingen analog i snapshottet.
 
+## Eksport til SAP LeanIX
+
+Samme side fungerer også den modsatte vej. **Eksportér arbejdsområde** (ved siden af **Ny migrering**) downloader det aktuelle arbejdsområde som en **LeanIX Integration API-pakke** – en `.zip`, du indlæser i LeanIX via **Administration → Integration API**. LeanIX kan ikke importere sin egen *Full Snapshot*-projektmappe (SAP gendanner snapshots på forespørgsel); Integration API er den eneste masseimport, en LeanIX-administrator selv kan køre.
+
+Pakken indeholder:
+
+- **`ldif.json`** – data i LeanIX Data Interchange Format: ét element pr. kort (fact sheet-typen navngivet som i LeanIX – `Process` for Forretningsproces, `Project` for Initiativ, `UserGroup` for Organisation – med navn, beskrivelse, undertype, livscyklusfaser, alle attributter, tags, interessenter som subscriptions og dokumentlinks) og ét element pr. relation under LeanIX' relationsnavne (`relApplicationToITComponent`, …). Hierarkiet bliver til `relToParent`; efterfølgerrelationer skrives i LeanIX' retning. Turbo EA-kortets id gemmes som fact sheetets eksterne id, så en gentagen kørsel opdaterer i stedet for at duplikere.
+- **`processors.json`** – processorkonfigurationen genereret til netop denne eksport: én fact sheet-processor pr. type, der kun skriver de felter, kortene faktisk har, én relationsprocessor pr. relationstype samt processorer til tags, subscriptions og ressourcer. Behandlingstilstanden er *partial*: intet slettes i målarbejdsområdet, og en opdatering beholder LeanIX' værdi, når det eksporterede kort ikke har nogen.
+- **`comments.json`** – kommentarer, som Integration API ikke kan importere, gemt til reference.
+- **`README.md`** – indlæsningstrinnene (browser og REST), de eksporterede typer og relationer og hvad der skal tilpasses.
+
+Sådan indlæses pakken: Opret en processorkonfiguration under **Administration → Integration API** med connector-oplysningerne fra README, indsæt `processors.json` som konfiguration og `ldif.json` som input, klik på **Test run** for at se alle problemer uden at skrive noget, og derefter på **Run**. LeanIX melder ethvert felt, enhver undertype, relationstype eller bruger, som arbejdsområdet ikke har – opret det dér, eller fjern posten fra `processors.json`. Typer oprettet i Turbo EA eksporteres under deres egen nøgle og kræver først samme type i LeanIX' metamodel.
+
+Arkiverede kort udelades, medmindre **Medtag arkiverede kort** er markeret. Eksporten er beskyttet af `admin.export_workspace` – samme tilladelse som eksporten af arbejdsområde-bundtet, fordi filen er hele landskabet.
+
 ## Genkørsel af en import
 
-Idempotens er indbygget. Tabellen `migration_identity_map` registrerer kildesiden → Turbo EA-UUID for hver entitet, der er blevet importeret (nøglet af `(source_id, entity_kind, source_type)`, så samme eksterne id legitimt kan eksistere i imports fra to forskellige kilder). En genupload af samme snapshot (eller et opdateret snapshot fra samme arbejdsområde) detekterer eksisterende entiteter og skriver `update`- / `skip`-staged rækker i stedet for duplikerede `create`s. Kortets `external_id` bærer kildesidens id (LeanIX `factSheetId`, Ardoq-komponent-id, …), så linket overlever, selv hvis identitetskortet tørres.
+Idempotens er indbygget. Tabellen `migration_identity_map` registrerer kildesiden → Turbo EA-UUID for hver entitet, der er blevet importeret (nøglet af `(source_id, entity_kind, source_type)`, så samme eksterne id legitimt kan eksistere i imports fra to forskellige kilder). En genupload af samme snapshot (eller et opdateret snapshot fra samme arbejdsområde) detekterer eksisterende entiteter og skriver `update`- / `skip`-staged rækker i stedet for duplikerede `create`s. Kortets `external_id` bærer kildesidens id (LeanIX `factSheetId`, Ardoq-komponent-id, …), så linket overlever, selv hvis identitetskortet tørres. Dokumenter og kommentarer matches på samme måde — på kildens eget id eller, hvis identitetskortet er tørret, på kortet plus URL'en (forfatter plus tekst for en kommentar) — så en genimport aldrig tilføjer en kopi nummer to.
 
 Hvis du har brug for at gentage en import (f.eks. har du bulk-slettet de importerede kort i UI'et og vil lande dem friske), så brug papirkurvsikonet på migreringsrækken til at slette den og derefter genuploade. `applied`-migreringer kan slettes; at gøre det frigiver `(file_hash, source_type)`-idempotenslåsen, så samme snapshot kan uploades igen. Dinglende `migration_identity_map`-rækker, der peger på kort, der ikke længere eksisterer, beskæres automatisk ved næste staging-pass, så manuel oprydning af identitetskortet er aldrig påkrævet.
 

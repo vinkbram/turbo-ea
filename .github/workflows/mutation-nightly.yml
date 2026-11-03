@@ -1,0 +1,606 @@
+# Mutation testing of the WHOLE codebase — the existing features, not just
+# what a pull request changes (CLAUDE.md, Testing Conventions, gate 3;
+# scripts/mutation/README.md).
+#
+# The per-PR jobs in ci.yml only ever see new lines. This workflow measures
+# everything: every mutable file of the three suites, dealt into shards
+# across runners. It is built to be RESUMABLE rather than fast. mutmut keeps
+# every verdict in its `mutants/` directory; the frontend keeps one Stryker
+# incremental file and report per chunk of files. Each shard keeps that state
+# as an artifact of the run (`nightly_state.py`), so each night a shard picks
+# up where the last run that kept it stopped (`--budget`), and once the
+# baseline is complete only what changed is re-tested. It used to be an
+# Actions cache, which the repository's 10 GB limit evicts least recently used
+# first: run 35 found 13 of its 15 shards' caches gone and restarted the
+# frontend's complete baseline from nothing. Backend shard 1 and the MCP shard
+# still save a cache as well, because that is what the PR jobs restore, so
+# they skip mutmut's serial stats pass.
+#
+# The `report` job merges the shards, scores each suite with
+# `gate.py --scope suite --allow-pending` against the [suite] and [modules]
+# floors in scripts/mutation/floors.toml (a floor applies once everything it
+# covers is measured), names the files whose score fell since the previous
+# night, and keeps ONE open issue, "Mutation nightly: survivors by module",
+# that opens with each suite's status and then holds the current survivor
+# backlog — the list the test-hardening PRs work through.
+#
+# On a pull request that edits this file the run is a smoke test of the
+# plumbing: a short budget, informational, no cache saved, no issue touched.
+name: Mutation (nightly)
+
+on:
+  schedule:
+    # Sunday to Thursday at 17:13 UTC, so the results are there each working
+    # morning. GitHub starts this repository's scheduled runs 6-7 h late
+    # (October 2026: this one, set for 01:13, was created at 07:11 and 07:30;
+    # ghcr-stats, set for 03:23, at 10:25 and 10:33), so an evening slot is
+    # what still finishes, ~5 h later, before the working day. Clear of the
+    # Monday image rebuild and the Tuesday DAST run.
+    - cron: "13 17 * * 0-4"
+  workflow_dispatch:
+    inputs:
+      budget:
+        description: >-
+          Minutes each shard may spend mutating before it stops cleanly. At most
+          about 320: the two halves plus setup must fit the 360-minute job.
+        type: number
+        default: 280
+  pull_request:
+    paths:
+      - ".github/workflows/mutation-nightly.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-nightly-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BUDGET: ${{ github.event_name == 'pull_request' && '15' || inputs.budget || '280' }}
+  # Caches are written by main only; a pull request only ever reads them. The
+  # state artifacts are uploaded by every run, since `nightly_state.py restore`
+  # reads only main's runs back.
+  SAVE_CACHE: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+  # Address-space cap (`ulimit -v`, KiB) for each process mutmut forks: 3 GiB.
+  # The whole backend suite in one process peaks at ~0.65 GiB (VmPeak, measured
+  # 2026-10-06), and four children at the cap still fit a 16 GB runner.
+  MUTMUT_VMEM_KB: "3145728"
+
+jobs:
+  # The matrix is the only place a shard count is set: `strategy.job-total`
+  # carries it into the scope script and the cache key. Changing it re-deals
+  # the files, so the first night after a change starts cold.
+  backend:
+    name: Backend mutation (shard ${{ matrix.shard }}/${{ strategy.job-total }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 360 # GitHub's maximum; the budget input is the real limit
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    outputs:
+      count: ${{ steps.meta.outputs.count }} # every leg writes the same value
+    permissions:
+      contents: read
+      actions: read # the last run's state artifact
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: turboea
+          POSTGRES_PASSWORD: turboea
+          POSTGRES_DB: turboea_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U turboea -d turboea_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: turboea
+      POSTGRES_PASSWORD: turboea
+      TEST_POSTGRES_DB: turboea_test
+      TEST_DB_REQUIRED: "1"
+      SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+      - run: pip install -e ".[dev]"
+        working-directory: backend
+      - name: Restore the shard's state from the last run that kept it
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/mutation/nightly_state.py restore
+          --name "nightly-state-backend-${{ matrix.shard }}" --into .mutation/backend/backend
+      # Only when no artifact was found: the first night after the switch from
+      # caches, or an artifact API that failed.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.state.outputs.restored != 'true'
+        with:
+          path: .mutation/backend/backend
+          key: mutmut-backend-shard${{ matrix.shard }}-${{ github.run_id }}
+          restore-keys: mutmut-backend-shard${{ matrix.shard }}-
+      - id: meta
+        run: echo "count=${{ strategy.job-total }}" >> "$GITHUB_OUTPUT"
+      # Two halves with a checkpoint between: a runner that is lost mid-job
+      # ("The runner has received a shutdown signal") runs no later step, not
+      # even an always() one, so without the checkpoint its whole night is
+      # gone and the report has no records file for the shard. Each half
+      # re-runs mutmut's clean test (~20 min), which is why there is only one.
+      # A clean test that fails (a test failing on unmutated code) fails the
+      # half; the checkpoint and the second half still run, as in the frontend
+      # job, so an intermittent one costs half a night, not all of it. The
+      # tests it failed on are named as annotations and in
+      # mutation-harness-backend-N.json, which the report job renders.
+      # `ulimit -v` caps every forked pytest child, so a runaway mutant hits
+      # MemoryError (and is killed) instead of exhausting the runner.
+      # A dispatched run hands the budget input over as "280.0", which bash's
+      # integer arithmetic rejects (run 14 failed every shard on it in its
+      # first second), so the halving is done once, in Python, for both halves.
+      - name: Split the budget in two
+        run: >-
+          python3 -c 'import os; print("HALF_BUDGET=%g" % (float(os.environ["BUDGET"]) / 2))'
+          >> "$GITHUB_ENV"
+      # `steps.first-half.outcome != 'skipped'`: a setup step that failed (a
+      # registry refusing the Postgres image, say) skips the first half, and
+      # then there is nothing to checkpoint or resume.
+      - name: Mutate shard ${{ matrix.shard }}, first half of the budget
+        id: first-half
+        run: |
+          ulimit -v "$MUTMUT_VMEM_KB"
+          python scripts/mutation/mutmut_scope.py run --suite backend --shard "$SHARD" \
+            --budget "$HALF_BUDGET" --max-children 4 \
+            --harness "mutation-harness-backend-${{ matrix.shard }}.json"
+      - name: Checkpoint the shard's verdicts
+        if: ${{ !cancelled() && steps.first-half.outcome != 'skipped' }}
+        run: >-
+          python scripts/mutation/mutmut_scope.py collect --suite backend --shard "$SHARD"
+          --output "mutation-records-backend-${{ matrix.shard }}.json"
+      - name: Checkpoint the shard's state
+        if: ${{ !cancelled() && steps.first-half.outcome != 'skipped' }}
+        run: python3 scripts/mutation/nightly_state.py pack --dir .mutation/backend/backend
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.first-half.outcome != 'skipped' }}
+        with:
+          name: nightly-state-backend-${{ matrix.shard }}
+          path: nightly-state.tgz
+          if-no-files-found: warn
+          retention-days: 14
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.first-half.outcome != 'skipped' }}
+        with:
+          name: mutation-records-backend-${{ matrix.shard }}
+          path: mutation-records-backend-${{ matrix.shard }}.json
+          if-no-files-found: warn
+          retention-days: 3
+          overwrite: true
+      - name: Mutate shard ${{ matrix.shard }}, second half of the budget
+        if: ${{ !cancelled() && steps.first-half.outcome != 'skipped' }}
+        run: |
+          ulimit -v "$MUTMUT_VMEM_KB"
+          python scripts/mutation/mutmut_scope.py run --suite backend --shard "$SHARD" \
+            --budget "$HALF_BUDGET" --max-children 4 \
+            --harness "mutation-harness-backend-${{ matrix.shard }}.json"
+      - name: Collect the shard's verdicts
+        if: always()
+        run: >-
+          python scripts/mutation/mutmut_scope.py collect --suite backend --shard "$SHARD"
+          --output "mutation-records-backend-${{ matrix.shard }}.json"
+      - name: Keep the shard's state
+        if: always()
+        run: python3 scripts/mutation/nightly_state.py pack --dir .mutation/backend/backend
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: nightly-state-backend-${{ matrix.shard }}
+          path: nightly-state.tgz
+          if-no-files-found: warn
+          retention-days: 14
+          overwrite: true
+      # The cache the PR job restores (ci.yml, `restore-keys: mutmut-backend-shard1-`),
+      # so shard 1 only: nothing reads the other shards' caches any more.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always() && env.SAVE_CACHE == 'true' && matrix.shard == 1
+        with:
+          path: .mutation/backend/backend
+          key: mutmut-backend-shard${{ matrix.shard }}-${{ github.run_id }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutation-records-backend-${{ matrix.shard }}
+          path: mutation-records-backend-${{ matrix.shard }}.json
+          if-no-files-found: warn
+          retention-days: 3
+          overwrite: true
+      # The tests the clean test failed on, if any (see harness.py); the
+      # report job names them at the top of its summary and of the issue.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutation-harness-backend-${{ matrix.shard }}
+          path: mutation-harness-backend-${{ matrix.shard }}.json
+          if-no-files-found: ignore
+          retention-days: 3
+
+  mcp:
+    name: MCP mutation
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read # the last run's state artifact
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: mcp-server/pyproject.toml
+      - run: pip install -e ".[dev]"
+        working-directory: mcp-server
+      - name: Restore the shard's state from the last run that kept it
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/mutation/nightly_state.py restore
+          --name nightly-state-mcp-1 --into .mutation/mcp-server/mcp-server
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.state.outputs.restored != 'true'
+        with:
+          path: .mutation/mcp-server/mcp-server
+          key: mutmut-mcp-shard1-${{ github.run_id }}
+          restore-keys: mutmut-mcp-shard1-
+      # A couple of minutes end to end, so no checkpoint; the memory cap is
+      # the backend's (see above).
+      - name: Mutate the MCP server within the budget
+        run: |
+          ulimit -v "$MUTMUT_VMEM_KB"
+          python scripts/mutation/mutmut_scope.py run --suite mcp --shard 1/1 \
+            --budget "$BUDGET" --max-children 4 --harness mutation-harness-mcp-1.json
+      - name: Collect the verdicts
+        if: always()
+        run: >-
+          python scripts/mutation/mutmut_scope.py collect --suite mcp --shard 1/1
+          --output mutation-records-mcp-1.json
+      - name: Keep the shard's state
+        if: always()
+        run: python3 scripts/mutation/nightly_state.py pack --dir .mutation/mcp-server/mcp-server
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: nightly-state-mcp-1
+          path: nightly-state.tgz
+          if-no-files-found: warn
+          retention-days: 14
+          overwrite: true
+      # The cache the PR job restores (ci.yml, `restore-keys: mutmut-mcp-shard1-`).
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always() && env.SAVE_CACHE == 'true'
+        with:
+          path: .mutation/mcp-server/mcp-server
+          key: mutmut-mcp-shard1-${{ github.run_id }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutation-records-mcp-1
+          path: mutation-records-mcp-1.json
+          if-no-files-found: warn
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutation-harness-mcp-1
+          path: mutation-harness-mcp-1.json
+          if-no-files-found: ignore
+          retention-days: 3
+
+  # StrykerJS alone cannot resume: it writes its incremental file only when a
+  # run completes. `stryker_scope.py nightly` splits each shard into stable
+  # chunks, each with its own incremental file and last report in a state
+  # directory kept from run to run, and runs them oldest-first until the
+  # budget is spent, so the frontend baseline also builds up over several
+  # nights. Files are dealt to shards and chunks by a hash of their path, so a
+  # file keeps its shard, and with it its kept verdicts, from one night to the
+  # next. The `v2` in the fallback cache key retired the state built under the
+  # old size-balanced deal, which moved most files to another shard every
+  # night. No frontend cache is saved any more: nothing outside this workflow
+  # reads one, and the artifact is what survives the repository's cache limit.
+  frontend:
+    name: Frontend mutation (shard ${{ matrix.shard }}/${{ strategy.job-total }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 360 # GitHub's maximum; the budget input is the real limit
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    outputs:
+      count: ${{ steps.meta.outputs.count }} # every leg writes the same value
+    permissions:
+      contents: read
+      actions: read # the last run's state artifact
+    env:
+      SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+      STATE: frontend/reports/nightly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - id: meta
+        run: echo "count=${{ strategy.job-total }}" >> "$GITHUB_OUTPUT"
+      - name: Restore the shard's state from the last run that kept it
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/mutation/nightly_state.py restore
+          --name "nightly-state-frontend-${{ matrix.shard }}" --into "$STATE"
+      # Only when no artifact was found: the first night after the switch from
+      # caches, or an artifact API that failed.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.state.outputs.restored != 'true'
+        with:
+          path: frontend/reports/nightly
+          key: stryker-frontend-v2-shard${{ matrix.shard }}-${{ github.run_id }}
+          restore-keys: stryker-frontend-v2-shard${{ matrix.shard }}-
+      # Two halves with a checkpoint between, for the reason the backend job
+      # gives. A chunk's state is written when the chunk finishes, so the
+      # checkpoint keeps every chunk the first half completed. The summary
+      # file is pointed at /dev/null: Vitest's reporter appends to it on every
+      # chunk, which overflowed the step summary's 1 MB limit.
+      # A dispatched run hands the budget input over as "280.0", which bash's
+      # integer arithmetic rejects (run 14 failed every shard on it in its
+      # first second), so the halving is done once, in Python, for both halves.
+      - name: Split the budget in two
+        run: >-
+          python3 -c 'import os; print("HALF_BUDGET=%g" % (float(os.environ["BUDGET"]) / 2))'
+          >> "$GITHUB_ENV"
+      - name: Mutate shard ${{ matrix.shard }}, first half of the budget
+        id: first-half
+        env:
+          GITHUB_STEP_SUMMARY: /dev/null
+        run: |
+          limit=""
+          # the smoke test on a pull request: one chunk a shard per half
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then limit="--max-chunks 1"; fi
+          # shellcheck disable=SC2086
+          python3 scripts/mutation/stryker_scope.py nightly --shard "$SHARD" \
+            --budget "$HALF_BUDGET" --state "$STATE" $limit \
+            --harness "mutation-harness-frontend-${{ matrix.shard }}.json"
+      # A chunk that fails fails the step only after every other chunk ran, so
+      # the checkpoint and the second half still run; only a cancel, or a setup
+      # step that failed before the first half could run, stops them.
+      # What failed it — the tests of its initial run — is named as annotations
+      # and in mutation-harness-frontend-N.json, which the report job renders.
+      - name: Checkpoint the shard's verdicts
+        if: ${{ !cancelled() && steps.first-half.outcome != 'skipped' }}
+        run: >-
+          python3 scripts/mutation/stryker_scope.py collect --state "$STATE" --shard "$SHARD"
+          --output "mutation-records-frontend-${{ matrix.shard }}.json"
+      - name: Checkpoint the shard's state
+        if: ${{ !cancelled() && steps.first-half.outcome != 'skipped' }}
+        run: python3 scripts/mutation/nightly_state.py pack --dir "$STATE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.first-half.outcome != 'skipped' }}
+        with:
+          name: nightly-state-frontend-${{ matrix.shard }}
+          path: nightly-state.tgz
+          if-no-files-found: warn
+          retention-days: 14
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.first-half.outcome != 'skipped' }}
+        with:
+          name: mutation-records-frontend-${{ matrix.shard }}
+          path: mutation-records-frontend-${{ matrix.shard }}.json
+          if-no-files-found: warn
+          retention-days: 3
+          overwrite: true
+      - name: Mutate shard ${{ matrix.shard }}, second half of the budget
+        if: ${{ !cancelled() && steps.first-half.outcome != 'skipped' }}
+        env:
+          GITHUB_STEP_SUMMARY: /dev/null
+        run: |
+          limit=""
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then limit="--max-chunks 1"; fi
+          # shellcheck disable=SC2086
+          python3 scripts/mutation/stryker_scope.py nightly --shard "$SHARD" \
+            --budget "$HALF_BUDGET" --state "$STATE" $limit \
+            --harness "mutation-harness-frontend-${{ matrix.shard }}.json"
+      - name: Collect the shard's verdicts
+        if: always()
+        run: >-
+          python3 scripts/mutation/stryker_scope.py collect --state "$STATE" --shard "$SHARD"
+          --output "mutation-records-frontend-${{ matrix.shard }}.json"
+      - name: Keep the shard's state
+        if: always()
+        run: python3 scripts/mutation/nightly_state.py pack --dir "$STATE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: nightly-state-frontend-${{ matrix.shard }}
+          path: nightly-state.tgz
+          if-no-files-found: warn
+          retention-days: 14
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutation-records-frontend-${{ matrix.shard }}
+          path: mutation-records-frontend-${{ matrix.shard }}.json
+          if-no-files-found: warn
+          retention-days: 3
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutation-harness-frontend-${{ matrix.shard }}
+          path: mutation-harness-frontend-${{ matrix.shard }}.json
+          if-no-files-found: ignore
+          retention-days: 3
+
+  report:
+    name: Mutation report
+    needs: [backend, mcp, frontend]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # the previous night's records
+      issues: write # the survivors issue
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ISSUE_TITLE: "Mutation nightly: survivors by module"
+      # The title the issue carried before its status block existed. An open
+      # issue still named this way is renamed in place, never duplicated.
+      LEGACY_ISSUE_TITLE: Mutation survivors (nightly)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutation-records-*
+          merge-multiple: true
+          path: records
+      # Uploaded only by a shard where a test failed on unmutated code.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutation-harness-*
+          merge-multiple: true
+          path: harness
+      # First, so the section tops the summary: a chunk such a test failed
+      # measured nothing, and that is the morning's first job, not the score.
+      - name: Name the tests that failed on unmutated code
+        run: >-
+          python3 scripts/mutation/harness.py report --dir harness
+          --summary "$GITHUB_STEP_SUMMARY" --output harness.md
+      - name: The previous night's baseline
+        if: env.SAVE_CACHE == 'true'
+        run: |
+          prev="$(gh run list --workflow mutation-nightly.yml --branch main --status completed \
+            --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+          mkdir -p previous
+          if [ -n "$prev" ]; then
+            gh run download "$prev" --name mutation-baseline --dir previous || true
+          fi
+      - name: Score every suite against its floors
+        id: score
+        run: |
+          informational=""
+          if [ "$SAVE_CACHE" != "true" ]; then informational="--informational"; fi
+          failed=0
+          : > survivors.md
+          : > status.md
+          # A shard whose records never arrived would silently drop its files
+          # from the score, so the count is checked first.
+          for pair in "backend:${{ needs.backend.outputs.count }}" "mcp:1" \
+                      "frontend:${{ needs.frontend.outputs.count }}"; do
+            suite="${pair%%:*}"; expected="${pair##*:}"
+            found="$(find records -name "mutation-records-$suite-*.json" | wc -l)"
+            if [ "$found" -ne "$expected" ]; then
+              echo "::error::$suite: $found of $expected shard record files"
+              failed=1
+            fi
+          done
+          for suite in backend mcp frontend; do
+            # A shard that produced no records leaves the glob unmatched; the
+            # gate then fails on the missing file, which is the point.
+            # shellcheck disable=SC2086
+            python3 scripts/mutation/gate.py --suite "$suite" --scope suite --allow-pending \
+              --records records/mutation-records-"$suite"-*.json \
+              --previous previous/mutation-records-"$suite"-*.json \
+              --summary "$GITHUB_STEP_SUMMARY" --survivors "survivors-$suite.md" \
+              --status status.md $informational || failed=1
+            if [ -f "survivors-$suite.md" ]; then
+              { cat "survivors-$suite.md"; echo; } >> survivors.md
+            fi
+          done
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+          # The issue step reads the verdict from a file: a step output
+          # interpolated into a script is what the workflow tests forbid.
+          echo "$failed" > floors-breached
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutation-baseline
+          path: records/
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutation-survivors
+          path: |
+            survivors.md
+            status.md
+            harness.md
+          retention-days: 30
+      - name: Update the survivors issue
+        if: env.SAVE_CACHE == 'true'
+        run: |
+          {
+            # the harness failures first: a race to fix today, above the backlog
+            if [ -f harness.md ]; then cat harness.md; echo; fi
+            echo "**Nightly mutation report** for [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+            echo "This is not a bug list. Each entry below is a *surviving mutant*: a change to the"
+            echo "code that no test notices. A confirmed bug is filed as its own issue. Work through"
+            echo "the survivors critical modules first: add the assertion it exposes, delete the code"
+            echo "it proves dead, or mark a genuinely equivalent one with a reasoned pragma"
+            echo "(\`scripts/mutation/README.md\`), and raise the module's floor in"
+            echo "\`scripts/mutation/floors.toml\` in the same PR. Every run rewrites this body, so a"
+            echo "note that must persist goes in a comment, a pragma or a floor."
+            echo
+            echo "## Status"
+            echo
+            if [ "$(cat floors-breached 2>/dev/null)" = "0" ]; then
+              echo "All floors are holding."
+            else
+              echo "**A floor is breached, or a shard's records are missing**; see the suite lines."
+            fi
+            echo
+            cat status.md
+            echo
+            echo "## Survivors by module"
+            echo
+            cat survivors.md
+          } > body.md
+          # An issue body holds 65,536 characters; the full list is the artifact.
+          if [ "$(wc -c < body.md)" -gt 60000 ]; then
+            head -c 60000 body.md > body.trimmed
+            # shellcheck disable=SC2016 # the backticks are Markdown
+            printf '\n\n… truncated; the full list is the `mutation-survivors` artifact of the run.\n' >> body.trimmed
+            mv body.trimmed body.md
+          fi
+          number="$(gh issue list --state open --search "\"$ISSUE_TITLE\" in:title" \
+            --json number,title --jq ".[] | select(.title == env.ISSUE_TITLE) | .number" | head -n 1)"
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --body-file body.md
+            exit 0
+          fi
+          number="$(gh issue list --state open --search "\"$LEGACY_ISSUE_TITLE\" in:title" \
+            --json number,title --jq ".[] | select(.title == env.LEGACY_ISSUE_TITLE) | .number" | head -n 1)"
+          if [ -n "$number" ]; then
+            # the issue from before the status block led it: renamed in place
+            gh issue edit "$number" --title "$ISSUE_TITLE" --body-file body.md
+          else
+            gh issue create --title "$ISSUE_TITLE" --body-file body.md
+          fi
+      - name: Fail when a suite or module is under its floor
+        if: steps.score.outputs.failed == '1'
+        run: |
+          echo "::error::a mutation floor was breached; see the job summary"
+          exit 1

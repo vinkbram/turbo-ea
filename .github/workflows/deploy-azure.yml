@@ -1,5 +1,11 @@
 name: Deploy to Azure Container Apps
 
+# Fork-only. Rolls the four sidecar images of the turbo-ea Container App
+# (backend, frontend, nginx, mcp-server) to the commit "Publish Docker images
+# to GHCR" just built, in ONE revision, then waits until the app reports that
+# commit's version. Infra changes (env, secrets, probes, volumes) are made with
+# deploy/azure-container-apps/fork/apply.sh, never here.
+
 on:
   workflow_run:
     workflows: ["Publish Docker images to GHCR"]
@@ -14,6 +20,11 @@ concurrency:
   group: deploy-azure
   cancel-in-progress: false
 
+env:
+  RESOURCE_GROUP: turboea-rg
+  APP_NAME: turbo-ea
+  IMAGE_REPOSITORY: ghcr.io/vinkbram/turbo-ea
+
 jobs:
   deploy:
     name: Deploy to Azure
@@ -21,6 +32,10 @@ jobs:
     if: ${{ github.event.workflow_run.conclusion == 'success' }}
 
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
       - name: Azure login (OIDC)
         uses: azure/login@v2
         with:
@@ -28,12 +43,50 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Deploy combined container
-        uses: azure/cli@v2
-        with:
-          inlineScript: |
-            SHORT_SHA=$(echo "${{ github.event.workflow_run.head_sha }}" | cut -c1-7)
-            az containerapp update \
-              --name turbo-ea \
-              --resource-group turboea-rg \
-              --image "ghcr.io/vinkbram/turbo-ea/combined:sha-${SHORT_SHA}"
+      - name: Roll the four images to this commit
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          tag="sha-${HEAD_SHA:0:7}"
+          id=$(az containerapp show -g "$RESOURCE_GROUP" -n "$APP_NAME" --query id -o tsv)
+          url="https://management.azure.com${id}?api-version=2025-01-01"
+          az rest --method get --url "$url" > app.json
+          # PATCH only the template: it carries no secrets, and every other
+          # setting (env, probes, volumes, scale) is kept as it is.
+          jq --arg repo "$IMAGE_REPOSITORY" --arg tag "$tag" '
+            {properties: {template: (.properties.template
+              | .containers |= map(
+                  if (.name | IN("backend", "frontend", "nginx", "mcp-server"))
+                  then .image = "\($repo)/\(.name):\($tag)"
+                  else . end))}}' app.json > patch.json
+          found=$(jq '[.properties.template.containers[].name
+            | select(IN("backend", "frontend", "nginx", "mcp-server"))] | length' patch.json)
+          if [ "$found" != 4 ]; then
+            echo "::error::Expected the backend, frontend, nginx and mcp-server containers, found $found. Apply deploy/azure-container-apps/fork/apply.sh first."
+            exit 1
+          fi
+          az rest --method patch --url "$url" --body @patch.json -o none
+          echo "Requested $tag"
+
+      - name: Wait for the new version to answer
+        run: |
+          set -euo pipefail
+          want=$(tr -d '[:space:]' < VERSION)
+          fqdn=$(az containerapp show -g "$RESOURCE_GROUP" -n "$APP_NAME" \
+            --query properties.configuration.ingress.fqdn -o tsv)
+          # Migrations run before /api/health answers; allow 15 minutes.
+          for _ in $(seq 1 90); do
+            got=$(curl -fsS "https://$fqdn/api/health" | jq -r .version 2>/dev/null || true)
+            if [ "$got" = "$want" ]; then
+              revision=$(az containerapp show -g "$RESOURCE_GROUP" -n "$APP_NAME" \
+                --query properties.latestRevisionName -o tsv)
+              state=$(az containerapp revision show -g "$RESOURCE_GROUP" -n "$APP_NAME" \
+                --revision "$revision" --query properties.runningState -o tsv)
+              echo "Serving $got from $revision ($state)"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::https://$fqdn/api/health did not report $want within 15 minutes (last: ${got:-no answer})"
+          exit 1

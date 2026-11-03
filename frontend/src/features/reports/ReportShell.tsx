@@ -1,5 +1,5 @@
 import { type ReactNode, useCallback, useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import { Trans, useTranslation } from "react-i18next";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
@@ -14,6 +14,7 @@ import ListItemText from "@mui/material/ListItemText";
 import Alert from "@mui/material/Alert";
 import Button from "@mui/material/Button";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import { brand } from "@/theme/tokens";
 import {
   exportReportToPptx,
   exportReportToXlsx,
@@ -26,7 +27,7 @@ export interface PrintParam {
   value: string;
 }
 
-interface Props {
+export interface ReportShellProps {
   title: string;
   icon: string;
   iconColor?: string;
@@ -63,6 +64,12 @@ interface Props {
   /** Set to true to hide the XLSX/PPTX export menu entries for this report. */
   disableExport?: boolean;
   /**
+   * Set to true to drop the "View all saved reports" menu entry. The shell is
+   * also used outside /reports (the PPM Portfolio), where a link into the
+   * saved-report gallery points at an unrelated part of the app.
+   */
+  disableSavedReportsLink?: boolean;
+  /**
    * CSS selector identifying a single "card" / "row" inside the chart
    * area. Setting this opts the report into PPTX pagination — when the
    * captured chart exceeds one slide it will be split across multiple
@@ -78,7 +85,7 @@ interface Props {
 export default function ReportShell({
   title,
   icon,
-  iconColor = "#1976d2",
+  iconColor = brand.primary,
   toolbar,
   legend,
   hasTableToggle = true,
@@ -94,9 +101,10 @@ export default function ReportShell({
   printParams,
   buildExportData,
   disableExport,
+  disableSavedReportsLink,
   paginateRowSelector,
   children,
-}: Props) {
+}: ReportShellProps) {
   const { t } = useTranslation(["reports", "common"]);
   const navigate = useNavigate();
   const [exportMenu, setExportMenu] = useState<HTMLElement | null>(null);
@@ -139,8 +147,10 @@ export default function ReportShell({
   const exportEnabled = !disableExport && !!chartRef;
   // Match the export format to what the user is currently looking at:
   // PPTX captures the chart, XLSX harvests the rendered tables. Reports
-  // without a table toggle are inherently chart-only.
-  const showXlsxItem = exportEnabled && hasTableToggle && view === "table";
+  // without a table toggle are inherently chart-only — unless they supply
+  // their own `buildExportData`, which means they hand over real tabular
+  // data instead of relying on the DOM scrape, so XLSX always applies.
+  const showXlsxItem = exportEnabled && (!!buildExportData || (hasTableToggle && view === "table"));
   const showPptxItem = exportEnabled && (!hasTableToggle || view === "chart");
 
   return (
@@ -248,15 +258,17 @@ export default function ReportShell({
               <ListItemIcon><MaterialSymbol icon="link" size={18} /></ListItemIcon>
               <ListItemText>{t("shell.copyLink")}</ListItemText>
             </MenuItem>
-            <MenuItem
-              onClick={() => {
-                setExportMenu(null);
-                navigate("/reports/saved");
-              }}
-            >
-              <ListItemIcon><MaterialSymbol icon="bookmarks" size={18} /></ListItemIcon>
-              <ListItemText>{t("shell.viewAllSaved")}</ListItemText>
-            </MenuItem>
+            {!disableSavedReportsLink && (
+              <MenuItem
+                onClick={() => {
+                  setExportMenu(null);
+                  navigate("/reports/saved");
+                }}
+              >
+                <ListItemIcon><MaterialSymbol icon="bookmarks" size={18} /></ListItemIcon>
+                <ListItemText>{t("shell.viewAllSaved")}</ListItemText>
+              </MenuItem>
+            )}
           </Menu>
         </Box>
       </Box>

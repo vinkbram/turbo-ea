@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import uuid
+from types import SimpleNamespace
+
 import openpyxl
 
 from app.services.workspace_io import bundle as bundle_io
-from app.services.workspace_io import schema
+from app.services.workspace_io import entities, schema
+from app.services.workspace_io import exporter as exp
 from app.services.workspace_io.secrets import strip_secrets
 
 # ---------------------------------------------------------------------------
@@ -80,6 +84,29 @@ def test_strip_secrets_scrubs_arbitrary_encrypted_value():
     g, _ = strip_secrets(general, {})
     assert "weird_secret" not in g["nested"]
     assert g["nested"]["ok"] == "plain"
+
+
+def test_strip_secrets_drops_extension_secrets_by_key():
+    """``ctx.set_secret`` stores under ``ext.<key>.secret.<name>``. The key is
+    what marks it, so an empty or plain-text value goes too — not only one the
+    ``enc:`` scrub would catch."""
+    general = {
+        "ext.jira.secret.token": "",
+        "ext.jira.secret.oauth.refresh": "plain",
+        "ext.jira.secret": "a setting named secret",
+        "ext.jira.secretive.x": 1,
+        "ext.secret.mode": "an extension named secret",
+        "ext.jira.project": "P",
+        "extra.jira.secret.x": 2,
+    }
+    g, _ = strip_secrets(general, {})
+    assert g == {
+        "ext.jira.secret": "a setting named secret",
+        "ext.jira.secretive.x": 1,
+        "ext.secret.mode": "an extension named secret",
+        "ext.jira.project": "P",
+        "extra.jira.secret.x": 2,
+    }
 
 
 def test_strip_secrets_does_not_mutate_input():
@@ -175,3 +202,249 @@ def test_merge_settings_never_writes_incoming_secrets():
     assert merged["smtp_password"] == "enc:KEEP"  # target's own value preserved
     assert "oauth_client_secret" not in merged  # never created from a bundle
     assert "service_account_json" not in merged
+
+
+# ---------------------------------------------------------------------------
+# Importing from a path: the assets tree stays on disk until it is asked for
+# ---------------------------------------------------------------------------
+
+
+def _demo_bundle_bytes(assets: dict[str, bytes] | None = None) -> bytes:
+    import io
+
+    wb = openpyxl.Workbook(write_only=True)
+    bundle_io.write_sheet(wb, "Demo", ["a"], [{"a": 1}])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return bundle_io.pack(
+        {"format_version": "1"}, buf.getvalue(), assets or {"branding/logo.png": b"PNG"}
+    )
+
+
+def test_parse_bundle_from_a_path_reads_assets_lazily(tmp_path):
+    """An import parses from disk, so the applier can pull one asset at a time.
+
+    A workspace's assets are its attachments, diagrams and branding — most of a
+    large bundle. Inflating them all at parse time is what made a big import a
+    memory problem.
+    """
+    path = tmp_path / "bundle.zip"
+    path.write_bytes(_demo_bundle_bytes({"branding/logo.png": b"PNG", "files/a.bin": b"DATA"}))
+
+    with bundle_io.parse_bundle(path) as parsed:
+        assert isinstance(parsed.assets, bundle_io.ZipAssetStore)
+        assert parsed.rows("Demo") == [{"a": 1}]
+        assert "files/a.bin" in parsed.assets
+        assert "files/missing.bin" not in parsed.assets
+        assert parsed.assets.get("files/a.bin") == b"DATA"
+        assert parsed.assets.get("files/missing.bin") is None
+        assert parsed.assets.keys() == ["branding/logo.png", "files/a.bin"]
+
+    # Past the context manager the zip is closed; asking for more is a bug in
+    # the caller, and says so rather than returning a silent None.
+    import pytest
+
+    with pytest.raises(RuntimeError, match="closed"):
+        parsed.assets.get("files/a.bin")
+
+
+def test_parse_bundle_still_accepts_bytes(tmp_path):
+    """Content packs and the tests build bundles in memory; that must keep working."""
+    parsed = bundle_io.parse_bundle(_demo_bundle_bytes())
+    assert parsed.rows("Demo") == [{"a": 1}]
+    assert parsed.assets.get("branding/logo.png") == b"PNG"
+    parsed.close()  # closes the in-memory zip; nothing on disk
+
+
+def test_a_plain_dict_satisfies_the_asset_store_contract():
+    # This is what lets build_content_bundle keep passing a dict.
+    bundle = bundle_io.WorkspaceBundle(manifest={}, sheets={}, assets={"x": b"y"})
+    assert bundle.assets.get("x") == b"y"
+    assert "x" in bundle.assets
+    assert list(bundle.assets.keys()) == ["x"]
+    bundle.close()
+
+
+def test_an_overflow_cell_is_restored_when_parsing_from_a_path(tmp_path):
+    import io
+    import json
+
+    big = json.dumps({"blob": "z" * 50000})
+    wb = openpyxl.Workbook(write_only=True)
+    assets: dict[str, bytes] = {}
+    bundle_io.write_sheet(wb, "Big", ["v"], [{"v": big}], assets)
+    buf = io.BytesIO()
+    wb.save(buf)
+    path = tmp_path / "overflow.zip"
+    path.write_bytes(bundle_io.pack({"format_version": "1"}, buf.getvalue(), assets))
+
+    with bundle_io.parse_bundle(path) as parsed:
+        assert parsed.rows("Big")[0]["v"] == big
+
+
+def test_a_member_declaring_an_implausible_size_is_refused(tmp_path, monkeypatch):
+    """The central directory is checked before a single member is read."""
+    import pytest
+
+    from app.services.workspace_io.bundle import BundleFormatError
+
+    # Above the manifest and workbook, below the asset — so it is the asset
+    # that trips, which is what the cap is for.
+    monkeypatch.setattr(bundle_io, "MAX_ASSET_BYTES", 100_000)
+    path = tmp_path / "big-member.zip"
+    path.write_bytes(_demo_bundle_bytes({"files/big.bin": b"x" * 200_000}))
+
+    with pytest.raises(BundleFormatError, match="files/big.bin"):
+        bundle_io.parse_bundle(path)
+
+
+def test_a_bundle_whose_members_sum_too_high_is_refused(tmp_path, monkeypatch):
+    import pytest
+
+    from app.services.workspace_io.bundle import BundleFormatError
+
+    monkeypatch.setattr(bundle_io, "MAX_BUNDLE_UNCOMPRESSED_BYTES", 500_000)
+    path = tmp_path / "bomb.zip"
+    path.write_bytes(_demo_bundle_bytes({f"files/{i}.bin": b"x" * 100_000 for i in range(8)}))
+
+    with pytest.raises(BundleFormatError, match="refused"):
+        bundle_io.parse_bundle(path)
+
+
+def test_a_corrupt_file_on_disk_is_reported_as_a_bad_bundle(tmp_path):
+    import pytest
+
+    from app.services.workspace_io.bundle import BundleFormatError
+
+    path = tmp_path / "junk.zip"
+    path.write_bytes(b"not a zip at all")
+    with pytest.raises(BundleFormatError, match="not a valid .zip"):
+        bundle_io.parse_bundle(path)
+
+
+# ---------------------------------------------------------------------------
+# Card rows and their ancestor walk
+# ---------------------------------------------------------------------------
+
+
+def _card(name, parent=None, **fields):
+    return SimpleNamespace(
+        id=uuid.uuid4(),
+        name=name,
+        parent_id=parent.id if parent is not None else None,
+        **fields,
+    )
+
+
+def test_ancestor_names_run_root_first():
+    root = _card("Europe")
+    mid = _card("Germany", root)
+    leaf = _card("Berlin", mid)
+    by_id = {c.id: c for c in (root, mid, leaf)}
+    assert schema.ancestor_names(leaf, by_id) == ["Europe", "Germany"]
+    assert schema.ancestor_names(root, by_id) == []
+
+
+def test_ancestor_names_stop_at_an_ancestor_not_exported():
+    archived = _card("Archived root")
+    mid = _card("Kept", archived)
+    leaf = _card("Leaf", mid)
+    assert schema.ancestor_names(leaf, {c.id: c for c in (mid, leaf)}) == ["Kept"]
+
+
+def test_ancestor_names_stop_at_a_cycle():
+    a = _card("A")
+    b = _card("B", a)
+    a.parent_id = b.id
+    leaf = _card("Leaf", b)
+    assert schema.ancestor_names(leaf, {c.id: c for c in (a, b, leaf)}) == ["A", "B"]
+
+
+def test_ancestor_names_stop_at_the_depth_limit():
+    chain = [_card("L0")]
+    for i in range(1, schema.MAX_PATH_DEPTH + 3):
+        chain.append(_card(f"L{i}", chain[-1]))
+    by_id = {c.id: c for c in chain}
+    names = schema.ancestor_names(chain[-1], by_id)
+    assert len(names) == schema.MAX_PATH_DEPTH
+    assert names[-1] == chain[-2].name  # the nearest ancestors are the ones kept
+
+
+def test_card_ref_escapes_every_segment():
+    parent = _card("SAP S/4HANA")
+    leaf = _card("Back\\Office", parent)
+    assert entities.build_card_ref(leaf, {parent.id: parent, leaf.id: leaf}) == (
+        "SAP S\\/4HANA / Back\\\\Office"
+    )
+
+
+def test_card_record_carries_every_card_column():
+    parent = _card("Sales/EMEA")
+    card = _card(
+        "Billing",
+        parent,
+        type="Application",
+        parent_label="Region",
+        subtype="businessApplication",
+        description="Bills customers",
+        external_id="ext-7",
+        reference="APP-0042",
+        alias="BIL",
+        approval_status="APPROVED",
+        status="ACTIVE",
+        lifecycle={"active": "2024-01-01"},
+        attributes={"criticality": "high"},
+        created_via="mcp",
+    )
+    record = exp._card_record(card, {parent.id: parent, card.id: card})
+    assert record == {
+        "type": "Application",
+        "name": "Billing",
+        "parent_path": "Sales\\/EMEA",
+        "parent_label": "Region",
+        "subtype": "businessApplication",
+        "description": "Bills customers",
+        "external_id": "ext-7",
+        "reference": "APP-0042",
+        "alias": "BIL",
+        "approval_status": "APPROVED",
+        "status": "ACTIVE",
+        "lifecycle": {"active": "2024-01-01"},
+        "attributes": {"criticality": "high"},
+        "created_via": "mcp",
+        "source_id": str(card.id),
+    }
+    assert set(record) == set(exp.CARD_SHEET_COLUMNS)
+    assert set(exp.CARD_SHEET_COLUMNS) == {*exp.CARD_COLUMNS, "source_id"}
+
+
+def test_card_record_writes_empty_dicts_for_missing_json():
+    card = _card(
+        "Bare",
+        type="Application",
+        parent_label=None,
+        subtype=None,
+        description=None,
+        external_id=None,
+        reference=None,
+        alias=None,
+        approval_status="DRAFT",
+        status="ACTIVE",
+        lifecycle=None,
+        attributes=None,
+        created_via=None,
+    )
+    record = exp._card_record(card, {card.id: card})
+    assert (record["parent_path"], record["lifecycle"], record["attributes"]) == ("", {}, {})
+
+
+def test_a_card_matches_its_source_id_only_within_its_own_type():
+    from app.services.workspace_io import applier
+
+    cid = "aaaaaaaa-0000-0000-0000-000000000001"
+    here = {cid: "Application"}
+    assert applier._card_by_source_id(here, "Application", cid.upper()) == cid
+    assert applier._card_by_source_id(here, "Organization", cid) is None
+    assert applier._card_by_source_id(here, "Application", None) is None
+    assert applier._card_by_source_id(here, "Application", "not-an-id") is None
+    assert applier._card_by_source_id({}, "Application", cid) is None

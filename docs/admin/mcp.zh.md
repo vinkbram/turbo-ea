@@ -68,6 +68,9 @@ MCP_PUBLIC_URL=https://your-domain.example.com/mcp
 | `TURBO_EA_PUBLIC_URL` | `http://localhost:8920` | Turbo EA 实例的公共 URL |
 | `MCP_PUBLIC_URL` | `http://localhost:8920/mcp`（docker compose） | MCP 服务器的公共 URL（用于 OAuth 重定向 URI）。单独运行容器时，代码默认值为 `http://localhost:8001` |
 | `MCP_PORT` | `8001` | MCP 容器的内部端口（很少需要更改） |
+| `SECRET_KEY` | *（无）* | 设置为与后端相同的值。用于签名 MCP 服务器颁发的 OAuth 客户端 ID，使注册过一次的客户端在重启后仍可继续使用；未设置时，服务器使用随进程消失的密钥签名并记录一条警告。Docker Compose、Helm Chart 和各云平台模板会自动传入 |
+| `MCP_ALLOWED_ORIGINS` | *（空）* | 以逗号分隔的额外来源（Origin），MCP 端点会接受来自这些来源的浏览器请求。不带 `Origin` 请求头的请求始终会被接受 |
+| `MCP_ALLOWED_HOSTS` | *（空）* | 以逗号分隔的额外主机名，MCP 端点除接受 `TURBO_EA_PUBLIC_URL` 和 `MCP_PUBLIC_URL` 的主机外，还会在 `Host` 请求头中接受这些主机名。仅当代理转发了不同的主机名时才需要；参见[位于会更改主机名的代理之后](#proxy-host-name) |
 
 ### 步骤 3：将 OAuth 重定向 URI 添加到 SSO 应用
 
@@ -85,6 +88,8 @@ https://your-domain.example.com/mcp/oauth/callback
 2. 滚动到 **MCP 集成（AI 工具访问）**部分。
 3. 切换开关以**启用** MCP。
 4. 界面将显示 MCP 服务器 URL 和设置说明，供您与团队共享。
+
+![AI 设置选项卡中的 MCP 集成部分](../assets/img/zh/95b_admin_settings_mcp.png)
 
 !!! warning
     如果未配置 SSO，开关将被禁用。请先设置 SSO。
@@ -118,6 +123,29 @@ https://your-domain.example.com/mcp/oauth/callback
 ```
 
 请使用 `https://your-domain.example.com/mcp` 作为端点。旧的双重形式 `https://your-domain.example.com/mcp/mcp` 仍然有效，因此现有连接器无需更改即可继续正常工作。
+
+### Microsoft Copilot Studio
+
+Copilot Studio 从 Microsoft 云端连接 MCP 服务器，而不是从用户的计算机连接。因此，实例必须能够通过 HTTPS 从公共互联网访问，并使用由公共证书颁发机构签发的证书。仅在内部网络或 VPN 上可访问的实例可用于桌面工具，但在 Copilot Studio 中会失败。
+
+1. 在您的智能体中，打开 **工具 > 添加工具 > 新建工具 > Model Context Protocol**。
+2. 输入服务器 URL `https://your-domain.example.com/mcp`。
+3. 在 **身份验证** 下选择 **OAuth 2.0**，然后选择 **动态发现**（Dynamic discovery）。
+4. 创建连接，并在提示时使用您的 SSO 账户登录。
+
+Copilot Studio 只注册一次，并保留收到的客户端 ID。该 ID 自带其重定向 URI，并使用实例的 `SECRET_KEY` 签名，因此 MCP 容器重启或升级后连接仍然有效。更改 `SECRET_KEY` 会使所有已注册的客户端失效：之后请在 Copilot Studio 中重新创建该工具。
+
+### 位于会更改主机名的代理之后 { #proxy-host-name }
+
+MCP 端点通过检查每个请求的 `Host` 请求头来防御 DNS 重绑定。它接受 `TURBO_EA_PUBLIC_URL` 和 `MCP_PUBLIC_URL` 中的主机名，以及 `localhost` 和 `127.0.0.1`。MCP 容器会在启动时记录一次完整列表。任何其他主机名都会被拒绝并返回 `421 Misdirected Request`，同时 MCP 容器会记录 `Invalid Host header: <name>`。
+
+某些代理转发的主机名并非公开主机名。例如，位于 Azure Container Apps HTTP 路由之前的 Azure Front Door 会发送该路由自己的 `<route>.<environment>.azurecontainerapps.io` 名称。此时登录仍然正常，但所有 MCP 连接都会失败。请将转发的主机名列入 `MCP_ALLOWED_HOSTS`：
+
+```dotenv
+MCP_ALLOWED_HOSTS=my-route.my-environment.westeurope.azurecontainerapps.io
+```
+
+各项仅为主机名，以逗号分隔，不含 `https://` 或路径；对于永远无法匹配的条目，容器会记录一条警告。匹配为精确匹配，针对代理发送的请求头原样比较，且为小写。如果代理发送了端口，请添加 `:port`；添加 `:*` 则接受任意端口。不支持子域名通配符。在 Kubernetes 上，请通过 Helm values 中的 `mcp.extraEnv` 设置该变量。
 
 ---
 
@@ -155,15 +183,20 @@ pip install ./mcp-server
 
 ## 可用功能
 
-MCP 服务器提供 **47 个工具**，分为两组：**30 个读取工具** 用于查询 EA 数据，**17 个写入工具**（13 个增量型、4 个破坏型）用于创建和维护卡片、关系、图表、风险、ADR 等——包括将 AI 工具上下文中的工件（电子表格、BPMN XML、DrawIO XML、文档、图像）转换为结构化的 EA 数据。每个工具都带有 MCP `ToolAnnotations`（只读 / 破坏性 / 幂等提示），以便连接器在其界面中呈现破坏性程度。
+MCP 服务器提供 **51 个工具**，分为两组：**32 个读取工具** 用于查询 EA 数据，**19 个写入工具**（14 个增量型、5 个破坏型）用于创建和维护卡片、关系、图表、风险、ADR 等——包括将 AI 工具上下文中的工件（电子表格、BPMN XML、DrawIO XML、文档、图像）转换为结构化的 EA 数据。每个工具都带有 MCP `ToolAnnotations`（只读 / 破坏性 / 幂等提示），以便连接器在其界面中呈现破坏性程度。
 
 ### 写入操作的演练安全机制
 
-每个写入工具默认使用 **`dry_run=true`**。在此模式下，后端会运行每一个校验器和解析器，构建完整计划，然后**回滚事务**，因此不会持久化任何内容。AI 工具会将预览返回给用户；只有在用户明确确认后，才应再次以 `dry_run=false` 调用该工具进行提交。这可以防止过于热心的代理在解读错误的电子表格基础上悄悄创建数百张卡片。
+每个写入工具默认使用 **`dry_run=true`**，在 AI 工具以 `dry_run=false` 再次调用之前不会持久化任何内容——而它只应在用户查看预览并确认之后才这样做。这可以防止过于热心的代理在解读错误的电子表格基础上悄悄创建数百张卡片。预览分为两种：
+
+- **由后端验证。** 当底层端点支持演练时，后端会运行每一个校验器和解析器——权限、卡片 id、用户可读取的内容——构建完整结果，然后**回滚事务**。这涵盖卡片（`create_cards_bulk`、`update_cards_bulk`）、关系（`upsert_relations_bulk`）和图表（`create_diagram`、`update_diagram`）。图表预览会返回后端接受的卡片链接；对于更新，则返回确切的变更：重命名的字段、新增和移除的卡片链接，以及画布是否发生变化。
+- **由 MCP 服务器构建。** 当端点没有演练功能时，工具会校验并转换其输入，并展示提交将发送的确切负载，而不会调用写入端点：`import_bpmn`（草稿 → 提交 → 批准流程；其流程节点数量只是估算，预览会显示 `verified: false`）、`create_adr`、`update_adr`、`sign_adr`、`create_soaw`、`add_card_comment`、`transition_card_lifecycle`、`assign_stakeholders`、`create_risks`、`update_risks`、`archive_cards`（会显示每张卡片的归档影响），以及 `set_card_logos` / `clear_card_logos`（会查询每张卡片的类型和当前徽标，并获取每个 `image_url`）。
+
+无论哪种方式，预览都会作为演练批次记录在审计日志中，因此管理员既能看到代理提议了什么，也能看到它提交了什么。
 
 ### 读取工具
 
-服务器以八个集群提供 30 个读取工具。
+服务器以八个集群提供 32 个读取工具。
 
 **卡片与元模型**
 
@@ -173,7 +206,7 @@ MCP 服务器提供 **47 个工具**，分为两组：**30 个读取工具** 用
 | `get_card` | 通过 UUID 获取卡片的完整详细信息 |
 | `get_card_relations` | 获取连接到卡片的所有关系 |
 | `get_card_hierarchy` | 获取卡片的祖先和子级 |
-| `list_card_types` | 列出元模型中的所有卡片类型 |
+| `list_card_types` | 列出元模型中的所有卡片类型；每个类型的 `category` 是其分类（架构层）的键 |
 | `get_relation_types` | 列出关系类型，可按卡片类型筛选 |
 | `resolve_card_refs` | 在批量导入之前预校验基于名称的卡片引用（名称 → UUID）——仅解析，从不写入 |
 | `analyze_impact` | 针对卡片的一项拟议变更进行依赖影响范围分析 |
@@ -226,6 +259,8 @@ MCP 服务器提供 **47 个工具**，分为两组：**30 个读取工具** 用
 | `get_card_stakeholders` | 卡片上分配的用户与角色 |
 | `get_card_comments` | 卡片的评论线程 |
 | `get_card_documents` | 附加到卡片的文档链接（URL，非文件） |
+| `get_card_logo` | A card's logo: mime, size and a sha256 of the stored bytes, so a write can be verified without transferring the image (pass `include_image` when you do want it) |
+| `list_available_icons` | Search the built-in brand-icon pack for a slug to pass to `set_card_logos` |
 
 **图表**
 
@@ -244,9 +279,9 @@ MCP 服务器提供 **47 个工具**，分为两组：**30 个读取工具** 用
 
 ### 写入工具
 
-服务器提供 17 个写入工具，每个都标注为**增量型**（创建或扩展数据）或**破坏型**（修改或删除现有数据），以便连接器给出相应的警示。
+服务器提供 19 个写入工具，每个都标注为**增量型**（创建或扩展数据）或**破坏型**（修改或删除现有数据），以便连接器给出相应的警示。
 
-**增量型（13 个）**
+**增量型（14 个）**
 
 | 工具 | 描述 |
 |------|------|
@@ -263,8 +298,9 @@ MCP 服务器提供 **47 个工具**，分为两组：**30 个读取工具** 用
 | `sign_adr` | 签署 ADR（需要 `adr.sign` 权限；否则返回一个界面深层链接，供在浏览器中签署）。 |
 | `create_diagram` | 创建一个自由形式的 DrawIO 图，可选链接到已有卡片。 |
 | `import_bpmn` | 将 BPMN 2.0 XML 图保存到**已存在**的业务流程卡片上。如果没有匹配指定名称的卡片，工具会返回 `card_not_found` 错误，引导代理使用 `create_cards_bulk` — 这迫使先以完整的描述、子类型和属性显式创建卡片，而不是走捷径生成一张内容稀薄的卡片。 |
+| `set_card_logos` | Set the custom logo on many cards at once — the bulk way to put product marks on an Application inventory. Three ways to supply the image, one per row: a built-in `icon_slug` (resolved server-side, nothing transferred), an `image_url` the MCP server downloads for you from an allowlisted icon host, or `image_base64` from the agent's own context. The packs are a shortcut, not the source of truth — a dry run lists the slugs they do not carry under `unknown_icon_slugs` **and** fetches every `image_url`, so a missing brand or a dead link is reported before anything is written rather than left as a logo nobody could set. `mime` is optional and sniffed from the bytes. PNG/JPEG/WebP/GIF only, 1 MB each. Each row echoes a sha256 so the caller can prove what landed. Use `clear_card_logos` to remove one. |
 
-**破坏型（4 个）**
+**破坏型（5 个）**
 
 | 工具 | 描述 |
 |------|------|
@@ -272,6 +308,7 @@ MCP 服务器提供 **47 个工具**，分为两组：**30 个读取工具** 用
 | `archive_cards` | 归档卡片（软删除）。可恢复——归档的卡片在自动清除前可在 30 天内还原。 |
 | `update_diagram` | 替换图表的 DrawIO XML、名称或卡片链接。 |
 | `rollback_batch` | 撤销先前某个变更批次下执行的写入。 |
+| `clear_card_logos` | Remove the custom logo from cards, falling them back to their card-type icon. Recoverable — set it again to restore. |
 
 ### 工件上传
 
@@ -291,9 +328,10 @@ MCP 服务器提供 **47 个工具**，分为两组：**30 个读取工具** 用
 
 - **每次调用的大小上限。** MCP 写入工具强制施加比底层 Excel 导入端点小得多的上限：`create_cards_bulk` 为 200 行，`upsert_relations_bulk` 为 500 次操作。足以应对任何实际的单一工件上传，又小到可以快速扫描演练预览。
 - **默认不允许删除关系。** `upsert_relations_bulk` 拒绝 `action: "delete"` 操作——若要删除关系，请使用 Web 界面，那里的操作会以用户身份被记录。运营者可通过设置 `MCP_ALLOW_RELATION_DELETE=true` 启用此功能。
-- **紧急开关。** `MCP_WRITES_ENABLED=false` 可在无需重新部署代码的情况下关闭全部 17 个写入工具。30 个读取工具继续工作。
+- **紧急开关。** `MCP_WRITES_ENABLED=false` 可在无需重新部署代码的情况下关闭全部 19 个写入工具。32 个读取工具继续工作。
+- **徽标下载仅限白名单主机。** 内置图标包无法覆盖客户使用的每一款产品，而助手往往运行在无法访问外网的沙箱里，因此 `set_card_logos` 接受 `image_url`，由 MCP 服务器代为下载。仅限 `https`、仅限 `MCP_LOGO_FETCH_HOSTS` 中的主机、仅限公网地址，最多两次重定向（每次重新校验），最多以流式读取 1 MB，且字节必须带有真实的 PNG/JPEG/WebP/GIF 签名。下载发生在 MCP 边缘而非后端，随后图片经普通通道上传 —— 由大模型选定的 URL 永远不会抵达持有数据库的进程。`MCP_LOGO_FETCH_ENABLED=false` 可将其关闭。
 - **审计来源标记。** 来自 MCP 服务器的每个后端请求都携带 `X-Turbo-EA-Origin: mcp` 头。从这些请求发出的事件在审计日志载荷中被标记为 `origin: "mcp"`，以便管理员可以将 MCP 驱动的写入与 Web 界面操作分别从时间线中筛选出来。
-- **变更批次。** 每次 MCP 写入调用都会在任何写入发生之前打开一个变更批次；调用期间发出的每个事件都会被标记上批次 id。管理员（或 `get_change_history` 工具）可以凭一个 id 重建某次提交的完整逐事件差异，而 `rollback_batch` 可以将其撤销。超过 `MCP_BATCH_CONFIRMATION_THRESHOLD` 行的提交必须回传由先前演练签发的一次性 `confirm_token`（15 分钟有效期），因此大型提交总是先经过一次经审阅的预览。
+- **变更批次。** 每次 MCP 写入调用——无论是预览还是提交——都是审计日志中的一个变更批次，在任何写入发生之前打开；调用期间发出的每个事件都会被标记上批次 id，每个写入工具都会返回该 `batch_id`。管理员（或 `get_change_history` 工具）可以凭一个 id 重建某次提交的完整逐事件差异，而 `rollback_batch` 可以将其撤销——包括删除由 `create_diagram` 创建的图表，除非此后有人已将其发布。图表更新会被报告为不可撤销，因为之前的画布不会被保留。超过 `MCP_BATCH_CONFIRMATION_THRESHOLD` 行的提交必须回传先前演练返回的一次性 `confirm_token`。后端在提交的批次打开时、任何写入发生之前校验它：它必须来自同一用户在 15 分钟内对同一工具执行的演练，并且只能授权一次提交。所有批量写入工具都遵循这一「预览 → 确认」流程：`create_cards_bulk`, `update_cards_bulk`, `archive_cards`, `upsert_relations_bulk`, `assign_stakeholders`, `create_risks`, `update_risks`, `set_card_logos`, `clear_card_logos`。
 - **没有硬删除。** 工具集刻意省略了卡片的永久删除。`archive_cards` 和 `update_cards_bulk` *确实*已暴露，但归档是可恢复的软删除（30 天还原窗口），且两者都带有破坏性标注并受演练机制约束。添加任何执行不可逆变更的工具（硬删除、强制清除）都需要进行明确的设计评审。
 
 MCP 容器上的六个防护栏环境变量：
@@ -303,9 +341,12 @@ MCP 容器上的六个防护栏环境变量：
 | `MCP_WRITES_ENABLED` | `true` | 写入工具的总开关。`false` → 只读 MCP。 |
 | `MCP_MAX_CARDS_PER_CALL` | `200` | 每次请求 `create_cards_bulk` / `update_cards_bulk` 行数的硬性上限。 |
 | `MCP_MAX_RELATIONS_PER_CALL` | `500` | 每次请求 `upsert_relations_bulk` 操作数的硬性上限。 |
+| `MCP_MAX_LOGOS_PER_CALL` | `50` | Hard cap on `set_card_logos` rows per request. Lower than the card cap because each logo is its own upload and carries image bytes. |
 | `MCP_ALLOW_RELATION_DELETE` | `false` | 当为 `true` 时，`upsert_relations_bulk` 接受 `action: "delete"` 操作。 |
-| `MCP_BATCH_CONFIRMATION_THRESHOLD` | `20` | 涉及行数超过此值的提交需要出示先前演练签发的 `confirm_token`。 |
-| `MCP_REQUIRE_DRYRUN_FIRST` | `true` | 启用上述确认令牌门槛。仅在受信任的、明确跳过预览环节的自动化流水线中设置为 `false`。 |
+| `MCP_LOGO_FETCH_ENABLED` | `true` | 为 `true` 时，`set_card_logos` 可接受 `image_url`：由 MCP 服务器下载图片，再经普通上传通道写入，因此权限、大小与格式校验一律照常执行。设为 `false` 则完全拒绝 URL 方式 —— 图标 slug 与直接粘贴的字节仍可使用。 |
+| `MCP_LOGO_FETCH_HOSTS` | *(built-in)* | 允许下载徽标的主机，逗号分隔，精确匹配。默认为 `raw.githubusercontent.com`, `cdn.jsdelivr.net`, `cdn.simpleicons.org`, `upload.wikimedia.org` —— 公共图标托管，请求中只带文件名，不透露任何landscape信息。也可加入按域名查徽标的服务，但代价是让该服务知道你在用哪些供应商。 |
+| `MCP_BATCH_CONFIRMATION_THRESHOLD` | `20` | 涉及行数超过此值的提交需要出示先前演练签发的 `confirm_token`。无论此值如何设置，后端都会执行自身 20 行的上限，因此此值只能降低该上限，不能提高。 |
+| `MCP_REQUIRE_DRYRUN_FIRST` | `true` | 为 `true` 时，MCP 服务器会在调用后端之前，以说明性错误拒绝超过阈值且未携带 `confirm_token` 的提交。设为 `false` 只会关闭这一提前报错：后端仍要求超过 20 行的每次提交提供令牌。 |
 
 ### 资源
 
@@ -344,6 +385,7 @@ MCP 容器上的六个防护栏环境变量：
 - **OAuth 2.1 + PKCE**：认证流程使用代码交换证明密钥（S256）来防止授权码拦截。
 - **按用户 RBAC**：每次 MCP 操作——无论是读取还是写入——都使用已认证用户的权限执行。没有共享服务账户。
 - **写入默认演练**：写入工具默认采用 校验后回滚 的预览模式。AI 工具必须再次显式以 `dry_run=false` 调用，数据才会被持久化，且每次更改都在该用户身份下进行审计。
+- **每条记录都会标明它来自 MCP**：代理创建的每张卡片、图表、风险、决策、SoAW、评论和 BPM 流程版本，都会在运行该代理的人员旁带有 `created_via: mcp`，代理之后的编辑会设置 `updated_via: mcp`。网页界面会在记录上将其显示为 **MCP** 徽章，清单的**来源**筛选会列出代理创建的所有内容。
 - **MCP 中不解析文件**：MCP 服务器本身不接收 PDF、Excel 文件、图像或其他二进制工件。调用方 AI 工具在其自身上下文中解析它们，并发送结构化的行。这样可以保持较小的攻击面，避免服务器暴露于格式不规范的二进制输入。
 - **令牌轮换**：访问令牌在 1 小时后过期。刷新令牌有效期为 30 天。授权码为一次性使用，10 分钟后过期。
 - **仅内部端口**：MCP 容器仅在 Docker 内部网络上暴露端口 8001。所有外部访问都通过 Nginx 反向代理。
@@ -360,3 +402,6 @@ MCP 容器上的六个防护栏环境变量：
 | AI 工具无法连接 | 检查 `MCP_PUBLIC_URL` 是否与用户机器可访问的 URL 匹配。确保 HTTPS 正常工作。 |
 | 用户获得空结果 | MCP 遵循 RBAC 权限。如果用户访问受限，他们只能看到其角色允许的卡片。 |
 | 连接在 1 小时后断开 | AI 工具应自动处理令牌刷新。如果不行，请重新连接。 |
+| Copilot Studio 报告「Connection creation failed」 | Copilot Studio 从 Microsoft 云端发起调用。请检查 `https://your-domain.example.com/mcp` 能否从互联网通过公共受信任的证书访问，以及 `MCP_PUBLIC_URL` 是否就是该公共地址。尝试连接期间的 Nginx 日志会显示最后到达的请求；如果没有任何请求到达，说明实例无法访问。 |
+| 升级到 2.175.2 后 Copilot Studio 工具停止工作 | 在 2.175.2 之前创建的工具持有的客户端 ID 无法在重启后保留。请删除该工具并重新添加一次；新的 ID 可在之后的重启中保留。 |
+| MCP 连接失败并返回 `421 Misdirected Request`，MCP 日志显示 `Invalid Host header` | Turbo EA 前面的代理转发了不同于公开主机名的主机名。请将日志行中的名称添加到 `MCP_ALLOWED_HOSTS` 并重启 MCP 容器；参见[位于会更改主机名的代理之后](#proxy-host-name)。 |

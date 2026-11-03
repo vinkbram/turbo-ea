@@ -5,7 +5,7 @@ These tests require a PostgreSQL test database and an HTTP test client.
 
 from __future__ import annotations
 
-from tests.conftest import auth_headers, create_role, create_user
+from tests.conftest import LONG_ROLE_KEY, auth_headers, create_role, create_user, stored_role
 
 # ---------------------------------------------------------------------------
 # POST /auth/register
@@ -43,6 +43,124 @@ class TestRegister:
         )
         assert response.status_code == 200
 
+    async def test_second_user_respects_configured_default_role(self, client, db):
+        """A non-first registration gets the admin-configured default role (#798)."""
+        from sqlalchemy import select
+
+        from app.models.role import Role
+        from app.models.user import User
+
+        await create_user(db, email="admin@test.com", role="admin")
+        # Admin marks "viewer" (not member) as the workspace default.
+        db.add(
+            Role(
+                key="viewer",
+                label="Viewer",
+                permissions={},
+                is_system=False,
+                is_default=True,
+                color="#757575",
+            )
+        )
+        await db.flush()
+
+        response = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "second@test.com",
+                "display_name": "Second User",
+                "password": "ValidPassword1",
+            },
+        )
+        assert response.status_code == 200
+
+        created = (
+            await db.execute(select(User).where(User.email == "second@test.com"))
+        ).scalar_one()
+        assert created.role == "viewer"
+
+    async def test_second_user_gets_a_50_character_default_role(self, client, db):
+        """A default role whose key is the full 50 characters is assignable (#1330)."""
+        from app.models.user import User
+
+        await create_user(db, email="admin@test.com", role="admin")
+        await create_role(
+            db,
+            key=LONG_ROLE_KEY,
+            label="Regional Application Owner",
+            permissions={},
+            is_system=False,
+            is_default=True,
+        )
+
+        response = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "regional@test.com",
+                "display_name": "Regional User",
+                "password": "ValidPassword1",
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert await stored_role(db, User, "regional@test.com") == LONG_ROLE_KEY
+
+    async def test_second_user_falls_back_to_member_without_default(self, client, db):
+        """With no role flagged default, a non-first registration falls back to member."""
+        from sqlalchemy import select
+
+        from app.models.user import User
+
+        await create_user(db, email="admin@test.com", role="admin")
+
+        response = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "second@test.com",
+                "display_name": "Second User",
+                "password": "ValidPassword1",
+            },
+        )
+        assert response.status_code == 200
+
+        created = (
+            await db.execute(select(User).where(User.email == "second@test.com"))
+        ).scalar_one()
+        assert created.role == "member"
+
+    async def test_first_user_ignores_default_role(self, client, db):
+        """The very first user is always admin, regardless of the default flag."""
+        from sqlalchemy import select
+
+        from app.models.role import Role
+        from app.models.user import User
+
+        db.add(
+            Role(
+                key="viewer",
+                label="Viewer",
+                permissions={},
+                is_system=False,
+                is_default=True,
+                color="#757575",
+            )
+        )
+        await db.flush()
+
+        response = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "first@test.com",
+                "display_name": "First User",
+                "password": "ValidPassword1",
+            },
+        )
+        assert response.status_code == 200
+
+        created = (
+            await db.execute(select(User).where(User.email == "first@test.com"))
+        ).scalar_one()
+        assert created.role == "admin"
+
     async def test_duplicate_email_rejected(self, client, db):
         await create_user(db, email="existing@test.com")
 
@@ -67,6 +185,55 @@ class TestRegister:
             },
         )
         assert response.status_code == 422  # Pydantic validation error
+
+
+# ---------------------------------------------------------------------------
+# _default_role_key helper (shared by /register and the SSO callback)
+# ---------------------------------------------------------------------------
+
+
+class TestDefaultRoleKey:
+    async def test_returns_flagged_default_role(self, db):
+        from app.api.v1.auth import _default_role_key
+        from app.models.role import Role
+
+        db.add(
+            Role(
+                key="viewer",
+                label="Viewer",
+                permissions={},
+                is_system=False,
+                is_default=True,
+                color="#757575",
+            )
+        )
+        await db.flush()
+
+        assert await _default_role_key(db) == "viewer"
+
+    async def test_falls_back_to_member(self, db):
+        from app.api.v1.auth import _default_role_key
+
+        assert await _default_role_key(db) == "member"
+
+    async def test_ignores_archived_default_role(self, db):
+        from app.api.v1.auth import _default_role_key
+        from app.models.role import Role
+
+        db.add(
+            Role(
+                key="viewer",
+                label="Viewer",
+                permissions={},
+                is_system=False,
+                is_default=True,
+                is_archived=True,
+                color="#757575",
+            )
+        )
+        await db.flush()
+
+        assert await _default_role_key(db) == "member"
 
 
 # ---------------------------------------------------------------------------

@@ -24,6 +24,7 @@
   "admin.metamodel": "Metamodelo",
   "admin.usersAndRoles": "Usuários e papéis",
   "admin.surveys": "Pesquisas",
+  "admin.extensions": "Extensões",
   "admin.settings": "Configurações",
   "userMenu.notificationSettings": "Configurações de notificação",
   "userMenu.darkMode": "Modo escuro",
@@ -62,5 +63,14 @@
   "sponsorship.howHeading": "Como patrocinar",
   "sponsorship.howBody": "Através do GitHub Sponsors por enquanto. Escolha uma doação única ou uma contribuição mensal regular:",
   "sponsorship.oneTime": "Única",
-  "sponsorship.monthly": "Mensal"
+  "sponsorship.monthly": "Mensal",
+  "extensionLicense.banner": "A licença da extensão requer atenção: {{keys}}. Solicite um ficheiro de licença renovado e aplique-o em Admin → Extensões.",
+  "extensionLicense.manage": "Gerir",
+  "pageTitles.card": "Ficha",
+  "pageTitles.risk": "Risco",
+  "pageTitles.decision": "Decisão de arquitetura",
+  "pageTitles.soaw": "Declaração de trabalho de arquitetura",
+  "pageTitles.survey": "Pesquisa",
+  "pageTitles.processFlow": "Fluxo de processo",
+  "pageTitles.extension": "Extensão"
 }

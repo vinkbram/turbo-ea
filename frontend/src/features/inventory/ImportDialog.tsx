@@ -19,6 +19,9 @@ import TableRow from "@mui/material/TableRow";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { api } from "@/api/client";
 import { useCalculatedFields } from "@/hooks/useCalculatedFields";
+import { hasTypePermission } from "@/components/RequirePermission";
+import { useAuthContext } from "@/hooks/AuthContext";
+import { STATUS_COLORS } from "@/theme/tokens";
 import type { Card, CardType, Relation, RelationType, TagGroup } from "@/types";
 
 import {
@@ -27,7 +30,10 @@ import {
   validateMultiSheet,
   type ImportReport,
   type ImportResult,
+  type StakeholderRolesByType,
+  type UserRef,
 } from "./excelImport";
+import { isCurrentWorkbookFormat } from "./listCell";
 
 interface ImportDialogProps {
   open: boolean;
@@ -52,7 +58,8 @@ export default function ImportDialog({
   preSelectedType,
   tagGroups = [],
 }: ImportDialogProps) {
-  const { t } = useTranslation(["inventory", "common"]);
+  const { t } = useTranslation(["inventory", "common", "cards"]);
+  const { user } = useAuthContext();
   const { calculatedFields } = useCalculatedFields();
   const fileRef = useRef<HTMLInputElement>(null);
   const [step, setStep] = useState<Step>("upload");
@@ -93,14 +100,71 @@ export default function ImportDialog({
     try {
       const buffer = await file.arrayBuffer();
       const parsed = parseWorkbookSheets(buffer, allTypes);
-      // Fetch existing relations so we can compute relation diffs.
-      // We pull all relations once — bulk filter happens client-side.
-      let existingRelations: Relation[] = [];
-      try {
-        existingRelations = await api.get<Relation[]>("/relations");
-      } catch {
-        existingRelations = [];
+      const typeKeysInFile = new Set<string>();
+      for (const sheet of parsed.sheets) {
+        if (sheet.typeHint) typeKeysInFile.add(sheet.typeHint);
+        for (const row of sheet.rows) {
+          const rowType = String(row["type"] ?? row["Type"] ?? "").trim();
+          if (rowType && allTypes.some((ct) => ct.key === rowType)) typeKeysInFile.add(rowType);
+        }
       }
+      if (preSelectedType) typeKeysInFile.add(preSelectedType);
+
+      // An import creates cards, so every type in the workbook has to clear
+      // this role's per-type create permission (discussion #1068). Failing
+      // here means the user sees which sheet to drop instead of a 403 after
+      // uploading and mapping the whole file — the server refuses it too.
+      const deniedTypes = [...typeKeysInFile].filter(
+        (typeKey) => !hasTypePermission(user, "inventory.create", typeKey),
+      );
+      if (deniedTypes.length > 0) {
+        setParseError(
+          t("cards:import.noTypePermission", { types: deniedTypes.sort().join(", ") }),
+        );
+        return;
+      }
+      // Fetch existing relations so we can compute relation diffs — scoped to
+      // the relation types that can touch a card type present in the workbook.
+      // That's a superset of what the diff needs, so the outcome is unchanged;
+      // it just no longer pulls every relation in the instance.
+      const relevantRelTypeKeys = relationTypes
+        .filter(
+          (rt) =>
+            typeKeysInFile.has(rt.source_type_key) || typeKeysInFile.has(rt.target_type_key),
+        )
+        .map((rt) => rt.key);
+      let existingRelations: Relation[] = [];
+      if (relevantRelTypeKeys.length > 0) {
+        try {
+          existingRelations = await api.get<Relation[]>(
+            `/relations?types=${encodeURIComponent(relevantRelTypeKeys.join(","))}`,
+          );
+        } catch {
+          existingRelations = [];
+        }
+      }
+      // Users + per-type stakeholder roles resolve `stakeholder:<role>`
+      // columns. Fetch failures degrade to "no stakeholder sync" (unresolved
+      // entries surface as warnings), never a blocked import.
+      let users: UserRef[] = [];
+      try {
+        users = await api.get<UserRef[]>("/users");
+      } catch {
+        users = [];
+      }
+      const stakeholderRolesByType: StakeholderRolesByType = {};
+      await Promise.all(
+        [...typeKeysInFile].map((key) =>
+          api
+            .get<{ key: string; label: string }[]>(
+              `/stakeholder-roles?type_key=${encodeURIComponent(key)}`,
+            )
+            .then((roles) => {
+              stakeholderRolesByType[key] = roles;
+            })
+            .catch(() => {}),
+        ),
+      );
       const rpt = await validateMultiSheet(
         parsed,
         existingCards,
@@ -110,6 +174,8 @@ export default function ImportDialog({
         preSelectedType,
         tagGroups,
         calculatedFields,
+        users,
+        stakeholderRolesByType,
       );
       setReport(rpt);
       setStep("report");
@@ -224,7 +290,7 @@ export default function ImportDialog({
             {/* Format version banner — surfaces when the file was exported
                 from an older Turbo EA version. Non-blocking — the user
                 can still proceed but we want them to eyeball the diff. */}
-            {report.meta?.formatVersion && report.meta.formatVersion !== "2" && (
+            {report.meta?.formatVersion && !isCurrentWorkbookFormat(report.meta.formatVersion) && (
               <Alert severity="warning" sx={{ mb: 2 }}>
                 {t("import.formatVersionBanner", {
                   version: report.meta.formatVersion,
@@ -384,7 +450,13 @@ export default function ImportDialog({
                                 </TableCell>
                               ) : null}
                               <TableCell sx={{ whiteSpace: "nowrap", color: "text.secondary" }}>
-                                {field.replace(/^attr_/, "").replace(/^lifecycle_/, "lifecycle: ")}
+                                {/* One prefix per key: an attribute named
+                                    `lifecycle_…` is not a lifecycle column. */}
+                                {field.replace(
+                                  // Stryker disable next-line Regex: every key the change table carries starts with its prefix (`attr_`, `lifecycle_`, `stakeholder_`) or has none, so an unanchored match is the same match
+                                  /^(?:attr_|(lifecycle|stakeholder)_)/,
+                                  (_m, kind?: string) => (kind ? `${kind}: ` : ""),
+                                )}
                               </TableCell>
                               <TableCell sx={{ color: "text.secondary", wordBreak: "break-word", maxWidth: 200 }}>
                                 <span style={{ textDecoration: "line-through", opacity: 0.6 }}>
@@ -448,7 +520,7 @@ export default function ImportDialog({
               <MaterialSymbol
                 icon={result.failed > 0 ? "warning" : "check_circle"}
                 size={48}
-                color={result.failed > 0 ? "#ff9800" : "#4caf50"}
+                color={result.failed > 0 ? STATUS_COLORS.warning : STATUS_COLORS.success}
               />
               <Typography variant="h6" sx={{ mt: 1 }}>
                 {t("import.complete")}
@@ -478,10 +550,30 @@ export default function ImportDialog({
                   icon={<MaterialSymbol icon="link_off" size={14} />}
                 />
               )}
-              {(result.failed > 0 || result.relationsFailed > 0) && (
+              {result.stakeholdersAdded > 0 && (
+                <Chip
+                  label={t("import.stakeholdersAddedCount", { count: result.stakeholdersAdded })}
+                  color="success"
+                  size="small"
+                  icon={<MaterialSymbol icon="person_add" size={14} />}
+                />
+              )}
+              {result.stakeholdersRemoved > 0 && (
+                <Chip
+                  label={t("import.stakeholdersRemovedCount", {
+                    count: result.stakeholdersRemoved,
+                  })}
+                  color="warning"
+                  size="small"
+                  icon={<MaterialSymbol icon="person_remove" size={14} />}
+                />
+              )}
+              {(result.failed > 0 ||
+                result.relationsFailed > 0 ||
+                result.stakeholdersFailed > 0) && (
                 <Chip
                   label={t("import.failedCount", {
-                    count: result.failed + result.relationsFailed,
+                    count: result.failed + result.relationsFailed + result.stakeholdersFailed,
                   })}
                   color="error"
                   size="small"

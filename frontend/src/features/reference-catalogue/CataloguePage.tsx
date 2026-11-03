@@ -2,11 +2,12 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Fab from "@mui/material/Fab";
 import Fade from "@mui/material/Fade";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 import Box from "@mui/material/Box";
 import Stack from "@mui/material/Stack";
 import Paper from "@mui/material/Paper";
 import Typography from "@mui/material/Typography";
+import LinkifiedText from "@/components/LinkifiedText";
 import Button from "@mui/material/Button";
 import IconButton from "@mui/material/IconButton";
 import Chip from "@mui/material/Chip";
@@ -21,6 +22,7 @@ import LinearProgress from "@mui/material/LinearProgress";
 import Snackbar from "@mui/material/Snackbar";
 import { api } from "@/api/client";
 import { useAuth } from "@/hooks/useAuth";
+import { canReadType, hasTypePermission } from "@/components/RequirePermission";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import CatalogueBrowser from "./CatalogueBrowser";
 import type {
@@ -52,7 +54,12 @@ export default function CataloguePage({ config }: Props) {
     if (p["*"]) return true;
     return !!p[key];
   };
-  const canCreate = can("inventory.create");
+  // The importer creates cards of exactly one type, so the per-card-type
+  // override for that type decides (discussion #1068).
+  const canCreate = hasTypePermission(user, "inventory.create", config.inventoryCardType);
+  // The catalogue marks which entries already exist as cards of this type, so
+  // a role denied View on it may not open the page (the API refuses it too).
+  const canRead = canReadType(user, config.inventoryCardType);
   const canManageUpdates = can("admin.metamodel");
 
   const [payload, setPayload] = useState<CataloguePayload | null>(null);
@@ -166,10 +173,11 @@ export default function CataloguePage({ config }: Props) {
     }
     setImportProgress({ done: 0, total: batches.length });
 
-    const aggregate: ImportResult = {
+    const aggregate: ImportResult & { failed: NonNullable<ImportResult["failed"]> } = {
       created: [],
       skipped: [],
       relinked: [],
+      failed: [],
       catalogue_version: null,
       auto_relations_created: 0,
     };
@@ -183,6 +191,8 @@ export default function CataloguePage({ config }: Props) {
         aggregate.created.push(...r.created);
         aggregate.skipped.push(...r.skipped);
         aggregate.relinked.push(...r.relinked);
+        // A backend older than 2.158.11 sends no `failed` list.
+        aggregate.failed.push(...(r.failed ?? []));
         aggregate.catalogue_version = r.catalogue_version;
         if (r.auto_relations_created) {
           aggregate.auto_relations_created =
@@ -208,15 +218,26 @@ export default function CataloguePage({ config }: Props) {
           : baseMsg,
       );
       // Retain whatever did land so the user can see partial results in the
-      // dialog and still navigate to the inventory.
+      // dialog and still navigate to the inventory — and reload, so the tree
+      // marks those entries as existing. The selection is kept: the failed
+      // batch can be retried, and the server skips what already exists.
       if (aggregate.created.length > 0 || aggregate.relinked.length > 0) {
         setImportResult(aggregate);
+        await reload();
       }
     } finally {
       setImporting(false);
       setImportProgress(null);
     }
   };
+
+  if (!canRead) {
+    return (
+      <Box sx={{ p: 3 }}>
+        <Alert severity="warning">{t("common:accessDenied.body")}</Alert>
+      </Box>
+    );
+  }
 
   if (loading) {
     return (
@@ -236,6 +257,7 @@ export default function CataloguePage({ config }: Props) {
 
   const v = payload.version;
   const totalCount = v.node_count ?? v.process_count ?? v.value_stream_count ?? nodes.length;
+  const failedEntries = importResult?.failed ?? [];
   const sourceLabel =
     v.source === "remote"
       ? t(`cards:${ns}.sourceRemote`, { version: v.bundled_version })
@@ -375,6 +397,12 @@ export default function CataloguePage({ config }: Props) {
           {importResult ? t(`cards:${ns}.importDoneTitle`) : t(`cards:${ns}.importConfirmTitle`)}
         </DialogTitle>
         <DialogContent>
+          {/* Shown with or without a result: a partial failure has both. */}
+          {importError && (
+            <Alert severity="error" sx={{ mb: 2 }}>
+              {importError}
+            </Alert>
+          )}
           {!importResult && (
             <>
               <Typography variant="body2" sx={{ mb: 1 }}>
@@ -398,11 +426,6 @@ export default function CataloguePage({ config }: Props) {
                   />
                 </Box>
               )}
-              {importError && (
-                <Alert severity="error" sx={{ mt: 2 }}>
-                  {importError}
-                </Alert>
-              )}
             </>
           )}
           {importResult && (
@@ -414,6 +437,23 @@ export default function CataloguePage({ config }: Props) {
                   relinked: importResult.relinked.length,
                 })}
               </Alert>
+              {/* The server refuses an entry whose name another card of the
+                  type already uses at the same level, and reports the entries
+                  beneath a refused parent too; each comes back with its reason. */}
+              {failedEntries.length > 0 && (
+                <Alert severity="warning" sx={{ mb: 2 }}>
+                  {t(`cards:${ns}.importFailedBody`, { count: failedEntries.length })}
+                  <Box component="ul" sx={{ m: 0, mt: 1, pl: 2.5 }}>
+                    {failedEntries.map((f) => (
+                      <li key={f.catalogue_id}>
+                        <Typography variant="body2" component="span">
+                          <strong>{f.catalogue_id}</strong> — {f.reason}
+                        </Typography>
+                      </li>
+                    ))}
+                  </Box>
+                </Alert>
+              )}
               {/* Per-catalogue services emit `auto_relations_created` —
                   surface it as a secondary line so the user can see how
                   many cross-references landed automatically. */}
@@ -593,7 +633,7 @@ function DetailDialog({ node, byId, byParent, onOpen, onClose, config }: DetailD
 
         {node.description && (
           <Typography variant="body1" sx={{ mb: 2 }}>
-            {node.description}
+            <LinkifiedText text={node.description} />
           </Typography>
         )}
 
@@ -684,7 +724,11 @@ function DetailTreeNode({
           </Tooltip>
         )}
         <span className="tcc-tree-name">{node.name}</span>
-        {node.description && <span className="tcc-tree-desc">{node.description}</span>}
+        {node.description && (
+          <span className="tcc-tree-desc">
+            <LinkifiedText text={node.description} />
+          </span>
+        )}
       </div>
       {kids.length > 0 && (
         <div className="tcc-detail-tree-children">
