@@ -44,7 +44,8 @@ upstream's version: the fork adds no release numbers of its own, so the
 6. If step 4 changed the spec, run
    `IMAGE_TAG=sha-<short> deploy/azure-container-apps/fork/apply.sh` once the
    images exist. It keeps the running secrets unless they are given in the
-   environment.
+   environment. On Windows, run it from Git Bash with `PYTHON=python` (the
+   `python3` there is the Microsoft Store alias).
 
 ## Runs without dedicated machines
 

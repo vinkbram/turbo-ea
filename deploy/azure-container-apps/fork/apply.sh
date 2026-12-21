@@ -10,6 +10,12 @@
 # file holds secrets: it is written to a private temp file and removed on exit.
 set -euo pipefail
 
+# On Windows (Git Bash) the Azure CLI ends every -o tsv value with a carriage
+# return, which would end up inside the copied secrets and URLs. tsv() strips it.
+tsv() { "$@" | tr -d '\r'; }
+# python3 on Windows is often only the Microsoft Store alias: PYTHON overrides.
+PYTHON="${PYTHON:-python3}"
+
 RG="${RG:-turboea-rg}"
 APP="${APP:-turbo-ea}"
 STORAGE_ACCOUNT="${STORAGE_ACCOUNT:-vinkbramstorage}"
@@ -17,7 +23,7 @@ FILE_SHARE="${FILE_SHARE:-turbo-ea-data}"
 : "${IMAGE_TAG:?set IMAGE_TAG, e.g. sha-1234567}"
 export IMAGE_TAG
 export IMAGE_REPOSITORY="${IMAGE_REPOSITORY:-ghcr.io/vinkbram/turbo-ea}"
-export PUBLIC_URL="${PUBLIC_URL:-https://$(az containerapp show -g "$RG" -n "$APP" --query properties.configuration.ingress.fqdn -o tsv)}"
+export PUBLIC_URL="${PUBLIC_URL:-https://$(tsv az containerapp show -g "$RG" -n "$APP" --query properties.configuration.ingress.fqdn -o tsv)}"
 export POSTGRES_HOST="${POSTGRES_HOST:-vinkbram-pg.postgres.database.azure.com}"
 export POSTGRES_DB="${POSTGRES_DB:-turboea}"
 export POSTGRES_USER="${POSTGRES_USER:-pgadmin}"
@@ -26,9 +32,9 @@ export POSTGRES_USER="${POSTGRES_USER:-pgadmin}"
 # value the pre-2.x single-container layout carried.
 current() {
   local secret="$1" envname="$2" v
-  v="$(az containerapp secret show -g "$RG" -n "$APP" --secret-name "$secret" --query value -o tsv 2>/dev/null || true)"
+  v="$(tsv az containerapp secret show -g "$RG" -n "$APP" --secret-name "$secret" --query value -o tsv 2>/dev/null || true)"
   if [ -z "$v" ]; then
-    v="$(az containerapp show -g "$RG" -n "$APP" \
+    v="$(tsv az containerapp show -g "$RG" -n "$APP" \
       --query "properties.template.containers[].env[?name=='$envname'].value | [] | [0]" -o tsv)"
   fi
   printf '%s' "$v"
@@ -41,10 +47,10 @@ for v in SECRET_KEY POSTGRES_PASSWORD AZURE_STORAGE_CONNECTION_STRING; do
 done
 
 # /app/data: the file share and the environment's link to it (both idempotent).
-KEY="$(az storage account keys list -g "$RG" -n "$STORAGE_ACCOUNT" --query '[0].value' -o tsv)"
+KEY="$(tsv az storage account keys list -g "$RG" -n "$STORAGE_ACCOUNT" --query '[0].value' -o tsv)"
 az storage share-rm create -g "$RG" --storage-account "$STORAGE_ACCOUNT" -n "$FILE_SHARE" \
   --quota 50 -o none 2>/dev/null || true
-ENV_NAME="$(az containerapp show -g "$RG" -n "$APP" --query properties.managedEnvironmentId -o tsv | sed 's|.*/||')"
+ENV_NAME="$(tsv az containerapp show -g "$RG" -n "$APP" --query properties.managedEnvironmentId -o tsv | sed 's|.*/||')"
 az containerapp env storage set -g "$RG" -n "$ENV_NAME" --storage-name data \
   --azure-file-account-name "$STORAGE_ACCOUNT" --azure-file-account-key "$KEY" \
   --azure-file-share-name "$FILE_SHARE" --access-mode ReadWrite -o none
@@ -52,7 +58,7 @@ az containerapp env storage set -g "$RG" -n "$ENV_NAME" --storage-name data \
 umask 077
 RENDERED="$(mktemp)"
 trap 'rm -f "$RENDERED"' EXIT
-python3 - "$(dirname "$0")/containerapp.yaml" "$RENDERED" <<'EOF'
+"$PYTHON" - "$(dirname "$0")/containerapp.yaml" "$RENDERED" <<'EOF'
 import json, os, re, sys
 src = open(sys.argv[1], encoding="utf-8").read()
 # A placeholder that is a whole value becomes a JSON string, which is a valid
