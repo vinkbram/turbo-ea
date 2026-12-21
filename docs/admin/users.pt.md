@@ -14,7 +14,7 @@ A lista de usuários é um **AG Grid** (o mesmo layout Quartz usado na página d
 | **E-mail** | Endereço de e-mail (usado para login) |
 | **Papel** | Papel atribuído (selecionável inline via dropdown) |
 | **Auth** | Método de autenticação: "Local", "SSO", "SSO + Senha" ou "Configuração Pendente" |
-| **Último login** | Data e hora do último login do usuário. Mostra "—" se o usuário nunca fez login |
+| **Último login** | Data e hora do último login do usuário ou da última utilização de uma sessão iniciada (uma sessão deixada aberta no navegador renova-se sozinha a cada poucos minutos). Mostra "—" se o usuário nunca fez login. |
 | **Status** | Ativo ou Desabilitado |
 | **Ações** | Editar, ativar/desativar ou excluir o usuário |
 
@@ -29,7 +29,7 @@ Uma barra lateral de duas abas (**Filtros** e **Colunas**) fica à esquerda da g
 - **Apenas configuração de senha pendente** — interruptor rápido para encontrar usuários convidados que ainda não concluíram o onboarding.
 - Aba **Colunas** — mostrar/ocultar colunas individuais.
 
-O estado do filtro, colunas visíveis, largura da barra lateral e seu estado recolhido são persistidos **por usuário** em `localStorage` sob a chave `turboea_usersAdmin` — sobrevivem a logouts e recargas de página.
+O estado do filtro, colunas visíveis, largura das colunas, largura da barra lateral e seu estado recolhido são persistidos **por usuário** em `localStorage` sob a chave `turboea_usersAdmin` — sobrevivem a logouts e recargas de página. **Redefinir** → **Repor larguras** na aba **Colunas** devolve todas as colunas à largura predefinida, e uma célula cujo texto está cortado mostra-o por inteiro ao passar o cursor.
 
 #### Criando um Usuário
 
@@ -38,7 +38,7 @@ O estado do filtro, colunas visíveis, largura da barra lateral e seu estado rec
    - **Nome de Exibição** (obrigatório): O nome completo do usuário
    - **E-mail** (obrigatório): O endereço de e-mail que eles usarão para fazer login
    - **Senha** (opcional): Deixe em branco para que o usuário escolha a própria senha no primeiro login. Se o SSO estiver habilitado, um usuário sem senha pode entrar pelo provedor SSO
-   - **Papel**: Selecione o papel a atribuir (Admin, Membro, Visualizador ou qualquer papel personalizado)
+   - **Papel**: Selecione o papel a atribuir (Admin, Membro, Visualizador ou qualquer papel personalizado). O papel marcado como **Padrão** na aba **Papéis** vem pré-selecionado.
    - **Enviar e-mail de convite**: Marque para enviar uma notificação por e-mail ao usuário com instruções de login
 3. Clique em **Criar usuário** para criar a conta.
 
@@ -78,6 +78,8 @@ Use as caixas de seleção das linhas na tabela de usuários para selecionar vá
 - **Excluir** — excluir permanentemente os usuários selecionados (apenas usuários desativados são removidos; os usuários ativos na seleção são ignorados com uma explicação)
 
 A salvaguarda do «último administrador» se aplica: alterações de função em massa que deixariam zero administradores ativos são recusadas. O mesmo vale para a desativação ou exclusão do último administrador. Pelo mesmo motivo, a sua própria conta é ignorada nas alterações de função e nas desativações em massa.
+
+Eliminar um utilizador, individualmente ou em massa, também o remove de todos os cards em que detém um papel de parte interessada. Cada remoção fica registada na aba **Histórico** desse card, e a pontuação de qualidade dos dados do card é recalculada de imediato — a um card cujo único titular de um [papel de parte interessada obrigatório](metamodel.md#required-stakeholder-roles) foi eliminado passa então a faltar esse papel.
 
 #### Importar usuários a partir de uma planilha
 
@@ -121,6 +123,10 @@ A aba de **Papéis** permite gerenciar papéis em nível de aplicação. Cada pa
 | **Visualizador** | Acesso somente leitura em todas as áreas |
 
 Papéis personalizados podem ser criados com controle granular de permissões sobre inventário, relacionamentos, partes interessadas, comentários, documentos, diagramas, BPM, relatórios e mais.
+
+Um papel pode ser marcado como papel **padrão**. Toda conta nova começa com ele: usuários que se registram ou entram pela primeira vez via SSO, usuários convidados a partir da aba **Partes interessadas** de um card e o papel pré-selecionado no diálogo **Criar usuário**. Um papel com acesso administrativo total não pode ser o padrão.
+
+**Comentar decisões de arquitetura** (`adr.comment`) e **Comentar documentos SoAW** (`soaw.comment`) permitem a um papel publicar, responder, resolver e reabrir tópicos na discussão de uma decisão ou de um Statement of Architecture Work. Ambas estão ativadas para os papéis Admin, BPM Admin e Membro e desativadas para Visualizador; numa instalação atualizada, todos os papéis existentes que já podiam editar ou assinar esses documentos receberam-nas. Os signatários de um documento podem sempre comentá-lo, seja qual for o seu papel. Ver [Discussão](../guide/grc.md#decision-discussion).
 
 A permissão **Gerir os painéis da página inicial** (`admin.dashboards`, concedida por predefinição ao papel Admin) permite a um papel personalizar a página inicial: editar os widgets e o esquema de todos os painéis; criar, duplicar, ocultar, reordenar, repor e eliminar painéis; e escolher que papéis veem cada um. Ver um painel não exige nenhuma permissão especial — cada widget nele continua a exigir a sua (por exemplo, `reports.ea_dashboard` para os gráficos da Visão geral). Ver [Personalizar painéis](../guide/dashboard.md#customizing-dashboards).
 

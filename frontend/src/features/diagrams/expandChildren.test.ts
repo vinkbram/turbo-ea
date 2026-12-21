@@ -1,5 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { edgeIncoming, groupRelationsByOtherCard, pruneDeletedRelations } from "./expandChildren";
+import {
+  drawnEdgeIncoming,
+  edgeIncoming,
+  groupRelationsByOtherCard,
+  pruneDeletedRelations,
+  relationsInEffect,
+} from "./expandChildren";
 import type { ExpandChildData } from "./drawio-shapes";
 import type { Relation } from "@/types";
 
@@ -185,5 +191,78 @@ describe("edgeIncoming", () => {
   it("falls back to the stored row when the relation type is unknown", () => {
     const r = stored(IF, APP);
     expect(edgeIncoming(r, APP.id, undefined)).toBe(true);
+  });
+});
+
+describe("relationsInEffect", () => {
+  const at = Date.parse("2027-06-01");
+
+  it("keeps undated relations and those in effect on the day, in order", () => {
+    const rels = [
+      rel({ id: "a", type: "t" }),
+      rel({ id: "b", type: "t", lifecycle: { active: "2027-06-01" } }),
+      rel({ id: "c", type: "t", lifecycle: { active: "2020-01-01", endOfLife: "2027-06-02" } }),
+    ];
+    expect(relationsInEffect(rels, at).map((r) => r.id)).toEqual(["a", "b", "c"]);
+  });
+
+  it("drops a planned relation and one whose end date has arrived", () => {
+    const rels = [
+      rel({ id: "planned", type: "t", lifecycle: { active: "2027-06-02" } }),
+      rel({ id: "onlyPlan", type: "t", lifecycle: { plan: "2020-01-01" } }),
+      rel({ id: "ended", type: "t", lifecycle: { endOfLife: "2027-06-01" } }),
+      rel({ id: "kept", type: "t" }),
+    ];
+    expect(relationsInEffect(rels, at).map((r) => r.id)).toEqual(["kept"]);
+  });
+
+  it("reads today when no day is given", () => {
+    const rels = [
+      rel({ id: "past", type: "t", lifecycle: { endOfLife: "2000-01-01" } }),
+      rel({ id: "now", type: "t", lifecycle: { active: "2000-01-01", endOfLife: "2999-01-01" } }),
+    ];
+    expect(relationsInEffect(rels).map((r) => r.id)).toEqual(["now"]);
+  });
+});
+
+describe("drawnEdgeIncoming — the stale check's and the notation conversion's formula", () => {
+  const relation = { source_id: "a", target_id: "b" };
+
+  it("is false for an edge drawn the relation's way, true for one drawn against it", () => {
+    expect(drawnEdgeIncoming({ sourceCardId: "a", targetCardId: "b" }, relation, false)).toBe(false);
+    expect(drawnEdgeIncoming({ sourceCardId: "b", targetCardId: "a" }, relation, false)).toBe(true);
+  });
+
+  it("reads a row stored against its type on the type's axis", () => {
+    expect(drawnEdgeIncoming({ sourceCardId: "a", targetCardId: "b" }, relation, true)).toBe(true);
+    expect(drawnEdgeIncoming({ sourceCardId: "b", targetCardId: "a" }, relation, true)).toBe(false);
+  });
+
+  it("does not read an edge between other cards as reversed", () => {
+    expect(drawnEdgeIncoming({ sourceCardId: "b", targetCardId: "c" }, relation, false)).toBe(false);
+    // Into the relation's source from a third card: not the relation drawn backwards.
+    expect(drawnEdgeIncoming({ sourceCardId: "c", targetCardId: "a" }, relation, false)).toBe(false);
+  });
+});
+
+describe("pruneDeletedRelations keeps each relation's ArchiMate line", () => {
+  it("promotes a surviving extra relation with its own mapping", () => {
+    const child: ExpandChildData = {
+      id: "x",
+      name: "X",
+      type: "Application",
+      color: "#0f7eb5",
+      relationType: "relA",
+      relationId: "r1",
+      relationArchimate: { relationship: "serving", inverse: true },
+      extraRelations: [
+        { relationType: "relB", relationId: "r2", relationArchimate: { relationship: "flow" } },
+        { relationType: "relC", relationId: "r3" },
+      ],
+    };
+    const [out] = pruneDeletedRelations([child], new Set(["r1"]));
+    expect(out.relationId).toBe("r2");
+    expect(out.relationArchimate).toEqual({ relationship: "flow" });
+    expect(out.extraRelations).toEqual([{ relationType: "relC", relationId: "r3" }]);
   });
 });

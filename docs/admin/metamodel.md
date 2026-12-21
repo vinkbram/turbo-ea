@@ -34,11 +34,12 @@ Click **+ New Type** to create a custom card type. Configure:
 
 | Field | Description |
 |-------|-------------|
-| **Key** | Unique identifier (lowercase, no spaces) — cannot be changed after creation |
+| **Key** | Unique identifier: a letter followed by letters and digits, with no spaces or other characters (for example `myCustomType`) — cannot be changed after creation |
 | **Label** | Display name shown in the UI |
 | **Icon** | Google Material Symbol icon name |
 | **Color** | Brand color for the type (used in inventory, reports, and diagrams) |
 | **Category** | The architecture layer the type is grouped under — pick an existing category or type a new name to create one (see [Categories](#categories-architecture-layers)) |
+| **ArchiMate element** | Optional: the ArchiMate element cards of this type are drawn as on ArchiMate diagrams (see [ArchiMate® mapping](#archimate-mapping)) |
 | **Has Hierarchy** | Whether cards of this type can have parent/child relationships |
 
 ### Editing a Type
@@ -47,7 +48,7 @@ Click any type to open the **Type Detail Drawer**. Here you can configure:
 
 #### Type Color
 
-Every card type — including the built-in ones — has a customizable color used across the inventory, reports, dependency views, and diagrams. This lets you align Turbo EA with your organization's visual conventions (for example TOGAF/ArchiMate palettes: business elements in yellow/orange, applications in blue).
+Every card type — including the built-in ones — has a customizable color used across the inventory, reports, dependency views, and diagrams. This lets you align Turbo EA with your organization's visual conventions. To colour every mapped card type by its ArchiMate® layer in one step, use **Apply ArchiMate colours** (see [ArchiMate colours](#archimate-colours)).
 
 - Pick a color with the color swatch in the drawer. A hint appears when the chosen color has very low contrast against light or dark backgrounds.
 - Built-in types show a **reset** button next to the color swatch whenever the color differs from the Turbo EA default, so you can always return to the standard palette.
@@ -64,12 +65,14 @@ Fields define the custom attributes available on cards of this type. Each field 
 | **Label** | Display name |
 | **Type** | text, multiline_text, number, cost, percentage, boolean, date, url, single_select, or multiple_select. A percentage is a number from 0 to 100, shown as a progress bar and edited with a slider or typed exactly. A boolean is chosen from a Yes / No list, with **None** to clear it, and shows as a green *Yes* or blue *No* pill, or as — when unset, which the Inventory's **(empty)** filter matches |
 | **Options** | For select fields: the available choices with labels and optional colors. Reorder them with the up and down arrows beside each option: menus and filters list the options in that order, and the chips of a multi-select value follow it on every card. |
-| **Help text** | Optional guidance shown as a collapsible note under the field while a card is edited. It is written per language and can be set by any metamodel admin; on a field contributed by an extension it is read-only |
+| **Help text** | Optional guidance for the field. While a card is read it appears as an info icon beside the field's label (hover or focus it to read the text) and as a tooltip on the field's column header in the Inventory; while a card is edited the same icon sits beside the field. It is written per language and can be set by any metamodel admin; on a field contributed by an extension it is read-only |
 | **Required** | Whether the field is mandatory — see the enforcement rules below |
 | **Data quality** | Each field's contribution to the score is managed in the **Data quality** panel — see [Data quality scoring](#data-quality-scoring) below |
 | **Read-only** | Prevents manual editing (useful for calculated fields) |
 
-**How Required is enforced.** Creating a card never requires these fields — cards can be created quickly and completed later. While any required field is still empty, the card's data-quality score is pinned to **0** and the card detail page shows a warning banner listing what must be filled. When a card section is edited, it cannot be saved until the required fields in it are filled, and the API rejects clearing a required field that already has a value. Boolean and read-only (calculated) fields are exempt.
+**How Required is enforced.** Creating a card never requires these fields — cards can be created quickly and completed later. While any required field is still empty, the card's data-quality score is pinned to **0** and the card detail page shows a warning banner listing what must be filled. When a card section is edited, a required field that is still empty is marked with a note but does not stop the section from being saved, so a card can be completed one field at a time; emptying a required field that already has a value is refused, both in the editor and by the API. Boolean and read-only (calculated) fields are exempt.
+
+The built-in Description, Lifecycle and Subtype are not fields, but each has a row of its own in the card-type editor with an edit button, where it can be made required (see [Required built-in attributes](#required-built-in-attributes)).
 
 Click **+ Add Field** to create a new field, or click an existing field to edit it in the **Field Editor Dialog**.
 
@@ -102,7 +105,7 @@ IDs are **globally unique, read-only, and never reused or changed** once assigne
 
 A card's **data quality** score is a weighted measure of how complete it is. Every contributing factor — each field plus five built-in factors — is managed in one place: the **Data quality** tab of the card-type editor. (The editor is organised into tabs — Main, Relations, Stakeholder roles, and Data quality — with translations available from the icon in the header.)
 
-**Mandatory fields override the score.** While any required field on a card is still empty, its score is pinned to **0** regardless of the weights — the weighted calculation only applies once every required field is filled (boolean and read-only fields are exempt; see the **Required** setting above).
+**Mandatory fields override the score.** While any required field on a card is still empty, its score is pinned to **0** regardless of the weights — the weighted calculation only applies once every required field is filled (boolean and read-only fields are exempt; see the **Required** setting above). The same holds for a [required built-in attribute](#required-built-in-attributes) that is still empty, and for a [required stakeholder role](#required-stakeholder-roles) that nobody holds on the card.
 
 A field counts as filled as soon as it holds a value. For a yes/no field both **Yes** and **No** count — only **None** is empty — and a number field counts when it holds 0.
 
@@ -113,13 +116,64 @@ Each factor has an importance set with a simple slider across four tiers, which 
 - **Important (2)** — counts twice as much.
 - **Critical (3)** — counts three times as much.
 
-The panel lists the five **built-in factors** — **Description**, **Lifecycle** (whether any lifecycle date is set), **mandatory Relations**, **mandatory Tags**, and **Stakeholder roles** (a single slot, filled as soon as anyone is assigned to the card in a role that counts toward data quality) — followed by every field grouped by its section, each with the same slider. For example, set **Lifecycle** to *Ignore* for a type whose cards legitimately never carry dates, so they are not penalized.
+The panel lists the five **built-in factors** — **Description**, **Lifecycle** (whether any lifecycle date is set), **mandatory Relations**, **mandatory Tags**, and **Stakeholder roles** (a single slot, filled as soon as anyone is assigned to the card in a role that counts toward data quality) — followed by every field grouped by its section, each with the same slider. For example, set **Lifecycle** to *Ignore* for a type whose cards legitimately never carry dates, so they are not penalized. An importance of *Ignore* only takes a factor out of the weighted score: if Description or Lifecycle is also a [required built-in attribute](#required-built-in-attributes), an empty one still pins the score to 0, and so does a [required stakeholder role](#required-stakeholder-roles) nobody holds, whatever the importance of **Stakeholder roles**.
 
-A **score composition** bar at the top of the tab shows each factor's share of the maximum possible score, so you can see at a glance which factors dominate. In the **Main** tab's card layout, each field — and the built-in Description, Lifecycle and Relations sections — shows a small badge with its current tier number, so you can see the weighting without leaving that tab.
+A **score composition** bar, below the [approval requirements](#approval-requirements), shows each factor's share of the maximum possible score, so you can see at a glance which factors dominate. In the **Main** tab's card layout, each field — and the built-in Description, Lifecycle and Relations sections — shows a small badge with its current tier number, so you can see the weighting without leaving that tab.
 
 Users see the result factor by factor on the card itself: hovering the data quality ring lists the slots that would raise the score most, and clicking it opens the full breakdown (see [Card Details](../guide/card-details.md#card-header)).
 
 Changing any importance immediately re-scores every existing card of that type. New fields default to *Normal*, so they count toward the score as soon as you add them.
+
+#### Approval requirements
+
+A card can always be approved only once its **mandatory relations** and **mandatory tag groups** are in place. Two further rules can be switched on per card type, in the **Approval requirements** block at the top of the card-type editor's **Data quality** tab. Both are **off by default**. Each change is saved as soon as it is made — a switch when you toggle it, the minimum score when you leave the field or press Enter — so there is no **Save** button to press.
+
+- **Required fields must be filled** — a card cannot be approved while any of its required fields is empty. Required means the field's **Required** setting (see [Fields](#fields)); fields hidden for the card's subtype, yes/no fields and read-only fields never count. The [required built-in attributes](#required-built-in-attributes) and [required stakeholder roles](#required-stakeholder-roles) count too. An empty required field or built-in attribute, or a required role nobody holds, already pins the card's data quality score to **0**, so it also fails any minimum score below.
+- **Minimum data quality** — a card cannot be approved while its score is below the percentage you set in **Minimum score** (1–100), the field that appears once the switch is on. The comparison uses the score as users see it on the card, rounded to a whole percentage: with a minimum of 70, a card showing 70% passes and one showing 69% does not.
+
+The rules apply **only at the moment a card is approved**:
+
+- Cards that are already approved stay approved. Switching a rule on, raising the minimum, or a score that later drops does not revoke any approval. Editing an approved card still changes it to **Broken**, as before, and it then has to meet the rules to be approved again.
+- **Reject** and **Reset to Draft** are never blocked.
+- The same check applies everywhere a card can be approved: the **Approve** action on the card, approving several cards with [Mass Edit](../guide/inventory.md#mass-edit), creating cards in bulk through the API, and the [MCP server](mcp.md). When something is missing, users see the **Approve** action disabled with a list of what is missing, each entry taking them to where it is filled (see [Approval Workflow](../guide/card-details.md#approval-workflow)).
+
+**Choosing between the two rules.** Use **required fields**, [required built-in attributes](#required-built-in-attributes) and [required stakeholder roles](#required-stakeholder-roles) for the few things that must be known before anyone signs off — an owner, a description, a business criticality, a hosting type. Use a **minimum score** when what matters is that the card is complete overall, without insisting on any single field. They can be combined. A minimum only makes sense if every card of the type can reach it: a slot that does not apply to some cards should not count against them. Give it an importance of *Ignore* (see [Data quality scoring](#data-quality-scoring)), hide the field for the subtypes it does not fit, or mark a mandatory relation as not required for a subtype (see [Subtypes](#subtypes-sub-templates)).
+
+!!! warning "Do not make a field required if nobody can fill it by hand"
+    A field that is not read-only but is set only by an installed extension or by the PPM module cannot be filled in from the card. If such a field is marked **Required** while **Required fields must be filled** is on, cards whose field is still empty cannot be approved until the extension or PPM fills it. Leave such fields optional.
+
+#### Required built-in attributes { #required-built-in-attributes }
+
+Description, Lifecycle and Subtype are built into every card rather than defined as fields, but the card-type editor shows each of them as a field row, in the same box as a custom field, where that attribute is configured:
+
+| Attribute | Where its row is |
+|-----------|------------------|
+| **Description** | **Main** tab, card layout, in the **Description** section, under **Name** |
+| **Lifecycle** | **Main** tab, card layout, in the **Lifecycle** section |
+| **Subtype** | **Main** tab, under the **Subtypes** heading, above the list of subtypes |
+
+A required attribute's row carries the same dot as a required field. Hover the row, or move the keyboard focus onto it, and click its **edit** button to open **Edit built-in attribute**. Like the [Field Editor Dialog](#fields), it shows the attribute's **Key**, **Label** and **Type**, but these are read-only: only **Required** can be changed. Click **Save** to apply the change, or **Cancel** to leave the attribute as it was. All three are off by default.
+
+A required built-in attribute behaves like a required field:
+
+- While it is empty, the card's data quality score is pinned to **0** and the card detail page's warning banner names it, as does the data quality breakdown.
+- With **Required fields must be filled** switched on (see [Approval requirements](#approval-requirements)), a card cannot be approved while it is empty, and it is listed among what is missing. A minimum data quality score also fails, since the score is 0.
+
+What counts as filled:
+
+| Attribute | Filled when |
+|-----------|-------------|
+| **Description** | The description is not blank |
+| **Lifecycle** | At least one lifecycle date is set |
+| **Subtype** | A subtype is chosen |
+
+Stakeholders are not a built-in attribute: they are required one role at a time, with the **Required** switch of each stakeholder role (see [Required stakeholder roles](#required-stakeholder-roles)).
+
+A requirement that no card could meet does not apply. **Required** cannot be switched on for **Description** or **Lifecycle** while that section is hidden from card detail, nor for **Subtype** on a card type with no subtypes; the dialog says why. A requirement that was already on can always be switched off and saved, so you do not have to show the section again or add a subtype just to clear it. While a section is hidden, its row stays in the card layout for that reason. Setting the matching factor's importance to *Ignore* does not lift a requirement.
+
+Unlike a required field, a required built-in attribute that is already filled can still be emptied — a description cleared, a lifecycle's dates removed. Editing an approved card still changes it to **Broken**, and it then has to meet the rules again to be approved.
+
+Saving a change re-scores the type's existing cards straight away. Cards that are already approved stay approved.
 
 #### Subtypes (Sub-Templates)
 
@@ -146,9 +200,17 @@ A relation marked mandatory on the card type applies to every card of that type.
 
 Define custom roles for this type (e.g., "Application Owner", "Technical Owner"). Each role carries **card-level permissions** that are combined with the user's app-level role when accessing a card. See [Users & Roles](users.md) for more on the permission model.
 
+A type you create starts with two roles, **Responsible** and **Observer**, with the same permissions they have on the built-in types. Edit, archive or delete them like any other role. Adding your own roles keeps them.
+
+Use the **up** and **down** arrows on a role to change its place in the list. A card's **Stakeholders** tab and the role picker show the roles in this order. Roles that don't count toward data quality (see **Counts toward data quality** below) always come last on a card, under **Following this card**, so the people who only follow a card are never mistaken for its owners.
+
 Each role has a **key** (the identifier stored on cards, used by the `stakeholder:<role_key>` import/export columns) and a **label** (what users see). The key follows the same convention as every other metamodel key — letters and digits only, starting with a letter, 3–50 characters, conventionally camelCase such as `businessArchitect`. It is filled in automatically from the label, so you rarely need to type one.
 
+Give a role a **description** to say what it means in your organisation — what a *Contract Owner* signs, what a *Technical Owner* answers for. Users see it as an info icon beside the role on a card's **Stakeholders** tab, under the role's name in the role picker, as a tooltip on the role's column header in the Inventory, in **My roles** on the dashboard and in the stakeholder directory. The description is translated per language like the label: each enabled language has its own description field under **Translations** in the role editor, and the type's **Translation Dialog** lists it too. A language left empty falls back to the English description. The built-in roles (**Responsible**, **Observer**, the two application owners, **IT Project Manager** and **Process Owner**) come with a description in every language that you can edit or clear like any other, and the drawer's **Save** button in the header also saves a role you are editing on this tab.
+
 Each role also carries a **Counts toward data quality** switch. The data-quality score has a single stakeholders slot, and it is filled as soon as anyone is assigned to the card in a role where this is on. Turn it off for purely passive roles — the built-in **Observer** ships with it off, so watching a card never stands in for owning it. A type whose roles all have it off contributes no stakeholders slot at all. Flipping the switch re-scores every card of the type straight away.
+
+A role's permissions also decide whether its holders see a card's **cost fields**. Users whose app-level role holds `costs.view` see costs on every card. For everyone else, tick **card.view_costs** on a stakeholder role: its holders then see the costs of the cards they hold that role on, and can change them when the role can also edit. The built-in roles ship with it on, except **Observer** — anyone who can view a card can make themselves its Observer with **Observe this card**, so whatever the Observer role allows is open to all of them, and the role editor says so on that role. A role you create starts with it off. Keep in mind who can hand a role out: a user who may manage stakeholders (the `stakeholders.manage` permission, or a stakeholder role with **card.manage_stakeholders**) can assign a role that shows costs to anyone, themselves included. Where costs must stay closed to such users, take that permission away from them or untick **card.view_costs** on the roles they can assign.
 
 Roles can be removed in two ways:
 
@@ -156,6 +218,20 @@ Roles can be removed in two ways:
 - **Delete** — permanent, and only offered while the role is unused. Turbo EA refuses to delete a role that anyone holds on a card of this type, that a survey targets, or that is the type's last remaining active role; the confirmation dialog says which of these applies and offers to archive it instead. This is the way to clean up a role that was created by mistake.
 
 A role's key can be corrected as long as **nobody holds the role** — surveys that target it follow the rename automatically, and renaming the type's only role is fine since the role survives it. Once someone holds the role, the key is locked and the field explains why. Roles created before this convention keep the key they already have and go on working; only a new or changed key is checked.
+
+##### Required stakeholder roles { #required-stakeholder-roles }
+
+Each role also carries a **Required** switch, in the role's edit form and in the **New Stakeholder Role** form, below **Counts toward data quality**. It is off by default. Switch it on when every card of the type must have someone in that role — a *Business Application Owner* for each application, say. In the role list, a required role shows a **Required** chip.
+
+A card is missing a required role while nobody holds that role on it. Then, as for an empty required field:
+
+- the card detail page's warning banner names it (for example *Stakeholder: Business Application Owner*), as does the data quality breakdown;
+- the card's data quality score is pinned to **0**;
+- with **Required fields must be filled** switched on (see [Approval requirements](#approval-requirements)), the card cannot be approved, and the approval menu lists the role; clicking it opens the card's **Stakeholders** tab.
+
+On the card's **Stakeholders** tab a required role is marked with the same red asterisk as a required field, and while nobody holds it, a **Required** chip stands beside *No … assigned*.
+
+**Required** is independent of **Counts toward data quality**: a role can be required without filling the data quality stakeholders slot, and the other way round. Only the role's own holders meet its requirement; someone in another role does not. While a role is archived its requirement does not apply, and its row shows **Archived** rather than **Required**; restoring the role applies it again. Removing the last holder of a required role is allowed; the card is then missing it again. A card that is already approved stays approved. Switching **Required** on or off, archiving, restoring or deleting a required role re-scores every card of the type straight away.
 
 #### Permissions
 
@@ -209,7 +285,7 @@ Click the **Translate** button in the type drawer toolbar to open the **Translat
 - **Sections** — Section headings on the card detail page
 - **Fields** — Field labels and select option labels
 - **Help text** — A field's help text, listed under the field once it has been entered in the field editor. Editing it in English also updates the field's default help
-- **Stakeholder Roles** — Role names displayed in the stakeholder assignment UI
+- **Stakeholder Roles** — Role names and descriptions. A role's description is listed under its name once the role has a description in some language; editing it in English also updates the role's default description
 
 Translations are stored alongside each card type and are resolved at render time using the user's selected locale. Untranslated labels fall back to the English default.
 
@@ -224,7 +300,7 @@ Relation types define the allowed connections between card types. Each relation 
 
 | Field | Description |
 |-------|-------------|
-| **Key** | Unique identifier — suggested from your verb, editable while you create the relation type, and fixed once it exists |
+| **Key** | Unique identifier — suggested from your verb, editable while you create the relation type, and fixed once it exists. The relation type's edit dialog shows it, because it is the name Excel uses: the `rel:<key>` column and the `relation_type` value on the `Relations` sheet (see [Excel Import / Export](../guide/inventory.md#excel-import)) |
 | **Label** | Forward direction label (e.g., "uses") |
 | **Reverse Label** | Backward direction label (e.g., "is used by") |
 | **Source Type** | The card type on the "from" side |
@@ -234,6 +310,10 @@ Relation types define the allowed connections between card types. Each relation 
 Click **+ New Relation Type** to create a relation, or click an existing one to edit its labels and attributes.
 
 Each relation row also carries **Visible** and **Mandatory** switches for *each* of its two ends, naming the card type they apply to: Visible decides whether the relation shows on that type's card detail page, Mandatory whether it must be filled in. A relation type whose two ends are the same card type gets one pair of switches per direction, so the incoming side can be configured separately from the outgoing one.
+
+Switch on **Track lifecycle** — on the relation type's row in the list, or in its create or edit dialog; built-in types included — to give relations of that type their own lifecycle — the card lifecycle's five phases — so a relation can be planned, active or ended independently of the two cards it connects. On card detail, a clock on each relation of that type sets or clears its dates. This is how you model, for example, the same application used by several organisations from different dates: one relation per organisation, each with its own period. A relation that is planned or has ended no longer counts in reports, flags and calculated fields, but stays listed on the card; a planned relation still meets a mandatory relation (and so counts in the data-quality score), an ended one only once the card itself has reached its End of Life (see [When a relation applies](../guide/card-details.md#when-a-relation-applies)). The switch sits on every row of the relation list — the Relations tab and a card type's own Relations tab — after the Visible and Mandatory switches, so you can see which types track it and change it without opening the dialog. It is one setting for the whole relation type: both rows of a type whose two ends are the same card type show and change the same value. The switch only decides whether the lifecycle can be edited on the card: dates a relation already carries — from an import, the API or an extension — are shown and counted whatever it says, and switching it off deletes no dates. A pair of cards has one relation per relation type, so each relation has a single period. Changing the switch is recorded in the Security & admin log.
+
+![Relation list with the Track lifecycle switch on a relation type](../assets/img/en/104_admin_relation_track_lifecycle.png)
 
 The **Label** and **Reverse Label** fields are written in the language you are currently using — the field caption shows which one (for example *Label (English)*). Renaming a relation updates that language everywhere the verb appears: the **Relations** section on a card, the inventory relation columns, reports, portals and diagrams. Other languages keep their own wording until you translate them.
 
@@ -255,7 +335,7 @@ Removing a link type does **not** rewrite the cards already using it: they keep 
 
 Some relations carry extra attributes that you set on each individual link rather than on the relation type. For example, the built-in **Organization → Application** relation ("uses") has a **Usage Type** attribute — set it to **Owner**, **User**, or **Stakeholder** on each link. This lets you model an application that is *owned by* one Organization and *used by* others through a single relation type. The chosen value appears as a coloured chip in the card's **Relations** section; set it when adding the relation, or later via the edit icon on the relation row.
 
-You can also create **several relation types between the same pair of card types** — for example an Organization that *owns* an application alongside one that *uses* it. Prefer an attribute when you are describing variants of a single relationship (it keeps one column in the inventory and one line on a diagram); create a second relation type when the relationships are genuinely different and deserve their own verbs, their own attributes, or their own filters. When a pair carries more than one relation type, the inventory still shows a single column for the related card type, and opening that cell gives you one section per relation type. On a card, each relation type keeps its own section: sections pointing at the same card type are shown together, and a card you have linked through more than one of them is marked *Also …* in each of its sections. A relation type whose two ends are the same card type — an Organization that *has site* another Organization — shows *both* verbs on a card, as two sections, and in the inventory as two filter rows and two editor sections; give such a type a reverse label, or both sections will read alike.
+You can also create **several relation types between the same pair of card types** — for example an Organization that *owns* an application alongside one that *uses* it. Prefer an attribute when you are describing variants of a single relationship (it keeps one column in the inventory and one line on a diagram); create a second relation type when the relationships are genuinely different and deserve their own verbs, their own attributes, or their own filters. When a pair carries more than one relation type, the inventory shows one column per relation type, each headed by its verb and the related card type (*owns Application*, *uses Application*). On a card, each relation type keeps its own section: sections pointing at the same card type are shown together, and a card you have linked through more than one of them is marked *Also …* in each of its sections. A relation type whose two ends are the same card type — an Organization that *has site* another Organization — shows *both* verbs on a card, as two sections, and in the inventory as two columns and two filter rows; give such a type a reverse label, or both sections will read alike.
 
 When a pair carries more than one relation type, reports, portals and surveys can target a specific one: the Portfolio report offers a group-by axis and a filter per relationship, the Capability Map adds a filter per relationship, portal filters and relation sections are labelled with their verb, and a survey's **related to** filter gains a **Via relation** picker. Choosing nothing still means “related through any of them”.
 
@@ -267,6 +347,65 @@ Click the **Manage relation values** (tag) icon on any relation row to edit the 
 - **Add a brand-new type picker** to a relation that has none, using **Add type**, including on built-in relations.
 
 Built-in values (Owner, User, Stakeholder, the flow-direction values, …) are **locked**: they cannot be renamed, recoloured, or deleted. You can, however, **hide** a built-in value so it no longer appears in the picker on cards — an already-set value stays visible. Your own custom values are fully editable and can be removed.
+
+## ArchiMate® mapping
+
+Turbo EA can draw diagrams in [ArchiMate notation](../guide/diagrams.md#archimate-notation), and the dependency view can be shown in [ArchiMate notation](../guide/reports.md#archimate-notation) on screen. What decides how a card or a relation is drawn there is the **mapping** you keep in the metamodel: each card type (and, if you want, each subtype) names the ArchiMate 4 element it is drawn as, and each relation type names the ArchiMate relationship it is drawn as. The built-in types come mapped; every value can be changed or cleared, and custom types can be mapped the same way. A type you leave unmapped keeps Turbo EA's standard shape or arrow on an ArchiMate diagram.
+
+### Card types and subtypes
+
+A card type's element is set inside the card type, in three places, all with the same **ArchiMate element** picker. The list is grouped by ArchiMate layer (Motivation, Strategy, Business, Application, Technology, Implementation and Migration, Common) and can be searched by name; next to each element a small drawing shows how it looks on an ArchiMate diagram, in its layer's colour. Clear the field to leave the type unmapped.
+
+- **When you create the type.** The **Create Card Type** dialog that **+ New Type** opens has an **ArchiMate element** field just below the colour. It is optional: leave it empty and set it later.
+- **In the Type Detail Drawer.** Open a card type: the **ArchiMate element** field sits under **Type Properties**, just below the **Color** and above **Supports Hierarchy (Parent / Child)**, and is saved with the rest of the type.
+- **Per subtype.** A subtype can be drawn as a different element than its card type — a *Hardware* IT Component as a Device, a *SaaS* one as a Technology Service. When you add a subtype with **Add Subtype** in the drawer, an **ArchiMate element** field under the key and label lets you pick it straight away. For an existing subtype, click its chip to open the **Subtype Template** dialog and pick it in the **ArchiMate element** field at the top. Left empty (the field reads *Same as the card type*), the subtype is drawn as the card type's element.
+
+If a value arrived with an imported workspace that this version of Turbo EA does not know, the field shows it under **Not in this ArchiMate version**; it is treated as unmapped until you pick another element.
+
+### Relation types
+
+The create and edit dialogs of a relation type have an **ArchiMate relationship** select (choose **Not mapped** to clear it) and a **Runs from the target to the source** switch.
+
+An ArchiMate relationship has its own direction, and it is not always the direction your relation's verb reads in. The switch says which way round the two fit: off, the ArchiMate relationship runs from the relation's source card type to its target; on, it runs from the target to the source. The sentence under the switch spells out the result in your own words, so you can check it before saving.
+
+For example, the built-in relation **Organization *uses* Application** is mapped to **Serving** with the switch on: in ArchiMate it is the application that serves the organization, so the line is drawn as *Application serving Organization* — the Serving arrowhead points at the Organization. **Application *supports* Business Capability**, mapped to **Realization** with the switch off, is drawn as *Application realizing Business Capability*.
+
+The switch only means something once a relationship is chosen; clearing the relationship clears it too.
+
+### The default mapping
+
+The built-in card types are mapped as follows. A subtype not listed is drawn as its card type's element.
+
+| Card type | ArchiMate element | Subtypes with their own element |
+|-----------|-------------------|---------------------------------|
+| Objective | Goal | – |
+| Platform | Grouping | – |
+| Initiative | Work Package | – |
+| Organization | Business Actor | Region → Location |
+| Business Capability | Capability | – |
+| Business Context | Business Function | Process → Business Process; Value Stream and Customer Journey → Value Stream; Business Product → Product; ESG Capability → Capability |
+| Business Process | Business Process | – |
+| Application | Application Component | – |
+| Interface | Application Interface | – |
+| Data Object | Data Object | – |
+| IT Component | Node | Software → System Software; Hardware → Device; SaaS, PaaS and Service → Technology Service; AI Model → Artifact |
+| Tech Category | Grouping | – |
+| Provider | Business Actor | – |
+
+The built-in relation types are mapped too — to Realization, Serving, Access, Assignment, Aggregation, Flow, Triggering, Influence or Association, each with its direction set — and so are the lineage (predecessor / successor) relation types, drawn as Triggering from the predecessor to the successor. Open any relation type to see or change its mapping. Changes to the mapping are recorded in the Security & admin log.
+
+### ArchiMate colours
+
+Two actions in the **More actions** menu (the **⋮** button at the end of the **Card Types** tab's bar, after **+ New Type**) change the colours of card types in one step:
+
+- **Apply ArchiMate colours** gives every card type that is mapped to an ArchiMate element the colour of that element's layer — Business types one colour, Application types another, and so on. Card types with no element keep their colour. Tick **Shade types that share a layer** to give each type in a layer its own lighter or darker shade of the layer colour instead, so that, for example, Organization and Business Process stay distinguishable.
+- **Restore default colours** puts every built-in card type back to the colour it shipped with. Custom card types keep their colour; change one back by hand in its drawer if you need to.
+
+Each action first opens a dialog listing every card type that would change, with its current and new colour side by side, and does nothing until you click **Apply to N types** (or **Restore N types**). If every type already has the colour, the dialog says there is nothing to change. Hidden card types are included.
+
+These actions change the **card type colours themselves**, so the new colours appear everywhere a type colour is used — the inventory, reports, the Layered Dependency View and standard-notation diagrams — for every user. The layer colours are separate, darker tones of the same hues as the pale fills ArchiMate diagrams use, so that icons and text stay readable on a white page; diagrams drawn in ArchiMate notation always use the ArchiMate 4 library's own layer fills (the colours DrawIO's ArchiMate 4 library gives each layer), whatever the card type colours are. Every colour change is recorded in the Security & admin log, and a single built-in type can still be reset with the reset button next to its colour swatch.
+
+ArchiMate® is a registered trademark of The Open Group.
 
 ## Calculations
 
@@ -290,6 +429,23 @@ Each principle has four fields:
 | **Implications** | Practical consequences of following the principle |
 
 Principles can be **activated** or **deactivated** individually using the toggle switch on each card.
+
+Every principle carries a **reference number** (`P-001`, `P-002`, …), assigned when it is created and shown next to its title. References are numbered per instance: a principle brought in through [workspace transfer](workspace-transfer.md) takes the next free number on the target.
+
+### Exporting and importing principles {: #principles-import }
+
+**Export** (next to **New Principle**) downloads every principle as an `.xlsx` file with the columns `reference_number`, `title`, `description`, `rationale`, `implications`, `is_active` and `sort_order`. The export is a valid import file, so you can edit principles in Excel and load them back.
+
+**Import** loads principles in bulk from an `.xlsx` file. Click **Download template** for a starter workbook, fill in one principle per row, and upload it. Each row is matched to an existing principle by its `reference_number` first, then by its title (ignoring case):
+
+- A matched principle is **updated** with the values that differ; if nothing differs, the row is **skipped**. The preview lists each updated row with the fields it changes.
+- Any other row **creates** a new principle with the next free reference. A reference that does not exist on this instance is not reused; the preview warns about it.
+- A row without a reference whose title belongs to two principles is refused as ambiguous: add the reference to say which one you mean.
+- A column missing from the sheet leaves that field unchanged. An empty `description`, `rationale` or `implications` cell clears that text; an empty `is_active` or `sort_order` cell leaves the value as it is. `title` is the only required column.
+- `is_active` accepts `true` / `false` (also `yes` / `no`, `1` / `0`); `sort_order` must be a whole number. New principles without a `sort_order` are added at the end of the list.
+- A title or reference that appears twice in the file, or a rename onto another principle's title, fails that row.
+
+Before anything is written you get a preview of how many rows will be created, updated, skipped and failed, with each error and warning listed by row; nothing changes until you confirm. Importing requires the `admin.metamodel` permission and is recorded in the [Security & admin log](audit-log.md).
 
 ### Importing from the Principles Catalogue
 
@@ -355,12 +511,21 @@ For each list you can:
 
 A built-in **Contract** link type ships enabled by default. Both lists are included in **Workspace Transfer**, so your customisations clone between instances.
 
+## Lifecycle phases
+
+Every card's **Lifecycle** section walks through five fixed phases: Plan, Phase In, Active, Phase Out and End of Life. What each phase means differs between organisations — whether *Phase Out* still allows new users, say, or when a component counts as *End of Life*. The **Lifecycle phases** tab lets you write that down once for the whole workspace.
+
+The tab shows one text field per phase, and a row of language tabs (English first, then each enabled language). On a new workspace the fields come prefilled with a default explanation of each phase in every language, so the help is there from the start; edit any text to match how your organisation works. A language left empty shows the English text. Leave a phase empty to show no help for it — clearing all five phases and saving removes the help altogether. Click **Save** to apply the texts.
+
+Users see a phase's help as an info icon beside the phase on every card's Lifecycle timeline, which stays on screen while the lifecycle is edited. The texts apply to every card type. Saving is recorded in the **Security & admin log**.
+
 ## Card Layout Editor
 
 For each card type, the **Layout** section in the type drawer controls how the card detail page is structured:
 
 - **Section order** — Drag sections (Description, EOL, Lifecycle, Hierarchy, Tags, Relations, and custom sections) to reorder them
-- **Visibility** — Hide sections that are not relevant for a type
+- **Visibility** — Hide sections that are not relevant for a type. The **End of Life** section is the exception to "shown unless hidden": it is shown by default on Applications and IT Components only, and hidden on every other type, custom ones included, until you turn it on. Its switch also decides whether the type takes part in End of Life reporting — see [End of Life on other card types](eol.md#end-of-life-on-other-card-types)
 - **Default expansion** — Choose whether each section starts expanded or collapsed
+- **Hidden from filters** — On a custom section, and on the Description section once it holds fields of its own, this switch keeps the section's fields out of the filter blocks of the reports, the PPM board and the web portal filter dialog. They are not shown by default, but anyone can still add them with **Add filter** (see [Filtering a report's cards](../guide/reports.md#add-filter)). Use it for sections with many fields that are rarely filtered on, such as those an extension contributes. It changes which filter rows are shown, nothing else: the fields can still colour and group a report
 - **Column layout** — Set 1 or 2 columns per custom section
 - **Move fields between sections** — Use a field's **move** action (next to its edit and delete buttons) to relocate it to another section, keeping its configuration

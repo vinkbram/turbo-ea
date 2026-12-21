@@ -1,6 +1,13 @@
 from app.models.app_settings import AppSettings
 from app.models.architecture_decision import ArchitectureDecision
 from app.models.architecture_decision_card import ArchitectureDecisionCard
+from app.models.architecture_decision_diagram import ArchitectureDecisionDiagram
+from app.models.architecture_decision_file import (
+    ArchitectureDecisionFile,
+    ArchitectureDecisionFileContent,
+)
+from app.models.architecture_decision_link import ArchitectureDecisionLink
+from app.models.architecture_decision_person import ArchitectureDecisionPerson
 from app.models.audit_log import AuditLogEntry
 from app.models.base import Base
 from app.models.bookmark import Bookmark
@@ -12,12 +19,19 @@ from app.models.card_type_category import CardTypeCategory
 from app.models.catalogue_cache import CatalogueCache
 from app.models.comment import Comment
 from app.models.compliance_regulation import ComplianceRegulation
+from app.models.custom_locale import CustomLocale, CustomLocaleString
 from app.models.dashboard import Dashboard, DashboardKpiSnapshot
 from app.models.diagram import Diagram
 from app.models.diagram_favorite import DiagramFavorite
 from app.models.diagram_group import DiagramGroup, diagram_group_members
+from app.models.diagram_version import DiagramVersion
 from app.models.document import Document
+from app.models.document_comment import DocumentComment
+from app.models.document_history import DocumentHistoryEntry
+from app.models.document_image import DocumentImage
 from app.models.ea_principle import EAPrinciple
+from app.models.eol_custom_cycle import EolCustomCycle
+from app.models.eol_custom_product import EolCustomProduct
 from app.models.event import Event
 from app.models.extension import (
     Extension,
@@ -27,6 +41,7 @@ from app.models.extension import (
 )
 from app.models.file_attachment import FileAttachment
 from app.models.kpi_snapshot import KpiSnapshot
+from app.models.mcp_session import McpSession
 from app.models.migration import IdentityMap, Migration, StagedRecord
 from app.models.mutation_batch import MutationBatch
 from app.models.notification import Notification
@@ -92,6 +107,11 @@ __all__ = [
     "TurboLensVendorHierarchy",
     "ArchitectureDecision",
     "ArchitectureDecisionCard",
+    "ArchitectureDecisionDiagram",
+    "ArchitectureDecisionFile",
+    "ArchitectureDecisionFileContent",
+    "ArchitectureDecisionLink",
+    "ArchitectureDecisionPerson",
     "Base",
     "FileAttachment",
     "User",
@@ -116,6 +136,9 @@ __all__ = [
     "ExtensionLicense",
     "ExtensionSchemaVersion",
     "Document",
+    "DocumentComment",
+    "DocumentHistoryEntry",
+    "DocumentImage",
     "EAPrinciple",
     "Bookmark",
     "Calculation",
@@ -123,6 +146,7 @@ __all__ = [
     "DiagramFavorite",
     "DiagramGroup",
     "diagram_group_members",
+    "DiagramVersion",
     "SoAW",
     "CatalogueCache",
     "KpiSnapshot",
@@ -130,6 +154,7 @@ __all__ = [
     "Migration",
     "StagedRecord",
     "WorkspaceTransfer",
+    "McpSession",
     "MutationBatch",
     "Notification",
     "PpmBudgetLine",
@@ -168,4 +193,8 @@ __all__ = [
     "DashboardKpiSnapshot",
     "OpsRequestNonce",
     "AuditLogEntry",
+    "EolCustomProduct",
+    "EolCustomCycle",
+    "CustomLocale",
+    "CustomLocaleString",
 ]

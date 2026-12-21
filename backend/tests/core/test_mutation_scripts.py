@@ -908,6 +908,95 @@ class TestMutmutRunAndCollect:
         assert files == ["app/x.py"]
         assert calls[-1][0][-1] == "app.x.x_plain__mutmut_*"
 
+    def test_a_shard_reopens_every_file_of_its_cache_but_names_only_its_own(
+        self, suite_repo, monkeypatch
+    ):
+        """A file dealt to another shard keeps its verdicts in this shard's
+        cache; reopening only today's files let the digest move past a test
+        change, so the file came back with stale verdicts (nightly run 61,
+        ``deps.py``)."""
+        (suite_repo / "backend" / "app" / "y.py").write_text("def f():\n    return 1\n")
+        calls, seen = [], {}
+        self.fake_mutmut(monkeypatch, calls, meta={"app.x.x_plain__mutmut_1": 1})
+        real_reopen = mutmut_scope.reopen_survivors
+        real_unchecked = mutmut_scope.unchecked_patterns
+        monkeypatch.setattr(
+            mutmut_scope,
+            "reopen_survivors",
+            lambda d, files: seen.setdefault("reopen", files) and real_reopen(d, files),
+        )
+        monkeypatch.setattr(
+            mutmut_scope,
+            "unchecked_patterns",
+            lambda d, files: seen.setdefault("unchecked", files) and real_unchecked(d, files),
+        )
+        assert mutmut_scope.shard_files("backend", "1/2", suite_repo) == ["app/x.py"]
+        assert mutmut_scope.run("backend", None, 2, suite_repo, shard="1/2", budget=5) == 0
+        assert seen == {"reopen": ["app/x.py", "app/y.py"], "unchecked": ["app/x.py"]}
+
+    def test_a_survivor_reopened_out_of_scope_is_named_once_its_file_is_in_scope(
+        self, suite_repo, monkeypatch, capsys
+    ):
+        backend = suite_repo / "backend"
+        (backend / "app" / "y.py").write_text("def f():\n    return 1\n")
+        (backend / "tests" / "test_y.py").write_text("def test_f(): pass\n")
+
+        def cache(directory):
+            mutants = directory / "mutants"
+            if (mutants / "mutmut-stats.json").is_file():
+                return
+            (mutants / "app").mkdir(parents=True, exist_ok=True)
+            (mutants / "mutmut-stats.json").write_text(
+                json.dumps(
+                    {"tests_by_mangled_function_name": {"app.y.x_f": ["tests/test_y.py::test_f"]}}
+                )
+            )
+            # y.py was scored here on an earlier visit: one survivor
+            (mutants / "app" / "y.py.meta").write_text(
+                json.dumps({"exit_code_by_key": {"app.y.x_f__mutmut_1": 0}})
+            )
+            # the digest the last night left, before test_y.py changed
+            (mutants / mutmut_scope.TESTS_DIGEST).write_text(
+                json.dumps(mutmut_scope.tests_digest(directory))
+            )
+            (directory / "tests" / "test_y.py").write_text("def test_f(): assert 1\n")
+
+        calls = []
+        self.fake_mutmut(monkeypatch, calls, meta={"app.x.x_plain__mutmut_1": 1}, on_generate=cache)
+        # tonight y.py belongs to shard 2: reopened in the cache, not tested
+        assert mutmut_scope.run("backend", None, 2, suite_repo, shard="1/2", budget=5) == 0
+        assert len(calls) == 1
+        out = capsys.readouterr().out
+        assert "1 survivor(s) reopened" in out
+        assert "has a verdict" in out
+        # the next night y.py is in scope: its reopened survivor is named
+        calls.clear()
+        assert mutmut_scope.run("backend", None, 2, suite_repo, shard="1/1", budget=5) == 0
+        assert calls[-1][0] == ("run", "--max-children", "2", "app.y.x_f__mutmut_*")
+
+    def test_a_shard_resets_a_no_tests_verdict_the_map_links_a_test_to(
+        self, suite_repo, monkeypatch, capsys
+    ):
+        """mutmut writes "no tests" only when its map links no test, so one
+        with a linked test is stale (shard 1's ``get_optional_user``, run 61)."""
+
+        def stats(directory):
+            (directory / "mutants").mkdir(exist_ok=True)
+            (directory / "mutants" / "mutmut-stats.json").write_text(
+                json.dumps({"tests_by_mangled_function_name": {"app.x.x_plain": ["tests/t.py::t"]}})
+            )
+
+        calls = []
+        meta = {
+            "app.x.x_plain__mutmut_1": 33,
+            "app.x.x_plain__mutmut_2": 33,
+            "app.x.xǁThingǁmethod__mutmut_1": 1,
+        }
+        self.fake_mutmut(monkeypatch, calls, meta=meta, on_generate=stats)
+        assert mutmut_scope.run("backend", None, 2, suite_repo, shard="1/1", budget=5) == 0
+        assert calls[-1][0] == ("run", "--max-children", "2", "app.x.x_plain__mutmut_*")
+        assert '2 "no tests" verdict(s) reset' in capsys.readouterr().out
+
     def test_a_shard_with_every_verdict_in_place_tests_nothing(
         self, suite_repo, monkeypatch, capsys
     ):
@@ -966,7 +1055,7 @@ class TestMutmutRunAndCollect:
         self.fake_mutmut(monkeypatch, calls, on_generate=write_generated)
         monkeypatch.setattr(
             mutmut_scope,
-            "relink_untested",
+            "relink_underlinked",
             lambda d, functions, files: seen.append((len(calls), functions, files)) or set(),
         )
         assert mutmut_scope.run("backend", {"backend/app/x.py": [[8, 8]]}, 2, suite_repo) == 0
@@ -974,35 +1063,155 @@ class TestMutmutRunAndCollect:
         assert seen == [(1, {"app.x.x_plain"}, ["app/x.py"])]
         assert len(calls) == 2
 
+    @staticmethod
+    def collecting(links, meta):
+        """What generating leaves in ``mutants/``: the verdicts ``meta`` as the
+        cache held them, the map as cached and, once a test has lost its
+        duration, as mutmut collects it again — ``links`` added to what each
+        function already had."""
+        cached = {"app.x.xǁThingǁmethod": ["tests/test_x.py::test_method"], **links["cached"]}
+        durations = {"tests/test_x.py::test_method": 0.5, "tests/test_new.py::test_plain": 0.1}
+
+        def stats(directory):
+            path = directory / "mutants" / "mutmut-stats.json"
+            verdicts = directory / "mutants" / "app" / "x.py.meta"
+            if not verdicts.is_file():
+                verdicts.parent.mkdir(parents=True, exist_ok=True)
+                verdicts.write_text(json.dumps({"exit_code_by_key": meta}))
+            collected = dict(cached)
+            if path.is_file() and set(json.loads(path.read_text())["duration_by_test"]) != set(
+                durations
+            ):
+                for function, tests in links["collected"].items():
+                    collected[function] = [*cached.get(function, []), *tests]
+            path.write_text(
+                json.dumps(
+                    {
+                        "tests_by_mangled_function_name": collected,
+                        "duration_by_test": dict(durations),
+                        "function_hashes": {"app.x.x_plain": "h1"},
+                    }
+                )
+            )
+
+        return stats
+
+    @staticmethod
+    def generated(calls):
+        return [a[-1] == mutmut_scope._GENERATE_ONLY for a, _ in calls]
+
     def test_a_shard_names_a_no_tests_function_again_once_relinked(
         self, suite_repo, monkeypatch, capsys
     ):
         """No test was linked to ``plain`` when mutmut collected them: its
         module's tests are collected again and its mutants named."""
         calls = []
-
-        def stats(directory):
-            (directory / "mutants").mkdir(exist_ok=True)
-            (directory / "mutants" / "mutmut-stats.json").write_text(
-                json.dumps(
-                    {
-                        "tests_by_mangled_function_name": {
-                            "app.x.xǁThingǁmethod": ["tests/test_x.py::test_method"]
-                        },
-                        "duration_by_test": {"tests/test_x.py::test_method": 0.5},
-                        "function_hashes": {"app.x.x_plain": "h1"},
-                    }
-                )
-            )
-
         meta = {"app.x.x_plain__mutmut_1": 33, "app.x.xǁThingǁmethod__mutmut_1": 1}
-        self.fake_mutmut(monkeypatch, calls, meta=meta, on_generate=stats)
+        stats = self.collecting(
+            {"cached": {}, "collected": {"app.x.x_plain": ["tests/test_x.py::test_method"]}}, meta
+        )
+        self.fake_mutmut(monkeypatch, calls, on_generate=stats)
         assert mutmut_scope.run("backend", None, 2, suite_repo, shard="1/1", budget=5) == 0
+        # generated, generated again to collect, then the run
+        assert self.generated(calls) == [True, True, False]
         assert calls[-1][0] == ("run", "--max-children", "2", "app.x.x_plain__mutmut_*")
-        directory = suite_repo / "backend"
-        data = json.loads((directory / "mutants" / "mutmut-stats.json").read_text())
-        assert data["duration_by_test"] == {}
-        assert "1 test(s) to collect again" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "1 test(s) to collect again" in out
+        assert "1 function(s) gained a test in mutmut's map; 1 survived or untested" in out
+
+    def test_a_shard_reopens_the_survivors_of_a_function_linked_only_to_new_tests(
+        self, suite_repo, monkeypatch, capsys
+    ):
+        """``plain`` came with a test of its own, so the map linked it to that
+        one and not to the older test that runs it too: its survivors are
+        tested again once that test is collected (#1538, ``_run_sections``)."""
+        calls = []
+        meta = {
+            "app.x.x_plain__mutmut_1": 0,
+            "app.x.x_plain__mutmut_2": 1,
+            "app.x.xǁThingǁmethod__mutmut_1": 0,
+        }
+        stats = self.collecting(
+            {
+                "cached": {"app.x.x_plain": ["tests/test_new.py::test_plain"]},
+                "collected": {"app.x.x_plain": ["tests/test_x.py::test_method"]},
+            },
+            meta,
+        )
+        self.fake_mutmut(monkeypatch, calls, on_generate=stats)
+        path = suite_repo / "backend" / "mutants" / "app" / "x.py.meta"
+        assert mutmut_scope.run("backend", None, 2, suite_repo, shard="1/1", budget=5) == 0
+        assert self.generated(calls) == [True, True, False]
+        # the survivor by name: its killed sibling is not run again, and
+        # ``method``, whose links did not change, keeps its survivor
+        assert calls[-1][0] == ("run", "--max-children", "2", "app.x.x_plain__mutmut_1")
+        assert json.loads(path.read_text())["exit_code_by_key"] == {
+            **meta,
+            "app.x.x_plain__mutmut_1": None,
+        }
+        out = capsys.readouterr().out
+        assert "1 test(s) to collect again" in out
+        assert "1 function(s) gained a test in mutmut's map; 1 survived or untested" in out
+
+    def test_a_survivor_stays_one_when_collecting_again_links_nothing_new(
+        self, suite_repo, monkeypatch, capsys
+    ):
+        """The tests of its module do not all run a function: collecting them
+        again is no reason to test its survivors again, some 13,000 mutants on
+        the first night otherwise."""
+        calls = []
+        meta = {"app.x.x_plain__mutmut_1": 0, "app.x.xǁThingǁmethod__mutmut_1": 1}
+        stats = self.collecting(
+            {"cached": {"app.x.x_plain": ["tests/test_new.py::test_plain"]}, "collected": {}}, meta
+        )
+        self.fake_mutmut(monkeypatch, calls, on_generate=stats)
+        path = suite_repo / "backend" / "mutants" / "app" / "x.py.meta"
+        assert mutmut_scope.run("backend", None, 2, suite_repo, shard="1/1", budget=5) == 0
+        assert self.generated(calls) == [True, True]
+        assert json.loads(path.read_text())["exit_code_by_key"] == meta
+        out = capsys.readouterr().out
+        assert "0 function(s) gained a test in mutmut's map; 0 survived or untested" in out
+        assert "Every backend mutant in this scope has a verdict." in out
+        # tried once for this version of its code: the next night generates once
+        calls.clear()
+        assert mutmut_scope.run("backend", None, 2, suite_repo, shard="1/1", budget=5) == 0
+        assert self.generated(calls) == [True]
+
+    def test_a_function_with_every_mutant_killed_is_not_collected_again(
+        self, suite_repo, monkeypatch
+    ):
+        calls = []
+        meta = {"app.x.x_plain__mutmut_1": 1, "app.x.xǁThingǁmethod__mutmut_1": 1}
+        stats = self.collecting(
+            {"cached": {"app.x.x_plain": ["tests/test_new.py::test_plain"]}, "collected": {}}, meta
+        )
+        self.fake_mutmut(monkeypatch, calls, on_generate=stats)
+        assert mutmut_scope.run("backend", None, 2, suite_repo, shard="1/1", budget=5) == 0
+        assert self.generated(calls) == [True]
+        assert not (suite_repo / "backend" / "mutants" / mutmut_scope.RELINKED).exists()
+
+    def test_a_collection_that_fails_stops_the_shard(self, suite_repo, monkeypatch, capsys):
+        """Collecting a test again runs it on unmutated code; one that fails
+        there stops mutmut, and the shard with it."""
+        calls = []
+        stats = self.collecting(
+            {"cached": {"app.x.x_plain": ["tests/test_new.py::test_plain"]}, "collected": {}},
+            {"app.x.x_plain__mutmut_1": 0},
+        )
+
+        def fake(d, *a, stream=False, budget=None):
+            calls.append((a, budget))
+            if len(calls) == 1:
+                stats(d)
+                err = f"AssertionError: {mutmut_scope._NOTHING_MATCHES}"
+                return subprocess.CompletedProcess(a, 1, "", err)
+            return subprocess.CompletedProcess(a, 3, "failed to collect stats", "boom")
+
+        monkeypatch.setattr(mutmut_scope, "mutmut", fake)
+        assert mutmut_scope.run("backend", None, 2, suite_repo, shard="1/1", budget=5) == 3
+        assert self.generated(calls) == [True, True]
+        out = capsys.readouterr().out
+        assert "failed to collect stats" in out and "boom" in out
 
     def test_run_and_collect_pick_the_same_mutants(self, suite_repo, monkeypatch):
         write_generated(suite_repo / "backend")
@@ -1335,11 +1544,13 @@ RELINK_OTHER = textwrap.dedent(
 )
 
 
-class TestRelinkUntested:
+class TestRelinkUnderlinked:
     """mutmut records a test's functions once, the first time it sees the
     test: a helper extracted from code the existing tests run scored "no
     tests" on every mutant, in the PR job and every night after (#1222's
-    ``_require_cardinality_room``, 2026-10-09)."""
+    ``_require_cardinality_room``, 2026-10-09), and one that came with tests
+    of its own was scored against those alone (#1538's ``_run_sections``,
+    nightly of 2026-12-17)."""
 
     TESTS_BY_FUNCTION = {
         "app.svc.x_route_like": ["tests/test_svc.py::test_route"],
@@ -1364,11 +1575,11 @@ class TestRelinkUntested:
         self.write_stats(suite, dict(self.DURATIONS), {})
         return suite
 
-    def write_stats(self, suite, durations, hashes):
+    def write_stats(self, suite, durations, hashes, links=None):
         (suite / "mutants" / "mutmut-stats.json").write_text(
             json.dumps(
                 {
-                    "tests_by_mangled_function_name": self.TESTS_BY_FUNCTION,
+                    "tests_by_mangled_function_name": {**self.TESTS_BY_FUNCTION, **(links or {})},
                     "duration_by_test": durations,
                     "function_hashes": hashes,
                 }
@@ -1381,7 +1592,7 @@ class TestRelinkUntested:
         return set(stats["duration_by_test"])
 
     def relink(self, suite, *functions):
-        return mutmut_scope.relink_untested(suite, set(functions), self.FILES)
+        return mutmut_scope.relink_underlinked(suite, set(functions), self.FILES)
 
     def test_the_tests_of_its_callers_are_collected_again(self, suite):
         """Called by name in one module and as ``svc.helper`` in another."""
@@ -1431,11 +1642,56 @@ class TestRelinkUntested:
         assert self.relink(suite, "app.other.x_alone") == {"app.other.x_alone"}
         assert self.durations(suite) == set(self.DURATIONS) - {"tests/test_misc.py::test_uses"}
 
-    def test_a_function_already_linked_to_a_test_is_left_alone(self, suite):
+    def test_a_function_linked_to_every_such_test_is_left_alone(self, suite):
         before = (suite / "mutants" / "mutmut-stats.json").read_text()
         assert self.relink(suite, "app.svc.x_route_like") == set()
         assert (suite / "mutants" / "mutmut-stats.json").read_text() == before
-        assert not (suite / "mutants" / mutmut_scope.RELINKED).exists()
+        tried = json.loads((suite / "mutants" / mutmut_scope.RELINKED).read_text())
+        assert tried == {"app.svc.x_route_like": None}
+
+    def test_a_function_linked_only_to_its_own_new_test_gets_its_callers_tests(self, suite):
+        """``helper`` came with a test of its own, so mutmut's map links it to
+        that one; the older tests of its two callers run it as well."""
+        links = {"app.svc.x_helper": ["tests/test_new.py::test_helper"]}
+        durations = {**self.DURATIONS, "tests/test_new.py::test_helper": 0.1}
+        self.write_stats(suite, durations, {}, links)
+        assert self.relink(suite, "app.svc.x_helper") == {"app.svc.x_helper"}
+        assert self.durations(suite) == {
+            "tests/test_box.py::test_open",
+            "tests/test_unrelated.py::test_x",
+            # already linked to it: nothing to collect
+            "tests/test_new.py::test_helper",
+        }
+
+    def test_only_the_tests_the_map_lacks_are_collected_again(self, suite, capsys):
+        """One caller's test is linked to ``helper`` already; the other's is not."""
+        links = {"app.svc.x_helper": ["tests/test_svc.py::test_route"]}
+        self.write_stats(suite, dict(self.DURATIONS), {}, links)
+        assert self.relink(suite, "app.svc.x_helper") == {"app.svc.x_helper"}
+        assert self.durations(suite) == set(self.DURATIONS) - {"tests/test_misc.py::test_uses"}
+        assert (
+            "1 test(s) to collect again: they probably run 1 function(s) mutmut's cached map "
+            "does not link them to." in capsys.readouterr().out
+        )
+
+    def test_a_linked_function_is_tried_once_per_version_of_its_code_too(self, suite):
+        links = {"app.svc.x_helper": ["tests/test_new.py::test_helper"]}
+        hashes = {"app.svc.x_helper": "h1"}
+        self.write_stats(suite, dict(self.DURATIONS), hashes, links)
+        assert self.relink(suite, "app.svc.x_helper") == {"app.svc.x_helper"}
+        # collected again, and its callers' tests turned out not to reach it
+        self.write_stats(suite, dict(self.DURATIONS), hashes, links)
+        assert self.relink(suite, "app.svc.x_helper") == set()
+        assert self.durations(suite) == set(self.DURATIONS)
+        self.write_stats(suite, dict(self.DURATIONS), {"app.svc.x_helper": "h2"}, links)
+        assert self.relink(suite, "app.svc.x_helper") == {"app.svc.x_helper"}
+
+    def test_linked_tests_reads_the_map_and_tolerates_its_absence(self, suite):
+        assert mutmut_scope.linked_tests(suite)["app.svc.x_route_like"] == {
+            "tests/test_svc.py::test_route"
+        }
+        (suite / "mutants" / "mutmut-stats.json").unlink()
+        assert mutmut_scope.linked_tests(suite) == {}
 
     def test_a_function_is_tried_once_per_version_of_its_code(self, suite):
         self.write_stats(suite, dict(self.DURATIONS), {"app.svc.x_lonely": "h1"})
@@ -1452,7 +1708,7 @@ class TestRelinkUntested:
 
     def test_a_function_nothing_can_reach_is_remembered_too(self, suite):
         (suite / "app" / "solo.py").write_text("def solo():\n    return 1\n")
-        assert mutmut_scope.relink_untested(suite, {"app.solo.x_solo"}, ["app/solo.py"]) == set()
+        assert mutmut_scope.relink_underlinked(suite, {"app.solo.x_solo"}, ["app/solo.py"]) == set()
         assert self.durations(suite) == set(self.DURATIONS)
         tried = json.loads((suite / "mutants" / mutmut_scope.RELINKED).read_text())
         assert tried == {"app.solo.x_solo": None}
@@ -1460,7 +1716,7 @@ class TestRelinkUntested:
     def test_no_stats_means_nothing_to_relink(self, tmp_path):
         suite = tmp_path / "suite"
         (suite / "mutants").mkdir(parents=True)
-        assert mutmut_scope.relink_untested(suite, {"app.svc.x_helper"}, []) == set()
+        assert mutmut_scope.relink_underlinked(suite, {"app.svc.x_helper"}, []) == set()
 
     def test_the_index_resolves_what_each_function_refers_to(self, suite):
         index = mutmut_scope.call_index(suite, [*self.FILES, "app/missing.py"])
@@ -1536,11 +1792,60 @@ class TestRelinkUntested:
             "app.x.x_other",
             "app.x.x_kept",
         }
-        reset = mutmut_scope.reset_no_tests(
+        reset = mutmut_scope.reset_verdicts(
             suite, ["app/x.py", "app/y.py"], {"app.x.x_plain", "app.x.x_other"}
         )
         assert reset == 1
         assert verdicts_of(suite) == {**verdicts, "app.x.x_plain__mutmut_1": None}
+
+    def test_open_functions_and_reopening_their_survivors(self, tmp_path):
+        verdicts = {
+            "app.x.x_plain__mutmut_1": 33,
+            "app.x.x_plain__mutmut_2": 1,
+            "app.x.x_other__mutmut_1": None,
+            "app.x.x_done__mutmut_1": 0,
+            "app.x.x_done__mutmut_2": 1,
+            "app.x.x_killed__mutmut_1": 1,
+            "app.x.x_left__mutmut_1": 0,
+        }
+        suite = survivors_suite(tmp_path, verdicts, {}, {})
+        assert mutmut_scope.untested_functions(suite, ["app/x.py"], mutmut_scope._OPEN) == {
+            "app.x.x_plain",
+            "app.x.x_other",
+            "app.x.x_done",
+            "app.x.x_left",
+        }
+        reset = mutmut_scope.reset_verdicts(
+            suite, ["app/x.py"], {"app.x.x_plain", "app.x.x_done"}, mutmut_scope._REOPENABLE
+        )
+        assert reset == 2
+        assert verdicts_of(suite) == {
+            **verdicts,
+            "app.x.x_plain__mutmut_1": None,
+            "app.x.x_done__mutmut_1": None,
+        }
+
+    def test_linked_no_tests_finds_only_functions_the_map_links_a_test_to(self, tmp_path):
+        verdicts = {
+            "app.x.x_linked__mutmut_1": 33,
+            "app.x.x_linked__mutmut_2": 1,
+            "app.x.x_alone__mutmut_1": 33,
+            "app.x.x_done__mutmut_1": 0,
+        }
+        tests_by_function = {
+            "app.x.x_linked": ["tests/test_a.py::test_one"],
+            "app.x.x_alone": [],
+            "app.x.x_done": ["tests/test_a.py::test_two"],
+        }
+        suite = survivors_suite(tmp_path, verdicts, tests_by_function, {})
+        functions = mutmut_scope.linked_no_tests(suite, ["app/x.py"])
+        assert functions == {"app.x.x_linked"}
+        assert mutmut_scope.reset_verdicts(suite, ["app/x.py"], functions) == 1
+        assert verdicts_of(suite) == {**verdicts, "app.x.x_linked__mutmut_1": None}
+        # out of scope, or with no stats: nothing
+        assert mutmut_scope.linked_no_tests(suite, ["app/y.py"]) == set()
+        (suite / "mutants" / "mutmut-stats.json").unlink()
+        assert mutmut_scope.linked_no_tests(suite, ["app/x.py"]) == set()
 
 
 class TestTestsChangedSince:
@@ -1655,6 +1960,7 @@ class TestStrykerScope:
         assert "scripts/merge-lcov.mjs" in every
         assert "scripts/e2e-coverage.mjs" in every
         assert "scripts/app-asset.mjs" in every
+        assert "scripts/pr-test-scope.mjs" in every
         assert not any(f.startswith("scripts/gen-") for f in every)
         assert not any(f.endswith((".test.ts", ".test.tsx")) for f in every)
         shards = [stryker_scope.shard_files(f"{k}/4") for k in range(1, 5)]
@@ -1870,6 +2176,42 @@ class TestHarness:
             "(reproduce: `make mutation-frontend FILE=src/p.ts`) | 2× |"
         ) in text
         assert "Fix the race the same day" in text
+
+    def test_render_says_a_rerun_retests_the_same_commit(self):
+        """Nightly run 68 failed on a test fixed on main an hour later, and its
+        re-run failed the same way: a re-run re-tests the run's own commit."""
+        entries = [harness.entry("frontend", "3/8", 7, "test", "Page renders", "boom")]
+        sha = "5ad9c27f00ba4e4c1d0b9d0e2f1a3b4c5d6e7f80"
+        text = "\n".join(harness.render(entries, sha=sha, repo_url="https://github.com/o/r/"))
+        note = (
+            "This run tested commit `5ad9c27` ([what `main` has gained since]"
+            "(https://github.com/o/r/compare/5ad9c27f00ba4e4c1d0b9d0e2f1a3b4c5d6e7f80...main))."
+            " A re-run re-tests that same "
+            "commit, so when the fix is already on `main`, start a new run of this workflow "
+            "on `main` instead."
+        )
+        assert note in text
+        # under the table, after its last row
+        assert text.index("| frontend | 3/8 | 7 |") < text.index(note)
+        # without the commit, or without the address, nothing is guessed
+        for kwargs in ({}, {"sha": sha}, {"repo_url": "https://github.com/o/r"}):
+            assert "re-run" not in "\n".join(harness.render(entries, **kwargs))
+        # nothing failed: no section, so no note either
+        assert harness.render([], sha=sha, repo_url="https://github.com/o/r") == []
+
+    def test_report_passes_the_commit_to_the_section(self, tmp_path, capsys):
+        d = tmp_path / "harness"
+        d.mkdir()
+        harness.append(
+            d / "mutation-harness-frontend-1.json",
+            [harness.entry("frontend", "1/8", 0, "test", "Page renders", "boom")],
+        )
+        out = tmp_path / "harness.md"
+        args = ["report", "--dir", str(d), "--output", str(out), "--sha", "abcdef0123456789"]
+        assert harness.main([*args, "--repo-url", "https://github.com/o/r"]) == 0
+        assert "/compare/abcdef0123456789...main" in out.read_text()
+        assert "/compare/abcdef0...main" not in out.read_text()
+        assert "commit `abcdef0`" in capsys.readouterr().out
 
     def test_report_writes_the_output_only_when_something_failed(self, tmp_path, capsys):
         d = tmp_path / "harness"

@@ -1,5 +1,6 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import WorkspaceTransferAdmin from "./WorkspaceTransferAdmin";
@@ -23,18 +24,37 @@ vi.mock("@/hooks/useMetamodel", () => ({
 vi.mock("@/hooks/useCalculatedFields", () => ({
   invalidateCalculatedFields: vi.fn(),
 }));
+// The signed-in user, read only for the missing-extensions link. ``null``
+// (the default) is a page rendered outside an AuthProvider.
+let mockUser: { permissions: Record<string, boolean> } | null = null;
+vi.mock("@/hooks/AuthContext", () => ({
+  useOptionalAuthUser: () => mockUser,
+}));
 
 import { primeBootstrap, resetBootstrap } from "@/api/bootstrap";
 import { api } from "@/api/client";
 import { invalidateCalculatedFields } from "@/hooks/useCalculatedFields";
 import { invalidateCache } from "@/hooks/useMetamodel";
+import i18n from "@/i18n";
 
 describe("WorkspaceTransferAdmin", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockUser = null;
     // jsdom lacks URL.createObjectURL — stub it for the download path.
     (URL as unknown as { createObjectURL: () => string }).createObjectURL = () => "blob:x";
     (URL as unknown as { revokeObjectURL: () => void }).revokeObjectURL = () => {};
+  });
+
+  it("says that sign-in, AI and e-mail settings are not part of a bundle", () => {
+    // #1507: the text used to promise only that "secrets" stayed behind, while
+    // the SSO client and endpoints travelled. It names the settings now.
+    render(<WorkspaceTransferAdmin />);
+    expect(
+      screen.getByText(
+        /Sign-in \(SSO\), AI provider and e-mail settings, and every password and key, are never part of a bundle: an import leaves them as they are on this instance\./,
+      ),
+    ).toBeInTheDocument();
   });
 
   it("downloads a bundle when Export is clicked", async () => {
@@ -206,6 +226,110 @@ describe("WorkspaceTransferAdmin", () => {
     expect(screen.queryByText("References")).not.toBeInTheDocument();
   });
 
+  it("says how many users the import will create deactivated (#1435)", async () => {
+    await previewWith({ notes: { users_deactivated: 3 } });
+    expect(
+      screen.getByText(
+        "3 users will be created deactivated, because passwords are not transferred. Activate them under Admin → Users once the import is applied.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("uses the singular for one deactivated user", async () => {
+    await previewWith({ notes: { users_deactivated: 1 } });
+    expect(screen.getByText(/^1 user will be created deactivated/)).toBeInTheDocument();
+  });
+
+  it("says how many users the applied import created deactivated", async () => {
+    const result = {
+      dry_run: false,
+      sections: [
+        {
+          sheet: "Users",
+          created: 2,
+          updated: 0,
+          skipped: 1,
+          conflict: 0,
+          failed: 0,
+          errors: [],
+          notes: { users_deactivated: 2 },
+        },
+        { sheet: "Cards", created: 5, updated: 0, skipped: 0, conflict: 0, failed: 0, errors: [] },
+      ],
+      totals: { created: 7, updated: 0, skipped: 1, conflict: 0, failed: 0 },
+    };
+    (api.upload as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "t4",
+      filename: "ws.zip",
+      status: "parsing",
+    });
+    (api.get as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "t4",
+      filename: "ws.zip",
+      status: "applied",
+      result,
+    });
+    const { container } = render(<WorkspaceTransferAdmin />);
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    await userEvent.upload(fileInput, new File(["zip"], "ws.zip"));
+    await waitFor(
+      () =>
+        expect(
+          screen.getByText(
+            "2 users were created deactivated, because passwords are not transferred. Activate them under Admin → Users.",
+          ),
+        ).toBeInTheDocument(),
+      { timeout: 4000 },
+    );
+    expect(screen.queryByText(/will be created deactivated/)).not.toBeInTheDocument();
+  });
+
+  it("uses the singular for one user the applied import created deactivated", async () => {
+    (api.upload as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "t5",
+      filename: "ws.zip",
+      status: "parsing",
+    });
+    (api.get as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "t5",
+      filename: "ws.zip",
+      status: "applied",
+      result: {
+        dry_run: false,
+        sections: [
+          {
+            sheet: "Users",
+            created: 1,
+            updated: 0,
+            skipped: 0,
+            conflict: 0,
+            failed: 0,
+            errors: [],
+            notes: { users_deactivated: 1 },
+          },
+        ],
+        totals: { created: 1, updated: 0, skipped: 0, conflict: 0, failed: 0 },
+      },
+    });
+    const { container } = render(<WorkspaceTransferAdmin />);
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    await userEvent.upload(fileInput, new File(["zip"], "ws.zip"));
+    await waitFor(
+      () =>
+        expect(
+          screen.getByText(
+            "1 user was created deactivated, because passwords are not transferred. Activate it under Admin → Users.",
+          ),
+        ).toBeInTheDocument(),
+      { timeout: 4000 },
+    );
+  });
+
+  it("shows no deactivated-users notice when no user is created", async () => {
+    await previewWith({ notes: { users_deactivated: 0 } });
+    expect(screen.queryByText(/created deactivated/)).not.toBeInTheDocument();
+  });
+
   it("re-primes the app caches once the apply completes", { timeout: 15000 }, async () => {
     (api.upload as ReturnType<typeof vi.fn>).mockResolvedValue({
       id: "t3",
@@ -243,5 +367,160 @@ describe("WorkspaceTransferAdmin", () => {
     expect(primeBootstrap).toHaveBeenCalledTimes(1);
     expect(invalidateCache).toHaveBeenCalledTimes(1);
     expect(invalidateCalculatedFields).toHaveBeenCalledTimes(1);
+  });
+
+  describe("extensions the workspace uses that are not installed here (#1515)", () => {
+    function reportWith(missing: string[] | undefined, dryRun = true) {
+      return {
+        dry_run: dryRun,
+        sections: [
+          { sheet: "Cards", created: 1, updated: 0, skipped: 0, conflict: 0, failed: 0, errors: [] },
+        ],
+        ...(missing === undefined ? {} : { missing_extensions: missing }),
+        totals: { created: 1, updated: 0, skipped: 0, conflict: 0, failed: 0 },
+      };
+    }
+
+    async function importWith(status: "previewed" | "applied", report: unknown) {
+      (api.upload as ReturnType<typeof vi.fn>).mockResolvedValue({
+        id: "tx",
+        filename: "ws.zip",
+        status: "parsing",
+      });
+      (api.get as ReturnType<typeof vi.fn>).mockResolvedValue({
+        id: "tx",
+        filename: "ws.zip",
+        status,
+        ...(status === "previewed" ? { diff: report } : { result: report }),
+      });
+      const { container } = render(
+        <MemoryRouter initialEntries={["/admin/settings"]}>
+          <Routes>
+            <Route path="/admin/settings" element={<WorkspaceTransferAdmin />} />
+            <Route path="/admin/extensions" element={<p>Extensions page</p>} />
+          </Routes>
+        </MemoryRouter>,
+      );
+      const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+      await userEvent.upload(fileInput, new File(["zip"], "ws.zip"));
+      await waitFor(() => expect(screen.getByText("Cards")).toBeInTheDocument(), {
+        timeout: 4000,
+      });
+    }
+
+    it("names every missing extension in the preview and links to Extensions", async () => {
+      mockUser = { permissions: { "admin.manage_extensions": true } };
+      await importWith("previewed", reportWith(["dora", "esg-pack"]));
+
+      const alert = screen
+        .getAllByRole("alert")
+        .find((a) => a.textContent?.includes("not installed on this instance"));
+      expect(alert).toBeDefined();
+      if (!alert) return;
+      expect(alert).toHaveTextContent(
+        "Extensions used by this workspace but not installed on this instance: dora, esg-pack. Their fields and values are imported, but their pages and automatic behaviour are unavailable until they are installed under Admin → Extensions.",
+      );
+      const link = within(alert).getByRole("link", { name: "Open Extensions" });
+      expect(link).toHaveAttribute("href", "/admin/extensions");
+      await userEvent.click(link);
+      expect(await screen.findByText("Extensions page")).toBeInTheDocument();
+    });
+
+    it("names a single missing extension in the applied result too", async () => {
+      mockUser = { permissions: { "*": true } };
+      await importWith("applied", reportWith(["esg-pack"], false));
+
+      expect(
+        screen.getByText(
+          "Extensions used by this workspace but not installed on this instance: esg-pack. Their fields and values are imported, but their pages and automatic behaviour are unavailable until they are installed under Admin → Extensions.",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "Open Extensions" })).toHaveAttribute(
+        "href",
+        "/admin/extensions",
+      );
+    });
+
+    it("leaves the link out for someone who may not manage extensions", async () => {
+      mockUser = { permissions: { "admin.import_workspace": true } };
+      await importWith("previewed", reportWith(["esg-pack"]));
+
+      expect(screen.getByText(/not installed on this instance: esg-pack\./)).toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: "Open Extensions" })).not.toBeInTheDocument();
+    });
+
+    it("leaves the link out when no user is known", async () => {
+      await importWith("previewed", reportWith(["esg-pack"]));
+
+      expect(screen.getByText(/not installed on this instance: esg-pack\./)).toBeInTheDocument();
+      expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    });
+
+    it("sits apart from the report below it", async () => {
+      await importWith("previewed", reportWith(["esg-pack"]));
+
+      const alert = screen.getByText(/not installed on this instance: esg-pack\./).closest(
+        '[role="alert"]',
+      );
+      expect(alert).toHaveStyle({ marginBottom: "16px" });
+    });
+
+    it("reads both texts from their translation keys, so another language gets its own words", async () => {
+      mockUser = { permissions: { "*": true } };
+      await act(async () => {
+        await i18n.changeLanguage("de");
+      });
+      try {
+        await importWith("previewed", reportWith(["dora", "esg-pack"]));
+
+        expect(
+          screen.getByText(
+            "Von diesem Arbeitsbereich genutzte Erweiterungen, die auf dieser Instanz nicht installiert sind: dora, esg-pack. Ihre Felder und Werte werden importiert, ihre Seiten und automatischen Verhaltensweisen stehen jedoch erst zur Verfügung, wenn sie unter Admin → Erweiterungen installiert sind.",
+          ),
+        ).toBeInTheDocument();
+        expect(screen.getByRole("link", { name: "Erweiterungen öffnen" })).toHaveAttribute(
+          "href",
+          "/admin/extensions",
+        );
+      } finally {
+        await act(async () => {
+          await i18n.changeLanguage("en");
+        });
+      }
+    });
+
+    it("falls back to its inline English when no bundle has text for the keys", async () => {
+      mockUser = { permissions: { "*": true } };
+      const keys = [
+        "workspaceTransfer.report.missingExtensions",
+        "workspaceTransfer.report.missingExtensionsLink",
+      ];
+      const bundled = keys.map((k) => i18n.getResource("en", "admin", k) as string);
+      // An empty string counts as missing (returnEmptyString: false).
+      keys.forEach((k) => i18n.addResource("en", "admin", k, ""));
+      try {
+        await importWith("previewed", reportWith(["esg-pack"]));
+
+        expect(
+          screen.getByText(
+            "Extensions used by this workspace but not installed on this instance: esg-pack. Their fields and values are imported, but their pages and automatic behaviour are unavailable until they are installed under Admin → Extensions.",
+          ),
+        ).toBeInTheDocument();
+        expect(screen.getByRole("link", { name: "Open Extensions" })).toBeInTheDocument();
+      } finally {
+        keys.forEach((k, i) => i18n.addResource("en", "admin", k, bundled[i]));
+      }
+    });
+
+    it.each([
+      ["an empty list", []],
+      ["a result from before the field existed", undefined],
+    ])("says nothing for %s", async (_label, missing) => {
+      mockUser = { permissions: { "*": true } };
+      await importWith("previewed", reportWith(missing));
+
+      expect(screen.queryByText(/not installed on this instance/)).not.toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: "Open Extensions" })).not.toBeInTheDocument();
+    });
   });
 });

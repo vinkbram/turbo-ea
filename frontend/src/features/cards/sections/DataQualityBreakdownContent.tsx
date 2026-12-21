@@ -9,12 +9,21 @@
  *   says what the score would be without them. The list is the backend's
  *   `blocked_by_required`, never recomputed here: the client's own banner
  *   (`missingRequiredFields`) also exempts calculated and auto fields, which
- *   the backend gate does not.
+ *   the backend gate does not. The mandatory built-in attributes still empty
+ *   (#1527, `blocked_by_required_builtins`) are named after the fields — Subtype
+ *   only ever here, as it has no slot of its own, and so is a built-in whose
+ *   weight is Ignore — then the required stakeholder roles nobody holds
+ *   (`blocked_by_required_roles`), "Stakeholder: Sponsor"; while one is
+ *   missing, the Stakeholders slot ranks with the gating ones.
  * - **To raise the score** lists every unmet slot, gating fields first, then
  *   by gain, each with the gain it adds. With `onJump` each row is a link to
  *   where it is filled (`jumpTargetFor`); whether the host closes first is the
  *   host's call.
  * - **Already counted** lists the slots in place, behind a toggle.
+ * - When the card's type sets an approval minimum (#1494) and the score is
+ *   below it, one line says how far off approval is. Pure client: the
+ *   minimum is on the type, and `value` is the score as displayed, which is
+ *   what the server compares against.
  */
 import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -27,6 +36,7 @@ import Collapse from "@mui/material/Collapse";
 import Link from "@mui/material/Link";
 import Typography from "@mui/material/Typography";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import { useMetamodel } from "@/hooks/useMetamodel";
 import { jumpTargetFor, type DataQualityJumpTarget } from "@/features/cards/dataQualityJump";
 import { factorKey, unlocksScore, useFactorText } from "./dataQualityFactors";
 import type { DataQualityBreakdownState } from "./useDataQualityBreakdown";
@@ -51,7 +61,10 @@ export function DataQualityBreakdownContent({
   const { t } = useTranslation(["cards", "common"]);
   const text = useFactorText(cardType);
   const [showCounted, setShowCounted] = useState(false);
-  const { data, loading, error, blocked, unmet, met } = breakdown;
+  const { getType } = useMetamodel();
+  const minimum = cardType ? getType(cardType)?.approval_min_data_quality : null;
+  const shortBy = typeof minimum === "number" ? minimum - value : 0;
+  const { data, loading, error, blocked, blockedBuiltins, blockedRoles, unmet, met } = breakdown;
   const headline = t("utils.dataQuality", { value });
 
   return (
@@ -65,14 +78,25 @@ export function DataQualityBreakdownContent({
         </Typography>
         {action}
       </Box>
+      {shortBy > 0 && (
+        <Typography
+          variant="body2"
+          color="text.secondary"
+          data-testid="data-quality-approval-minimum"
+          // Stryker disable next-line ObjectLiteral: presentation only
+          sx={{ mb: 1 }}
+        >
+          {t("dataQuality.approvalNeeds", { minimum, count: shortBy })}
+        </Typography>
+      )}
       {loading && !data && <CircularProgress size={20} />}
       {error && !data && <Alert severity="error">{t("dataQuality.loadError")}</Alert>}
       {data && (
         <>
-          {blocked.length > 0 && (
+          {blocked.length + blockedBuiltins.length + blockedRoles.length > 0 && (
             <Alert severity="warning" sx={{ mb: 1.5 }}>
               {t("dataQuality.blockedByRequired", {
-                fields: blocked.map(text.requiredField).join(", "),
+                fields: text.blockedNames(blocked, blockedBuiltins, blockedRoles),
               })}{" "}
               {t("dataQuality.wouldBe", { pct: data.ungated_score })}
             </Alert>
@@ -108,8 +132,8 @@ export function DataQualityBreakdownContent({
                       size="small"
                       variant="outlined"
                       // Green for a gain; a gating field stays neutral.
-                      color={unlocksScore(f, blocked) ? "default" : "success"}
-                      label={text.gain(f, blocked)}
+                      color={unlocksScore(f, blocked, blockedBuiltins, blockedRoles) ? "default" : "success"}
+                      label={text.gain(f, blocked, blockedBuiltins, blockedRoles)}
                       sx={{ height: 20, fontSize: "0.7rem", flexShrink: 0 }}
                     />
                   </Box>

@@ -36,12 +36,27 @@ Le résultat est affiché à l'utilisateur avec :
 | **Ollama** | Auto-hébergé | URL du fournisseur (par ex. `http://ollama:11434`) + nom du modèle |
 | **OpenAI** | Commercial | Clé API + nom du modèle (par ex. `gpt-4o`) |
 | **Google Gemini** | Commercial | Clé API + nom du modèle |
-| **Azure Hosted OpenAI** | Commercial | Clé API + point de terminaison de la ressource Azure + nom du déploiement + version de l'API (par défaut `2025-01-01`) |
+| **Azure Hosted OpenAI** | Commercial | Clé API + point de terminaison Azure + nom du déploiement + version de l'API (par défaut `2025-01-01` ; non utilisée avec un point de terminaison se terminant par `/openai/v1/`) |
 | **OpenRouter** | Commercial | Clé API + nom du modèle |
 | **Anthropic Claude** | Commercial | Clé API + nom du modèle |
 | **Amazon Bedrock** | Votre compte AWS | Région AWS + ID de modèle ou de profil d'inférence ; rôle IAM, ou clé d'accès facultative |
 
 Les fournisseurs commerciaux nécessitent une clé API, qui est stockée chiffrée dans la base de données en utilisant le chiffrement symétrique Fernet. Amazon Bedrock fait exception : l'authentification utilise par défaut le rôle IAM du conteneur, il n'y a donc aucune clé à stocker ni à renouveler.
+
+### Points de terminaison Azure Hosted OpenAI
+
+Azure affiche deux points de terminaison différents selon la page d'où vous copiez, et l'**URL du fournisseur** accepte les deux :
+
+- **Le point de terminaison de la ressource**, par exemple `https://your-resource.openai.azure.com`. Turbo EA appelle votre déploiement avec la **version de l'API** saisie. Il s'agit de la version de l'API Azure OpenAI, par exemple `2024-10-21`, et non de la version du modèle (`2025-08-07` pour GPT-5, par exemple).
+- **Le point de terminaison v1**, se terminant par `/openai/v1/`. Il n'accepte aucune version d'API ; le champ **Version de l'API** est donc désactivé. Azure AI Foundry n'affiche que ce point de terminaison pour un déploiement, et aucune version d'API nulle part : collez-le tel quel.
+
+Dans les deux cas, **Modèle** est le nom de votre déploiement.
+
+### Serveurs et passerelles compatibles OpenAI
+
+Le type de fournisseur **OpenAI** fonctionne aussi avec tout serveur qui parle l'API Chat Completions d'OpenAI — LM Studio, vLLM, ou une passerelle placée devant eux — en saisissant l'adresse de ce serveur comme **URL du fournisseur**.
+
+Turbo EA demande à chacun de ces fournisseurs une réponse JSON (`response_format`) avec une `temperature` basse. Tous les serveurs ou modèles n'acceptent pas les deux. Lorsqu'un fournisseur en refuse un, Turbo EA renvoie la requête sans ce paramètre et lit la réponse dans le texte du modèle ; il n'y a donc rien à configurer. **Tester la connexion** envoie la même requête qu'une suggestion et indique quel paramètre, le cas échéant, le fournisseur a refusé.
 
 ---
 
@@ -168,6 +183,8 @@ Pour Ollama, l'interface d'administration affiche tous les modèles actuellement
 
 Une fois configuré par un administrateur, les utilisateurs disposant de la permission `ai.suggest` (accordée par défaut aux rôles Admin, Admin BPM et Membre) verront un bouton étincelle sur les pages de détail des fiches et dans le dialogue de création de fiche.
 
+La description est rédigée dans la langue choisie par l'utilisateur pour Turbo EA. Les noms de produits, de fournisseurs et de technologies sont conservés tels quels.
+
 ### Sur une fiche existante
 
 1. Ouvrez la vue détail de n'importe quelle fiche.
@@ -176,6 +193,8 @@ Une fois configuré par un administrateur, les utilisateurs disposant de la perm
 4. Examinez la suggestion : lisez la description générée, vérifiez le score de confiance et les liens vers les sources.
 5. **Modifiez** le texte si nécessaire -- la suggestion est entièrement modifiable avant l'application.
 6. Cliquez sur **Appliquer** pour définir la description, ou **Ignorer** pour la rejeter.
+
+Si l'enregistrement est refusé, le panneau reste ouvert avec le motif et votre texte modifié, afin que vous puissiez réessayer. Si l'IA ne trouve rien à suggérer, le panneau l'indique ; fermez-le pour réessayer.
 
 ### Lors de la création d'une nouvelle fiche
 
@@ -188,12 +207,18 @@ Une fois configuré par un administrateur, les utilisateurs disposant de la perm
 Pour les fiches **Application**, l'IA peut également suggérer des champs supplémentaires lorsqu'elle trouve des preuves dans les résultats de recherche web :
 
 - **Application commerciale** — activé si des pages de tarification, d'informations de licence ou de contact commercial sont trouvées
-- **Type d'hébergement** — suggéré comme On-Premise, Cloud (SaaS), Cloud (PaaS), Cloud (IaaS) ou Hybride selon le modèle de déploiement du produit
+- **Type d'hébergement** — suggéré parmi les options de Type d'hébergement de votre type de fiche Application (par défaut On-Premise, Cloud (SaaS), Cloud (PaaS), Cloud (IaaS) ou Hybride), selon le modèle de déploiement du produit
 
 Ces champs ne sont suggérés que lorsque l'IA trouve des preuves claires — ils ne sont pas spéculés. L'utilisateur peut examiner et ajuster les valeurs avant de les appliquer.
 
+Les suggestions respectent votre métamodèle. Les choix de Type d'hébergement sont transmis à l'IA avec leurs libellés, et la suggestion est toujours l'une de leurs clés. Si un administrateur a supprimé l'un de ces champs, changé son type, l'a rendu calculé ou a supprimé une option, ou si le sous-type de la fiche masque le champ, cette suggestion est ignorée et la description est tout de même proposée. Si une valeur suggérée est refusée à l'application, la description est enregistrée seule et un message indique quelle valeur n'a pas pu l'être.
+
 !!! note
     En dehors des champs spécifiques aux Applications, les suggestions IA génèrent principalement le champ **description**. Les champs personnalisés pour les autres types de fiches ne sont pas encore couverts.
+
+### Produits EOL personnalisés
+
+Le même bouton apparaît dans les boîtes de dialogue **Créer un produit EOL personnalisé** et **Modifier le produit EOL personnalisé** ([Administration EOL](eol.md)), dès que le produit a un nom. La suggestion est rédigée à partir du nom du produit et de son lien fournisseur, avec une recherche sur le cycle de vie du support du produit. Un produit personnalisé n'est pas un type de fiche : le commutateur par type ci-dessus ne s'applique donc pas. La fonctionnalité exige seulement que les suggestions IA soient activées et configurées, ainsi que la permission `ai.suggest`.
 
 ---
 
@@ -249,7 +274,11 @@ Les clés de permission sont `ai.suggest` et `ai.portfolio_insights`. Les rôles
 | Le modèle n'apparaît pas dans la liste déroulante | Pour Ollama : assurez-vous que le modèle est téléchargé (`ollama pull nom-du-modele`). Pour les fournisseurs commerciaux : entrez le nom du modèle manuellement. |
 | Suggestions lentes | La vitesse d'inférence LLM dépend du matériel (pour Ollama) ou de la latence réseau (pour les fournisseurs commerciaux). Les modèles plus petits comme `gemma3:4b` sont plus rapides que les plus grands. |
 | Scores de confiance faibles | Le LLM peut ne pas trouver suffisamment d'informations pertinentes via la recherche web. Essayez un nom de fiche plus spécifique, ou envisagez d'utiliser Google Custom Search pour de meilleurs résultats. |
+| L'application enregistre la description mais indique que les autres valeurs n'ont pas pu l'être | Le type de fiche n'accepte plus l'une des valeurs suggérées, par exemple parce qu'une option de Type d'hébergement a été supprimée dans le métamodèle. La description est enregistrée ; renseignez les autres champs à la main. |
 | Le test de connexion échoue | Vérifiez que l'URL du fournisseur est accessible depuis le conteneur backend. Pour les configurations Docker, assurez-vous que les deux conteneurs sont sur le même réseau. |
+| Le test de connexion indique que le fournisseur n'accepte pas `response_format` ou `temperature` | Rien à corriger : le fournisseur fonctionne. Turbo EA omet ce paramètre de chaque requête qui lui est adressée. Sans `response_format`, la réponse dépend du respect par le modèle de la consigne de répondre en JSON ; si les suggestions reviennent vides, essayez un modèle plus performant. |
+| Le test de connexion Azure répond 404 | Azure répond 404 pour trois erreurs différentes. « Deployment not found » signifie que le champ **Modèle** ne correspond à aucun nom de déploiement. Sinon, le message indique le chemin appelé : vérifiez que l'**URL du fournisseur** est le point de terminaison de votre ressource ou se termine par `/openai/v1/`, et que la **version de l'API** contient une version de l'API Azure OpenAI et non la version du modèle. Si votre portail n'affiche aucune version d'API, utilisez le point de terminaison se terminant par `/openai/v1/`, qui n'en a pas besoin. |
+| «Le fournisseur d'IA a rejeté la requête» | Le fournisseur a été joint mais a refusé la requête, et le message en indique la raison (avec un 401 ou un 403, vérifiez la clé API et l'accès au modèle). Corrigez le nom du modèle ou le paramètre du fournisseur indiqué, puis cliquez sur Tester la connexion : le test envoie la même requête qu'une suggestion et échoue ou réussit donc désormais de la même façon. |
 | Bedrock renvoie «AccessDeniedException» | Deux causes possibles : le rôle IAM n'a pas la permission `bedrock:InvokeModel`, ou l'accès au modèle n'a pas été activé dans la console Bedrock. Vérifiez les deux. |
 | Bedrock indique que le débit à la demande n'est pas pris en charge | Le modèle n'est accessible que via un profil d'inférence régional. Lancez le test de connexion et choisissez un ID préfixé `eu.`, `us.` ou `apac.`. |
 | OpenAI refuse un modèle avec une erreur 403 | La clé est valide, mais le projet OpenAI n'a pas le droit d'appeler ce modèle. Le test de connexion envoie une courte requête au modèle configuré et affiche la raison donnée par OpenAI. Accordez au projet l'accès au modèle (ou terminez la vérification de l'organisation) dans le tableau de bord OpenAI, ou choisissez un autre modèle. |

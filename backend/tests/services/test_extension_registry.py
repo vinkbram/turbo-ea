@@ -166,6 +166,39 @@ class TestRegistryEntitlement:
         reg.load_installed([make_info(manifest={"free": "yes"})])
         assert reg.entitlement("sample-ext").state == "unlicensed"
 
+    def test_local_extension_is_usable_without_license(self):
+        """``local-*`` is self-built: no licence exists for it, none is needed."""
+        reg = ExtensionRegistry()
+        reg.load_installed([make_info(key="local-hello")])
+        status = reg.entitlement("local-hello", now=NOW)
+        assert status.state == "free"
+        assert status.usable is True
+        assert status.expires_at is None
+
+    def test_local_key_is_free_before_its_row_is_registered(self):
+        """apply_install asks before the extension row exists."""
+        assert ExtensionRegistry().entitlement("local-new").state == "free"
+
+    def test_local_key_ignores_a_licence_that_names_it(self):
+        reg = ExtensionRegistry()
+        reg.set_license(
+            make_license(
+                Entitlement(extension_key="local-hello", expires_at=NOW - timedelta(days=90))
+            )
+        )
+        assert reg.entitlement("local-hello", now=NOW).state == "free"
+
+    @pytest.mark.parametrize("key", ["sample-ext", "hello-local", "localhello", "local"])
+    def test_non_local_key_still_needs_a_license(self, key):
+        reg = ExtensionRegistry()
+        reg.load_installed([make_info(key=key)])
+        assert reg.entitlement(key, now=NOW).state == "unlicensed"
+
+    def test_local_extension_grants_count_without_license(self):
+        reg = ExtensionRegistry()
+        reg.load_installed([make_info(key="local-hello", manifest={"grants": ["core.cards.read"]})])
+        assert reg.grants_for("local-hello", now=NOW) == ["core.cards.read"]
+
 
 class TestGrantedCapabilities:
     """Grants only count from enabled + licensed (usable) extensions."""
@@ -247,6 +280,27 @@ class TestRequireExtensionGate:
             make_license(Entitlement(extension_key="sample-ext", expires_at=None))
         )
         assert await _get(gate_app) == 403
+
+    async def test_failed_is_403_even_when_licensed(self, gate_app):
+        # Routes are mounted before migrations run: a failed load must not
+        # serve requests over tables that may not exist.
+        extension_registry.load_installed([make_info(status="failed")])
+        extension_registry.set_license(
+            make_license(Entitlement(extension_key="sample-ext", expires_at=None))
+        )
+        async with AsyncClient(
+            transport=ASGITransport(app=gate_app), base_url="http://test"
+        ) as client:
+            resp = await client.get("/probe")
+        assert resp.status_code == 403
+        assert resp.json()["detail"] == "Extension failed to load"
+
+    async def test_needs_restart_still_passes(self, gate_app):
+        extension_registry.load_installed([make_info(status="needs_restart")])
+        extension_registry.set_license(
+            make_license(Entitlement(extension_key="sample-ext", expires_at=None))
+        )
+        assert await _get(gate_app) == 200
 
     async def test_unlicensed_is_403(self, gate_app):
         extension_registry.load_installed([make_info()])

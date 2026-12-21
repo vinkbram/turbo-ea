@@ -19,7 +19,6 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import Box from "@mui/material/Box";
-import Button from "@mui/material/Button";
 import Chip from "@mui/material/Chip";
 import Collapse from "@mui/material/Collapse";
 import IconButton from "@mui/material/IconButton";
@@ -29,6 +28,7 @@ import Tabs from "@mui/material/Tabs";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import ColumnsResetMenu from "@/components/grid/ColumnsResetMenu";
 import {
   FilterCheckboxList,
   FilterSectionHeader,
@@ -98,24 +98,28 @@ interface Props {
   onResetColumnOrder?: () => void;
   /** Reset visible columns to the default (all columns). */
   onResetColumns?: () => void;
+  /** Whether the user has sized any column — shows the Reset widths button. */
+  hasCustomColumnWidths: boolean;
+  /** Drops every stored column width (`useColumnWidths().resetWidths`). */
+  onResetColumnWidths: () => void;
   width?: number;
 }
 
-const STATUSES: ComplianceStatus[] = [
+export const STATUSES: ComplianceStatus[] = [
   "compliant",
   "partial",
   "non_compliant",
   "not_applicable",
   "review_needed",
 ];
-const SEVERITIES: TurboLensComplianceFinding["severity"][] = [
+export const SEVERITIES: TurboLensComplianceFinding["severity"][] = [
   "critical",
   "high",
   "medium",
   "low",
   "info",
 ];
-const LIFECYCLE_STATES: ComplianceDecision[] = [
+export const LIFECYCLE_STATES: ComplianceDecision[] = [
   "new",
   "in_review",
   "mitigated",
@@ -167,6 +171,8 @@ export default function ComplianceFilterSidebar({
   columnOrder,
   onColumnOrderChange,
   onResetColumnOrder,
+  hasCustomColumnWidths,
+  onResetColumnWidths,
   width = DEFAULT_WIDTH,
 }: Props) {
   const { t } = useTranslation("admin");
@@ -336,6 +342,7 @@ export default function ComplianceFilterSidebar({
           icon="verified"
           expanded={expanded.status}
           onToggle={() => toggleSection("status")}
+          onClear={() => onFiltersChange({ ...filters, statuses: new Set(STATUSES) })}
           count={STATUSES.length - filters.statuses.size}
         />
         <Collapse in={expanded.status}>
@@ -356,6 +363,7 @@ export default function ComplianceFilterSidebar({
           icon="flag"
           expanded={expanded.severity}
           onToggle={() => toggleSection("severity")}
+          onClear={() => onFiltersChange({ ...filters, severities: new Set(SEVERITIES) })}
           count={SEVERITIES.length - filters.severities.size}
         />
         <Collapse in={expanded.severity}>
@@ -379,6 +387,7 @@ export default function ComplianceFilterSidebar({
           icon="route"
           expanded={expanded.lifecycle}
           onToggle={() => toggleSection("lifecycle")}
+          onClear={() => onFiltersChange({ ...filters, decisions: new Set(LIFECYCLE_STATES) })}
           count={LIFECYCLE_STATES.length - filters.decisions.size}
         />
         <Collapse in={expanded.lifecycle}>
@@ -402,6 +411,7 @@ export default function ComplianceFilterSidebar({
           icon="category"
           expanded={expanded.cardType}
           onToggle={() => toggleSection("cardType")}
+          onClear={() => onFiltersChange({ ...filters, cardTypes: new Set(CARD_TYPES) })}
           count={CARD_TYPES.length - filters.cardTypes.size}
         />
         <Collapse in={expanded.cardType}>
@@ -426,6 +436,14 @@ export default function ComplianceFilterSidebar({
           icon="tune"
           expanded={expanded.other}
           onToggle={() => toggleSection("other")}
+          onClear={() =>
+            onFiltersChange({
+              ...filters,
+              aiOnly: false,
+              aiConfirmedOnly: false,
+              includeResolved: false,
+            })
+          }
           count={
             (filters.aiOnly ? 1 : 0) +
             (filters.aiConfirmedOnly ? 1 : 0) +
@@ -486,15 +504,14 @@ export default function ComplianceFilterSidebar({
             <Typography variant="caption" color="text.secondary">
               {tCards("compliance.columns.help")}
             </Typography>
-            {columnsChanged && onResetColumns && (
-              <Button
-                size="small"
-                onClick={onResetColumns}
-                sx={{ textTransform: "none", fontSize: 12 }}
-              >
-                {tCards("compliance.columns.reset")}
-              </Button>
-            )}
+            <ColumnsResetMenu
+              label={tCards("compliance.columns.reset")}
+              canResetColumns={columnsChanged}
+              onResetColumns={onResetColumns}
+              hasCustomWidths={hasCustomColumnWidths}
+              onResetWidths={onResetColumnWidths}
+              sx={{ textTransform: "none", fontSize: 12 }}
+            />
           </Stack>
           <FilterCheckboxList
             items={COMPLIANCE_GRID_COLUMNS.map((c) => ({

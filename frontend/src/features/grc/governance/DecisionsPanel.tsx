@@ -10,40 +10,34 @@ import Typography from "@mui/material/Typography";
 import { useTheme } from "@mui/material/styles";
 import { api } from "@/api/client";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import SpreadsheetImportDialog from "@/components/SpreadsheetImportDialog";
 import AdrGrid from "@/features/ea-delivery/AdrGrid";
-import AdrFilterSidebar, {
-  type AdrFilters,
+import AdrFilterSidebar from "@/features/ea-delivery/AdrFilterSidebar";
+import {
   EMPTY_ADR_FILTERS,
-} from "@/features/ea-delivery/AdrFilterSidebar";
+  adrExportPath,
+  filterAdrs,
+  visibleSelection,
+  type AdrFilters,
+} from "@/features/ea-delivery/adrRegisterFilters";
 import { exportAdrsToDocx } from "@/features/ea-delivery/adrExport";
+import {
+  downloadAdrTemplate,
+  exportAdrsToXlsx,
+  parseAdrWorkbook,
+} from "@/features/ea-delivery/adrSpreadsheet";
 import {
   loadAdrGridPrefs,
   updateAdrGridPrefs,
 } from "@/features/ea-delivery/adrGridPrefs";
 import CreateAdrDialog from "@/features/ea-delivery/CreateAdrDialog";
+import { sanitizeWidths, widthsFromLayout } from "@/components/grid/columnWidths";
+import type { ColumnWidths } from "@/components/grid/columnWidths";
 import { useAuthContext } from "@/hooks/AuthContext";
 import { useExtensionAdrGridColumns } from "@/lib/extensionHost";
 import { useMetamodel } from "@/hooks/useMetamodel";
 import { useTypeLabel } from "@/hooks/useResolveLabel";
-import { toIsoDate, toLocalDate } from "@/lib/dates";
-import type { ArchitectureDecision } from "@/types";
-
-/**
- * A timestamp's local calendar day as `YYYY-MM-DD` — the day the grid shows
- * it on. The From / To filters compare on this, so both days are inclusive
- * whatever offset or fraction the stored timestamp carries.
- */
-function dayOf(value: string | null | undefined): string | null {
-  const d = toLocalDate(value);
-  return d ? toIsoDate(d) : null;
-}
-
-/** Whether `value` falls on or after `from` and on or before `to` (empty = unbounded). */
-function inDayRange(value: string | null | undefined, from: string, to: string): boolean {
-  const day = dayOf(value);
-  if (!day) return false;
-  return (!from || day >= from) && (!to || day <= to);
-}
+import type { ArchitectureDecision, ColumnLayoutItem } from "@/types";
 
 export default function DecisionsPanel() {
   const { t } = useTranslation(["grc", "delivery", "common"]);
@@ -55,6 +49,8 @@ export default function DecisionsPanel() {
   const unknownTypeColor = useTheme().palette.text.secondary;
 
   const canManage = !!user?.permissions?.["*"] || !!user?.permissions?.["adr.manage"];
+  // A closed (rejected or withdrawn) decision can only be deleted with adr.delete.
+  const canDelete = !!user?.permissions?.["*"] || !!user?.permissions?.["adr.delete"];
 
   const [adrs, setAdrs] = useState<ArchitectureDecision[]>([]);
   const [loading, setLoading] = useState(true);
@@ -63,6 +59,8 @@ export default function DecisionsPanel() {
   const [adrSidebarCollapsed, setAdrSidebarCollapsed] = useState(false);
   const [adrSidebarWidth, setAdrSidebarWidth] = useState(280);
   const [createOpen, setCreateOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Grid column visibility (sidebar Columns tab), persisted alongside the
@@ -100,6 +98,30 @@ export default function DecisionsPanel() {
     setColumnOrder(next);
     updateAdrGridPrefs({ columnOrder: next });
   }, []);
+  // Column widths the user set (colId → px), owned here for the same reason
+  // as the freeze; the grid stamps them on through `useColumnWidths`. A pref
+  // written before widths had their own key keeps the widths its layout
+  // snapshot held (`widthsFromLayout` skips flexing columns; entries that are
+  // only a column's own default are pruned by the hook once it sees them).
+  const [columnWidths, setColumnWidths] = useState<ColumnWidths>(() => {
+    const prefs = loadAdrGridPrefs();
+    // A stored `ColumnState` may carry `width: null`; `widthsFromLayout`
+    // drops any width that is not a positive number.
+    const layout = prefs?.columnState as ColumnLayoutItem[] | undefined;
+    return sanitizeWidths(prefs?.columnWidths) ?? widthsFromLayout(layout);
+  });
+  const handleColumnWidthsChange = useCallback((next: ColumnWidths) => {
+    setColumnWidths(next);
+    updateAdrGridPrefs({ columnWidths: next });
+  }, []);
+  // Reset widths: every ADR column declares its own `width` or `flex`
+  // (extension columns `width ?? 150`), so an empty map rebuilds every
+  // column at its colDef size — the same thing `useColumnWidths().resetWidths`
+  // does, without lifting the grid's ref up here.
+  const resetColumnWidths = useCallback(
+    () => handleColumnWidthsChange({}),
+    [handleColumnWidthsChange],
+  );
   const toggleFrozenColumn = useCallback(
     (colId: string) =>
       handleFrozenColumnsChange(
@@ -164,8 +186,32 @@ export default function DecisionsPanel() {
     [navigate, t],
   );
 
+  // Reopen a closed decision from the row menu: the row is replaced by the
+  // reply (a plain draft again).
+  const handleReopen = useCallback(
+    async (adr: ArchitectureDecision) => {
+      try {
+        const reopened = await api.post<ArchitectureDecision>(`/adr/${adr.id}/reopen`, {});
+        setAdrs((prev) => prev.map((a) => (a.id === adr.id ? { ...a, ...reopened } : a)));
+      } catch (e) {
+        setError(e instanceof Error ? e.message : t("delivery:adr.grid.reopenFailed"));
+      }
+    },
+    [t],
+  );
+
+  // ── ADR filter helpers ───────────────────────────────────────────
+  // One `GET /adr` (earlier revisions included) feeds the grid; the
+  // "Show earlier revisions" switch, the "In force" preset and every other
+  // filter narrow the loaded rows here.
+
+  const filteredAdrs = useMemo(() => filterAdrs(adrs, adrFilters), [adrs, adrFilters]);
+
   const handleExport = useCallback(
-    async (selected: ArchitectureDecision[]) => {
+    async (picked: ArchitectureDecision[]) => {
+      // Only rows the filters still show: a selection made before a filter
+      // change never exports a row that is no longer on screen.
+      const selected = visibleSelection(picked, filteredAdrs);
       if (selected.length === 0) return;
       try {
         // List endpoint returns a summary — fetch full ADRs to get rich-text fields.
@@ -177,46 +223,29 @@ export default function DecisionsPanel() {
         setError(e instanceof Error ? e.message : t("delivery:adr.export.error"));
       }
     },
-    [t],
+    [t, filteredAdrs],
   );
 
-  // ── ADR filter helpers ───────────────────────────────────────────
-
-  const filteredAdrs = useMemo(() => {
-    let list = adrs;
-    if (adrFilters.statuses.length > 0) {
-      list = list.filter((a) => adrFilters.statuses.includes(a.status));
-    }
-    if (adrFilters.cardTypes.length > 0) {
-      list = list.filter((a) =>
-        (a.linked_cards ?? []).some((c) => adrFilters.cardTypes.includes(c.type)),
-      );
-    }
-    if (adrFilters.linkedCards.length > 0) {
-      list = list.filter((a) =>
-        (a.linked_cards ?? []).some((c) => adrFilters.linkedCards.includes(c.id)),
-      );
-    }
-    const { dateCreatedFrom, dateCreatedTo, dateModifiedFrom, dateModifiedTo } = adrFilters;
-    const { dateSignedFrom, dateSignedTo } = adrFilters;
-    if (dateCreatedFrom || dateCreatedTo) {
-      list = list.filter((a) => inDayRange(a.created_at, dateCreatedFrom, dateCreatedTo));
-    }
-    if (dateModifiedFrom || dateModifiedTo) {
-      list = list.filter((a) => inDayRange(a.updated_at, dateModifiedFrom, dateModifiedTo));
-    }
-    if (dateSignedFrom || dateSignedTo) {
-      list = list.filter((a) => inDayRange(a.signed_at, dateSignedFrom, dateSignedTo));
-    }
-    if (adrFilters.signedBy.length > 0) {
-      list = list.filter((a) =>
-        a.signatories.some(
-          (s) => s.status === "signed" && adrFilters.signedBy.includes(s.user_id),
-        ),
-      );
-    }
-    return list;
-  }, [adrs, adrFilters]);
+  // Spreadsheet export of what the filters show. The list rows are summaries,
+  // so fetch them again with every section in one request, keep the ones on
+  // screen and keep the on-screen order.
+  const handleSheetExport = useCallback(
+    async (visible: ArchitectureDecision[]) => {
+      setExporting(true);
+      try {
+        const full = await api.get<ArchitectureDecision[]>(
+          adrExportPath(adrFilters.showEarlierRevisions),
+        );
+        const byId = new Map(full.map((a) => [a.id, a]));
+        exportAdrsToXlsx(visible.map((a) => byId.get(a.id) ?? a));
+      } catch (e) {
+        setError(e instanceof Error ? e.message : t("grc:governance.decisions.exportError"));
+      } finally {
+        setExporting(false);
+      }
+    },
+    [t, adrFilters.showEarlierRevisions],
+  );
 
   const availableCardTypes = useMemo(() => {
     const typeKeys = new Set<string>();
@@ -281,16 +310,41 @@ export default function DecisionsPanel() {
         <Typography variant="h6" fontWeight={600}>
           {t("grc:governance.decisions.title")}
         </Typography>
-        {canManage && (
+        <Stack direction="row" spacing={1}>
           <Button
-            variant="contained"
+            variant="outlined"
+            color="inherit"
             size="small"
-            startIcon={<MaterialSymbol icon="add" size={18} />}
-            onClick={() => setCreateOpen(true)}
+            startIcon={<MaterialSymbol icon="download" size={18} />}
+            onClick={() => void handleSheetExport(filteredAdrs)}
+            disabled={exporting || filteredAdrs.length === 0}
+            sx={{ textTransform: "none" }}
           >
-            {t("grc:governance.decisions.create")}
+            {t("common:actions.export")}
           </Button>
-        )}
+          {canManage && (
+            <Button
+              variant="outlined"
+              color="inherit"
+              size="small"
+              startIcon={<MaterialSymbol icon="upload" size={18} />}
+              onClick={() => setImportOpen(true)}
+              sx={{ textTransform: "none" }}
+            >
+              {t("common:actions.import")}
+            </Button>
+          )}
+          {canManage && (
+            <Button
+              variant="contained"
+              size="small"
+              startIcon={<MaterialSymbol icon="add" size={18} />}
+              onClick={() => setCreateOpen(true)}
+            >
+              {t("grc:governance.decisions.create")}
+            </Button>
+          )}
+        </Stack>
       </Stack>
 
       {error && (
@@ -335,6 +389,8 @@ export default function DecisionsPanel() {
               columnOrder={columnOrder}
               onColumnOrderChange={handleColumnOrderChange}
               extensionColumns={extensionColumns}
+              hasCustomColumnWidths={Object.keys(columnWidths).length > 0}
+              onResetColumnWidths={resetColumnWidths}
             />
           </Box>
           <Box sx={{ flex: 1, minWidth: 0 }}>
@@ -349,16 +405,32 @@ export default function DecisionsPanel() {
               onFrozenColumnsChange={handleFrozenColumnsChange}
               columnOrder={columnOrder}
               onColumnOrderChange={handleColumnOrderChange}
+              columnWidths={columnWidths}
+              onColumnWidthsChange={handleColumnWidthsChange}
               onEdit={(adr) => navigate(`/ea-delivery/adr/${adr.id}`)}
               onPreview={(adr) => navigate(`/ea-delivery/adr/${adr.id}/preview`)}
               onDuplicate={handleDuplicate}
               onDelete={handleDelete}
+              onReopen={canManage ? handleReopen : undefined}
+              canDeleteClosed={canDelete}
               onExport={handleExport}
               autoHeight
             />
           </Box>
         </Box>
       )}
+
+      <SpreadsheetImportDialog
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        onComplete={() => void load()}
+        title={t("grc:governance.decisions.import.title")}
+        intro={t("grc:governance.decisions.import.intro")}
+        skippedHint={t("grc:governance.decisions.import.skippedHint")}
+        endpoint="/adr/bulk-import"
+        parse={parseAdrWorkbook}
+        downloadTemplate={downloadAdrTemplate}
+      />
 
       <CreateAdrDialog
         open={createOpen}

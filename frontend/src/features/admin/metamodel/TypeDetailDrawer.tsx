@@ -33,13 +33,19 @@ import type {
   FieldDef,
   SectionDef,
 } from "@/types";
+import { customSectionsOf, makeSectionConfigReader } from "@/features/cards/sectionConfig";
+import { requiredBuiltinBlock, requiredBuiltinsOf, withRequiredBuiltin } from "@/lib/requiredBuiltins";
+import BuiltinAttributeDialog from "./BuiltinAttributeDialog";
+import BuiltinAttributeRow from "./BuiltinAttributeRow";
+import type { EditableBuiltin } from "./builtinAttributes";
 import { emptyField } from "./helpers";
 import TypeColorPreview from "./TypeColorPreview";
+import ArchimateElementPicker from "./ArchimateElementPicker";
 import { useRelationLabel, useSubtypeLabel, useTypeLabel } from "@/hooks/useResolveLabel";
 import { expandSides, sideFlags, sideKey } from "@/lib/relationSort";
 import FieldEditorDialog from "./FieldEditorDialog";
 import DataQualityPanel from "./DataQualityPanel";
-import StakeholderRolePanel from "./StakeholderRolePanel";
+import StakeholderRolePanel, { type StakeholderRolePanelHandle } from "./StakeholderRolePanel";
 import CardTypePermissionsPanel from "./CardTypePermissionsPanel";
 import TranslationDialog from "./TranslationDialog";
 import RelationsTabContent from "./RelationsTabContent";
@@ -101,6 +107,8 @@ export default function TypeDetailDrawer({
   const [category, setCategory] = useState("");
   const [color, setColor] = useState<string>(brand.primary);
   const [icon, setIcon] = useState("category");
+  // The ArchiMate element this type's cards are drawn as (null = unmapped).
+  const [archimateElement, setArchimateElement] = useState<string | null>(null);
   const [hasHierarchy, setHasHierarchy] = useState(false);
   const [hasSuccessors, setHasSuccessors] = useState(false);
   const [allowCardLogo, setAllowCardLogo] = useState(false);
@@ -128,11 +136,16 @@ export default function TypeDetailDrawer({
   // state drives the UI.
   const [mutating, setMutating] = useState(false);
   const mutatingRef = useRef(false);
+  // Set only while the Stakeholder roles tab is shown. The header Save commits
+  // a role form left open there first: the role's own Save sits at the bottom
+  // of its expanded form, and a description typed there was otherwise lost.
+  const panelRef = useRef<StakeholderRolePanelHandle>(null);
 
   /* --- Subtype inline add --- */
   const [addSubOpen, setAddSubOpen] = useState(false);
   const [newSubKey, setNewSubKey] = useState("");
   const [newSubLabel, setNewSubLabel] = useState("");
+  const [newSubArchimate, setNewSubArchimate] = useState<string | null>(null);
 
   /* --- Subtype inline rename (#1291) --- */
   const [renamingSubKey, setRenamingSubKey] = useState<string | null>(null);
@@ -149,6 +162,8 @@ export default function TypeDetailDrawer({
   const [draftHiddenFields, setDraftHiddenFields] = useState<Set<string>>(new Set());
   // Side keys of the mandatory relations the subtype being edited exempts (#1296).
   const [draftOptionalRelations, setDraftOptionalRelations] = useState<Set<string>>(new Set());
+  // The subtype's own ArchiMate element; null = inherit the type's.
+  const [draftArchimateElement, setDraftArchimateElement] = useState<string | null>(null);
 
   /* --- Translation dialog --- */
   const [translationDialogOpen, setTranslationDialogOpen] = useState(false);
@@ -171,6 +186,11 @@ export default function TypeDetailDrawer({
   const [editingFieldIdx, setEditingFieldIdx] = useState<number | null>(null);
   const [editingField, setEditingField] = useState<FieldDef>(emptyField());
   const [fieldError, setFieldError] = useState<string | null>(null);
+
+  /* --- Built-in attribute editor (#1527) --- */
+  // The attribute whose dialog is open.
+  const [builtinEdit, setBuiltinEdit] = useState<EditableBuiltin | null>(null);
+  const [builtinError, setBuiltinError] = useState<string | null>(null);
 
   /* --- Field deletion confirmation --- */
   const [deleteFieldConfirm, setDeleteFieldConfirm] = useState<{
@@ -220,6 +240,16 @@ export default function TypeDetailDrawer({
         setIdMissing(0);
       });
 
+  /* The inline Add Subtype row starts closed and empty for every type and every
+     opening: a key, label or element left in it must never be saved onto the
+     next type the drawer shows. */
+  useEffect(() => {
+    setAddSubOpen(false);
+    setNewSubKey("");
+    setNewSubLabel("");
+    setNewSubArchimate(null);
+  }, [open, cardTypeKey]);
+
   /* Initialise local state from the type whenever the dialog opens or the type changes */
   useEffect(() => {
     if (cardTypeKey) {
@@ -228,6 +258,7 @@ export default function TypeDetailDrawer({
       setCategory(cardTypeKey.category || "");
       setColor(cardTypeKey.color);
       setIcon(cardTypeKey.icon);
+      setArchimateElement(cardTypeKey.archimate_element ?? null);
       setHasHierarchy(cardTypeKey.has_hierarchy);
       setHasSuccessors(cardTypeKey.has_successors);
       setAllowCardLogo(cardTypeKey.allow_card_logo);
@@ -245,6 +276,11 @@ export default function TypeDetailDrawer({
     }
   }, [cardTypeKey, locale]);
 
+  /* The built-in attribute dialog belongs to the type it was opened on. */
+  useEffect(() => {
+    setBuiltinEdit(null);
+  }, [typeKey]);
+
   if (!cardTypeKey) return null;
 
   /**
@@ -253,7 +289,7 @@ export default function TypeDetailDrawer({
    * admin is looking at). Returns whether the write landed.
    */
   const runTypePatch = async (
-    body: Record<string, unknown>,
+    body: Record<string, unknown> | (() => Promise<Record<string, unknown>>),
     onFailure: (message: string) => void,
     fallbackMessageKey: string,
   ): Promise<boolean> => {
@@ -261,7 +297,10 @@ export default function TypeDetailDrawer({
     mutatingRef.current = true;
     setMutating(true);
     try {
-      await api.patch(`/metamodel/types/${cardTypeKey.key}`, body);
+      // A body built from the stored type is built inside the guard, so no
+      // other write can land between reading the type and saving it.
+      const payload = typeof body === "function" ? await body() : body;
+      await api.patch(`/metamodel/types/${cardTypeKey.key}`, payload);
       onRefresh();
       return true;
     } catch (e: unknown) {
@@ -277,6 +316,10 @@ export default function TypeDetailDrawer({
   const handleSaveHeader = async () => {
     setSaving(true);
     try {
+      // `false` means the role form is invalid or its save failed; its error is
+      // already on screen and the form stays open, so the type is not saved.
+      const rolesSaved = await panelRef.current?.savePendingForm();
+      if (rolesSaved === false) return;
       const mergedTranslations = {
         ...cardTypeKey.translations,
         label: { ...cardTypeKey.translations?.label, [locale]: label },
@@ -290,6 +333,7 @@ export default function TypeDetailDrawer({
         category,
         color,
         icon,
+        archimate_element: archimateElement,
         has_hierarchy: hasHierarchy,
         has_successors: hasSuccessors,
         allow_card_logo: allowCardLogo,
@@ -344,13 +388,21 @@ export default function TypeDetailDrawer({
   /* --- Subtypes --- */
   const handleAddSubtype = async () => {
     if (!newSubKey || !newSubLabel) return;
+    // Empty means "same as the card type": the key is then not written, as the
+    // template dialog does for a subtype that never had an element.
     const updated = [
       ...(cardTypeKey.subtypes || []),
-      { key: newSubKey, label: newSubLabel, hidden_fields: [] },
+      {
+        key: newSubKey,
+        label: newSubLabel,
+        hidden_fields: [],
+        ...(newSubArchimate ? { archimate_element: newSubArchimate } : {}),
+      },
     ];
     if (await runTypePatch({ subtypes: updated }, setError, "metamodel.typeDrawer.failedToAddSubtype")) {
       setNewSubKey("");
       setNewSubLabel("");
+      setNewSubArchimate(null);
       setAddSubOpen(false);
     }
   };
@@ -432,6 +484,7 @@ export default function TypeDetailDrawer({
     const sub = (cardTypeKey.subtypes || []).find((s) => s.key === subKey);
     setDraftHiddenFields(new Set(sub?.hidden_fields ?? []));
     setDraftOptionalRelations(new Set(sub?.optional_relations ?? []));
+    setDraftArchimateElement(sub?.archimate_element ?? null);
     setSubtypeError(null);
     setEditingSubtypeKey(subKey);
   };
@@ -460,11 +513,17 @@ export default function TypeDetailDrawer({
       if (s.key !== editingSubtypeKey) return s;
       // A side ticked earlier whose relation is no longer mandatory is kept
       // as stored: it is inert until the relation is made mandatory again.
-      return {
+      const next = {
         ...s,
         hidden_fields: [...draftHiddenFields],
         optional_relations: [...draftOptionalRelations],
       };
+      // null clears an override (the subtype inherits the type's element); a
+      // subtype that never had one is left without the key.
+      if (draftArchimateElement !== null || s.archimate_element != null) {
+        next.archimate_element = draftArchimateElement;
+      }
+      return next;
     });
     setSubtypeError(null);
     if (await runTypePatch({ subtypes }, setSubtypeError, "metamodel.typeDrawer.failedToSave")) {
@@ -599,6 +658,49 @@ export default function TypeDetailDrawer({
       "metamodel.typeDrawer.failedToDeleteSection",
     );
     if (saved) setDeleteSectionConfirm(null);
+  };
+
+  /* --- Built-in attributes (#1527) --- */
+  const requiredBuiltins = requiredBuiltinsOf(cardTypeKey.section_config);
+
+  const openEditBuiltin = (attribute: EditableBuiltin) => {
+    setBuiltinError(null);
+    setBuiltinEdit(attribute);
+  };
+
+  // Read from the type as it is now, on every render, so the reason follows a
+  // section shown again or a subtype added meanwhile.
+  const builtinBlock = builtinEdit
+    ? requiredBuiltinBlock(builtinEdit, {
+        hasSubtypes: (cardTypeKey.subtypes?.length ?? 0) > 0,
+        sectionHidden: makeSectionConfigReader(
+          cardTypeKey.section_config,
+          customSectionsOf(cardTypeKey.fields_schema),
+        ).hidden,
+      })
+    : null;
+
+  const handleSaveBuiltin = async (attribute: EditableBuiltin, on: boolean) => {
+    setBuiltinError(null);
+    // The section config is read from the server at save time, not from the
+    // drawer's copy: a layout change saved a moment ago may not have reached
+    // that copy yet, and every other key (sections, __order, __dataQuality)
+    // must be sent back exactly as stored.
+    const saved = await runTypePatch(
+      async () => {
+        const stored = await api.get<FSType>(`/metamodel/types/${cardTypeKey.key}`);
+        const sectionConfig = (stored.section_config || {}) as Record<string, unknown>;
+        return {
+          section_config: {
+            ...sectionConfig,
+            __required: withRequiredBuiltin(requiredBuiltinsOf(sectionConfig), attribute, on),
+          },
+        };
+      },
+      setBuiltinError,
+      "metamodel.typeDrawer.failedToSave",
+    );
+    if (saved) setBuiltinEdit(null);
   };
 
   /* --- Hide / Unhide --- */
@@ -808,6 +910,12 @@ export default function TypeDetailDrawer({
                   </Tooltip>
                 )}
             </Box>
+            <ArchimateElementPicker
+              value={archimateElement}
+              onChange={setArchimateElement}
+              label={t("metamodel.archimate.element")}
+              helperText={t("metamodel.archimate.elementHelp")}
+            />
             <FormControlLabel
               control={<Switch checked={hasHierarchy} onChange={(e) => setHasHierarchy(e.target.checked)} />}
               label={t("metamodel.typeDrawer.supportsHierarchy")}
@@ -959,6 +1067,14 @@ export default function TypeDetailDrawer({
             <Typography variant="subtitle1" fontWeight={700} sx={{ mb: 1.5 }}>
               {t("metamodel.typeDrawer.subtypes")}
             </Typography>
+            <Box sx={{ mb: 1.5 }}>
+              <BuiltinAttributeRow
+                attribute="subtype"
+                required={requiredBuiltins.includes("subtype")}
+                onEdit={() => openEditBuiltin("subtype")}
+                disabled={mutating}
+              />
+            </Box>
             {(cardTypeKey.subtypes || []).length > 0 ? (
               <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5, mb: 1.5 }}>
                 {(cardTypeKey.subtypes || []).map((s) => {
@@ -1011,13 +1127,27 @@ export default function TypeDetailDrawer({
                           </Box>
                         }
                         onClick={() => openSubtypeTemplate(s.key)}
-                        onDelete={() => handleRemoveSubtype(s.key)}
+                        // An active extension provides it: a save would put it
+                        // back, so no delete is offered (the lock says why).
+                        onDelete={s.ext_protected ? undefined : () => handleRemoveSubtype(s.key)}
                         disabled={mutating}
                         variant={editingSubtypeKey === s.key ? "filled" : "outlined"}
                         color={editingSubtypeKey === s.key ? "primary" : "default"}
                         size="small"
                         icon={<MaterialSymbol icon="tune" size={16} />}
                       />
+                      {s.ext_protected && (
+                        <Tooltip title={t("metamodel.typeDrawer.subtypeExtensionOwned")}>
+                          <Box
+                            component="span"
+                            role="img"
+                            aria-label={t("metamodel.typeDrawer.subtypeExtensionOwned")}
+                            sx={{ display: "inline-flex", ml: 0.25, color: "text.secondary" }}
+                          >
+                            <MaterialSymbol icon="lock" size={15} />
+                          </Box>
+                        </Tooltip>
+                      )}
                       <Tooltip title={t("metamodel.typeDrawer.renameSubtype")}>
                         <span>
                           <IconButton
@@ -1040,29 +1170,39 @@ export default function TypeDetailDrawer({
               </Typography>
             )}
             {addSubOpen ? (
-              <Box sx={{ display: "flex", gap: 1, alignItems: "flex-start" }}>
-                <KeyInput
-                  size="small"
-                  label={t("metamodel.typeDrawer.key")}
-                  value={newSubKey}
-                  onChange={setNewSubKey}
-                  sx={{ flex: 1 }}
-                  required={!!newSubLabel.trim()}
+              <Box sx={{ display: "flex", flexDirection: "column", gap: 1.5 }}>
+                <Box sx={{ display: "flex", gap: 1, alignItems: "flex-start" }}>
+                  <KeyInput
+                    size="small"
+                    label={t("metamodel.typeDrawer.key")}
+                    value={newSubKey}
+                    onChange={setNewSubKey}
+                    sx={{ flex: 1 }}
+                    required={!!newSubLabel.trim()}
+                  />
+                  <TextField
+                    size="small"
+                    label={t("metamodel.typeDrawer.label")}
+                    value={newSubLabel}
+                    onChange={(e) => setNewSubLabel(e.target.value)}
+                    sx={{ flex: 1 }}
+                    error={!newSubLabel.trim()}
+                  />
+                  <Button size="small" variant="contained" onClick={handleAddSubtype} disabled={mutating || !newSubKey || !newSubLabel || !isValidKey(newSubKey)} sx={{ mt: "8px" }}>
+                    {mutating ? t("metamodel.typeDrawer.saving") : t("common:actions.add")}
+                  </Button>
+                  <IconButton size="small" onClick={() => { setAddSubOpen(false); setNewSubKey(""); setNewSubLabel(""); setNewSubArchimate(null); }} sx={{ mt: "8px" }}>
+                    <MaterialSymbol icon="close" size={18} />
+                  </IconButton>
+                </Box>
+                {/* Its own line: key, label and the actions already fill the drawer's width. */}
+                <ArchimateElementPicker
+                  value={newSubArchimate}
+                  onChange={setNewSubArchimate}
+                  label={t("metamodel.archimate.element")}
+                  placeholder={t("metamodel.archimate.sameAsType")}
+                  disabled={mutating}
                 />
-                <TextField
-                  size="small"
-                  label={t("metamodel.typeDrawer.label")}
-                  value={newSubLabel}
-                  onChange={(e) => setNewSubLabel(e.target.value)}
-                  sx={{ flex: 1 }}
-                  error={!newSubLabel.trim()}
-                />
-                <Button size="small" variant="contained" onClick={handleAddSubtype} disabled={mutating || !newSubKey || !newSubLabel || !isValidKey(newSubKey)} sx={{ mt: "8px" }}>
-                  {mutating ? t("metamodel.typeDrawer.saving") : t("common:actions.add")}
-                </Button>
-                <IconButton size="small" onClick={() => { setAddSubOpen(false); setNewSubKey(""); setNewSubLabel(""); }} sx={{ mt: "8px" }}>
-                  <MaterialSymbol icon="close" size={18} />
-                </IconButton>
               </Box>
             ) : (
               <Button size="small" startIcon={<MaterialSymbol icon="add" size={16} />} onClick={() => setAddSubOpen(true)}>
@@ -1080,6 +1220,7 @@ export default function TypeDetailDrawer({
             openEditField={openEditField}
             promptDeleteField={promptDeleteField}
             promptDeleteSection={promptDeleteSection}
+            openEditBuiltin={openEditBuiltin}
             calculatedFieldKeys={calculatedFieldKeys}
           />
         )}
@@ -1105,8 +1246,10 @@ export default function TypeDetailDrawer({
         {/* -- Stakeholder Roles tab -- */}
         {tab === "stakeholders" && (
         <StakeholderRolePanel
+          ref={panelRef}
           typeKey={cardTypeKey.key}
           onError={(msg) => setError(msg)}
+          onRolesChanged={onRefresh}
         />
         )}
 
@@ -1261,6 +1404,21 @@ export default function TypeDetailDrawer({
         onSave={handleSaveField}
       />
 
+      {/* --- Built-in attribute dialog (#1527) --- */}
+      {builtinEdit && (
+        <BuiltinAttributeDialog
+          open
+          attribute={builtinEdit}
+          required={requiredBuiltins.includes(builtinEdit)}
+          block={builtinBlock}
+          saving={mutating}
+          error={builtinError}
+          // The dialog itself ignores a close while `saving`.
+          onClose={() => setBuiltinEdit(null)}
+          onSave={(on) => handleSaveBuiltin(builtinEdit, on)}
+        />
+      )}
+
       {/* --- Translation dialog --- */}
       <TranslationDialog
         open={translationDialogOpen}
@@ -1304,6 +1462,16 @@ export default function TypeDetailDrawer({
               {subtypeError}
             </Alert>
           )}
+          <Box sx={{ mb: 3 }}>
+            <ArchimateElementPicker
+              value={draftArchimateElement}
+              onChange={setDraftArchimateElement}
+              label={t("metamodel.archimate.element")}
+              placeholder={t("metamodel.archimate.sameAsType")}
+              helperText={t("metamodel.archimate.subtypeElementHelp")}
+              disabled={mutating}
+            />
+          </Box>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
             {t("metamodel.typeDrawer.subtypeTemplateHelp")}
           </Typography>

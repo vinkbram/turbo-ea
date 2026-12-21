@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
 from turbo_ea_mcp import server
@@ -179,9 +180,7 @@ class TestArchiveCards:
             }
         )
         with patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)):
-            out = await server.archive_cards(
-                card_ids=["c1", "c2"], dry_run=False, reason="test"
-            )
+            out = await server.archive_cards(card_ids=["c1", "c2"], dry_run=False, reason="test")
         data = _parse(out)
         assert data["batch_id"] == "B-001"
         assert "archived_card_ids" in data
@@ -355,9 +354,7 @@ class TestAdrTools:
     async def test_update_adr_rejects_unknown_status(self, fake_token):
         patch_mock = AsyncMock()
         with patch.object(server.TurboEAClient, "patch", patch_mock):
-            out = await server.update_adr(
-                adr_id="A-1", status="accepted", dry_run=False
-            )
+            out = await server.update_adr(adr_id="A-1", status="accepted", dry_run=False)
         patch_mock.assert_not_called()
         data = _parse(out)
         assert data["error"] == "unknown_status"
@@ -448,9 +445,7 @@ class TestTransitionLifecycle:
                 AsyncMock(side_effect=_route_writes_through_batch()[0]),
             ),
         ):
-            await server.transition_card_lifecycle(
-                card_id="c1", target="active", dry_run=False
-            )
+            await server.transition_card_lifecycle(card_id="c1", target="active", dry_run=False)
         body = patch_mock.call_args[1]["json"]
         # ISO date, not a phase marker
         assert len(body["lifecycle"]["active"]) == 10
@@ -478,9 +473,7 @@ class TestTransitionLifecycle:
 
     @pytest.mark.asyncio
     async def test_phase_dry_run_shows_before_and_after(self, fake_token):
-        get_mock = AsyncMock(
-            return_value={"id": "c1", "lifecycle": {"plan": "2025-01-01"}}
-        )
+        get_mock = AsyncMock(return_value={"id": "c1", "lifecycle": {"plan": "2025-01-01"}})
         patch_mock = AsyncMock()
         with (
             patch.object(server.TurboEAClient, "get", get_mock),
@@ -513,6 +506,360 @@ class TestTransitionLifecycle:
         out = await server.transition_card_lifecycle(card_id="c1", target="bogus")
         data = _parse(out)
         assert data["error"] == "invalid_target"
+
+
+def _status_error(status: int, body: object) -> httpx.HTTPStatusError:
+    """An error as ``api_client`` raises it: the backend's JSON body on the
+    response, its detail appended to the message."""
+    request = httpx.Request("POST", "http://backend/api/v1/cards/c1/approval-status")
+    response = httpx.Response(status, json=body, request=request)
+    return httpx.HTTPStatusError(
+        f"Client error '{status}'\nBackend detail: {json.dumps(body)}",
+        request=request,
+        response=response,
+    )
+
+
+_BLOCKERS = {
+    "missing_relations": [],
+    "missing_tag_groups": [],
+    "missing_required_fields": [
+        {"key": "businessCriticality", "label": "Business Criticality", "section": "Business"}
+    ],
+    "data_quality": {"score": 42, "minimum": 70},
+}
+
+
+def _commit_summary(calls: dict) -> dict:
+    """The summary the batch was closed with."""
+    path, body = calls["post"][-1]
+    assert path == "/mutation-batches/B-001/commit"
+    return body["summary"]
+
+
+class TestApprovalGate:
+    """The approve target asks the backend's approval gate on the preview and
+    turns its refusal on commit into a structured ``approval_refused``."""
+
+    @pytest.mark.asyncio
+    async def test_dry_run_refused_by_the_gate(self, fake_token):
+        post, _patch, get, calls = _route_writes_through_batch(
+            get_responses={
+                "/cards/c1/approval-readiness": {
+                    "can_approve": False,
+                    "code": "approval_blocked_policy",
+                    "blockers": _BLOCKERS,
+                }
+            }
+        )
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "get", AsyncMock(side_effect=get)),
+        ):
+            out = await server.transition_card_lifecycle(card_id="c1", target="approve")
+        assert _parse(out) == {
+            "error": "approval_refused",
+            "detail": {"code": "approval_blocked_policy", **_BLOCKERS},
+            "card_id": "c1",
+            "target": "approve",
+            "dry_run": True,
+            "batch_id": "B-001",
+        }
+        assert calls["get"] == [("/cards/c1/approval-readiness", None)]
+        # Nothing but the batch open and close was posted.
+        assert [p for p, _ in calls["post"] if not p.startswith("/mutation-batches")] == []
+        assert _commit_summary(calls) == {"card_id": "c1", "target": "approve", "status": "refused"}
+
+    @pytest.mark.asyncio
+    async def test_dry_run_passing_gate_is_marked_checked(self, fake_token):
+        post, _patch, get, calls = _route_writes_through_batch(
+            get_responses={
+                "/cards/c1/approval-readiness": {
+                    "can_approve": True,
+                    "code": None,
+                    "blockers": {**_BLOCKERS, "missing_required_fields": [], "data_quality": None},
+                }
+            }
+        )
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "get", AsyncMock(side_effect=get)),
+        ):
+            out = await server.transition_card_lifecycle(card_id="c1", target="approve")
+        assert _parse(out) == {
+            "dry_run": True,
+            "would_transition": {
+                "card_id": "c1",
+                "target": "approve",
+                "family": "approval",
+                "effective_date": None,
+                "gate_checked": True,
+            },
+            "batch_id": "B-001",
+        }
+        assert _commit_summary(calls) == {
+            "card_id": "c1",
+            "target": "approve",
+            "status": "previewed",
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            _status_error(404, {"detail": "Not Found"}),
+            RuntimeError("connection refused"),
+        ],
+        ids=["older-backend-404", "any-error"],
+    )
+    async def test_dry_run_falls_back_when_the_gate_cannot_be_read(self, fake_token, answer):
+        post, _patch, _get, calls = _route_writes_through_batch()
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "get", AsyncMock(side_effect=answer)),
+        ):
+            out = await server.transition_card_lifecycle(card_id="c1", target="approve")
+        assert _parse(out) == {
+            "dry_run": True,
+            "would_transition": {
+                "card_id": "c1",
+                "target": "approve",
+                "family": "approval",
+                "effective_date": None,
+                "gate_checked": False,
+            },
+            "batch_id": "B-001",
+        }
+        assert _commit_summary(calls)["status"] == "previewed"
+
+    @pytest.mark.asyncio
+    async def test_dry_run_falls_back_on_an_answer_without_can_approve(self, fake_token):
+        post, _patch, get, _calls = _route_writes_through_batch(
+            get_responses={"/cards/c1/approval-readiness": {"code": "approval_blocked_policy"}}
+        )
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "get", AsyncMock(side_effect=get)),
+        ):
+            out = await server.transition_card_lifecycle(card_id="c1", target="approve")
+        assert _parse(out)["would_transition"]["gate_checked"] is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("target", ["reject", "reset"])
+    async def test_reject_and_reset_previews_do_not_ask_the_gate(self, fake_token, target):
+        post, _patch, _get, _calls = _route_writes_through_batch()
+        get_mock = AsyncMock()
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "get", get_mock),
+        ):
+            out = await server.transition_card_lifecycle(card_id="c1", target=target)
+        get_mock.assert_not_called()
+        assert "gate_checked" not in _parse(out)["would_transition"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "code", ["approval_blocked_mandatory_missing", "approval_blocked_policy"]
+    )
+    async def test_commit_refused_by_the_gate(self, fake_token, code):
+        post, _patch, _get, calls = _route_writes_through_batch()
+        detail = {
+            "code": code,
+            **_BLOCKERS,
+            "missing_tag_groups": [{"id": "g1", "name": "Hosting"}],
+        }
+
+        async def refusing(path, json=None):
+            if path.startswith("/mutation-batches"):
+                return await post(path, json)
+            raise _status_error(400, {"detail": detail})
+
+        with patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=refusing)):
+            out = await server.transition_card_lifecycle(
+                card_id="c1", target="approve", dry_run=False
+            )
+        assert _parse(out) == {
+            "error": "approval_refused",
+            "detail": detail,
+            "card_id": "c1",
+            "target": "approve",
+            "batch_id": "B-001",
+        }
+        assert _commit_summary(calls) == {"card_id": "c1", "target": "approve", "status": "refused"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"detail": {"code": "invalid_action"}},
+            {"detail": "Invalid action"},
+        ],
+        ids=["other-code", "plain-detail"],
+    )
+    async def test_commit_any_other_400_still_raises(self, fake_token, body):
+        post, _patch, _get, _calls = _route_writes_through_batch()
+        error = _status_error(400, body)
+
+        async def refusing(path, json=None):
+            if path.startswith("/mutation-batches"):
+                return await post(path, json)
+            raise error
+
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=refusing)),
+            pytest.raises(httpx.HTTPStatusError) as raised,
+        ):
+            await server.transition_card_lifecycle(card_id="c1", target="approve", dry_run=False)
+        assert raised.value is error
+
+    @pytest.mark.asyncio
+    async def test_commit_403_is_still_pending(self, fake_token):
+        post, _patch, _get, calls = _route_writes_through_batch()
+
+        async def forbidden(path, json=None):
+            if path.startswith("/mutation-batches"):
+                return await post(path, json)
+            raise _status_error(403, {"detail": "Not enough permissions"})
+
+        with patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=forbidden)):
+            out = await server.transition_card_lifecycle(
+                card_id="c1", target="approve", dry_run=False
+            )
+        assert _parse(out) == {
+            "status": "pending",
+            "reason": "missing_permission",
+            "deep_link": "/cards/c1?tab=approval",
+            "target": "approve",
+            "batch_id": "B-001",
+        }
+        assert _commit_summary(calls) == {"card_id": "c1", "target": "approve", "status": "pending"}
+
+    @pytest.mark.asyncio
+    async def test_a_gate_code_on_a_status_write_is_not_an_approval_refusal(self, fake_token):
+        # Only the approval family maps the gate's codes; a status PATCH that
+        # (hypothetically) answered one is raised like any other 400.
+        post, _patch, _get, _calls = _route_writes_through_batch()
+        error = _status_error(400, {"detail": {"code": "approval_blocked_policy"}})
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "patch", AsyncMock(side_effect=error)),
+            pytest.raises(httpx.HTTPStatusError),
+        ):
+            await server.transition_card_lifecycle(card_id="c1", target="ACTIVE", dry_run=False)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [409, 500])
+    async def test_commit_gate_code_on_another_status_still_raises(self, fake_token, status):
+        # Only a 400 is the gate's refusal: the same detail on a 409 or a 500
+        # is raised as it came, never turned into ``approval_refused``.
+        post, _patch, _get, calls = _route_writes_through_batch()
+        error = _status_error(status, {"detail": {"code": "approval_blocked_policy", **_BLOCKERS}})
+
+        async def refusing(path, json=None):
+            if path.startswith("/mutation-batches"):
+                return await post(path, json)
+            raise error
+
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=refusing)),
+            pytest.raises(httpx.HTTPStatusError) as raised,
+        ):
+            await server.transition_card_lifecycle(card_id="c1", target="approve", dry_run=False)
+        assert raised.value is error
+        # The batch is closed as errored with the original error, not refused.
+        assert _commit_summary(calls) == {"status": "errored", "error": str(error)}
+
+    @pytest.mark.asyncio
+    async def test_commit_non_http_error_is_raised_as_it_came(self, fake_token):
+        post, _patch, _get, calls = _route_writes_through_batch()
+
+        async def failing(path, json=None):
+            if path.startswith("/mutation-batches"):
+                return await post(path, json)
+            raise RuntimeError("boom")
+
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=failing)),
+            pytest.raises(RuntimeError, match="boom") as raised,
+        ):
+            await server.transition_card_lifecycle(card_id="c1", target="approve", dry_run=False)
+        assert type(raised.value) is RuntimeError
+        assert _commit_summary(calls) == {"status": "errored", "error": "boom"}
+
+    @pytest.mark.parametrize(
+        ("exc", "expected"),
+        [
+            (RuntimeError("x"), None),
+            (_status_error(409, {"detail": {"code": "approval_blocked_policy"}}), None),
+            (_status_error(500, {"detail": {"code": "approval_blocked_policy"}}), None),
+            (
+                _status_error(400, {"detail": {"code": "approval_blocked_policy", "a": 1}}),
+                {"code": "approval_blocked_policy", "a": 1},
+            ),
+            (
+                _status_error(400, {"detail": {"code": "approval_blocked_mandatory_missing"}}),
+                {"code": "approval_blocked_mandatory_missing"},
+            ),
+            (_status_error(400, {"detail": {"code": "invalid_action"}}), None),
+        ],
+        ids=["non-http", "409-gate", "500-gate", "400-policy", "400-mandatory", "400-other"],
+    )
+    def test_approval_refused_detail(self, exc, expected):
+        assert server._approval_refused_detail(exc) == expected
+
+
+class TestCreateCardsBulkApprovalDowngraded:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("response_extra", "expected"),
+        [({"approval_downgraded": 2}, 2), ({}, 0)],
+        ids=["reported", "older-backend"],
+    )
+    async def test_summary_carries_approval_downgraded(self, fake_token, response_extra, expected):
+        response = {
+            "results": [
+                {
+                    "row_index": 0,
+                    "status": "created",
+                    "id": "c1",
+                    "approval_status": "DRAFT",
+                    "approval_blocked": {
+                        "requested": "APPROVED",
+                        "code": "approval_permission_missing",
+                        **_BLOCKERS,
+                    },
+                }
+            ],
+            "created": 1,
+            "failed": 0,
+            "dry_run": False,
+            **response_extra,
+        }
+        post, _patch, _get, calls = _route_writes_through_batch(
+            write_responses={"/cards/bulk-create": response}
+        )
+        with patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)):
+            out = await server.create_cards_bulk(
+                cards=[
+                    {
+                        "row_index": 0,
+                        "type": "Application",
+                        "name": "X",
+                        "approval_status": "APPROVED",
+                    }
+                ],
+                dry_run=False,
+            )
+        assert _commit_summary(calls) == {
+            "rows": 1,
+            "created": 1,
+            "failed": 0,
+            "approval_downgraded": expected,
+        }
+        data = _parse(out)
+        # The per-row reason is passed through untouched.
+        assert data["results"][0]["approval_blocked"]["code"] == "approval_permission_missing"
+        assert data["results"][0]["approval_status"] == "DRAFT"
 
 
 class TestRollbackTool:
@@ -561,6 +908,20 @@ class TestAnalyzeImpact:
         assert "2" in {str(k) for k in data["nodes_by_depth"].keys()}
 
     @pytest.mark.asyncio
+    async def test_asks_for_relations_in_effect_today_only(self, fake_token):
+        # An impact analysis is about the landscape now: the BFS must not walk a
+        # relation that has not started or has ended by its own dates.
+        get_mock = AsyncMock(return_value={"nodes": [], "edges": []})
+        with patch.object(server.TurboEAClient, "get", get_mock):
+            await server.analyze_impact(card_id="centre", max_depth=3)
+        assert get_mock.call_args[0][0] == "/reports/dependencies"
+        assert get_mock.call_args[1]["params"] == {
+            "center_id": "centre",
+            "depth": 3,
+            "in_effect_only": True,
+        }
+
+    @pytest.mark.asyncio
     async def test_depth_clamped(self, fake_token):
         out = await server.analyze_impact(card_id="c", max_depth=99)
         data = _parse(out)
@@ -578,14 +939,10 @@ class TestAnalyzeImpact:
             }
         )
         with patch.object(server.TurboEAClient, "get", get_mock):
-            out = await server.analyze_impact(
-                card_id="centre", include_types=["Application"]
-            )
+            out = await server.analyze_impact(card_id="centre", include_types=["Application"])
         data = _parse(out)
         # ITComponent node should be dropped along with the edge that touches it
-        all_node_ids = {
-            n["id"] for nodes in data["nodes_by_depth"].values() for n in nodes
-        }
+        all_node_ids = {n["id"] for nodes in data["nodes_by_depth"].values() for n in nodes}
         assert "n1" not in all_node_ids
 
 
@@ -733,8 +1090,8 @@ class TestCreateSoaw:
 
 _IGNORED_DRY_RUN_MESSAGE = (
     "The Turbo EA backend did not honour dry_run (it is older "
-            "than 2.180.0), so this call WAS PERSISTED. Tell the user; "
-            "upgrade the backend before using diagram previews."
+    "than 2.180.0), so this call WAS PERSISTED. Tell the user; "
+    "upgrade the backend before using diagram previews."
 )
 
 
@@ -756,13 +1113,15 @@ class TestUpdateDiagramDryRun:
             "added_card_ids": [],
             "removed_card_ids": [],
         }
-        post, patch_, _get, calls = _route_writes_through_batch(
-            patch_responses={"/diagrams/D1": verified}
+        post, patch_, get, calls = _route_writes_through_batch(
+            patch_responses={"/diagrams/D1": verified},
+            get_responses={"/diagrams/D1": {"id": "D1", "data": {"xml": "<old/>"}}},
         )
         xml = '<mxGraphModel><object cardId="11111111-2222-3333-4444-555555555555"/></mxGraphModel>'
         with (
             patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
             patch.object(server.TurboEAClient, "patch", AsyncMock(side_effect=patch_)),
+            patch.object(server.TurboEAClient, "get", AsyncMock(side_effect=get)),
         ):
             out = await server.update_diagram(diagram_id="D1", drawio_xml=xml, name="New name")
         assert calls["patch"] == [
@@ -831,18 +1190,157 @@ class TestUpdateDiagramDryRun:
 
     @pytest.mark.asyncio
     async def test_commit_with_xml_records_it_changed(self, fake_token):
-        post, patch_, _get, calls = _route_writes_through_batch(
+        post, patch_, get, calls = _route_writes_through_batch(
             patch_responses={"/diagrams/D1": {"id": "D1"}}
         )
         with (
             patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
             patch.object(server.TurboEAClient, "patch", AsyncMock(side_effect=patch_)),
+            patch.object(server.TurboEAClient, "get", AsyncMock(side_effect=get)),
         ):
             await server.update_diagram(diagram_id="D1", drawio_xml="<x/>", dry_run=False)
         assert calls["post"][-1] == (
             "/mutation-batches/B-001/commit",
             {"summary": {"diagram_id": "D1", "xml_sent": True}},
         )
+
+
+class TestUpdateDiagramKeepsItsSettings:
+    """`PATCH /diagrams/{id}` stores `data` whole, so an XML update must carry
+    the diagram's other settings over or the backend deletes them."""
+
+    _STORED = {
+        "id": "D1",
+        "data": {
+            "xml": "<old/>",
+            "card_refs": ["11111111-2222-3333-4444-555555555555"],
+            "view": {"kind": "ldv", "rootId": "r1"},
+            "cardLabels": {"fields": ["lifecycle"]},
+            "hideRelationLabels": True,
+            "notation": "archimate",
+            "thumbnail": "<svg>old</svg>",
+        },
+    }
+    _KEPT = {
+        "view": {"kind": "ldv", "rootId": "r1"},
+        "cardLabels": {"fields": ["lifecycle"]},
+        "hideRelationLabels": True,
+        "notation": "archimate",
+        "thumbnail": "<svg>old</svg>",
+    }
+
+    def _routes(self, stored, patch_response):
+        return _route_writes_through_batch(
+            patch_responses={"/diagrams/D1": patch_response},
+            get_responses={"/diagrams/D1": stored},
+        )
+
+    @pytest.mark.asyncio
+    async def test_commit_merges_the_new_xml_into_the_stored_data(self, fake_token):
+        post, patch_, get, calls = self._routes(self._STORED, {"id": "D1"})
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "patch", AsyncMock(side_effect=patch_)),
+            patch.object(server.TurboEAClient, "get", AsyncMock(side_effect=get)),
+        ):
+            out = await server.update_diagram(diagram_id="D1", drawio_xml="<new/>", dry_run=False)
+        assert _parse(out) == {"id": "D1", "batch_id": "B-001"}
+        assert calls["get"] == [("/diagrams/D1", None)]
+        # Every other key survives; `card_refs` is derived, the backend
+        # re-extracts it from the new XML.
+        assert calls["patch"] == [
+            ("/diagrams/D1", {"data": {**self._KEPT, "xml": "<new/>"}, "dry_run": False})
+        ]
+
+    @pytest.mark.asyncio
+    async def test_dry_run_sends_the_merged_data_as_a_backend_dry_run(self, fake_token):
+        verified = {"dry_run": True, "id": "D1", "xml_changed": True}
+        post, patch_, get, calls = self._routes(self._STORED, verified)
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "patch", AsyncMock(side_effect=patch_)),
+            patch.object(server.TurboEAClient, "get", AsyncMock(side_effect=get)),
+        ):
+            out = await server.update_diagram(diagram_id="D1", drawio_xml="<new/>")
+        # The only write is the backend's rolled-back dry run, inside a
+        # dry-run batch: nothing is persisted.
+        assert calls["patch"] == [
+            ("/diagrams/D1", {"data": {**self._KEPT, "xml": "<new/>"}, "dry_run": True})
+        ]
+        assert calls["post"][0] == (
+            "/mutation-batches?row_count=1",
+            {"tool_name": "update_diagram", "dry_run": True},
+        )
+        data = _parse(out)
+        assert data["dry_run"] is True
+        assert data["verified"] == verified
+        # The preview names what is kept rather than echoing a whole SVG.
+        assert data["would_update"] == {"data": {"xml": "<new/>"}}
+        assert data["kept_data_keys"] == [
+            "cardLabels",
+            "hideRelationLabels",
+            "notation",
+            "thumbnail",
+            "view",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_diagram_with_only_xml_is_sent_only_the_new_xml(self, fake_token):
+        stored = {"id": "D1", "data": {"xml": "<old/>", "card_refs": []}}
+        post, patch_, get, calls = self._routes(stored, {"dry_run": True, "id": "D1"})
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "patch", AsyncMock(side_effect=patch_)),
+            patch.object(server.TurboEAClient, "get", AsyncMock(side_effect=get)),
+        ):
+            out = await server.update_diagram(diagram_id="D1", drawio_xml="<new/>")
+        assert calls["patch"] == [("/diagrams/D1", {"data": {"xml": "<new/>"}, "dry_run": True})]
+        assert "kept_data_keys" not in _parse(out)
+
+    @pytest.mark.asyncio
+    async def test_a_stored_diagram_without_data_is_sent_only_the_new_xml(self, fake_token):
+        post, patch_, get, calls = self._routes({"id": "D1", "data": None}, {"id": "D1"})
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "patch", AsyncMock(side_effect=patch_)),
+            patch.object(server.TurboEAClient, "get", AsyncMock(side_effect=get)),
+        ):
+            await server.update_diagram(diagram_id="D1", drawio_xml="<new/>", dry_run=False)
+        assert calls["patch"] == [("/diagrams/D1", {"data": {"xml": "<new/>"}, "dry_run": False})]
+
+    @pytest.mark.asyncio
+    async def test_a_name_only_update_reads_nothing_and_sends_no_data(self, fake_token):
+        post, patch_, get, calls = self._routes(self._STORED, {"id": "D1"})
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "patch", AsyncMock(side_effect=patch_)),
+            patch.object(server.TurboEAClient, "get", AsyncMock(side_effect=get)),
+        ):
+            await server.update_diagram(diagram_id="D1", name="n", dry_run=False)
+        assert calls["get"] == []
+        assert calls["patch"] == [("/diagrams/D1", {"name": "n", "dry_run": False})]
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_diagram_is_refused_before_any_batch(self, fake_token):
+        request = httpx.Request("GET", "http://x/diagrams/D1")
+        response = httpx.Response(404, json={"detail": "Diagram not found"}, request=request)
+        missing = httpx.HTTPStatusError("404", request=request, response=response)
+        post, patch_, _get, calls = self._routes(self._STORED, {"id": "D1"})
+        with (
+            patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=post)),
+            patch.object(server.TurboEAClient, "patch", AsyncMock(side_effect=patch_)),
+            patch.object(server.TurboEAClient, "get", AsyncMock(side_effect=missing)),
+        ):
+            out = await server.update_diagram(diagram_id="D1", drawio_xml="<new/>", dry_run=False)
+        assert _parse(out) == {
+            "error": "diagram_unavailable",
+            "diagram_id": "D1",
+            "status": "refused",
+            "http_status": 404,
+            "detail": "Diagram not found",
+        }
+        assert calls["post"] == []
+        assert calls["patch"] == []
 
 
 class TestAssignStakeholders:
@@ -960,9 +1458,7 @@ class TestCreateRisks:
     async def test_numeric_probability_rejected(self, fake_token):
         post_mock = AsyncMock()
         with patch.object(server.TurboEAClient, "post", post_mock):
-            out = await server.create_risks(
-                risks=[{"title": "t", "probability": 3}], dry_run=False
-            )
+            out = await server.create_risks(risks=[{"title": "t", "probability": 3}], dry_run=False)
         post_mock.assert_not_called()
         data = _parse(out)
         assert data["error"] == "invalid_value"

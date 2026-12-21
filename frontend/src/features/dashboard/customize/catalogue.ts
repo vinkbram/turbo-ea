@@ -7,6 +7,7 @@
  */
 import { hasPermission } from "@/components/RequirePermission";
 import type { CardType, DashboardWidget, RelationType, WidgetType } from "@/types";
+import { INVENTORY_VIEWS_DEFAULTS, inventoryViewsConfigOf } from "../widgets/inventoryViewsConfig";
 import { KPI_PRESETS, KPI_PRESET_KEYS } from "../widgets/kpiPresets";
 import { seriesLabelKey, type ModuleSourceName } from "../widgets/sourceSeries";
 import {
@@ -34,7 +35,11 @@ export interface CatalogueEntry {
   single: boolean;
 }
 
-/** The homepage's four historical charts, offered ready-made. */
+/**
+ * The Overview's built-in charts, offered ready-made: the homepage's four
+ * historical charts, the data quality radar across card types and the
+ * calendar of card updates per day.
+ */
 export const CHART_PRESETS: ChartPreset[] = [
   {
     id: "cards_by_type",
@@ -66,6 +71,18 @@ export const CHART_PRESETS: ChartPreset[] = [
       drill: true,
       title_key: "dashboard.lifecycleOverview",
     },
+  },
+  {
+    id: "quality_by_type",
+    config: {
+      query: { group_by: "type", metric: "avg", metric_field: "@data_quality" },
+      chart: "radar",
+      title_key: "dashboard.preset.qualityByType",
+    },
+  },
+  {
+    id: "update_calendar",
+    config: { query: {}, chart: "calendar", title_key: "dashboard.preset.updateCalendar" },
   },
 ];
 
@@ -121,6 +138,26 @@ const NO_METAMODEL: CatalogueMetamodel = { types: [], relationTypes: [] };
 
 const APPLICATION = "Application";
 const ORGANIZATION = "Organization";
+/** The Application fields the TIME and fit presets group by. */
+const TIME_MODEL = "timeModel";
+const TECHNICAL_SUITABILITY = "technicalSuitability";
+const FUNCTIONAL_SUITABILITY = "functionalSuitability";
+
+/** The Organization fields the map preset places and sizes its dots by. */
+const LOCATION = "location";
+const HEAD_COUNT = "headCount";
+
+/** Whether a card type has a field with this key and field type. */
+function hasField(type: CardType | undefined, key: string, fieldType: string): boolean {
+  return (type?.fields_schema ?? []).some((section) =>
+    (section.fields ?? []).some((f) => f.key === key && f.type === fieldType),
+  );
+}
+
+/** Whether a card type has a single-select field with this key (a preset groups by it). */
+function hasSingleSelect(type: CardType | undefined, key: string): boolean {
+  return hasField(type, key, "single_select");
+}
 
 /**
  * The relation type joining Organizations to Applications: the first one
@@ -138,7 +175,7 @@ function organizationApplicationRelation(relationTypes: RelationType[]): Relatio
 }
 
 /**
- * Four charts and two gauges that answer common EA questions, each offered
+ * Seven charts and two gauges that answer common EA questions, each offered
  * only when the metamodel has what it needs. Every one names itself by a
  * `title_key`, so it is titled in the reader's language and `isAlreadyAdded`
  * recognises it like the Overview presets. Keys only — never an id
@@ -183,6 +220,35 @@ export function presetsFor(types: CardType[], relationTypes: RelationType[]): Ch
       },
     });
   }
+  // The application assessment: TIME (Tolerate / Invest / Migrate /
+  // Eliminate) as a donut — the same tile the Overview seeds — and the
+  // functional against the technical fit as a heatmap.
+  if (hasSingleSelect(application, TIME_MODEL)) {
+    out.push({
+      id: "time_model",
+      config: {
+        query: { card_type: APPLICATION, group_by: `field:${TIME_MODEL}` },
+        chart: "donut",
+        drill: true,
+        title_key: "dashboard.preset.timeModel",
+      },
+    });
+  }
+  if (hasSingleSelect(application, TECHNICAL_SUITABILITY) && hasSingleSelect(application, FUNCTIONAL_SUITABILITY)) {
+    out.push({
+      id: "application_fit",
+      config: {
+        query: {
+          card_type: APPLICATION,
+          group_by: `field:${TECHNICAL_SUITABILITY}`,
+          group_by_2: `field:${FUNCTIONAL_SUITABILITY}`,
+        },
+        chart: "heatmap",
+        show_values: true,
+        title_key: "dashboard.preset.applicationFit",
+      },
+    });
+  }
   if (orgRelation) {
     out.push({
       id: "organization_to_application",
@@ -191,6 +257,22 @@ export function presetsFor(types: CardType[], relationTypes: RelationType[]): Ch
         chart: "sankey",
         max: 20,
         title_key: "dashboard.preset.organizationToApplication",
+      },
+    });
+  }
+  // Where the organizations are: one dot per place, sized by head count when
+  // the type still has it (summed over the organizations with nothing placed
+  // beneath them, so a division's total is not counted on top of its teams).
+  if (hasField(organization, LOCATION, "text")) {
+    out.push({
+      id: "organization_map",
+      config: {
+        query: { card_type: ORGANIZATION, group_by: "card" },
+        chart: "map",
+        drill: true,
+        location_field: LOCATION,
+        ...(hasField(organization, HEAD_COUNT, "number") ? { size_field: HEAD_COUNT } : {}),
+        title_key: "dashboard.preset.organizationMap",
       },
     });
   }
@@ -241,6 +323,7 @@ function defaultConfig(type: WidgetType): Record<string, unknown> {
   if (type === "quality_leaderboard") {
     return { rank_by: "average_quality", min_cards: 3, counting_roles_only: true, max_rows: 10 };
   }
+  if (type === "inventory_views") return inventoryViewsConfigOf(INVENTORY_VIEWS_DEFAULTS);
   return {};
 }
 

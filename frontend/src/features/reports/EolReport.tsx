@@ -34,7 +34,10 @@ import { useThumbnailCapture } from "@/hooks/useThumbnailCapture";
 import { useTypeLabel } from "@/hooks/useResolveLabel";
 import CardDetailSidePanel from "@/components/CardDetailSidePanel";
 import { api } from "@/api/client";
+import { paletteInk } from "@/lib/color";
+import { useReadableColor } from "@/hooks/useReadableColor";
 import { toLocalDate } from "@/lib/dates";
+import { eolProductLabel } from "@/lib/eolCustom";
 import { useDateFormat } from "@/hooks/useDateFormat";
 
 /* ------------------------------------------------------------------ */
@@ -65,10 +68,13 @@ interface EolItem {
   type: string;
   subtype?: string;
   eol_product: string | null;
+  /** A custom product\'s title; null for endoflife.date links. */
+  eol_product_title?: string | null;
   eol_cycle: string | null;
   status: "eol" | "approaching" | "supported" | "unknown" | "missing";
   /** `"none"` — nothing recorded at all, neither a link nor a manual date. */
-  source: "api" | "manual" | "none";
+  /** `"custom"` — linked to one of the organisation's custom EOL products. */
+  source: "api" | "custom" | "manual" | "none";
   cycle_data: CycleData | null;
   lifecycle?: Record<string, string>;
   affected_apps: AffectedApp[];
@@ -133,8 +139,14 @@ function fmtDate(
 }
 
 /** "product cycle", or as much of it as is known ("" for a card with no EOL link). */
-function productName(item: { eol_product: string | null; eol_cycle: string | null }): string {
-  return [item.eol_product, item.eol_cycle].filter(Boolean).join(" ");
+function productName(item: {
+  eol_product: string | null;
+  eol_product_title?: string | null;
+  eol_cycle: string | null;
+}): string {
+  return [item.eol_product && eolProductLabel(item.eol_product, item.eol_product_title), item.eol_cycle]
+    .filter(Boolean)
+    .join(" ");
 }
 
 function daysUntil(dateStr: string | undefined | null): number | null {
@@ -152,26 +164,27 @@ function countdownLabel(days: number | null, t: TFunction): string {
   return t("eol.countdownYears", { count: Number((days / 365).toFixed(1)) });
 }
 
-/** Source badge for manual vs API items */
-function SourceBadge({ source }: { source: "api" | "manual" | "none" }) {
+/** Source badge for manual and custom-product items (API items carry none). */
+function SourceBadge({ source }: { source: "api" | "custom" | "manual" | "none" }) {
   const { t } = useTranslation(["reports"]);
   const theme = useTheme();
   // A missing row's status chip already says everything there is to say
   // about where its data came from: nowhere.
-  if (source !== "manual") return null;
+  if (source !== "manual" && source !== "custom") return null;
+  const custom = source === "custom";
   return (
-    <Tooltip title={t("eol.manualTooltip")}>
+    <Tooltip title={t(custom ? "eol.customTooltip" : "eol.manualTooltip")}>
       <Chip
         size="small"
-        label={t("eol.manual")}
-        icon={<MaterialSymbol icon="edit_note" size={14} />}
+        label={t(custom ? "eol.custom" : "eol.manual")}
+        icon={<MaterialSymbol icon={custom ? "inventory_2" : "edit_note"} size={14} />}
         sx={{
           height: 18,
           fontSize: "0.6rem",
           fontWeight: 600,
           bgcolor: alpha(theme.palette.info.main, 0.12),
-          color: "info.dark",
-          "& .MuiChip-icon": { color: "info.dark" },
+          color: paletteInk("info"),
+          "& .MuiChip-icon": { color: paletteInk("info") },
         }}
       />
     </Tooltip>
@@ -196,6 +209,9 @@ function KpiCard({
   /** When given, the tile filters the table to what it counts. */
   onClick?: () => void;
 }) {
+  // The tile is a faint tint of the paper, so its figure is a hue read
+  // against the paper: lifted in the dark theme, where the deep ones sink.
+  const accent = useReadableColor()(color);
   return (
     <Paper
       variant="outlined"
@@ -213,8 +229,8 @@ function KpiCard({
         borderColor: alpha(color, 0.25),
       }}
     >
-      <MaterialSymbol icon={icon} size={28} color={color} />
-      <Typography variant="h4" fontWeight={800} color={color}>
+      <MaterialSymbol icon={icon} size={28} color={accent} />
+      <Typography variant="h4" fontWeight={800} color={accent}>
         {value}
       </Typography>
       <Typography variant="caption" color="text.secondary" fontWeight={600} textAlign="center">
@@ -230,6 +246,7 @@ function KpiCard({
 
 export default function EolReport() {
   const theme = useTheme();
+  const readable = useReadableColor();
   const { t } = useTranslation(["reports", "common"]);
   const { getType } = useMetamodel();
   const typeLabel = useTypeLabel();
@@ -291,6 +308,13 @@ export default function EolReport() {
     // Stryker disable next-line ArrayDeclaration: fetched once, on mount, by design
   }, []); // eslint-disable-line react-hooks/exhaustive-deps -- fetched once, on mount
 
+  // The type filter offers the types the report actually holds — whichever
+  // types track End of Life (each type's End of Life section toggle).
+  const reportTypes = useMemo(
+    () => Array.from(new Set((data?.items ?? []).map((i) => i.type))).sort(),
+    [data],
+  );
+
   // Filter items
   const filteredItems = useMemo(() => {
     if (!data) return [];
@@ -317,7 +341,7 @@ export default function EolReport() {
       const d = sortD === "asc" ? 1 : -1;
       if (sortK === "name") return a.name.localeCompare(b.name) * d;
       if (sortK === "type") return a.type.localeCompare(b.type) * d;
-      if (sortK === "product") return (a.eol_product || "").localeCompare(b.eol_product || "") * d;
+      if (sortK === "product") return productName(a).localeCompare(productName(b)) * d;
       if (sortK === "source") return a.source.localeCompare(b.source) * d;
       if (sortK === "status") {
         return ((statusOrder[a.status] ?? 9) - (statusOrder[b.status] ?? 9)) * d;
@@ -458,8 +482,11 @@ export default function EolReport() {
             sx={{ minWidth: 160 }}
           >
             <MenuItem value="">{t("eol.allTypes")}</MenuItem>
-            <MenuItem value="Application">{typeLabel(getType("Application")) || "Application"}</MenuItem>
-            <MenuItem value="ITComponent">{typeLabel(getType("ITComponent")) || "ITComponent"}</MenuItem>
+            {reportTypes.map((key) => (
+              <MenuItem key={key} value={key}>
+                {typeLabel(getType(key)) || key}
+              </MenuItem>
+            ))}
           </TextField>
           <TextField
             select
@@ -474,6 +501,12 @@ export default function EolReport() {
               <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
                 <MaterialSymbol icon="cloud" size={16} color={EOL_COVERAGE_COLORS.linked} />
                 endoflife.date
+              </Box>
+            </MenuItem>
+            <MenuItem value="custom">
+              <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+                <MaterialSymbol icon="inventory_2" size={16} color={EOL_COVERAGE_COLORS.linked} />
+                {t("eol.custom")}
               </Box>
             </MenuItem>
             <MenuItem value="manual">
@@ -645,8 +678,8 @@ export default function EolReport() {
                             {item.name}
                           </Typography>
                         </Tooltip>
-                        {isManual && (
-                          <SourceBadge source="manual" />
+                        {(isManual || item.source === "custom") && (
+                          <SourceBadge source={item.source} />
                         )}
                         {item.affected_apps.length > 0 && (
                           <Tooltip title={t("eol.impacts", { count: item.affected_apps.length })}>
@@ -884,7 +917,11 @@ export default function EolReport() {
                                 left: `${leftPct + 0.5}%`,
                                 top: 2,
                                 fontSize: "0.6rem",
-                                color: cfg.color,
+                                // The bars are washes of the status colour
+                                // over the paper, and the label runs across
+                                // them and past their end: the paper's ink
+                                // is the one that reads on all of it.
+                                color: "text.primary",
                                 fontWeight: 600,
                                 whiteSpace: "nowrap",
                                 pointerEvents: "none",
@@ -1055,7 +1092,9 @@ export default function EolReport() {
                     </TableCell>
                     <TableCell>
                       <Typography variant="body2">
-                        {item.eol_product || "\u2014"}
+                        {item.eol_product
+                          ? eolProductLabel(item.eol_product, item.eol_product_title)
+                          : "\u2014"}
                       </Typography>
                     </TableCell>
                     <TableCell>
@@ -1064,8 +1103,8 @@ export default function EolReport() {
                       </Typography>
                     </TableCell>
                     <TableCell>
-                      {isManual ? (
-                        <SourceBadge source="manual" />
+                      {isManual || item.source === "custom" ? (
+                        <SourceBadge source={item.source} />
                       ) : (
                         <Chip
                           size="small"
@@ -1106,12 +1145,13 @@ export default function EolReport() {
                           <Typography
                             variant="caption"
                             sx={{
-                              color:
+                              color: readable(
                                 eolDays <= 0
                                   ? STATUS_CONFIG.eol.color
                                   : eolDays <= 182
                                     ? STATUS_CONFIG.approaching.color
                                     : STATUS_CONFIG.supported.color,
+                              ),
                               fontWeight: 600,
                             }}
                           >

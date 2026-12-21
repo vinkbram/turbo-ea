@@ -24,8 +24,10 @@ from app.services.dashboard_service import seed_dashboards
 from app.services.permission_service import PermissionService
 from tests.conftest import (
     auth_headers,
+    create_budget_line,
     create_card,
     create_card_type,
+    create_cost_line,
     create_relation,
     create_relation_type,
     create_role,
@@ -42,6 +44,12 @@ KPI_WIDGET = {
     "layout": {"x": 0, "y": 0, "w": 3, "h": 2},
 }
 TODO_WIDGET = {"id": "todos", "type": "my_todos", "layout": {"x": 3, "y": 0, "w": 6, "h": 6}}
+VIEWS_WIDGET = {
+    "id": "views",
+    "type": "inventory_views",
+    "config": {"filter": "shared", "query_only": True},
+    "layout": {"x": 0, "y": 6, "w": 6, "h": 6},
+}
 
 
 @pytest.fixture
@@ -80,6 +88,23 @@ async def env(db):
         "viewer": await create_user(db, email="viewer@dash.test", role="viewer"),
         "curator": await create_user(db, email="curator@dash.test", role="curator"),
     }
+
+
+async def _initiative_type(db) -> None:
+    await create_card_type(
+        db,
+        key="Initiative",
+        label="Initiative",
+        fields_schema=[
+            {
+                "section": "Cost",
+                "fields": [
+                    {"key": "costBudget", "type": "cost"},
+                    {"key": "costActual", "type": "cost"},
+                ],
+            }
+        ],
+    )
 
 
 async def _audit(db, action: str) -> list[AuditLogEntry]:
@@ -123,7 +148,10 @@ class TestList:
         assert overview["built_in"] is True
         assert overview["can_manage"] is False
         assert "allowed_roles" not in overview
-        assert overview["widgets"] == DEFAULT_DASHBOARDS["overview"]["widgets"]
+        # Seeded before this install had an Application type: no TIME donut.
+        assert overview["widgets"] == [
+            w for w in DEFAULT_DASHBOARDS["overview"]["widgets"] if w["id"] != "chart-time-model"
+        ]
 
     async def test_admin_gets_allowed_roles_and_can_manage(self, client, env):
         rows = (await client.get(BASE, headers=auth_headers(env["admin"]))).json()
@@ -238,6 +266,54 @@ class TestCreate:
     async def test_an_invalid_widget_is_422(self, client, env, widget):
         r = await _create(client, env["admin"], widgets=[widget])
         assert r.status_code == 422
+
+    async def test_an_inventory_views_widget_keeps_its_config(self, client, db, env):
+        workspace = await _by_key(db, "workspace")
+        r = await client.patch(
+            f"{BASE}/{workspace.id}",
+            json={"widgets": [*workspace.widgets, VIEWS_WIDGET]},
+            headers=auth_headers(env["admin"]),
+        )
+        assert r.status_code == 200, r.text
+        saved = r.json()["widgets"][-1]
+        assert (saved["id"], saved["type"]) == ("views", "inventory_views")
+        assert saved["config"] == {"filter": "shared", "query_only": True}
+
+    async def test_two_inventory_views_widgets_on_one_dashboard(self, client, db, env):
+        """Its config is which list it shows, so "My views" beside "Shared
+        with me" is a real layout: the type may appear more than once."""
+        mine = {
+            **VIEWS_WIDGET,
+            "id": "views-mine",
+            "config": {"filter": "my", "query_only": False},
+            "layout": {"x": 6, "y": 6, "w": 6, "h": 6},
+        }
+        r = await _create(client, env["admin"], widgets=[VIEWS_WIDGET, mine])
+        assert r.status_code == 201, r.text
+        saved = r.json()["widgets"]
+        assert [(w["id"], w["type"], w["config"]) for w in saved] == [
+            ("views", "inventory_views", {"filter": "shared", "query_only": True}),
+            ("views-mine", "inventory_views", {"filter": "my", "query_only": False}),
+        ]
+        stored = (await db.execute(select(Dashboard).where(Dashboard.name == "Sales"))).scalar_one()
+        assert [w["id"] for w in stored.widgets] == ["views", "views-mine"]
+
+    @pytest.mark.parametrize(
+        ("config", "code"),
+        [
+            ({"filter": "public"}, "inventory_views_filter"),
+            ({"filter": "my", "query_only": "yes"}, "inventory_views_query_only"),
+            ({"filter": "my", "max_rows": 6}, "inventory_views_unknown_key"),
+            ({"view_id": "0b8e1c5e-8f7a-4c1b-9d3e-2f6a7b8c9d0e"}, "config_holds_an_id"),
+        ],
+    )
+    async def test_an_invalid_inventory_views_config_is_422(self, client, db, env, config, code):
+        r = await _create(client, env["admin"], widgets=[{**VIEWS_WIDGET, "config": config}])
+        assert r.status_code == 422
+        assert code in r.text
+        assert (
+            await db.execute(select(Dashboard).where(Dashboard.name == "Sales"))
+        ).first() is None
 
 
 class TestUpdate:
@@ -388,12 +464,45 @@ class TestReset:
         await db.flush()
         r = await client.post(f"{BASE}/{overview.id}/reset", headers=auth_headers(env["admin"]))
         assert r.status_code == 200
-        assert r.json()["widgets"] == DEFAULT_DASHBOARDS["overview"]["widgets"]
+        # This install's Application has no ``timeModel``: the TIME donut is
+        # left out, every other default is restored as shipped.
+        assert r.json()["widgets"] == [
+            w for w in DEFAULT_DASHBOARDS["overview"]["widgets"] if w["id"] != "chart-time-model"
+        ]
         (entry,) = await _audit(db, "admin.dashboard.reset")
-        assert entry.details["changes"] == {"widget_count": {"old": 1, "new": 11}}
+        assert entry.details["changes"] == {"widget_count": {"old": 1, "new": 12}}
         assert {"kind": "dashboard_widget.removed", "widget": "my_todos", "type": "my_todos"} in (
             entry.details["items"]
         )
+
+    async def test_reset_restores_the_time_donut_where_application_has_a_time_model(
+        self, client, db, env
+    ):
+        app_type = (
+            await db.execute(select(CardType).where(CardType.key == "Application"))
+        ).scalar_one()
+        app_type.fields_schema = [
+            *app_type.fields_schema,
+            {
+                "section": "Assessment",
+                "fields": [
+                    {"key": "timeModel", "type": "single_select", "options": [{"key": "invest"}]}
+                ],
+            },
+        ]
+        overview = await _by_key(db, "overview")
+        await db.flush()
+        r = await client.post(f"{BASE}/{overview.id}/reset", headers=auth_headers(env["admin"]))
+        assert r.status_code == 200
+        assert r.json()["widgets"] == DEFAULT_DASHBOARDS["overview"]["widgets"]
+        # Hidden, the type takes the donut away again on the next reset.
+        app_type.is_hidden = True
+        await db.flush()
+        r = await client.post(f"{BASE}/{overview.id}/reset", headers=auth_headers(env["admin"]))
+        assert r.status_code == 200
+        ids = [w["id"] for w in r.json()["widgets"]]
+        assert "chart-time-model" not in ids
+        assert ids[-2:] == ["quality-leaderboard", "chart-quality-by-type"]
 
     @pytest.mark.parametrize("restricted", [[], ["member"]])
     async def test_reset_restores_the_seeded_access(self, client, db, env, restricted):
@@ -541,6 +650,95 @@ class TestQuery:
         assert body["labels"].keys() == {body["rows"][0]["key"]}
         assert body["total"] == 15
         assert body["fiscal_year"] == TODAY.year
+
+    async def test_an_initiative_budget_sum_counts_this_fiscal_years_ppm_lines(
+        self, client, db, env
+    ):
+        """#1362: 25 000 budgeted this year and 25 000 next counts 25 000 in
+        the year the tile names; a hand-entered budget is kept as typed."""
+        fy = TODAY.year  # January start by default
+        await _initiative_type(db)
+        programme = await create_card(
+            db,
+            card_type="Initiative",
+            name="Programme",
+            attributes={"costBudget": 50_000, "costActual": 700},
+        )
+        await create_budget_line(db, initiative_id=programme.id, fiscal_year=fy, amount=25_000)
+        await create_budget_line(db, initiative_id=programme.id, fiscal_year=fy + 1, amount=25_000)
+        await create_cost_line(db, initiative_id=programme.id, actual=300, date=TODAY)
+        await create_cost_line(db, initiative_id=programme.id, actual=400, date=None)
+        await create_card(
+            db, card_type="Initiative", name="Typed", attributes={"costBudget": 4_000}
+        )
+        headers = auth_headers(env["member"])
+
+        budget = {"card_type": "Initiative", "metric": "sum", "metric_field": "costBudget"}
+        r = await client.get(f"{BASE}/query", params=budget, headers=headers)
+        assert r.status_code == 200, r.text
+        assert r.json()["total"] == 29_000
+        assert r.json()["fiscal_year"] == fy
+        r = await client.get(f"{BASE}/query", params={**budget, "metric": "avg"}, headers=headers)
+        assert r.json()["total"] == 14_500
+        per_card = {**budget, "group_by": "card"}
+        body = (await client.get(f"{BASE}/query", params=per_card, headers=headers)).json()
+        assert {body["labels"][row["key"]]: row["value"] for row in body["rows"]} == {
+            "Programme": 25_000,
+            "Typed": 4_000,
+        }
+        # Actuals by line date; the undated line counts in no year.
+        actual = {**budget, "metric_field": "costActual"}
+        r = await client.get(f"{BASE}/query", params=actual, headers=headers)
+        assert r.json()["total"] == 300
+        # The KPI path reads the same slice.
+        r = await client.get(f"{BASE}/kpi", params=budget, headers=headers)
+        assert r.status_code == 200, r.text
+        assert r.json()["value"] == 29_000
+
+    async def test_an_initiative_with_no_lines_this_year_has_no_figure_this_year(
+        self, client, db, env
+    ):
+        """A's 25 000 is this year's; B's lines are all next year, so B has no
+        figure this year and stays out of the average's denominator, as the
+        Cost report drops it."""
+        fy = TODAY.year
+        await _initiative_type(db)
+        a = await create_card(
+            db, card_type="Initiative", name="A", attributes={"costBudget": 25_000}
+        )
+        b = await create_card(
+            db, card_type="Initiative", name="B", attributes={"costBudget": 40_000}
+        )
+        await create_budget_line(db, initiative_id=a.id, fiscal_year=fy, amount=25_000)
+        await create_budget_line(db, initiative_id=b.id, fiscal_year=fy + 1, amount=40_000)
+        headers = auth_headers(env["member"])
+        budget = {"card_type": "Initiative", "metric": "sum", "metric_field": "costBudget"}
+
+        r = await client.get(f"{BASE}/query", params=budget, headers=headers)
+        assert r.status_code == 200, r.text
+        assert r.json()["total"] == 25_000
+        r = await client.get(f"{BASE}/query", params={**budget, "metric": "avg"}, headers=headers)
+        assert r.json()["total"] == 25_000
+        # Per card, B reads like a card with no value at all: a zero row.
+        body = (
+            await client.get(
+                f"{BASE}/query", params={**budget, "group_by": "card"}, headers=headers
+            )
+        ).json()
+        assert {body["labels"][row["key"]]: row["value"] for row in body["rows"]} == {
+            "A": 25_000,
+            "B": 0,
+        }
+        r = await client.get(
+            f"{BASE}/query",
+            params={**budget, "metric": "avg", "group_by": "card"},
+            headers=headers,
+        )
+        assert {row["key"]: row["value"] for row in r.json()["rows"]} == {
+            str(a.id): 25_000,
+            str(b.id): 0,
+        }
+        assert r.json()["total"] == 25_000
 
     async def test_folded_says_how_many_cards_top_left_out(self, client, db, env):
         for n in range(3, 6):

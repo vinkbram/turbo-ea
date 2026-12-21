@@ -57,8 +57,19 @@ from app.models.stakeholder import Stakeholder
 from app.models.tag import CardTag, Tag, TagGroup
 from app.models.user import User
 from app.services import card_type_categories
+from app.services.data_quality import rescore_cards
 from app.services.event_bus import event_bus
+from app.services.extensions import field_gate, lifecycle_gate
+from app.services.lifecycle import normalize_relation_lifecycle
 from app.services.relation_orientation import orient_endpoints
+from app.services.stakeholder_service import (
+    DEFAULT_STAKEHOLDER_ROLES,
+    ensure_role_definitions,
+    publish_stakeholder_event,
+    role_label_for,
+    role_labels,
+    roles_by_type,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -216,6 +227,8 @@ async def _apply_card_pass(
     # progress, the remaining rows are part of a cycle and apply
     # in arrival order with a logged warning.
     ordered = _topo_sort(rows)
+    # Read-only extension fields per card type, resolved once for the pass.
+    locked_by_type: dict[str, dict[str, str]] = {}
 
     for staged in ordered:
         if staged.action == "skip":
@@ -242,7 +255,9 @@ async def _apply_card_pass(
             continue
 
         try:
-            await _apply_single_card(db, staged, user, field_mappings=field_mappings)
+            await _apply_single_card(
+                db, staged, user, field_mappings=field_mappings, locked_by_type=locked_by_type
+            )
             counts["created" if staged.action == "create" else "updated"] += 1
             staged.status = "applied"
         except Exception as exc:  # noqa: BLE001 — collect, don't crash the pass
@@ -255,11 +270,42 @@ async def _apply_card_pass(
     return counts
 
 
+def _note_skipped_fields(staged: StagedRecord, skipped: list[str]) -> None:
+    """Record the read-only extension fields an import did not write."""
+    if not skipped:
+        return
+    note = "Read-only extension fields not imported: " + ", ".join(skipped)
+    logger.warning("migration apply: card %s — %s", staged.source_id, note)
+    staged.error_message = note[:1000]
+
+
+def _note_skipped_phases(staged: StagedRecord, skipped: list[str]) -> None:
+    """Record the maintained lifecycle phases an import did not write, after
+    any note :func:`_note_skipped_fields` already left."""
+    if not skipped:
+        return
+    note = "Lifecycle phases maintained by an extension not imported: " + ", ".join(skipped)
+    logger.warning("migration apply: card %s — %s", staged.source_id, note)
+    staged.error_message = "; ".join(m for m in (staged.error_message, note) if m)[:1000]
+
+
+async def _locked_fields(
+    db: AsyncSession, type_key: str, cache: dict[str, dict[str, str]] | None
+) -> dict[str, str]:
+    """``field_gate.locked_fields_for_type``, memoised in ``cache`` when given."""
+    if cache is None:
+        return await field_gate.locked_fields_for_type(db, type_key)
+    if type_key not in cache:
+        cache[type_key] = await field_gate.locked_fields_for_type(db, type_key)
+    return cache[type_key]
+
+
 async def _apply_single_card(
     db: AsyncSession,
     staged: StagedRecord,
     user: User,
     field_mappings: dict[str, dict[str, str]] | None = None,
+    locked_by_type: dict[str, dict[str, str]] | None = None,
 ) -> None:
     payload = (staged.source_data or {}).get("payload") or {}
     raw = (staged.source_data or {}).get("raw") or {}
@@ -287,7 +333,14 @@ async def _apply_single_card(
             }
     parent_id = await _resolve_parent_card_id(db, staged)
 
+    # A field an inactive or unlicensed extension contributed is read-only: the
+    # import keeps its stored value, skips the change and notes it on the row.
     if staged.action == "create":
+        locked = await _locked_fields(db, payload["type"], locked_by_type)
+        attributes, skipped = field_gate.apply_field_lock(
+            {}, payload.get("attributes") or {}, locked
+        )
+        _note_skipped_fields(staged, skipped)
         card = Card(
             type=payload["type"],
             subtype=payload.get("subtype"),
@@ -295,7 +348,7 @@ async def _apply_single_card(
             description=payload.get("description"),
             parent_id=parent_id,
             lifecycle=payload.get("lifecycle") or {},
-            attributes=payload.get("attributes") or {},
+            attributes=attributes,
             status=payload.get("status") or "ACTIVE",
             approval_status=payload.get("approval_status") or "DRAFT",
             external_id=payload.get("external_id"),
@@ -353,10 +406,23 @@ async def _apply_single_card(
             card.description = payload["description"]
         if payload.get("subtype"):
             card.subtype = payload["subtype"]
-        if payload.get("lifecycle"):
-            card.lifecycle = {**(card.lifecycle or {}), **payload["lifecycle"]}
         merged_attrs = {**(card.attributes or {}), **(payload.get("attributes") or {})}
+        locked = await _locked_fields(db, card.type, locked_by_type)
+        merged_attrs, skipped = field_gate.apply_field_lock(card.attributes, merged_attrs, locked)
+        _note_skipped_fields(staged, skipped)
         card.attributes = merged_attrs
+        if payload.get("lifecycle"):
+            merged_lifecycle = {**(card.lifecycle or {}), **payload["lifecycle"]}
+            # A phase an installed, licensed extension maintains keeps its
+            # stored date; the skip is noted on the staged row, after any
+            # read-only field note.
+            lock = lifecycle_gate.effective_lock(card.lifecycle_maintained)
+            if lock is not None:
+                merged_lifecycle, skipped_phases = lifecycle_gate.apply_lifecycle_lock(
+                    card.lifecycle, merged_lifecycle, lock.phases
+                )
+                _note_skipped_phases(staged, skipped_phases)
+            card.lifecycle = merged_lifecycle
         if payload.get("external_id"):
             card.external_id = payload["external_id"]
         if parent_id is not None:
@@ -757,6 +823,7 @@ async def _apply_relation_pass(
                         **(present.attributes or {}),
                         **(payload.get("attributes") or {}),
                     }
+                    _apply_relation_lifecycle(present, payload)
                     staged.target_id = present.id
                     counts["updated"] += 1
                 else:
@@ -765,6 +832,7 @@ async def _apply_relation_pass(
                         source_id=src_uuid,
                         target_id=tgt_uuid,
                         attributes=payload.get("attributes") or {},
+                        lifecycle=_staged_relation_lifecycle(payload) or {},
                     )
                     db.add(rel)
                     await db.flush()
@@ -781,6 +849,7 @@ async def _apply_relation_pass(
                 rel = existing_rel
                 merged = {**(rel.attributes or {}), **(payload.get("attributes") or {})}
                 rel.attributes = merged
+                _apply_relation_lifecycle(rel, payload)
                 counts["updated"] += 1
             else:  # skip
                 counts["skipped"] += 1
@@ -792,6 +861,26 @@ async def _apply_relation_pass(
             staged.error_message = str(exc)[:1000]
     await db.flush()
     return counts
+
+
+def _staged_relation_lifecycle(payload: dict) -> dict[str, str]:
+    """The relation lifecycle a staged row carries, validated as every other
+    relation write is. A value the validator refuses (a row staged by hand or
+    by an adapter that got it wrong) is dropped rather than failing the
+    relation: the dates are an addition to the link, not the link."""
+    try:
+        return normalize_relation_lifecycle(payload.get("lifecycle"))
+    except ValueError:
+        logger.warning("migration apply: dropping an invalid relation lifecycle")
+        return {}
+
+
+def _apply_relation_lifecycle(rel: Relation, payload: dict) -> None:
+    """Replace ``rel``'s lifecycle with the staged one when the source sent
+    dates; a source carrying none leaves the stored lifecycle alone."""
+    lifecycle = _staged_relation_lifecycle(payload)
+    if lifecycle:
+        rel.lifecycle = lifecycle
 
 
 # ---------------------------------------------------------------------------
@@ -918,6 +1007,9 @@ async def _apply_metamodel_type_pass(
             )
             db.add(new_type)
             await db.flush()
+            # Imported subscriptions land as `responsible` / `observer`: give
+            # the type real definitions of them, as the route does (#1437).
+            await ensure_role_definitions(db, type_key, DEFAULT_STAKEHOLDER_ROLES)
             # The route refuses a category the registry lacks; adopt this one
             # so the imported type stays editable.
             await card_type_categories.ensure_categories(db, [new_type.category])
@@ -1199,6 +1291,11 @@ async def _apply_subscription_pass(
         .scalars()
         .all()
     )
+    # A stakeholder added here is added the way the app adds one: an event on
+    # the card's History, then a re-score of every card the pass touched — a
+    # required role or the stakeholders slot it fills moves the score.
+    touched: set[uuid.UUID] = set()
+    labels_by_type: dict[str, dict[str, str]] | None = None
     for staged in rows:
         if staged.action == "conflict":
             counts["conflicts"] += 1
@@ -1232,14 +1329,43 @@ async def _apply_subscription_pass(
                 staged.status = "applied"
                 staged.target_id = existing.id
                 continue
+            # The row is atomic without a savepoint (this module uses none — see
+            # its docstring): every lookup runs, and the History event is
+            # written, *before* the stakeholder row exists. Anything that raises
+            # up to that point leaves nothing behind for the ``except`` to
+            # orphan; the insert itself is last, so a row reported applied
+            # always has its event and is always re-scored below. The event
+            # can precede the insert because it names the stakeholder by an id
+            # chosen here, never by a foreign key.
+            if labels_by_type is None:
+                labels_by_type = {
+                    key: role_labels(roles) for key, roles in (await roles_by_type(db)).items()
+                }
+            card_type, person = (
+                await db.execute(
+                    select(Card.type, User)
+                    .join(User, User.id == user_uuid)
+                    .where(Card.id == card_uuid)
+                )
+            ).one()
             stake = Stakeholder(
                 id=uuid.uuid4(),
                 card_id=card_uuid,
                 user_id=user_uuid,
                 role=role_key,
             )
+            await publish_stakeholder_event(
+                db,
+                "stakeholder.added",
+                stake,
+                role_label=role_label_for(labels_by_type, card_type, role_key),
+                user_display_name=person.display_name or person.email,
+                actor_id=user.id,
+                extra={"source": "migration", "source_type": staged.source_type},
+            )
             db.add(stake)
             await db.flush()
+            touched.add(card_uuid)
             staged.target_id = stake.id
             staged.status = "applied"
             counts["created"] += 1
@@ -1249,6 +1375,8 @@ async def _apply_subscription_pass(
             staged.status = "error"
             staged.error_message = str(exc)[:1000]
     await db.flush()
+    if touched:
+        await rescore_cards(db, sorted(touched))
     return counts
 
 

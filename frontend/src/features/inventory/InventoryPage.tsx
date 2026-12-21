@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useMemo, useRef, type ReactNode } fro
 import { useTranslation } from "react-i18next";
 import { Link as RouterLink, useNavigate, useSearchParams } from "react-router";
 import { AgGridReact } from "ag-grid-react";
-import type { ColDef, CellValueChangedEvent, SelectionChangedEvent, RowClickedEvent, SortChangedEvent, GridReadyEvent, ColumnState } from "ag-grid-community";
+import type { ColDef, CellValueChangedEvent, SelectionChangedEvent, RowClickedEvent, SortChangedEvent, GridReadyEvent, ColumnState, ColumnResizedEvent } from "ag-grid-community";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
 import Button from "@mui/material/Button";
@@ -32,13 +32,40 @@ import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import useMediaQuery from "@mui/material/useMediaQuery";
 import { alpha, useTheme, darken, lighten, type Theme } from "@mui/material/styles";
 import MaterialSymbol from "@/components/MaterialSymbol";
-import OriginChip from "@/components/OriginChip";
 import LifecycleBadge, { getCurrentPhase } from "@/components/LifecycleBadge";
 import ArchiveDeleteDialog from "@/features/cards/ArchiveDeleteDialog";
 import BulkRestoreDialog from "@/features/cards/BulkRestoreDialog";
 import CreateCardDialog from "@/components/CreateCardDialog";
 import CardPicker, { type CardOption } from "@/components/CardPicker";
 import CardDetailSidePanel from "@/components/CardDetailSidePanel";
+import QueryPathStrip from "./QueryPathStrip";
+import {
+  matchNodes,
+  pruneViaKeys,
+  sameTypeSet,
+  sendableQuerySet,
+  setProblem,
+  startFiltersOnEol,
+  startTypes,
+  type MatchNode,
+} from "./querySet";
+import { PATH_SEPARATOR, hopRelationType, hopVerb } from "./queryPath";
+import { NAMES_SEPARATOR, VIA_MORE_MARK, viaCellText } from "./matchedCells";
+import {
+  activeQueryFromBookmark,
+  bookmarkFilters,
+  bookmarkGrouping,
+  bookmarkViaColumns,
+  emptyFilters,
+  hasActiveFacets,
+  isViaColumnId,
+  refreshActiveQuery,
+  splitViewColumns,
+  stripViaIds,
+  stripViaLayout,
+  VIA_COLUMN_PREFIX,
+  viaColumnId,
+} from "./viewApply";
 import InventoryFilterSidebar, {
   APPROVAL_STATUS_OPTIONS,
   CORE_COLUMN_KEYS,
@@ -48,8 +75,10 @@ import InventoryFilterSidebar, {
   EOL_COLUMN_KEY,
   EMPTY_VALUE,
   eolColumnApplies,
+  filtersAfterTypeToggle,
   hierarchyLabelColumnApplies,
   logoColumnApplies,
+  treeGroupingApplies,
   normalizeRelationFilterKeys,
   normalizeSelectAttributeFilters,
   valueIsEmpty,
@@ -60,8 +89,19 @@ import CardLogoMenu from "@/components/CardLogoMenu";
 import LogoCell, {
   INVENTORY_LOGO_ROW_HEIGHT,
 } from "./LogoCell";
-import { type GroupAxis, type GroupedRow } from "@/components/grid/rowGrouping";
-import { GroupByMenuButton, useRowGrouping } from "@/components/grid/useRowGrouping";
+import {
+  normalizeTreeLevel,
+  type GroupAxis,
+  type GroupedRow,
+  type TreeAccess,
+  type TreeInfo,
+} from "@/components/grid/rowGrouping";
+import TreeLevelStepper from "@/components/grid/TreeLevelStepper";
+import {
+  GroupByMenuButton,
+  useRowGrouping,
+  type GroupRowContext,
+} from "@/components/grid/useRowGrouping";
 import ImportDialog from "./ImportDialog";
 import {
   bandColor,
@@ -71,11 +111,41 @@ import {
   normalizeDataQualityFilter,
 } from "@/lib/dataQualityBands";
 import { exportToExcel, exportCurrentViewToExcel } from "./excelExport";
+import { ExportCellTooLongError } from "./excelCellLimit";
 import { dateColumnFilterDef } from "@/lib/dateColumnFilter";
 import { booleanColumnDef } from "./booleanColumn";
 import RelationCellPopover from "./RelationCellPopover";
+import {
+  migrateLegacyRelationColumnIds,
+  migrateLegacyRelationColumnWidths,
+  migrateLegacyRelationColumnState,
+  migrateLegacyRelationFilterModel,
+  migrateLegacyRelationSortModel,
+  relationColumnSides,
+  relationSideLabel,
+  relationSideOfColumn,
+  type RelationColumnSide,
+} from "./relationColumns";
 import ExtFieldCell from "./ExtFieldCell";
+import {
+  extensionFieldHasText,
+  extensionFieldText,
+  useExtensionFieldTypes,
+} from "@/lib/extensionHost";
+import { displayColumns } from "@/components/grid/displayColumns";
+import {
+  buildInventoryFilterVocabulary,
+  isPartOfFilterModel,
+  markDisplayFilterModel,
+  readStoredFilterModel,
+  storableFilterModel,
+  translateStoredFilterModel,
+} from "./filterModelDisplay";
+import OriginCell from "@/components/OriginCell";
+import { compareLifecyclePhases } from "@/lib/lifecyclePhases";
 import LinkifiedText from "@/components/LinkifiedText";
+import TruncatedText from "@/components/grid/TruncatedText";
+import { titleWhenTruncated } from "@/components/grid/truncatedTitle";
 import MuiLink from "@mui/material/Link";
 import { isLinkableHref } from "@/lib/linkify";
 import { PercentBar, percentValue } from "@/components/PercentBar";
@@ -84,17 +154,28 @@ import { PercentBar, percentValue } from "@/components/PercentBar";
  * A `percentage` attribute column: the same bar card detail draws, and the
  * export carries the caption it is labelled with. Shared by the single-type
  * and common-fields branches below so the two cannot drift.
+ *
+ * It filters as a NUMBER, on the figure the caption shows: "equals 33" finds
+ * the cell reading 33%, and greater / less than work. (A text filter over the
+ * stored value could not match a rounded caption.)
  */
-const percentageColumnDef = {
-  valueFormatter: (p: { value?: unknown }) =>
-    p.value === null || p.value === undefined || p.value === ""
-      ? ""
-      : `${percentValue(Number(p.value))}%`,
-  cellRenderer: (p: { value: unknown }) =>
-    p.value === null || p.value === undefined || p.value === "" ? null : (
-      <PercentBar value={Number(p.value)} width={72} height={6} />
-    ),
-} as const;
+export function percentageColumn(fieldKey: string) {
+  return {
+    filter: "agNumberColumnFilter" as const,
+    filterValueGetter: (p: { data?: Card }) => {
+      const raw = (p.data?.attributes || {})[fieldKey];
+      return raw === null || raw === undefined || raw === "" ? null : percentValue(Number(raw));
+    },
+    valueFormatter: (p: { value?: unknown }) =>
+      p.value === null || p.value === undefined || p.value === ""
+        ? ""
+        : `${percentValue(Number(p.value))}%`,
+    cellRenderer: (p: { value: unknown }) =>
+      p.value === null || p.value === undefined || p.value === "" ? null : (
+        <PercentBar value={Number(p.value)} width={72} height={6} />
+      ),
+  };
+}
 
 /**
  * A free-text column (`description`, a `text` / `multiline_text` attribute)
@@ -102,47 +183,81 @@ const percentageColumnDef = {
  * into a description is a link in the grid too. The value stays a plain
  * string — no `valueFormatter` needed, the export reads the raw text. A
  * `url`-typed value is one whole link when it passes the scheme allowlist
- * (mailto included), else plain text.
+ * (mailto included), else plain text. Both sit in a `TruncatedText`, so a
+ * value the column cuts short shows in full on hover (#1514).
  */
 const linkifiedCell = {
   cellRenderer: (p: { value?: unknown }) =>
     p.value === null || p.value === undefined || p.value === "" ? null : (
-      <LinkifiedText text={String(p.value)} />
+      <TruncatedText text={String(p.value)}>
+        <LinkifiedText text={String(p.value)} />
+      </TruncatedText>
     ),
 } as const;
 const urlCell = {
   cellRenderer: (p: { value?: unknown }) => {
     if (p.value === null || p.value === undefined || p.value === "") return null;
     const href = String(p.value);
-    if (!isLinkableHref(href)) return href;
+    if (!isLinkableHref(href)) return <TruncatedText text={href} />;
     return (
-      <MuiLink
-        href={href.trim()}
-        target="_blank"
-        rel="noopener noreferrer"
-        underline="hover"
-        onClick={(e) => {
-          e.stopPropagation();
-          // Second click of a double-click: edit the cell, don't open a
-          // second tab (same rule as LinkifiedText).
-          if (e.detail > 1) e.preventDefault();
-        }}
-      >
-        {href}
-      </MuiLink>
+      <TruncatedText text={href}>
+        <MuiLink
+          href={href.trim()}
+          target="_blank"
+          rel="noopener noreferrer"
+          underline="hover"
+          onClick={(e) => {
+            e.stopPropagation();
+            // Second click of a double-click: edit the cell, don't open a
+            // second tab (same rule as LinkifiedText).
+            if (e.detail > 1) e.preventDefault();
+          }}
+        >
+          {href}
+        </MuiLink>
+      </TruncatedText>
     );
   },
 } as const;
 const isFreeTextField = (type: string) => type === "text" || type === "multiline_text";
+
+/**
+ * The text an `ext.*` attribute cell stands for: the extension's own
+ * `fieldTypes[].text` (UI SDK 1.43) — or, when that throws or returns no
+ * string, the stored value as `ExtFieldCell` prints it without the extension.
+ */
+function extColumnText(field: FieldDef, value: unknown): string {
+  const text = extensionFieldText(field, value);
+  if (text !== null) return text;
+  return value === null || value === undefined ? "" : String(value);
+}
+
+/**
+ * The `valueFormatter` of an `ext.*` attribute column — only when its field
+ * type supplies `text`. As the formatter it is what the column's filter, sort
+ * and Excel export read (`displayColumns`); without `text` the column keeps no
+ * formatter, so it filters, sorts and exports its stored value with AG Grid's
+ * own inferred filter, exactly as before `text` existed.
+ */
+function extColumnFormatter(field: FieldDef): {
+  valueFormatter?: (p: { value?: unknown }) => string;
+} {
+  return extensionFieldHasText(field)
+    ? { valueFormatter: (p: { value?: unknown }) => extColumnText(field, p.value) }
+    : {};
+}
 import { useMetamodel } from "@/hooks/useMetamodel";
 import { readableCardTypes } from "@/hooks/useReadableCardTypes";
 import { canCreateAnyCardType, hasTypePermission } from "@/components/RequirePermission";
 import { useCardSearch } from "@/hooks/useCardSearch";
-import { useTypeLabel, useRelationLabel, useFieldLabel, useOptionLabel, useSubtypeLabel } from "@/hooks/useResolveLabel";
+import { useTypeLabel, useTypeDescription, useRelationLabel, useFieldLabel, useOptionLabel, useSubtypeLabel } from "@/hooks/useResolveLabel";
+import { useMissingRequiredName } from "@/hooks/useRequiredBuiltinName";
+import { isWriteLockedField, useFieldHelp } from "@/features/cards/sections/cardDetailUtils";
 import { OptionChip } from "@/components/OptionChip";
 import { readableTextColor } from "@/lib/color";
 import { booleanOption, facetOptions, facetValues, isGroupableField } from "@/lib/fieldFacets";
 import { orderByOptions } from "@/lib/optionOrder";
+import { parseApprovalBlock } from "@/lib/approvalBlock";
 import { useAuth } from "@/hooks/useAuth";
 import { useThemeMode } from "@/hooks/useThemeMode";
 import { useIsRtl } from "@/hooks/useIsRtl";
@@ -154,9 +269,26 @@ import RelationAttributesEditor, {
   hasEditableRelationAttributes,
   type RelationAttributes,
 } from "@/features/cards/sections/RelationAttributesEditor";
-import { useLatestRequest } from "@/hooks/useLatestRequest";
+import { useAbortableEffect, useLatestRequest } from "@/hooks/useLatestRequest";
 import { useApiQuery } from "@/hooks/useApiQuery";
-import { EOL_STATUS_COLORS, EOL_STATUS_LABEL_KEYS, isEolType } from "@/lib/eol";
+import {
+  buildStakeholderFacets,
+  hasStakeholderPicks,
+  sanitizeStakeholderFilters,
+  type StakeholderHolders,
+} from "@/lib/stakeholderFilters";
+import {
+  matchesInventoryStakeholders,
+  parseRolesByType,
+  roleKeysByType,
+  stakeholderHolders,
+  stakeholderTypesInPlay,
+  unionStakeholderRoles,
+  type RolesByType,
+  type UnionStakeholderRole,
+} from "@/features/inventory/stakeholderColumns";
+import { EOL_STATUS_COLORS, EOL_STATUS_LABEL_KEYS } from "@/lib/eol";
+import { eolProductLabel } from "@/lib/eolCustom";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { api, ApiError, isAbortError } from "@/api/client";
 import { sideKey } from "@/lib/relationSort";
@@ -166,6 +298,13 @@ import TagPicker from "@/components/TagPicker";
 import { useColumnFreeze } from "@/components/grid/useColumnFreeze";
 import { useColumnOrder } from "@/components/grid/useColumnOrder";
 import { colIdOf, isInternalColId, isOrderableColumn } from "@/components/grid/columnOrder";
+import {
+  layoutWithExplicitWidths,
+  sanitizeWidths,
+  widthsFromLayout,
+} from "@/components/grid/columnWidths";
+import type { ColumnWidths } from "@/components/grid/columnWidths";
+import { isUserResize, useColumnWidths } from "@/components/grid/useColumnWidths";
 import type { ColumnOrderItem } from "@/components/grid/ColumnOrderSection";
 import {
   useCellContextMenu,
@@ -187,7 +326,8 @@ import TagsCellEditor from "@/features/inventory/TagsCellEditor";
 import MultiSelectCellEditor from "@/features/inventory/MultiSelectCellEditor";
 import ParentCellEditor from "@/features/inventory/ParentCellEditor";
 import StakeholdersCellEditor from "@/features/inventory/StakeholdersCellEditor";
-import type { Card, CardListResponse, EolCardStatus, EolCardStatusResponse, CardType, ColumnLayoutItem, FieldDef, FieldOption, RelatedCardRef, Relation, RelationType, StakeholderRef, StakeholderRoleOption, TagGroup, TagRef } from "@/types";
+import type { StakeholderRolesState } from "@/features/inventory/InventoryStakeholderFacet";
+import type { ActiveQuery, Bookmark, Card, CardQueryMatchCell, CardQueryMatchesRequest, CardQueryMatchesResponse, CardQuerySet, QueryDraft, CardListResponse, EolCardStatus, EolCardStatusResponse, CardType, ColumnLayoutItem, FieldDef, FieldOption, RelatedCardRef, Relation, RelationType, StakeholderRef, StakeholderRoleOption, TagGroup, TagRef } from "@/types";
 import { gridThemeDark, gridThemeLight } from "@/lib/agGridSetup";
 
 const DEFAULT_SIDEBAR_WIDTH = 300;
@@ -348,10 +488,132 @@ function buildDescendantIndex(items: Card[]): Map<string, string[]> {
 /** An inventory grid row: a card, or a member clone marked as group header. */
 type InventoryRow = GroupedRow<Card>;
 
+/** Indentation per tree level in the Name cell, and the chevron slot width. */
+const TREE_INDENT_PX = 20;
+
+/**
+ * The tree-layer (Group by › Parent) frame around a Name cell: indentation,
+ * a chevron on parents (an empty slot on leaves so names align), and — on a
+ * root whose parent is shown elsewhere or not at all — the muted chain of its
+ * missing ancestors before its own name. Names are resolved here, at render
+ * time, from the ids the tree layout stored.
+ */
+function TreeNameFrame({
+  id,
+  name,
+  info,
+  nameOf,
+  onToggle,
+  children,
+}: {
+  id: string;
+  name: string;
+  info: TreeInfo;
+  nameOf: (id: string) => string | undefined;
+  onToggle?: (id: string) => void;
+  children: React.ReactNode;
+}) {
+  const { t } = useTranslation("common");
+  const isRtl = useIsRtl();
+  const crumbParts = [
+    ...(info.crumbTruncated ? ["…"] : []),
+    ...info.crumbIds.map((cid) => nameOf(cid) ?? "…"),
+  ];
+  return (
+    <Box
+      // Inline, not `sx.pl`: inside AG Grid's own `direction: rtl` the RTL
+      // stylis plugin would flip a logical padding a second time.
+      style={{ paddingInlineStart: info.depth * TREE_INDENT_PX }}
+      sx={{ display: "flex", alignItems: "center", gap: 0.5, width: "100%", minWidth: 0 }}
+    >
+      <Box
+        sx={{
+          width: TREE_INDENT_PX,
+          flexShrink: 0,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        {info.hasChildren && (
+          <IconButton
+            size="small"
+            data-tree-toggle="true"
+            aria-expanded={!info.collapsed}
+            aria-label={t(info.collapsed ? "groupBy.showChildren" : "groupBy.hideChildren", {
+              name,
+            })}
+            onClick={(e) => {
+              // The row's own click listener is native and fires first; it
+              // skips `[data-tree-toggle]` targets. These keep the click off
+              // the sibling link and any React ancestor.
+              e.stopPropagation();
+              e.preventDefault();
+              onToggle?.(id);
+            }}
+            sx={{ p: 0 }}
+          >
+            <MaterialSymbol
+              icon="expand_more"
+              size={18}
+              style={{
+                transform: info.collapsed ? `rotate(${isRtl ? 90 : -90}deg)` : undefined,
+                transition: "transform 0.15s",
+              }}
+            />
+          </IconButton>
+        )}
+      </Box>
+      {crumbParts.length > 0 && (
+        <Typography
+          variant="body2"
+          color="text.secondary"
+          noWrap
+          // The whole chain on hover, only when the column cuts it.
+          onMouseEnter={titleWhenTruncated(crumbParts.join(" / "))}
+          sx={{ maxWidth: "50%", flexShrink: 1, minWidth: 0 }}
+        >
+          {`${crumbParts.join(" / ")} / `}
+        </Typography>
+      )}
+      <Box sx={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center" }}>{children}</Box>
+    </Box>
+  );
+}
+
+/**
+ * The refusal code of a `GET /cards?query=` the server will not evaluate for
+ * this reader, or null for any other failure: a 403 `eol_view_required` (the
+ * query filters on end-of-life status, which the reader's role cannot see).
+ */
+function queryRefusalCode(err: unknown): string | null {
+  const { status, detail } = (err ?? {}) as { status?: unknown; detail?: unknown };
+  return status === 403 && detail === "eol_view_required" ? detail : null;
+}
+
+/** URL params of the Stakeholders facet: `stakeholder_<roleKey>=<userId>`,
+ * repeatable, `__empty__` for "nobody holds the role". Input-only, like
+ * `attr_` / `rel_`. */
+const STAKEHOLDER_PARAM_PREFIX = "stakeholder_";
+
+/** The Stakeholders facet a deep link carries. */
+function stakeholderFiltersFromParams(searchParams: URLSearchParams) {
+  const raw: Record<string, string[]> = {};
+  for (const key of new Set(searchParams.keys())) {
+    if (!key.startsWith(STAKEHOLDER_PARAM_PREFIX)) continue;
+    const role = key.slice(STAKEHOLDER_PARAM_PREFIX.length);
+    // Repeated values count once: `stakeholder_x=u1&stakeholder_x=u1` is one pick.
+    if (role) raw[role] = [...new Set(searchParams.getAll(key).filter(Boolean))];
+  }
+  return sanitizeStakeholderFilters(raw);
+}
+
 /** True when the URL carries filter state (a deep-link) — it then wins over
- * the persisted prefs for both the sidebar filters and the group-by axis. */
+ * the persisted prefs for both the sidebar filters and the group-by axis. A
+ * `view=<saved view id>` link counts: the view replaces the persisted state. */
 function urlHasFilterParams(searchParams: URLSearchParams): boolean {
   return (
+    searchParams.has("view") ||
     searchParams.has("type") ||
     searchParams.has("subtype") ||
     searchParams.has("search") ||
@@ -365,9 +627,71 @@ function urlHasFilterParams(searchParams: URLSearchParams): boolean {
     searchParams.has("eol") ||
     searchParams.has("link") ||
     searchParams.has("created_via") ||
-    Array.from(searchParams.keys()).some((k) => k.startsWith("attr_") || k.startsWith("rel_"))
+    Array.from(searchParams.keys()).some(
+      (k) => k.startsWith("attr_") || k.startsWith("rel_") || k.startsWith(STAKEHOLDER_PARAM_PREFIX),
+    )
   );
 }
+
+/**
+ * The read-only face of a cell naming cards (a relation column outside grid
+ * edit, a matched-cards column): the type's icon, then the names on one
+ * ellipsised line, `title` as the native tooltip (else the text, on hover only
+ * when the column cuts it). An empty cell is blank, or a faint "…" while its
+ * data is still loading (an empty cell would read as "none").
+ */
+function readOnlyNamesCell({
+  type,
+  text,
+  title,
+  pending,
+  pendingTitle,
+}: {
+  type: CardType | undefined;
+  text: string;
+  title?: string;
+  pending: boolean;
+  pendingTitle: string;
+}): ReactNode {
+  if (!text) {
+    if (!pending) return "";
+    return (
+      <span style={{ opacity: 0.5 }} title={pendingTitle}>
+        …
+      </span>
+    );
+  }
+  return (
+    <Box
+      sx={{
+        display: "flex",
+        alignItems: "center",
+        gap: 0.5,
+        overflow: "hidden",
+      }}
+    >
+      {type && <MaterialSymbol icon={type.icon} size={14} color={type.color} />}
+      <Typography
+        variant="body2"
+        sx={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+        // A caller's title says more than the cell shows: always on. Without
+        // one, the names show on hover only when the column cuts them.
+        title={title}
+        onMouseEnter={title === undefined ? titleWhenTruncated(text) : undefined}
+      >
+        {text}
+      </Typography>
+    </Box>
+  );
+}
+
+/** Matched-cards keys and the query they were switched on for (see `viaKeys`). */
+interface ViaSelection {
+  query: CardQuerySet | null;
+  keys: string[];
+}
+const NO_VIA_SELECTION: ViaSelection = { query: null, keys: [] };
+const NO_KEYS: string[] = [];
 
 /** How many chips a multi-valued cell shows before collapsing into "+N". */
 const CHIP_CELL_MAX = 3;
@@ -378,7 +702,8 @@ const CHIP_CELL_MAX = 3;
  *
  *   core_name    → the row's own card
  *   core_parent  → its immediate parent
- *   rel_<type>   → every related card behind the cell
+ *   rel_<side>   → every related card behind the cell (one relation-type side)
+ *   via:<node>   → the matched cards the cell lists (a query view's step)
  *
  * Every other column names none: `core_path` is a joined ancestor chain rather
  * than one card, and the stakeholder columns name *users*.
@@ -393,10 +718,15 @@ const CHIP_CELL_MAX = 3;
 export function inventoryPreviewTargets(
   ctx: CellMenuContext<InventoryRow>,
   deps: {
-    relatedRefsOf: (cardId: string | undefined, otherTypeKey: string) => RelatedCardRef[];
+    /** The grid's relation columns; a `rel_` id outside them names no card. */
+    relationSides: RelationColumnSide[];
+    /** The cards on one relation-type side (`sideKey`) of a card. */
+    relatedRefsOnSide: (cardId: string | undefined, sideKey: string) => RelatedCardRef[];
     /** Metamodel lookup — a row wears its card type's icon and colour. */
     typeGlyph: (typeKey: string) => { icon?: string; color?: string };
     locale: string;
+    /** A matched-cards cell and its step's card type, or null when the row has none. */
+    viaCellOf?: (cardId: string, key: string) => { cell: CardQueryMatchCell; typeKey: string } | null;
   },
 ): CellPickTarget[] {
   const card = ctx.data;
@@ -418,11 +748,11 @@ export function inventoryPreviewTargets(
     if (!card.parent_id || !ctx.displayValue) return [];
     return [target(card.parent_id, ctx.displayValue, card.type)];
   }
-  if (ctx.colId.startsWith("rel_")) {
-    const otherTypeKey = ctx.colId.slice("rel_".length);
+  const side = relationSideOfColumn(ctx.colId, deps.relationSides);
+  if (side) {
     const seen = new Set<string>();
     const unique: RelatedCardRef[] = [];
-    for (const ref of deps.relatedRefsOf(card.id, otherTypeKey)) {
+    for (const ref of deps.relatedRefsOnSide(card.id, side.sideKey)) {
       if (seen.has(ref.id)) continue;
       seen.add(ref.id);
       unique.push(ref);
@@ -430,7 +760,15 @@ export function inventoryPreviewTargets(
     return unique
       .sort((a, b) => a.name.localeCompare(b.name, deps.locale, { sensitivity: "base" }))
       .slice(0, MAX_SPLIT_VALUES)
-      .map((ref) => target(ref.id, ref.name, ref.type || otherTypeKey));
+      .map((ref) => target(ref.id, ref.name, ref.type || side.otherTypeKey));
+  }
+  if (isViaColumnId(ctx.colId)) {
+    // Already distinct and in the cell's order (by name, then id).
+    const found = deps.viaCellOf?.(card.id, ctx.colId.slice(VIA_COLUMN_PREFIX.length));
+    if (!found) return [];
+    return found.cell.cards
+      .slice(0, MAX_SPLIT_VALUES)
+      .map((c) => target(c.id, c.name, found.typeKey));
   }
   return [];
 }
@@ -542,6 +880,8 @@ export function isInventoryFillable(colId: string, colDef: { field?: string }): 
   if (colId === "core_name") return false;
   if (colId === LOGO_COLUMN_KEY) return false;
   if (colId.startsWith("rel_")) return false;
+  // A query view's matched cards are read-only: what the chain found.
+  if (isViaColumnId(colId)) return false;
   // AG Grid's own selection / controls column, and anything with no field to
   // persist through (Path, Data Quality, …).
   if (colId.startsWith("ag-Grid-")) return false;
@@ -569,34 +909,54 @@ export function currentFieldValue(card: Card, field: string): unknown {
 }
 
 /**
+ * The label one value of a multi-valued attribute cell shows as: the column's
+ * `valueFormatter` run on a one-value array. Null when the column has no
+ * formatter function or it gives no text. Exported for tests.
+ */
+export function oneValueLabel(formatter: unknown, key: unknown): string | null {
+  if (typeof formatter !== "function") return null;
+  const label: unknown = formatter({ value: [key] });
+  return typeof label === "string" && label !== "" ? label : null;
+}
+
+/**
  * Split a multi-valued cell into its values for the context menu's per-value
  * filter stage. Separators follow what each column's valueGetter/formatter
- * joins with: tags and multi-select attributes use ", ", relation and
- * stakeholder columns use "; ". Multi-select attribute cells display option
- * labels but filter on raw keys, so labels come from the display text and
- * filters from the raw array value. Exported for tests.
+ * joins with: tags and multi-select attributes use ", ", relation,
+ * stakeholder and matched-cards columns use "; " (a matched-cards cell cut at
+ * its first hundred names ends in a "…" value, which names no card). A
+ * multi-select attribute cell is told apart by its raw value (an array of
+ * option keys); its filter reads the labels it shows, like every column that
+ * goes through `displayColumns`, so each value's filter IS its label. Each
+ * label comes from its own key through `labelOf` (the page asks the column's
+ * own formatter for that one key) — never from splitting the joined cell
+ * text, since an option label may itself contain ", " ("Yes, partially").
+ * A key `labelOf` has no label for stands for itself.
+ * Exported for tests.
  */
 export function splitInventoryCellValues(
   ctx: CellMenuContext<InventoryRow>,
+  labelOf?: (colId: string, key: unknown) => string | null,
 ): CellSplitValue[] | null {
   if (ctx.colId.startsWith("attr_")) {
-    if (!Array.isArray(ctx.filterValue)) return null;
-    const labels = ctx.displayValue ? ctx.displayValue.split(", ") : [];
-    return ctx.filterValue.map((key, i) => ({
-      label: labels[i] ?? String(key),
-      filter: String(key),
-    }));
+    if (!Array.isArray(ctx.rawValue)) return null;
+    return ctx.rawValue.map((key) => {
+      const label = labelOf?.(ctx.colId, key) ?? String(key);
+      return { label, filter: label };
+    });
   }
   const sep =
     ctx.colId === "core_tags"
       ? ", "
-      : ctx.colId.startsWith("rel_") || ctx.colId.startsWith("stakeholder_")
+      : ctx.colId.startsWith("rel_") ||
+          ctx.colId.startsWith("stakeholder_") ||
+          isViaColumnId(ctx.colId)
         ? "; "
         : null;
   if (!sep || !ctx.displayValue) return null;
   return ctx.displayValue
     .split(sep)
-    .filter(Boolean)
+    .filter((v) => v && !(v === VIA_MORE_MARK && isViaColumnId(ctx.colId)))
     .map((v) => ({ label: v, filter: v }));
 }
 
@@ -615,6 +975,17 @@ export function splitInventoryCellValues(
  *    the facet is the band containing it, so the facet can mirror the cell
  *    while an equals filter on "85" could not.
  *
+ * Two rules every binding here follows:
+ *
+ *  - the facet value is derived from `ctx.rawValue` (a key), never from
+ *    `ctx.filterValue`: a column's filter reads the LABEL it shows;
+ *
+ *  - every binding is `columnFilter: false`. A mirrored column filter would
+ *    now be an equals on that translated label, and a column filter is saved
+ *    into views that other people open in their own language — the label
+ *    would match nothing for them. The facet holds the key, so it travels.
+ *    (The audit and security logs are facet-only for the same reason.)
+ *
  * Exported for tests.
  */
 export function buildInventoryFacetBindings(
@@ -626,13 +997,13 @@ export function buildInventoryFacetBindings(
     Array.isArray(v) ? v : v ? [v] : [];
   /** A raw cell value → facet value, treating blanks as the sidebar's "(empty)". */
   const orEmpty = (ctx: CellMenuContext<InventoryRow>): string =>
-    ctx.filterValue === null || ctx.filterValue === undefined || ctx.filterValue === ""
+    ctx.rawValue === null || ctx.rawValue === undefined || ctx.rawValue === ""
       ? EMPTY_VALUE
-      : String(ctx.filterValue);
+      : String(ctx.rawValue);
   const nonBlank = (ctx: CellMenuContext<InventoryRow>): string | null =>
-    ctx.filterValue === null || ctx.filterValue === undefined || ctx.filterValue === ""
+    ctx.rawValue === null || ctx.rawValue === undefined || ctx.rawValue === ""
       ? null
-      : String(ctx.filterValue);
+      : String(ctx.rawValue);
 
   const bindings: Record<string, FacetBinding<InventoryRow>> = {
     core_type: {
@@ -654,15 +1025,25 @@ export function buildInventoryFacetBindings(
           // the previous one — leaving them set would keep filtering by an
           // invisible criterion (issue #686), so reset them exactly as
           // `filtersAfterTypeToggle` does.
-          return { ...prev, types: next ? [next] : [], subtypes: [], attributes: {}, relations: {} };
+          // Stakeholder roles are per type too.
+          return {
+            ...prev,
+            types: next ? [next] : [],
+            subtypes: [],
+            attributes: {},
+            relations: {},
+            stakeholders: {},
+          };
         }),
     },
     core_subtype: {
+      columnFilter: false,
       toFacetValue: orEmpty,
       getValues: () => filtersRef.current.subtypes,
       setValues: (values) => setFilters((prev) => ({ ...prev, subtypes: values })),
     },
     core_lifecycle: {
+      columnFilter: false,
       toFacetValue: orEmpty,
       getValues: () => filtersRef.current.lifecyclePhases,
       setValues: (values) => setFilters((prev) => ({ ...prev, lifecyclePhases: values })),
@@ -670,17 +1051,17 @@ export function buildInventoryFacetBindings(
     core_approval_status: {
       // The Approval Status facet has no "(empty)" option — a blank cell
       // falls back to a plain blank column filter.
+      columnFilter: false,
       toFacetValue: nonBlank,
       getValues: () => filtersRef.current.approvalStatuses,
       setValues: (values) => setFilters((prev) => ({ ...prev, approvalStatuses: values })),
     },
     core_data_quality: {
-      // Facet-only. `filterKind` for this column resolves to "text", so a
-      // mirrored equals filter would narrow the grid to the one exact score
-      // while the facet header says "Complete (≥80%)".
+      // Facet-only: a mirrored equals filter would narrow the grid to the one
+      // exact score while the facet header says "Complete (≥80%)".
       columnFilter: false,
       toFacetValue: (ctx) => {
-        const score = Number(ctx.filterValue);
+        const score = Number(ctx.rawValue);
         return Number.isNaN(score) ? null : bandOf(score);
       },
       getValues: () => filtersRef.current.dataQualityBands,
@@ -700,6 +1081,7 @@ export function buildInventoryFacetBindings(
       const colId = `attr_${field.key}`;
       const isBoolean = field.type === "boolean";
       bindings[colId] = {
+        columnFilter: false,
         toFacetValue: isBoolean ? nonBlank : orEmpty,
         getValues: () => asArray(filtersRef.current.attributes[field.key]),
         setValues: (values) =>
@@ -723,9 +1105,11 @@ const LS_KEY = "turboea_inventory";
 interface InventoryPrefs {
   filters?: Filters;
   columns?: string[];
-  // AG Grid column layout, captured via getColumnState(). It owns **width and
-  // sort only** — visibility flows from `columns` → `selectedColumns`, freezing
-  // from `frozenColumns` and order from `columnOrder`, all via colDefs.
+  // AG Grid column layout, captured via getColumnState(). It owns **sort
+  // only** — visibility flows from `columns` → `selectedColumns`, freezing
+  // from `frozenColumns`, order from `columnOrder` and width from
+  // `columnWidths`, all via colDefs. Its widths still ride into saved views
+  // (`layoutWithExplicitWidths`).
   columnState?: ColumnLayoutItem[];
   // colId order. Owned separately from `columnState` for the same reason
   // `frozenColumns` is: the layout's restore stops re-applying the moment the
@@ -736,6 +1120,11 @@ interface InventoryPrefs {
   // restore only runs until the user first rearranges a column, which is not
   // a window a freeze can depend on.
   frozenColumns?: string[];
+  // colId → px for every column the user resized (drag or double-click
+  // auto-size). Owned separately from `columnState` for the same reason: AG
+  // Grid re-applies a colDef's `width` / `flex` on every columnDefs rebuild,
+  // which the layout's restore no longer covers after the first drag (#1514).
+  columnWidths?: ColumnWidths;
   // AG Grid column-filter model (api.getFilterModel()), a layer separate from
   // `filters` (the sidebar filters). Persisted so column filters survive reload.
   columnFilterModel?: Record<string, unknown>;
@@ -748,6 +1137,54 @@ interface InventoryPrefs {
   // Active group-by axis in wire format ("subtype" | "lifecycle" |
   // "approval_status" | "attr_<fieldKey>"), or null for no grouping.
   groupBy?: string | null;
+  // "Parent" in the Group by menu (the parent/child tree layer).
+  groupTree?: boolean;
+  // The tree level chosen with the level stepper (1 = every parent
+  // collapsed); null or absent = fully open.
+  groupTreeLevel?: number | null;
+  // The query view in force (an MCP-authored multi-hop query, sent to the
+  // server as `GET /cards?query=`), or null / absent for none.
+  activeQuery?: ActiveQuery | null;
+  // The query view's lines folded into its title row (the strip above the
+  // grid). Absent = expanded.
+  queryStripCollapsed?: boolean;
+}
+
+/** Whether the persisted prefs fold the query strip: only a stored `true`
+ * does — anything else (absent, a hand-edited string) leaves it expanded. */
+export function queryStripCollapsedFromPrefs(saved: InventoryPrefs | null): boolean {
+  return saved?.queryStripCollapsed === true;
+}
+
+/** The grid's floor height (px). Below it the page column scrolls instead,
+ * so a tall query strip on a short screen can never squeeze the grid away. */
+const GRID_MIN_HEIGHT = 240;
+
+/** The sidebar filters persisted in the prefs, field by field with a default
+ * for each (prefs written before a facet existed carry none), or the empty
+ * filters when nothing is persisted. */
+function filtersFromPrefs(saved: InventoryPrefs | null): Filters {
+  const f = saved?.filters;
+  return {
+    types: f?.types || [],
+    search: f?.search || "",
+    subtypes: f?.subtypes || [],
+    lifecyclePhases: f?.lifecyclePhases || [],
+    // Prefs written before bands existed carry a `dataQualityMin`.
+    dataQualityBands: normalizeDataQualityFilter(f),
+    approvalStatuses: f?.approvalStatuses || [],
+    showArchived: f?.showArchived || false,
+    attributes: f?.attributes || {},
+    relations: f?.relations || {},
+    tagIds: f?.tagIds || [],
+    mineScope: f?.mineScope ?? null,
+    orphanedOnly: f?.orphanedOnly || false,
+    staleOnly: f?.staleOnly || false,
+    eolStatuses: f?.eolStatuses || [],
+    linkTypes: f?.linkTypes || [],
+    origins: f?.origins || [],
+    stakeholders: sanitizeStakeholderFilters(f?.stakeholders),
+  };
 }
 
 function loadPrefs(): InventoryPrefs | null {
@@ -776,7 +1213,7 @@ export default function InventoryPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { formatDate, formatDateTime } = useDateFormat();
   // Text for the Created via / Modified via columns (filtering, export); the
-  // cell itself renders `OriginChip`, which shows nothing for the web UI.
+  // cell renders `OriginCell`: a chip for a marked channel, this text otherwise.
   const originLabel = useCallback(
     (value?: string | null) => (value ? t(`common:origin.${value}`) : ""),
     [t],
@@ -785,6 +1222,10 @@ export default function InventoryPage() {
   const typeLabel = useTypeLabel();
   const relLabel = useRelationLabel();
   const fieldLabel = useFieldLabel();
+  const missingRequiredName = useMissingRequiredName();
+  // Read-mode help reaches the grid as AG Grid's native header tooltip.
+  const fieldHelp = useFieldHelp();
+  const roleDescription = useTypeDescription();
   const optLabel = useOptionLabel();
   const stLabel = useSubtypeLabel();
   const { user } = useAuth();
@@ -798,6 +1239,7 @@ export default function InventoryPage() {
   const canDelete = !!(user?.permissions?.["*"] || user?.permissions?.["inventory.delete"]);
   const canShareBookmarks = !!(user?.permissions?.["*"] || user?.permissions?.["bookmarks.share"]);
   const canOdataBookmarks = !!(user?.permissions?.["*"] || user?.permissions?.["bookmarks.odata"]);
+  const canManageBookmarks = !!(user?.permissions?.["*"] || user?.permissions?.["bookmarks.manage"]);
   const canViewCostsGlobally = !!(user?.permissions?.["*"] || user?.permissions?.["costs.view"]);
   const canManageStakeholders = !!(user?.permissions?.["*"] || user?.permissions?.["stakeholders.manage"]);
   const { symbol: currencySymbol } = useCurrency();
@@ -862,56 +1304,162 @@ export default function InventoryPage() {
         linkTypes: searchParams.getAll("link"),
         // Repeatable, like the sidebar's Origin facet (`created_via=mcp`).
         origins: searchParams.getAll("created_via"),
+        stakeholders: stakeholderFiltersFromParams(searchParams),
       };
     }
 
     // Fall back to localStorage
-    const saved = savedPrefsRef.current;
-    if (saved?.filters) {
-      return {
-        types: saved.filters.types || [],
-        search: saved.filters.search || "",
-        subtypes: saved.filters.subtypes || [],
-        lifecyclePhases: saved.filters.lifecyclePhases || [],
-        // Prefs written before bands existed carry a `dataQualityMin`.
-        dataQualityBands: normalizeDataQualityFilter(saved.filters),
-        approvalStatuses: saved.filters.approvalStatuses || [],
-        showArchived: saved.filters.showArchived || false,
-        attributes: saved.filters.attributes || {},
-        relations: saved.filters.relations || {},
-        tagIds: saved.filters.tagIds || [],
-        mineScope: saved.filters.mineScope ?? null,
-        orphanedOnly: saved.filters.orphanedOnly || false,
-        staleOnly: saved.filters.staleOnly || false,
-        eolStatuses: saved.filters.eolStatuses || [],
-        linkTypes: saved.filters.linkTypes || [],
-        origins: saved.filters.origins || [],
-      };
-    }
-
-    return {
-      types: [],
-      search: "",
-      subtypes: [],
-      lifecyclePhases: [],
-      dataQualityBands: [],
-      approvalStatuses: [],
-      showArchived: false,
-      attributes: {},
-      relations: {},
-      tagIds: [],
-      mineScope: null,
-      orphanedOnly: false,
-      staleOnly: false,
-      eolStatuses: [],
-      linkTypes: [],
-      origins: [],
-    };
+    return filtersFromPrefs(savedPrefsRef.current);
   });
   // Current filters, readable from the facet bindings' stable callbacks
   // without rebuilding them on every filter change.
   const filtersRef = useRef(filters);
   filtersRef.current = filters;
+
+  // The query view in force: its MCP query goes to the server with every
+  // card request, ANDed with the facets. Restored from prefs like the
+  // filters, unless the URL carries its own filter state.
+  const [activeQuery, setActiveQuery] = useState<ActiveQuery | null>(() =>
+    urlHasFilterParams(searchParams) ? null : (savedPrefsRef.current?.activeQuery ?? null),
+  );
+  // The query strip's lines folded into its title row; a preference that
+  // outlives the view, so the next view opens folded too.
+  const [queryStripCollapsed, setQueryStripCollapsed] = useState<boolean>(() =>
+    queryStripCollapsedFromPrefs(savedPrefsRef.current),
+  );
+  // The view a `?view=` link applied, so the sidebar highlights it.
+  const [deepLinkedViewId, setDeepLinkedViewId] = useState<string | null>(null);
+  // True while the view the page opens on is still being resolved against
+  // `GET /bookmarks` — a `?view=` link, or a persisted query view that may
+  // have been deleted or re-saved since. No card request goes out until then,
+  // so neither the whole inventory nor a stale query is ever fetched.
+  const [viewPending, setViewPending] = useState<boolean>(
+    () =>
+      searchParams.has("view") ||
+      (!urlHasFilterParams(searchParams) && !!savedPrefsRef.current?.activeQuery),
+  );
+  // The query view being built or edited in the path strip (never persisted:
+  // a reload drops an unsaved draft), with its save state.
+  const [queryDraft, setQueryDraft] = useState<QueryDraft | null>(null);
+  const [draftSaving, setDraftSaving] = useState(false);
+  const [draftError, setDraftError] = useState<string | null>(null);
+  // "New query view" over active filters asks first: it clears them.
+  const [startConfirmOpen, setStartConfirmOpen] = useState(false);
+  // What a new draft cleared (the sidebar facets and the grid's column
+  // filters), put back by its Cancel. Dropped, unrestored, whenever the draft
+  // ends any other way: saved, or replaced by a `?view=` link.
+  const draftRestoreRef = useRef<{
+    filters: Filters;
+    columnFilterModel: Record<string, unknown>;
+  } | null>(null);
+  useEffect(() => {
+    if (!queryDraft) draftRestoreRef.current = null;
+  }, [queryDraft]);
+  // A new draft's query handed to the sidebar, whose save dialog names it.
+  const [pendingSave, setPendingSave] = useState<CardQuerySet | null>(null);
+  // Bumped after the page saved a view itself, so the sidebar reloads its list.
+  const [bookmarksRevision, setBookmarksRevision] = useState(0);
+  // The saved views the user can read, by id — from the page's own lookup and
+  // every list the sidebar loads. Says whether the view in force is editable.
+  const [bookmarkIndex, setBookmarkIndex] = useState<Map<string, Bookmark>>(() => new Map());
+  const indexBookmarks = useCallback((list: Bookmark[]) => {
+    setBookmarkIndex(new Map(list.map((b) => [b.id, b])));
+  }, []);
+  const activeBookmark = activeQuery ? bookmarkIndex.get(activeQuery.viewId) : undefined;
+  // Editing a view is saving one: it takes `bookmarks.manage` as well as the
+  // view's own owner / edit right.
+  const canEditActiveView =
+    canManageBookmarks && !!activeBookmark && (activeBookmark.is_owner || !!activeBookmark.can_edit);
+  // The query the cards are fetched with: the draft while one is open, less
+  // any condition still waiting for its values — that one narrows nothing
+  // yet, and dropping the whole query would widen the preview to every card
+  // of the type. A draft without a type sends no query (the grid keeps
+  // loading on the ordinary filters); so does a line still without a type,
+  // the rest of the stack previews. Saving still needs `setProblem` clear.
+  const draftQuery = queryDraft?.query;
+  const sentDraft = useMemo(
+    () => (draftQuery ? sendableQuerySet(draftQuery) : null),
+    [draftQuery],
+  );
+  const sentQuery: CardQuerySet | null = queryDraft ? sentDraft : (activeQuery?.query ?? null);
+  // A query is evaluated against its start types (an OR may start from
+  // several), so it only holds while exactly those types are selected; any
+  // other type selection leaves the view (and cancels a draft). A draft
+  // without a type yet pins nothing of its own.
+  const draftTypes = useMemo(() => (draftQuery ? startTypes(draftQuery) : []), [draftQuery]);
+  const activeTypes = useMemo(
+    () => (activeQuery ? startTypes(activeQuery.query) : []),
+    [activeQuery],
+  );
+  const pinnedTypes = draftTypes.length > 0 ? draftTypes : activeTypes;
+  const queryMatchesTypes = pinnedTypes.length === 0 || sameTypeSet(filters.types, pinnedTypes);
+
+  // --- Matched-cards columns (`via:<node key>`) -------------------------------
+  // The steps of the view in force whose matched cards show in a column,
+  // switched on and off by clicking a type pill on the strip. Owned by the
+  // page and kept apart from `selectedColumns` on purpose: they mean something
+  // only for the query they were switched on for, so the selection itself
+  // never reaches the local prefs (`columns`), the column picker's counts or
+  // its Reset, and never follows the user into another view. A saved view
+  // stores them in its `columns` as `via:<key>`, split back out whenever a
+  // view is applied.
+  //
+  // A switched-on column is otherwise a grid column like any other: its
+  // width, sort, filter, place and freeze live in the grid's state and are
+  // persisted with it (local prefs and a view's `column_state` /
+  // `column_filter_model`). What never stays is a `via:` entry for a step
+  // that is not switched on (`stripViaLayout`): the effect after
+  // `applyColumnFilters` drops them from the live state (filter model,
+  // layout, sort, order, freeze — and so from the local prefs) whenever
+  // `viaKeys` changes, which covers a pill switched off, a step a query edit
+  // dropped, a view applied from the sidebar (which strips its layout as it
+  // applies it too) or a link, and a reload; and every save sends the stored
+  // layout cleaned the same way. So a column switched on later, or another
+  // step that takes the key, starts clean.
+  //
+  // The keys are held with the query they were picked on; the keys in force
+  // are those that still name the same step of the applied query
+  // (`pruneViaKeys`), so editing an unrelated condition keeps a column and
+  // removing or re-typing its step drops it, with no effect to sequence.
+  const [viaSelection, setViaSelection] = useState<ViaSelection>(NO_VIA_SELECTION);
+  const activeViaNodes = useMemo(
+    () => (activeQuery ? matchNodes(activeQuery.query) : []),
+    [activeQuery],
+  );
+  const viaKeys = useMemo(
+    () =>
+      activeQuery && viaSelection.query
+        ? pruneViaKeys(viaSelection.keys, viaSelection.query, activeQuery.query)
+        : NO_KEYS,
+    [activeQuery, viaSelection],
+  );
+  // Hidden, not cleared, while a draft is open: the grid previews the draft.
+  const shownViaKeys = queryDraft ? NO_KEYS : viaKeys;
+  // The column a pill just switched on, scrolled into view once it exists.
+  const viaScrollRef = useRef<string | null>(null);
+  const toggleViaColumn = useCallback(
+    (key: string) => {
+      if (!activeQuery) return;
+      const on = viaKeys.includes(key);
+      setViaSelection({
+        query: activeQuery.query,
+        keys: on ? viaKeys.filter((k) => k !== key) : [...viaKeys, key],
+      });
+      viaScrollRef.current = on ? null : viaColumnId(key);
+    },
+    [activeQuery, viaKeys],
+  );
+  // A view's own matched-cards columns (none for a plain view, or one saved without).
+  const applyViewViaColumns = useCallback((bm: Bookmark) => {
+    setViaSelection(bm.query ? { query: bm.query, keys: bookmarkViaColumns(bm) } : NO_VIA_SELECTION);
+  }, []);
+  // The `via:` entries a view saved now should store for `query`: the keys in
+  // force that name the same step there (none without a view in force).
+  const viaColumnsFor = useCallback(
+    (query: CardQuerySet | null): string[] =>
+      query && activeQuery ? pruneViaKeys(viaKeys, activeQuery.query, query).map(viaColumnId) : [],
+    [activeQuery, viaKeys],
+  );
 
   // Sort model for AG Grid persistence
   const [sortModel, setSortModel] = useState<{ colId: string; sort: string }[]>(
@@ -931,6 +1479,30 @@ export default function InventoryPage() {
     if (fromUrl) return fromUrl;
     return urlHasFilterParams(searchParams) ? null : (savedPrefsRef.current?.groupBy ?? null);
   });
+  // "Parent" (the tree layer) — same precedence as the axis: a URL that
+  // carries any grouping (`group_by` or `group_tree`) wins outright, else the
+  // saved preference unless the URL is a filtered deep-link.
+  const [groupTree, setGroupTree] = useState<boolean>(() => {
+    if (searchParams.has("group_by") || searchParams.has("group_tree")) {
+      return searchParams.get("group_tree") === "1";
+    }
+    return urlHasFilterParams(searchParams) ? false : !!savedPrefsRef.current?.groupTree;
+  });
+  // The tree level chosen with the stepper (null = fully open). Same
+  // precedence again, with `group_tree_level` counting as a grouping param.
+  // Anything but a positive integer reads as null.
+  const [groupTreeLevel, setGroupTreeLevel] = useState<number | null>(() => {
+    if (
+      searchParams.has("group_by") ||
+      searchParams.has("group_tree") ||
+      searchParams.has("group_tree_level")
+    ) {
+      return normalizeTreeLevel(searchParams.get("group_tree_level"));
+    }
+    return urlHasFilterParams(searchParams)
+      ? null
+      : normalizeTreeLevel(savedPrefsRef.current?.groupTreeLevel);
+  });
   // ?expand_group=<key> — the report group the user clicked. Consumed once by
   // the grouping hook: that group lands expanded, all others collapsed.
   const initialFocusGroupRef = useRef(
@@ -938,9 +1510,18 @@ export default function InventoryPage() {
   );
 
   const [data, setData] = useState<Card[]>([]);
+  // The query `data` was loaded for (`JSON.stringify` of the query sent, or
+  // of null), set together with `data`: in the render where a view or its
+  // query changes, `data` still holds the previous query's rows, and the
+  // matched-cards fetch waits until the rows of the query in force land.
+  const [dataQueryKey, setDataQueryKey] = useState<string | null>(null);
   const [, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
+  // The code `GET /cards` refused the query with (the view in force or the
+  // draft): `eol_view_required` when it filters on end-of-life status and the
+  // reader lacks `eol.view`. The strip reads it out; the grid lists nothing.
+  const [queryRefusal, setQueryRefusal] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [gridEditMode, setGridEditMode] = useState(false);
@@ -996,6 +1577,17 @@ export default function InventoryPage() {
   // then the built-in Responsible/Observer defaults) rather than
   // typeConfig.stakeholder_roles, which can lag behind the table.
   const [stakeholderRoles, setStakeholderRoles] = useState<StakeholderRoleOption[]>([]);
+  // How the single type's role request was answered, and for which type: a
+  // failed one leaves a stored stakeholder pick listed as not applied rather
+  // than silently dropped. A render for any other single type — the first
+  // paint of a deep link, switching types, a saved view — reads as loading
+  // until its own answer lands (derived below, no effect), so the roles of the
+  // previous type, or none, never count as this type's and a stored pick is
+  // never painted "not applied" for a frame.
+  const [rolesAnswer, setRolesAnswer] = useState<{
+    type: string;
+    state: "ready" | "failed";
+  } | null>(null);
 
   // Dynamic column visibility: set of column keys the user has opted to show
   // Initialized from localStorage if available, otherwise defaults to all when type selected
@@ -1029,11 +1621,13 @@ export default function InventoryPage() {
     () => !!(savedPrefsRef.current?.columns && savedPrefsRef.current.columns.length > 0),
   );
 
-  // --- Column layout (order / width / pinning) -------------------------------
+  // --- Column layout (sort; order / width / pinning for saved views) ----------
   // Visibility flows from `selectedColumns` (the sidebar picker) into colDef
-  // `hide`; this state carries the *positional* layout captured from AG Grid via
+  // `hide`; this state carries the layout captured from AG Grid via
   // getColumnState(). It is persisted to localStorage and to saved views
-  // (bookmark.column_state) so reopening a view restores how the grid looked.
+  // (bookmark.column_state) so reopening a view restores how the grid looked —
+  // but on the grid it owns sort only: order, freeze and width each have their
+  // own pref below, stamped onto the colDefs.
   const [columnState, setColumnState] = useState<ColumnLayoutItem[] | undefined>(
     () => savedPrefsRef.current?.columnState,
   );
@@ -1056,6 +1650,20 @@ export default function InventoryPage() {
         .map((c) => c.colId)
         .filter((id): id is string => !!id && !isInternalColId(id)),
   );
+  // colId → px. Seeded from its own pref, falling back to the explicit widths
+  // of a layout saved before width had one, so an existing user's widths
+  // carry over. That layout also lists every column's default width; the
+  // hook prunes an entry equal to its column's own colDef width once the
+  // column is on screen, so only real choices stay.
+  const [columnWidths, setColumnWidths] = useState<ColumnWidths>(
+    () =>
+      sanitizeWidths(savedPrefsRef.current?.columnWidths) ??
+      widthsFromLayout(savedPrefsRef.current?.columnState),
+  );
+  // A saved view's widths, waiting for their columns to reach the grid (see
+  // `applyColumnLayout`). Not persisted: an offer is decided within a render
+  // or two of its column appearing.
+  const [offeredWidths, setOfferedWidths] = useState<ColumnWidths>({});
   // Mirror of the latest columnState for the apply effect (which keys on
   // columnDefs, not columnState, to avoid re-applying on every capture).
   const columnStateRef = useRef(columnState);
@@ -1092,6 +1700,12 @@ export default function InventoryPage() {
         .map((c) => c.colId)
         .filter((id): id is string => !!id && !isInternalColId(id)),
     );
+    // A view's widths are *offered*, replacing any earlier view's pending
+    // offers: `useColumnWidths` adopts one over the user's own width only
+    // where it differs from that column's default (a view saved before
+    // 2.242.0 lists every column's width, defaults included), deciding as
+    // each column reaches the grid. A view without a layout offers nothing.
+    setOfferedWidths(widthsFromLayout(layout));
     setLayoutNonce((n) => n + 1);
   }, []);
 
@@ -1118,6 +1732,19 @@ export default function InventoryPage() {
     onOrderChange: setColumnOrder,
   });
 
+  // --- Column widths --------------------------------------------------------
+  // Same ownership story again: a colId → px map stamped onto the column defs
+  // by `applyWidths()`. In the snapshot alone a width was lost on the first
+  // columnDefs rebuild after any drag — AG Grid re-applies a colDef's `width`
+  // / `flex` on every update, and the snapshot's restore had already ended
+  // (#1514).
+  const gridColumnWidths = useColumnWidths(gridRef, {
+    widths: columnWidths,
+    onWidthsChange: setColumnWidths,
+    offers: offeredWidths,
+    onOffersChange: setOfferedWidths,
+  });
+
   // --- Column filters (AG Grid filter model) --------------------------------
   // The grid's own column-filter model, persisted to localStorage and saved
   // views alongside the layout above. `columnFilterModelRef` feeds the restore
@@ -1126,13 +1753,46 @@ export default function InventoryPage() {
   // onFilterChanged wiping the model when a not-yet-present column is dropped;
   // `filterNonce` forces a re-apply when a view is applied without a columnDefs
   // change.
+  // The persisted model as loaded: without the display-text marker, and
+  // whether it carried one (see filterModelDisplay).
+  const [initialStoredFilter] = useState(() =>
+    readStoredFilterModel(savedPrefsRef.current?.columnFilterModel),
+  );
+  // In memory — this state, its ref and everything handed to AG Grid — a
+  // model never carries the marker.
   const [columnFilterModel, setColumnFilterModel] = useState<Record<string, unknown>>(
-    () => savedPrefsRef.current?.columnFilterModel ?? {},
+    () => initialStoredFilter.model ?? {},
   );
   const columnFilterModelRef = useRef(columnFilterModel);
   columnFilterModelRef.current = columnFilterModel;
   const applyingFilterRef = useRef(false);
   const [filterNonce, setFilterNonce] = useState(0);
+  // True while the model on the grid is still a LEGACY stored one — loaded
+  // from the browser's preferences or applied from a saved view (or a query
+  // draft's Cancel) WITHOUT the display-text marker — and nobody has edited a
+  // column filter since. Only such a model may hold the raw keys and ids older
+  // versions filtered on, so only such a model is translated to labels (see
+  // the effect ahead of the restore effect below, and filterModelDisplay).
+  // False once the model is display text: a stored model that carried the
+  // marker, or one the user edited. Such a model is stored WITH the marker
+  // (`storedColumnFilterModel`), so it is never translated on a later load.
+  // `filterIsDisplayText` mirrors it as state for what renders from it.
+  const filterModelIsStoredRef = useRef(!initialStoredFilter.isDisplayText);
+  const [filterIsDisplayText, setFilterIsDisplayText] = useState(
+    initialStoredFilter.isDisplayText,
+  );
+  const setFilterModelIsStored = useCallback((stored: boolean) => {
+    filterModelIsStoredRef.current = stored;
+    setFilterIsDisplayText(!stored);
+  }, []);
+  // The model in the form it is stored in (prefs, a saved view): marked when
+  // it is display text, bare while it is a legacy model still being
+  // translated — so an entry on a column that has not loaded yet can still be
+  // translated on a later load (translation is idempotent on labels).
+  const storedColumnFilterModel = useMemo(
+    () => (filterIsDisplayText ? markDisplayFilterModel(columnFilterModel) : columnFilterModel),
+    [filterIsDisplayText, columnFilterModel],
+  );
 
   // Set below, once useFacetColumnSync exists — applyColumnFilters is defined
   // before it and only needs to *call* the reset.
@@ -1141,16 +1801,65 @@ export default function InventoryPage() {
   // Apply a filter model (or clear with null). Used by the toolbar Clear button,
   // the sidebar "Clear all", and applying a saved view. Updates state/ref and
   // bumps the nonce; the restore effect performs the actual setFilterModel.
-  const applyColumnFilters = useCallback((model: Record<string, unknown> | null) => {
-    const next = model ?? {};
-    // Every model here is authored wholesale (view apply / clear-all), so no
-    // menu-created mirror survives it. Dropping the provenance first stops the
-    // facet-prune from racing the apply and deleting the incoming model.
-    resetFacetRegistryRef.current();
-    columnFilterModelRef.current = next;
-    setColumnFilterModel(next);
-    setFilterNonce((n) => n + 1);
-  }, []);
+  // The model arrives in its stored form: a marked one is display text and is
+  // never translated; the marker itself stays out of memory and the grid. A
+  // null / empty model counts as stored (there is nothing to translate).
+  const applyColumnFilters = useCallback(
+    (model: Record<string, unknown> | null) => {
+      const read = readStoredFilterModel(model);
+      const next = read.model ?? {};
+      // Every model here is authored wholesale (view apply / clear-all), so no
+      // menu-created mirror survives it. Dropping the provenance first stops
+      // the facet-prune from racing the apply and deleting the incoming model.
+      resetFacetRegistryRef.current();
+      setFilterModelIsStored(!read.isDisplayText);
+      columnFilterModelRef.current = next;
+      setColumnFilterModel(next);
+      setFilterNonce((n) => n + 1);
+    },
+    [setFilterModelIsStored],
+  );
+
+  // A step that leaves `viaKeys` (its pill switched off, its view left, a
+  // query edit that dropped or re-typed it) takes its column's filter, sort,
+  // width, place and freeze with it, so switching it on again — or another
+  // step taking the key — starts clean. Waits for the opening view to
+  // resolve: until then no key is on, and the persisted layout of the view's
+  // own columns must survive the reload.
+  useEffect(() => {
+    if (viewPending) return;
+    const stripped = stripViaLayout(
+      columnFilterModelRef.current,
+      columnStateRef.current,
+      viaKeys,
+    );
+    // A stale entry the restore effects may still apply in this same pass
+    // names a column the grid does not hold (its step is off), which AG Grid
+    // ignores; the next pass applies the stripped state.
+    if (stripped.filterModel !== columnFilterModelRef.current) {
+      setColumnFilterModel(stripped.filterModel ?? {});
+    }
+    if (stripped.columnState !== columnStateRef.current) {
+      setColumnState(stripped.columnState ?? undefined);
+    }
+    const strip = <T,>(prev: T[], idOf: (item: T) => string): T[] => {
+      const kept = new Set(stripViaIds(prev.map(idOf), viaKeys));
+      const next = prev.filter((item) => kept.has(idOf(item)));
+      return next.length === prev.length ? prev : next;
+    };
+    setSortModel((prev) => strip(prev, (s) => s.colId));
+    setColumnOrder((prev) => strip(prev, (id) => id));
+    setFrozenColumns((prev) => strip(prev, (id) => id));
+    const stripWidths = (prev: ColumnWidths): ColumnWidths => {
+      const ids = Object.keys(prev);
+      const kept = stripViaIds(ids, viaKeys);
+      return kept.length === ids.length
+        ? prev
+        : Object.fromEntries(kept.map((id) => [id, prev[id]]));
+    };
+    setColumnWidths(stripWidths);
+    setOfferedWidths(stripWidths);
+  }, [viaKeys, viewPending]);
 
   const [exportMenuAnchor, setExportMenuAnchor] = useState<null | HTMLElement>(null);
 
@@ -1169,6 +1878,10 @@ export default function InventoryPage() {
       name: string;
       missingRelations: string[];
       missingTagGroups: string[];
+      /** Required fields left empty (#1494), named in the user's language. */
+      missingRequiredFields?: string[];
+      /** The data quality shortfall against the type's minimum (#1494). */
+      dataQuality?: { score: number; minimum: number } | null;
       message: string | null;
     }[]
   >([]);
@@ -1185,8 +1898,8 @@ export default function InventoryPage() {
   const [massEditRelAttrs, setMassEditRelAttrs] = useState<RelationAttributes>({});
   // Parent mass-edit state
   const [massEditParent, setMassEditParent] = useState<CardOption | null>(null);
-  // Inline (Grid Edit) failures that the user needs a reason for — a rejected
-  // re-parent is the first, since the server owns every hierarchy rule.
+  // Failures the user needs a reason for — a rejected re-parent (the server
+  // owns every hierarchy rule), a refused logo upload, a failed export.
   const [cellEditError, setCellEditError] = useState("");
 
   // Mass archive / delete state
@@ -1198,9 +1911,10 @@ export default function InventoryPage() {
   const [relEditOpen, setRelEditOpen] = useState(false);
   const [relEditFsId, setRelEditFsId] = useState("");
   const [relEditFsName, setRelEditFsName] = useState("");
-  // Every relation type the clicked column stands for — a column is keyed by the
-  // related card type, and several relation types may share that pair.
+  // The relation type behind the clicked column (a column is one relation-type
+  // side), and that side (`relEditIsSource`), so the dialog edits it alone.
   const [relEditRelTypes, setRelEditRelTypes] = useState<RelationType[]>([]);
+  const [relEditIsSource, setRelEditIsSource] = useState<boolean | undefined>(undefined);
 
   // Exactly one faceted type drives the per-type affordances below.
   const facetedType = filters.types.length === 1 ? filters.types[0] : "";
@@ -1285,8 +1999,7 @@ export default function InventoryPage() {
   // nothing. Through `useApiQuery` rather than a bare `api.get` in an effect,
   // so a slow response for the previous type cannot overwrite the current one
   // (#882).
-  const eolTypeKey =
-    filters.types.length === 1 && isEolType(filters.types[0]) ? filters.types[0] : null;
+  const eolTypeKey = eolColumnApplies(types, filters.types) ? filters.types[0] : null;
   const canViewEol = !!(user?.permissions?.["*"] || user?.permissions?.["eol.view"]);
   const { data: eolStatusData, loading: eolLoading } = useApiQuery<EolCardStatusResponse>(
     eolTypeKey && canViewEol ? `/eol/card-status?type=${encodeURIComponent(eolTypeKey)}` : null,
@@ -1298,7 +2011,14 @@ export default function InventoryPage() {
   );
   // Same rule the column picker and the facet use, so all three appear and
   // disappear together.
-  const eolColumnAvailable = canViewEol && eolColumnApplies(filters.types);
+  const eolColumnAvailable = canViewEol && eolColumnApplies(types, filters.types);
+  // A query (the draft, else the view's) that picks its rows by end-of-life
+  // status shows the column whatever the picker says, so the status it filters
+  // on is on screen. Only the colDef reads this: `selectedColumns` — and so the
+  // saved column preferences — keep the user's own choice, which applies
+  // again once the condition is gone.
+  const eolColumnForced =
+    eolColumnAvailable && startFiltersOnEol(queryDraft ? queryDraft.query : activeQuery?.query);
 
   // --- Hierarchy link labels (#1100) -----------------------------------------
   // The vocabulary a parent link is labelled from, and whether the column is
@@ -1400,21 +2120,90 @@ export default function InventoryPage() {
   useEffect(() => {
     if (!selectedType) {
       setStakeholderRoles([]);
+      setRolesAnswer(null);
       return;
     }
     let cancelled = false;
     api
       .get<StakeholderRoleOption[]>(`/stakeholder-roles?type_key=${encodeURIComponent(selectedType)}`)
       .then((roles) => {
-        if (!cancelled) setStakeholderRoles(Array.isArray(roles) ? roles : []);
+        if (cancelled) return;
+        setStakeholderRoles(Array.isArray(roles) ? roles : []);
+        setRolesAnswer({ type: selectedType, state: "ready" });
       })
       .catch(() => {
-        if (!cancelled) setStakeholderRoles([]);
+        if (cancelled) return;
+        setStakeholderRoles([]);
+        setRolesAnswer({ type: selectedType, state: "failed" });
       });
     return () => {
       cancelled = true;
     };
   }, [selectedType]);
+
+  // Stakeholder roles ACROSS card types (discussion #1481): with no single
+  // type selected, the grid offers one column — and one facet row — per role
+  // key over the types in play (the selected types when several are, else
+  // every type the user may browse). Fetched only in that mode; a failed or
+  // malformed answer degrades to no union columns.
+  const rolesByTypeQuery = useApiQuery<unknown, RolesByType>(
+    selectedType ? null : "/metamodel/stakeholder-roles",
+    { select: parseRolesByType },
+  );
+  const rolesByType = rolesByTypeQuery.error ? undefined : rolesByTypeQuery.data;
+  const stakeholderRolesState: StakeholderRolesState = selectedType
+    ? rolesAnswer?.type === selectedType
+      ? rolesAnswer.state
+      : "loading"
+    : rolesByTypeQuery.error
+      ? "failed"
+      : rolesByType
+        ? "ready"
+        : "loading";
+  const unionRoles = useMemo<UnionStakeholderRole[]>(() => {
+    if (selectedType || !rolesByType) return [];
+    return unionStakeholderRoles(
+      rolesByType,
+      stakeholderTypesInPlay(filters.types, types, readableTypes),
+    );
+  }, [selectedType, rolesByType, filters.types, types, readableTypes]);
+  // The roles offered in the current mode, each with the card types that
+  // define it: the single type's own list, else the union. Feeds the columns,
+  // the Columns tab and the Stakeholders facet alike.
+  const offeredStakeholderRoles = useMemo<UnionStakeholderRole[]>(
+    () =>
+      selectedType
+        ? // Stryker disable next-line ArrayDeclaration: one type's roles name that type alone, and the column tooltip names the types only when several define a role, so [selectedType] and [] build the same columns
+          stakeholderRoles.map((role) => ({ key: role.key, role, typeKeys: [selectedType] }))
+        : unionRoles,
+    [selectedType, stakeholderRoles, unionRoles],
+  );
+  const offeredStakeholderRoleOptions = useMemo(
+    () => offeredStakeholderRoles.map((r) => r.role),
+    [offeredStakeholderRoles],
+  );
+  // card type → the role keys it defines, for EVERY type the roles answer
+  // carries — not only the browsable or selected ones: a card readable through
+  // a stakeholder role can be of a type the user cannot browse, and its row
+  // still shows its holders. A pick on a role only ever matches cards whose
+  // type defines it; what is OFFERED (columns, facet roles) stays with the
+  // types in play above.
+  const stakeholderRolesOfType = useMemo<Map<string, ReadonlySet<string>>>(() => {
+    if (selectedType) {
+      return new Map([[selectedType, new Set(stakeholderRoles.map((r) => r.key))]]);
+    }
+    return rolesByType ? roleKeysByType(rolesByType) : new Map();
+  }, [selectedType, stakeholderRoles, rolesByType]);
+  // Every role known on any type (first definition of each key): the label of
+  // a picked role the current selection does not offer.
+  const knownStakeholderRoles = useMemo<StakeholderRoleOption[]>(() => {
+    const byKey = new Map<string, StakeholderRoleOption>();
+    for (const role of stakeholderRoles) byKey.set(role.key, role);
+    for (const roles of Object.values(rolesByType ?? {})) {
+      for (const role of roles) if (!byKey.has(role.key)) byKey.set(role.key, role);
+    }
+    return [...byKey.values()];
+  }, [stakeholderRoles, rolesByType]);
 
   // Common fields across multiple selected types (for dynamic columns)
   const commonFields = useMemo<FieldDef[]>(() => {
@@ -1462,23 +2251,74 @@ export default function InventoryPage() {
     );
   }, [selectedType, relationTypes, visibleTypeKeys]);
 
-  // One grid column per *related card type*, so relation types sharing a pair
-  // collapse to a single column here. The cell merges their data (`relatedRefsOf`)
-  // and the editor opens a section per type (`relTypeObjGroupMap`) — the column is
-  // the union, never just the first type.
-  const relevantRelTypes = useMemo(() => {
-    const seenOtherKeys = new Set<string>();
-    return allRelevantRelTypes.filter((rt) => {
-      const otherKey =
-        rt.source_type_key === selectedType ? rt.target_type_key : rt.source_type_key;
-      if (seenOtherKeys.has(otherKey)) return false;
-      seenOtherKeys.add(otherKey);
-      return true;
+  // One grid column per relation-type SIDE (`rel_<sideKey>`), headed
+  // "<verb> <Card type>": two relation types on one card-type pair are two
+  // columns, and a self-referencing type is an outgoing and an incoming one.
+  // Same-target columns sit together. The grid, the default column set and the
+  // sidebar's Columns tab all read this one list.
+  const relationSides = useMemo(
+    () => relationColumnSides(allRelevantRelTypes, selectedType),
+    [allRelevantRelTypes, selectedType],
+  );
+
+  // Layouts, column selections, column filters and sorts saved before the
+  // per-side columns (prefs and server-stored views alike) name a relation
+  // column `rel_<CardType>`, which meant "the <CardType> column" on every card
+  // type related to it. The prefs loader and both view-apply paths write these
+  // same states, so this one effect covers all three. The slices every card
+  // type shares (selection, order, freeze, widths) are translated
+  // metamodel-wide as soon as the relation types are loaded; the sort and the
+  // column filters describe the grid on screen and resolve against the
+  // selected type's own sides. Each helper hands back its input when there is
+  // nothing to translate, so the setters bail out and nothing loops.
+  useEffect(() => {
+    if (relationTypes.length === 0) return;
+    setSelectedColumns((prev) => {
+      const ids = [...prev];
+      const next = migrateLegacyRelationColumnIds(ids, relationTypes);
+      return next === ids ? prev : new Set(next);
     });
-  }, [allRelevantRelTypes, selectedType]);
+    setColumnOrder((prev) => migrateLegacyRelationColumnIds(prev, relationTypes));
+    setFrozenColumns((prev) => migrateLegacyRelationColumnIds(prev, relationTypes));
+    setColumnWidths((prev) => migrateLegacyRelationColumnWidths(prev, relationTypes));
+    setOfferedWidths((prev) => migrateLegacyRelationColumnWidths(prev, relationTypes));
+    setSortModel((prev) => migrateLegacyRelationSortModel(prev, relationSides));
+    // The layout and filter restore effects read these refs, and they run
+    // after this effect in the same commit whenever a legacy id can arrive
+    // (the relation columns appearing, a view's `applyColumnLayout` /
+    // `applyColumnFilters` nonce), so updating the refs here is what makes
+    // the grid receive the translated state rather than the stale one.
+    const state = columnStateRef.current;
+    if (state) {
+      const nextState = migrateLegacyRelationColumnState(state, relationTypes, relationSides);
+      if (nextState !== state) {
+        columnStateRef.current = nextState;
+        setColumnState(nextState);
+      }
+    }
+    const model = columnFilterModelRef.current;
+    const nextModel = migrateLegacyRelationFilterModel(model, relationSides);
+    if (nextModel !== model) {
+      columnFilterModelRef.current = nextModel;
+      setColumnFilterModel(nextModel);
+    }
+  }, [
+    relationTypes,
+    relationSides,
+    selectedColumns,
+    columnOrder,
+    frozenColumns,
+    columnWidths,
+    offeredWidths,
+    sortModel,
+    columnState,
+    columnFilterModel,
+  ]);
 
   // Map from other-end type key to the matching relation types (objects), and the
-  // same grouping reduced to keys (for merging fetched relation data).
+  // same grouping reduced to keys (for merging fetched relation data). This is
+  // the relation FILTER vocabulary (`rel_<CardType>=` deep links, the
+  // card-type filter key) and the fetch list — not the columns.
   const relTypeObjGroupMap = useMemo(() => {
     const map = new Map<string, RelationType[]>();
     for (const rt of allRelevantRelTypes) {
@@ -1542,16 +2382,14 @@ export default function InventoryPage() {
         cols.add(`attr_${f.key}`);
       }
     }
-    for (const rt of relevantRelTypes) {
-      const otherKey =
-        rt.source_type_key === selectedType ? rt.target_type_key : rt.source_type_key;
-      cols.add(`rel_${otherKey}`);
+    for (const side of relationSides) {
+      cols.add(side.colId);
     }
     for (const role of stakeholderRoles) {
       cols.add(`stakeholder_${role.key}`);
     }
     return cols;
-  }, [typeConfig, commonFields, relevantRelTypes, selectedType, stakeholderRoles]);
+  }, [typeConfig, commonFields, relationSides, stakeholderRoles]);
 
   // Auto-populate columns with all-checked defaults when type changes (and not yet initialized)
   useEffect(() => {
@@ -1571,20 +2409,30 @@ export default function InventoryPage() {
       columnState,
       columnOrder,
       frozenColumns,
-      columnFilterModel,
+      columnWidths,
+      columnFilterModel: storedColumnFilterModel,
       sortModel,
       coreTagsMerged: true,
       groupBy,
+      groupTree,
+      groupTreeLevel,
+      activeQuery,
+      queryStripCollapsed,
     });
   }, [
+    activeQuery,
+    queryStripCollapsed,
     filters,
     selectedColumns,
     sortModel,
     columnState,
     columnOrder,
     frozenColumns,
-    columnFilterModel,
+    columnWidths,
+    storedColumnFilterModel,
     groupBy,
+    groupTree,
+    groupTreeLevel,
   ]);
 
   // Free-text search is debounced; every other filter stays instant. Typing
@@ -1599,11 +2447,27 @@ export default function InventoryPage() {
   const cardsRequest = useLatestRequest();
 
   const loadData = useCallback(async () => {
+    // Wait for the opening view to resolve, and for a type change that left
+    // the query view to clear it, rather than fetch what is about to change.
+    // An open draft is never left that way, so it keeps loading.
+    if (viewPending || (!queryMatchesTypes && !queryDraft)) return;
     await cardsRequest.run(async ({ signal, isCurrent }) => {
       setLoading(true);
       try {
         const params = new URLSearchParams();
         if (filters.types.length === 1) params.set("type", filters.types[0]);
+        // A query is evaluated by the server against its start types, which
+        // stay pinned while a draft's condition is still being filled in (the
+        // draft without a type yet pins nothing). `type` names one type only:
+        // a query over several sends none and the server lists them all.
+        // While a query is sent, `type` comes from it alone, never from a
+        // type selection that has not caught up with it yet.
+        if (sentQuery) {
+          const queryTypes = startTypes(sentQuery);
+          if (queryTypes.length === 1) params.set("type", queryTypes[0]);
+          else params.delete("type");
+          params.set("query", JSON.stringify(sentQuery));
+        }
         if (debouncedSearch) params.set("search", debouncedSearch);
         if (filters.approvalStatuses.length > 0) {
           params.set("approval_status", filters.approvalStatuses.join(","));
@@ -1631,10 +2495,24 @@ export default function InventoryPage() {
         const res = await api.get<CardListResponse>(`/cards?${params}`, { signal });
         if (!isCurrent()) return; // superseded — the newer request owns the grid
         setData(res.items);
+        setDataQueryKey(JSON.stringify(sentQuery ?? null));
         setTotal(res.total);
         setLoadError(false);
+        setQueryRefusal(null);
       } catch (err) {
         if (!isCurrent() || isAbortError(err)) return;
+        const refusal = sentQuery ? queryRefusalCode(err) : null;
+        if (refusal) {
+          // Not a failed load: the query is refused for this reader, so it
+          // matches nothing they may see — no stale rows behind the message.
+          setData([]);
+          setDataQueryKey(JSON.stringify(sentQuery ?? null));
+          setTotal(0);
+          setLoadError(false);
+          setQueryRefusal(refusal);
+          return;
+        }
+        setQueryRefusal(null);
         setLoadError(true);
       } finally {
         // Only the winner clears the spinner. An aborted predecessor rejecting
@@ -1644,6 +2522,10 @@ export default function InventoryPage() {
     });
   }, [
     cardsRequest,
+    viewPending,
+    queryMatchesTypes,
+    queryDraft,
+    sentQuery,
     filters.types,
     debouncedSearch,
     filters.approvalStatuses,
@@ -1658,6 +2540,297 @@ export default function InventoryPage() {
     loadData();
   }, [loadData]);
 
+  // Bumped by every write made on the page (an inline or bulk edit, a fill,
+  // an archive, a delete, a relation edit, an import): any of them can change
+  // which cards a row matches through, so the matched-cards columns ask
+  // again. A search or facet change is no write and does not bump it.
+  const [viaNonce, setViaNonce] = useState(0);
+  const refreshMatches = useCallback(() => setViaNonce((n) => n + 1), []);
+  /** `loadData()` after a write on the page, the matched cards included. */
+  const reloadAfterWrite = useCallback(() => {
+    refreshMatches();
+    return loadData();
+  }, [refreshMatches, loadData]);
+
+  // `?view=<saved view id>` (the link the MCP server hands back for a saved
+  // query view): apply that view exactly as the sidebar does, then drop the
+  // param. Owned by the page, not the sidebar, because on mobile the sidebar
+  // is a Drawer that is not mounted until opened. An unknown or unreadable id
+  // falls back to the persisted state, as if the link carried no view.
+  //
+  // Without a `?view=`, a query view restored from the prefs is revalidated
+  // once against the same list: deleted or no longer readable → it is left;
+  // re-saved with another query or name → the fresh one replaces it.
+  const viewParam = searchParams.get("view");
+  // The persisted query view still to revalidate; cleared once that is done.
+  const queryToRevalidateRef = useRef<ActiveQuery | null>(viewParam ? null : activeQuery);
+  useAbortableEffect(
+    async ({ signal, isCurrent }) => {
+      const toRevalidate = queryToRevalidateRef.current;
+      // Nothing to resolve (also when a link's `view` left the URL before
+      // its lookup finished, which superseded that lookup).
+      if (!viewParam && !toRevalidate) {
+        setViewPending(false);
+        return;
+      }
+      setViewPending(true);
+      let bookmarks: Bookmark[] | null = null;
+      try {
+        bookmarks = await api.get<Bookmark[]>("/bookmarks", { signal });
+      } catch (err) {
+        if (isAbortError(err)) return;
+      }
+      if (!isCurrent()) return;
+      queryToRevalidateRef.current = null;
+      if (bookmarks) indexBookmarks(bookmarks);
+
+      // A persisted query view checked against the list (kept as is when the
+      // list could not be read); re-applies the view's filters when its start
+      // type moved, so the view stays in force.
+      const restoreQuery = (saved: ActiveQuery | null) => {
+        const fresh = saved && bookmarks ? refreshActiveQuery(saved, bookmarks) : saved;
+        setActiveQuery(fresh);
+        if (!fresh) setDeepLinkedViewId(null);
+        // The view reopens with the matched-cards columns it was saved with.
+        const freshView = fresh ? bookmarks?.find((b) => b.id === fresh.viewId) : undefined;
+        if (freshView) applyViewViaColumns(freshView);
+        if (fresh && saved && !sameTypeSet(startTypes(fresh.query), startTypes(saved.query))) {
+          const bm = bookmarks?.find((b) => b.id === fresh.viewId);
+          const nextFilters = bm ? bookmarkFilters(bm) : null;
+          if (nextFilters) setFilters(nextFilters);
+        }
+      };
+
+      if (!viewParam) {
+        restoreQuery(toRevalidate);
+        setViewPending(false);
+        return;
+      }
+
+      const bm = bookmarks?.find((b) => b.id === viewParam);
+      if (bm) {
+        const nextFilters = bookmarkFilters(bm);
+        if (nextFilters) setFilters(nextFilters);
+        const grouping = bookmarkGrouping(bm);
+        setGroupBy(grouping.groupBy);
+        setGroupTree(grouping.groupTree);
+        setGroupTreeLevel(grouping.groupTreeLevel);
+        // The picker's columns only; `via:` entries are the matched-cards
+        // columns, which the page holds apart.
+        const viewColumns = splitViewColumns(bm.columns).columns;
+        if (viewColumns.length > 0) {
+          setSelectedColumns(new Set(viewColumns));
+          setColumnsInitialized(true);
+        }
+        // Any `via:` entry of its layout for a step it does not switch on is
+        // dropped by the effect after `applyColumnFilters`, which runs with
+        // this view's keys before the restore effects read the layout.
+        applyColumnLayout(bm.column_state && bm.column_state.length > 0 ? bm.column_state : null);
+        applyColumnFilters(bm.column_filter_model ?? null);
+        setActiveQuery(activeQueryFromBookmark(bm));
+        applyViewViaColumns(bm);
+        setDeepLinkedViewId(bm.id);
+        // A view opened from a link replaces whatever was being built.
+        setQueryDraft(null);
+      } else {
+        // Unknown view: land where the user left off — unless the link also
+        // carries its own filters or grouping, which still win.
+        const rest = new URLSearchParams(searchParams);
+        rest.delete("view");
+        if (!urlHasFilterParams(rest)) {
+          const saved = savedPrefsRef.current;
+          setFilters(filtersFromPrefs(saved));
+          restoreQuery(saved?.activeQuery ?? null);
+          if (!["group_by", "group_tree", "group_tree_level"].some((k) => rest.has(k))) {
+            setGroupBy(saved?.groupBy ?? null);
+            setGroupTree(!!saved?.groupTree);
+            setGroupTreeLevel(normalizeTreeLevel(saved?.groupTreeLevel));
+          }
+        }
+      }
+      setViewPending(false);
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete("view");
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [viewParam],
+  );
+
+  // Leaving (or replacing) a query view also ends the deep link's highlight
+  // and whatever draft was open.
+  const applyQuery = useCallback((query: ActiveQuery | null) => {
+    setActiveQuery(query);
+    // Leaving a view drops its matched-cards columns; a view applied from
+    // the sidebar brings its own right after (`applyViewViaColumns`).
+    if (!query) setViaSelection(NO_VIA_SELECTION);
+    setDeepLinkedViewId(null);
+    setQueryDraft(null);
+    setDraftError(null);
+  }, []);
+
+  // Selecting any type but the start type leaves the query view. An open
+  // draft is never dropped that way: the Types facet is locked while one is
+  // open, and a filter change from elsewhere leaves the draft as it is.
+  useEffect(() => {
+    if (!queryMatchesTypes && !queryDraft) applyQuery(null);
+  }, [queryMatchesTypes, queryDraft, applyQuery]);
+
+  // --- Query builder (the path strip in edit mode) ---------------------------
+
+  // Only the start types selected, the type-specific facets reset (as the
+  // sidebar's type toggle does) unless they already were. Several types are
+  // ticked as the toggle ticks them one by one: the facets of a single type
+  // go, the ones every type shares stay. No type left (the draft's last typed
+  // line removed) clears the selection, as un-ticking the last type does.
+  const pinStartTypes = useCallback((types: string[]) => {
+    setFilters((f) =>
+      sameTypeSet(f.types, types)
+        ? f
+        : { ...filtersAfterTypeToggle({ ...f, types: [] }, ""), types: [...types] },
+    );
+  }, []);
+
+  const beginQueryDraft = useCallback(
+    (clearFilters: boolean) => {
+      // A new draft always starts on the strip's type chooser.
+      if (clearFilters) {
+        // The grid shows exactly what the chain matches: every facet, the
+        // selected type and every column filter go (Cancel puts them back).
+        // The model in its STORED form, so Cancel restores it with the
+        // right flag: a filter the user typed comes back as display text
+        // and is not translated.
+        draftRestoreRef.current = {
+          filters: filtersRef.current,
+          columnFilterModel: filterModelIsStoredRef.current
+            ? columnFilterModelRef.current
+            : markDisplayFilterModel(columnFilterModelRef.current),
+        };
+        setFilters(emptyFilters());
+        applyColumnFilters({});
+      }
+      setQueryDraft({ query: { type: "" }, viewId: null });
+      setDraftError(null);
+      setFilterDrawerOpen(false);
+    },
+    [applyColumnFilters],
+  );
+
+  const startQueryDraft = useCallback(() => {
+    // Nothing to lose → start straight away; otherwise confirm the clearing.
+    if (hasActiveFacets(filtersRef.current) || hasColumnFilters) {
+      setStartConfirmOpen(true);
+      return;
+    }
+    beginQueryDraft(false);
+  }, [hasColumnFilters, beginQueryDraft]);
+
+  const confirmStartQueryDraft = useCallback(() => {
+    setStartConfirmOpen(false);
+    beginQueryDraft(true);
+  }, [beginQueryDraft]);
+
+  const editActiveQuery = useCallback(() => {
+    if (!activeQuery) return;
+    setQueryDraft({ query: activeQuery.query, viewId: activeQuery.viewId });
+    setDraftError(null);
+  }, [activeQuery]);
+
+  const changeDraft = useCallback(
+    (next: QueryDraft) => {
+      // New start types are selected in the same render, so the draft never
+      // looks like it left its types.
+      const nextTypes = startTypes(next.query);
+      if (!sameTypeSet(nextTypes, queryDraft ? startTypes(queryDraft.query) : [])) {
+        pinStartTypes(nextTypes);
+      }
+      setQueryDraft(next);
+      setDraftError(null);
+    },
+    [queryDraft, pinStartTypes],
+  );
+
+  const cancelDraft = useCallback(() => {
+    // A new draft that cleared the filters puts them back.
+    const restore = queryDraft?.viewId == null ? draftRestoreRef.current : null;
+    draftRestoreRef.current = null;
+    if (restore) {
+      setFilters(restore.filters);
+      applyColumnFilters(restore.columnFilterModel);
+    }
+    setQueryDraft(null);
+    setDraftError(null);
+    setPendingSave(null);
+    // Back to the view in force, on its own start types.
+    if (activeQuery) pinStartTypes(startTypes(activeQuery.query));
+  }, [queryDraft, activeQuery, pinStartTypes, applyColumnFilters]);
+
+  const saveDraft = useCallback(async () => {
+    if (!queryDraft || setProblem(queryDraft.query)) return;
+    const { query, viewId } = queryDraft;
+    if (!viewId) {
+      // A new view is named and shared in the sidebar's save dialog, which
+      // only the open drawer / expanded sidebar renders.
+      if (isMobile) setFilterDrawerOpen(true);
+      else setSidebarCollapsed(false);
+      setPendingSave(query);
+      return;
+    }
+    setDraftSaving(true);
+    setDraftError(null);
+    try {
+      // The server derives `card_type` and `filters.types` from the query's
+      // start types, so only the query is sent — and the view's columns when
+      // it holds matched-cards columns or some are on: they name steps of the
+      // query, so they follow it (the view's other columns are sent back as
+      // stored), and so does the stored layout, less every `via:` entry for a
+      // step not kept. A draft always edits the view in force (`viewId` is
+      // `activeQuery.viewId`), whose switched-on steps `viaColumnsFor` reads.
+      const body: Record<string, unknown> = { query };
+      const stored = bookmarkIndex.get(viewId);
+      const nextVia = viaColumnsFor(query);
+      const nextKeys = splitViewColumns(nextVia).via;
+      const storedColumns = splitViewColumns(stored?.columns);
+      if (stored && (storedColumns.via.length > 0 || nextVia.length > 0)) {
+        body.columns = [...storedColumns.columns, ...nextVia];
+        const layout = stripViaLayout(stored.column_filter_model, stored.column_state, nextKeys);
+        // A model left holding only the display-text marker stores as none.
+        body.column_filter_model = storableFilterModel(layout.filterModel);
+        body.column_state = layout.columnState ?? null;
+      }
+      const saved = await api.patch<Bookmark>(`/bookmarks/${viewId}`, body);
+      setBookmarkIndex((prev) => new Map(prev).set(saved.id, saved));
+      // New start types reset the view's stored facets on the server: apply
+      // them as saved, so no facet of the old types lingers.
+      const nextFilters = bookmarkFilters(saved);
+      if (nextFilters) setFilters(nextFilters);
+      const grouping = bookmarkGrouping(saved);
+      setGroupBy(grouping.groupBy);
+      setGroupTree(grouping.groupTree);
+      setGroupTreeLevel(grouping.groupTreeLevel);
+      applyQuery(activeQueryFromBookmark(saved));
+      // Re-anchor the switched-on steps on the query just saved, with the
+      // keys just saved: a later edit is pruned against this query, not the
+      // one a pill was first clicked on (which would bring back a key this
+      // save dropped).
+      setViaSelection({ query: saved.query ?? query, keys: nextKeys });
+      setBookmarksRevision((r) => r + 1);
+    } catch (err) {
+      const detail = (err as { detail?: unknown } | null)?.detail;
+      setDraftError(
+        typeof detail === "string" ? detail : err instanceof Error ? err.message : "error",
+      );
+    } finally {
+      setDraftSaving(false);
+    }
+  }, [queryDraft, isMobile, applyQuery, bookmarkIndex, viaColumnsFor]);
+
+  const clearPendingSave = useCallback(() => setPendingSave(null), []);
+
   // All relation type keys we need to fetch (including grouped duplicates)
   const allRelTypeKeys = useMemo(() => {
     const keys: string[] = [];
@@ -1668,13 +2841,10 @@ export default function InventoryPage() {
   }, [relTypeGroupMap]);
 
   /**
-   * Every card behind one relation cell, merged across the relation types
-   * that connect the selected type to `otherTypeKey` (a relation column is
-   * keyed by the *other end's type*, so several relation types can feed it).
-   *
-   * The cell's valueGetter and the context menu's Preview list both go
-   * through here: they used to be two separate merges, which is exactly how a
-   * cell's text and its menu drift apart.
+   * Every card related to `cardId` through any relation type that connects
+   * the selected type to `otherTypeKey`, merged — the relation FILTER's
+   * card-type vocabulary (`rel_<CardType>=` deep links). The grid's columns
+   * read one side each through `relatedRefsOnSide` instead.
    */
   const relatedRefsOf = useCallback(
     (cardId: string | undefined, otherTypeKey: string): RelatedCardRef[] => {
@@ -1687,6 +2857,18 @@ export default function InventoryPage() {
       return out;
     },
     [relTypeGroupMap, relationsMap],
+  );
+
+  /**
+   * The cards behind one relation cell: one relation-type side (`sideKey`),
+   * read from its own `relationsMap` entry. The cell's valueGetter and the
+   * context menu's Preview list both go through here, so a cell's text and
+   * its menu cannot drift apart.
+   */
+  const relatedRefsOnSide = useCallback(
+    (cardId: string | undefined, side: string): RelatedCardRef[] =>
+      (cardId && relationsMap.get(side)?.get(cardId)) || [],
+    [relationsMap],
   );
 
   // True while the relation request is in flight. Relation cells render a
@@ -1772,6 +2954,91 @@ export default function InventoryPage() {
     fetchRelations();
   }, [fetchRelations]);
 
+  // A relation edited through a relation cell: the relation columns and the
+  // matched cards (the rows are not reloaded for it).
+  const handleRelationsChanged = useCallback(() => {
+    fetchRelations();
+    refreshMatches();
+  }, [fetchRelations, refreshMatches]);
+
+  // --- Matched cards for the switched-on steps ------------------------------
+  // One `POST /cards/query/matches` for every switched-on step and every
+  // loaded row. Like the relations above it is deliberately NOT refetched on
+  // every `data` change (a search keystroke, a facet toggle): only when the
+  // query or the switched-on steps change, when rows appear that the last
+  // answer did not cover, after a write on the page (`viaNonce`), or after a
+  // failed request. Rows that went away are still in it.
+  const [viaMatches, setViaMatches] = useState<CardQueryMatchesResponse["rows"]>({});
+  const [viaLoading, setViaLoading] = useState(false);
+  const [viaFailed, setViaFailed] = useState(false);
+  const viaRequest = useLatestRequest();
+  // The in-flight fetch, so "Export current view" can await it.
+  const viaInflightRef = useRef<Promise<void> | null>(null);
+  // What the matches in hand answer: the query and steps sent, and the rows.
+  const viaFetchedRef = useRef<{ signature: string; ids: Set<string> } | null>(null);
+  const viaQuery = queryDraft ? null : (activeQuery?.query ?? null);
+  useEffect(() => {
+    if (!viaQuery || shownViaKeys.length === 0) {
+      // Nothing switched on (or a draft open): drop what was fetched, so a
+      // column switched on later never shows another query's answer.
+      if (viaFetchedRef.current) {
+        viaRequest.cancel();
+        viaInflightRef.current = null;
+        viaFetchedRef.current = null;
+        setViaMatches({});
+        setViaLoading(false);
+        setViaFailed(false);
+      }
+      return;
+    }
+    // The rows of this query are still on their way; ask once they are here.
+    // `data` can also still be the previous query's rows in the render where
+    // the query changed, before their reload started: asking then would send
+    // the new query with the old ids, and ask again a moment later.
+    if (loading || dataQueryKey !== JSON.stringify(viaQuery)) return;
+    const ids = data.map((c) => c.id);
+    // `viaNonce` moves after a write on the page, which can change any match.
+    const signature = JSON.stringify([viaQuery, shownViaKeys, viaNonce]);
+    const fetched = viaFetchedRef.current;
+    if (fetched && fetched.signature === signature && ids.every((id) => fetched.ids.has(id))) {
+      return;
+    }
+    viaFetchedRef.current = { signature, ids: new Set(ids) };
+    if (ids.length === 0) {
+      // No rows, nothing to ask (the endpoint takes at least one id): an
+      // empty answer, not a failure.
+      viaRequest.cancel();
+      viaInflightRef.current = null;
+      setViaMatches({});
+      setViaLoading(false);
+      setViaFailed(false);
+      return;
+    }
+    const body: CardQueryMatchesRequest = { query: viaQuery, nodes: shownViaKeys, ids };
+    setViaLoading(true);
+    const run = viaRequest.run(async ({ isCurrent }) => {
+      try {
+        const res = await api.post<CardQueryMatchesResponse>("/cards/query/matches", body);
+        if (!isCurrent()) return;
+        setViaMatches(res?.rows ?? {});
+        setViaFailed(false);
+      } catch {
+        if (!isCurrent()) return;
+        // Like a failed relations fetch: the cells stay empty, and the
+        // column header says why rather than a dialog in the way. Nothing
+        // is recorded as fetched, so the next run (new rows, a write on the
+        // page) asks again. Only the current run gets here, and only a run
+        // that sent a request is ever current, so the record is this one's.
+        viaFetchedRef.current = null;
+        setViaMatches({});
+        setViaFailed(true);
+      }
+      setViaLoading(false);
+      viaInflightRef.current = null;
+    });
+    viaInflightRef.current = run;
+  }, [viaQuery, shownViaKeys, data, dataQueryKey, loading, viaNonce, viaRequest]);
+
   // Pre-computed hierarchy display paths (id → "Parent / Child").
   // Built once from raw API data; completely detached from the mutable row objects
   // that AG Grid holds, so grid-internal writes to data[field] cannot corrupt paths.
@@ -1785,6 +3052,23 @@ export default function InventoryPage() {
   );
 
   // Client-side filtering
+  // Who holds which role, per loaded card — built once per row set, not per
+  // filter pass.
+  // Only the roles the card's TYPE defines: a leftover assignment of a role
+  // its type no longer has is invisible to the column, the facet and the
+  // filter alike.
+  const holdersByCard = useMemo(() => {
+    const map = new Map<string, StakeholderHolders>();
+    const none = new Set<string>();
+    for (const card of data) {
+      map.set(
+        card.id,
+        stakeholderHolders(card.stakeholders, stakeholderRolesOfType.get(card.type) ?? none),
+      );
+    }
+    return map;
+  }, [data, stakeholderRolesOfType]);
+
   const filteredData = useMemo(() => {
     let result = data;
 
@@ -1949,15 +3233,80 @@ export default function InventoryPage() {
       });
     }
 
+    // Stakeholders facet — OR within a role, AND across roles, over the roles
+    // offered in this mode; a pick (a person or "(empty)") only ever matches
+    // cards whose type defines the role.
+    const stakeholderPicks = sanitizeStakeholderFilters(filters.stakeholders);
+    // Stryker disable next-line ConditionalExpression: with no pick the filter keeps every card; the guard only spares the pass and keeps the unfiltered array's identity
+    if (hasStakeholderPicks(stakeholderPicks)) {
+      const applicable = new Set(offeredStakeholderRoles.map((r) => r.key));
+      const none = new Set<string>();
+      result = result.filter((card) =>
+        matchesInventoryStakeholders(
+          holdersByCard.get(card.id),
+          stakeholderPicks,
+          applicable,
+          stakeholderRolesOfType.get(card.type) ?? none,
+        ),
+      );
+    }
+
     return result;
-  }, [data, filters.types, filters.subtypes, filters.lifecyclePhases, filters.origins, filters.eolStatuses, eolOf, filters.linkTypes, filters.dataQualityBands, filters.attributes, filters.relations, filters.tagIds, relationsMap, relTypeGroupMap, relatedRefsOf, tagGroups]);
+  }, [data, filters.types, filters.subtypes, filters.lifecyclePhases, filters.origins, filters.eolStatuses, eolOf, filters.linkTypes, filters.dataQualityBands, filters.attributes, filters.relations, filters.tagIds, filters.stakeholders, relationsMap, relTypeGroupMap, relatedRefsOf, tagGroups, holdersByCard, offeredStakeholderRoles, stakeholderRolesOfType]);
+
+  // The Stakeholders facet: per offered role, the people holding it on the
+  // loaded cards OF THE SELECTED TYPES (with several selected `data` is the
+  // whole repository — the type filter runs client-side), counting only
+  // cards whose type defines the role (`holdersByCard` already drops the
+  // rest); a picked person no longer among them stays listed.
+  const stakeholderFacets = useMemo(() => {
+    const inSelection =
+      filters.types.length > 0 ? data.filter((card) => filters.types.includes(card.type)) : data;
+    const people = new Map<string, string>(Object.entries(userNameMap));
+    for (const card of data) {
+      card.stakeholders?.forEach((s) => {
+        if (s.user_display_name) people.set(s.user_id, s.user_display_name);
+      });
+    }
+    return buildStakeholderFacets({
+      roles: offeredStakeholderRoleOptions,
+      people: [...people].map(([id, display_name]) => ({ id, display_name })),
+      items: inSelection.map((card) => ({ stakeholders: holdersByCard.get(card.id) })),
+      picks: sanitizeStakeholderFilters(filters.stakeholders),
+      noLongerAssigned: t("filter.stakeholderNoLongerAssigned"),
+    });
+  }, [data, filters.types, holdersByCard, offeredStakeholderRoleOptions, userNameMap, filters.stakeholders, t]);
 
   // --- Grouped row data (shared hook — see components/grid/useRowGrouping) ---
+  // "Parent" (the tree layer) is only offered while a type in view has
+  // a hierarchy; the preference itself is kept while it is not offered.
+  const treeApplies = useMemo(
+    () => treeGroupingApplies(readableTypes, filters.types),
+    [readableTypes, filters.types],
+  );
+  const treeActive = groupTree && treeApplies;
+  // Lookups reach every loaded card — also those outside the group or hidden
+  // by a filter — so a re-rooted child can name its missing ancestors.
+  const treeAccess = useMemo<
+    TreeAccess<Card> & { refreshColumns: string[]; level: number | null }
+  >(
+    () => ({
+      parentIdOf: (c) => c.parent_id,
+      lookup: (id) => {
+        const c = cardsById.get(id);
+        return c ? { name: c.name, parentId: c.parent_id } : undefined;
+      },
+      refreshColumns: ["core_name"],
+      level: groupTreeLevel,
+    }),
+    [cardsById, groupTreeLevel],
+  );
   const grouping = useRowGrouping<Card>(gridRef, {
     rows: filteredData,
     axes: groupAxes,
     groupBy,
     initialFocusGroup: initialFocusGroupRef.current,
+    tree: treeActive ? treeAccess : null,
   });
 
   // Sidebar-facet mirroring: "Show matching" on a facet-backed column also
@@ -1984,20 +3333,37 @@ export default function InventoryPage() {
   const previewTargets = useCallback(
     (ctx: CellMenuContext<InventoryRow>): CellPickTarget[] =>
       inventoryPreviewTargets(ctx, {
-        relatedRefsOf,
+        relationSides,
+        relatedRefsOnSide,
         typeGlyph: (typeKey) => {
           const ct = types.find((ty) => ty.key === typeKey);
           return { icon: ct?.icon, color: ct?.color };
         },
         locale: i18n.language,
+        viaCellOf: (cardId, key) => {
+          const cell = viaMatches[cardId]?.[key];
+          const node = activeViaNodes.find((n) => n.key === key);
+          return cell && node ? { cell, typeKey: node.type } : null;
+        },
       }),
-    [relatedRefsOf, types, i18n.language],
+    [relationSides, relatedRefsOnSide, types, i18n.language, viaMatches, activeViaNodes],
+  );
+
+  // One value of a multi-valued attribute cell as the cell shows it: the
+  // column's own formatter run on a one-value array (the multi-select
+  // formatter joins option labels, so one key yields exactly its label).
+  const splitCellValues = useCallback(
+    (ctx: CellMenuContext<InventoryRow>) =>
+      splitInventoryCellValues(ctx, (colId, key) =>
+        oneValueLabel(gridRef.current?.api?.getColumn(colId)?.getColDef().valueFormatter, key),
+      ),
+    [],
   );
 
   const cellMenu = useCellContextMenu<InventoryRow>(gridRef, {
     disabled: () => gridEditMode,
     suppressForRow: (data) => !!data?.__group,
-    splitValues: splitInventoryCellValues,
+    splitValues: splitCellValues,
     facetSync: facetSync.cellMenu,
     pickAction: {
       icon: "visibility",
@@ -2024,7 +3390,7 @@ export default function InventoryPage() {
       field: string,
       newValue: unknown,
       oldValue: unknown,
-    ): Promise<{ needsReload: boolean }> => {
+    ): Promise<{ needsReload: boolean; refused?: string }> => {
       if (field === "name" || field === "description") {
         await api.patch(`/cards/${card.id}`, { [field]: newValue });
       } else if (field === "subtype" || field === "alias") {
@@ -2037,7 +3403,7 @@ export default function InventoryPage() {
         const fieldDef = typeConfig?.fields_schema
           .flatMap((s) => s.fields)
           .find((f) => f.key === key);
-        if (fieldDef?.readonly) return { needsReload: false };
+        if (fieldDef && isWriteLockedField(fieldDef)) return { needsReload: false };
         // Merge onto the card's own attributes. Never PATCH /cards/bulk with an
         // `attributes` payload — that endpoint replaces the whole JSONB blob
         // per card and would wipe every other attribute.
@@ -2080,10 +3446,18 @@ export default function InventoryPage() {
             .map((id) => ({ action: "remove", card_id: card.id, user_id: id, role })),
         ];
         if (operations.length > 0) {
-          const res = await api.post<{ failed: number }>("/stakeholders/bulk", { operations });
+          const res = await api.post<{
+            failed: number;
+            results?: { status?: string; error?: string | null }[];
+          }>("/stakeholders/bulk", { operations });
           // Partial denial (a per-card permission) is reported as a count, not
-          // an error — reload so the row shows what actually stuck.
-          if (res.failed > 0) return { needsReload: true };
+          // an error — reload so the row shows what actually stuck, and tell
+          // a drag-fill the row was refused (`refused`: the server's first
+          // reason, or "" when it gave none).
+          if (res.failed > 0) {
+            const reason = res.results?.find((r) => r.status === "error")?.error;
+            return { needsReload: true, refused: reason || "" };
+          }
         }
       }
       return { needsReload: false };
@@ -2107,7 +3481,7 @@ export default function InventoryPage() {
     const field = event.colDef.field!;
     try {
       const { needsReload } = await persistCellValue(card, field, event.newValue, event.oldValue);
-      if (needsReload) loadData();
+      if (needsReload) reloadAfterWrite();
     } catch (err) {
       // The server owns the rules — a cycle or name collision on a re-parent, a
       // cleared required attribute, a per-card permission denial. Surface the
@@ -2142,7 +3516,7 @@ export default function InventoryPage() {
         FILL_CONCURRENCY,
         async (target) => {
           const card = target.data as Card;
-          await persistCellValue(
+          const { refused } = await persistCellValue(
             card,
             field,
             // A fresh copy per row: the setters mutate in place, so a shared
@@ -2150,6 +3524,9 @@ export default function InventoryPage() {
             cloneFillValue(request.value),
             currentFieldValue(card, field),
           );
+          // A write the server answered with a per-operation refusal is a
+          // failure for this row, not a success (the reload below still runs).
+          if (refused !== undefined) throw new Error(refused || cellEditFallback(field));
         },
         onProgress,
       );
@@ -2171,10 +3548,10 @@ export default function InventoryPage() {
         });
       });
 
-      loadData();
+      reloadAfterWrite();
       return { succeeded, failures };
     },
-    [persistCellValue, cellEditFallback, loadData],
+    [persistCellValue, cellEditFallback, reloadAfterWrite],
   );
 
   // Excel-style drag-fill, live only in grid-edit mode. Borrows the freeze
@@ -2198,7 +3575,7 @@ export default function InventoryPage() {
     lifecycle?: Record<string, string>;
   }): Promise<string> => {
     const card = await api.post<Card>("/cards", createData);
-    loadData();
+    reloadAfterWrite();
     return card.id;
   };
 
@@ -2243,6 +3620,19 @@ export default function InventoryPage() {
     columnFreeze.syncFrozenFromGrid();
   }, [gridColumnOrder, columnFreeze]);
 
+  // A finished user resize (header-edge drag or double-click auto-size) is
+  // recorded into `columnWidths` by the hook, and refreshes the snapshot so
+  // the width reaches a view saved next — an auto-size fires no
+  // `onDragStopped`, so `captureColumnState` alone would miss it.
+  const handleColumnResized = useCallback(
+    (event: ColumnResizedEvent) => {
+      gridColumnWidths.onColumnResized(event);
+      if (!isUserResize(event)) return;
+      setColumnState(event.api.getColumnState() as unknown as ColumnLayoutItem[]);
+    },
+    [gridColumnWidths],
+  );
+
   const handleGridReady = useCallback((_event: GridReadyEvent) => {
     setGridReady(true);
   }, []);
@@ -2261,8 +3651,15 @@ export default function InventoryPage() {
     // column filters (see useRowGrouping).
     grouping.handleFilterChanged();
     if (applyingFilterRef.current) return;
+    // A filter edited by hand or from the cell menu: what is typed from here
+    // on is the text a cell shows, and is never rewritten. (The grid echoing
+    // back part of the stored model — a column it does not hold yet, a filter
+    // cleared — is not an edit.)
+    if (!isPartOfFilterModel(model, columnFilterModelRef.current)) {
+      setFilterModelIsStored(false);
+    }
     setColumnFilterModel(model);
-  }, [grouping.handleFilterChanged]);
+  }, [grouping.handleFilterChanged, setFilterModelIsStored]);
 
   // Keep the item-count pill in sync with the rows AG Grid actually shows.
   // onModelUpdated fires after row data is set and after every filter/sort, so
@@ -2281,12 +3678,15 @@ export default function InventoryPage() {
         if (d.__group.collapsed) count += d.__group.count;
       } else {
         count++;
+        // A collapsed tree parent stands for its hidden branch too.
+        const ti = grouping.getTreeInfo(d.id);
+        if (ti?.collapsed) count += ti.hiddenDescendants;
       }
     });
     setDisplayedRowCount(count);
     // Finish an expand-then-select started by a collapsed group's checkbox.
     grouping.handleModelUpdated();
-  }, [grouping.handleModelUpdated]);
+  }, [grouping.handleModelUpdated, grouping.getTreeInfo]);
 
   // Export only what's on screen: the displayed columns, in their current
   // left-to-right order, with their displayed headers, and only the rows left
@@ -2304,6 +3704,14 @@ export default function InventoryPage() {
       } catch {
         // A failed relation fetch already degrades to an empty map; export
         // what we have rather than blocking the download.
+      }
+    }
+    // The matched-cards columns read from their own fetch: the same wait.
+    if (viaInflightRef.current) {
+      try {
+        await viaInflightRef.current;
+      } catch {
+        // A failed fetch leaves the cells empty; export them as they are.
       }
     }
     const api = gridRef.current?.api;
@@ -2344,6 +3752,32 @@ export default function InventoryPage() {
     exportCurrentViewToExcel(rows, columns, { sheetLabel });
   }, [typeConfig, typeLabel, t]);
 
+  // Both export items used to drop their promise, so a refused request or a
+  // workbook-writer error produced no file and no message (#1445). Report the
+  // reason through the same snackbar as an inline-edit failure.
+  const reportIfExportFails = async (pending: unknown) => {
+    try {
+      await pending;
+    } catch (err) {
+      console.error(err);
+      if (err instanceof ExportCellTooLongError) {
+        setCellEditError(
+          t("export.cellTooLong", {
+            row: err.rowLabel,
+            column: err.column,
+            length: err.length.toLocaleString(i18n.language),
+          }),
+        );
+        return;
+      }
+      setCellEditError(
+        t("export.failed", {
+          message: err instanceof Error ? err.message : t("common:errors.generic"),
+        }),
+      );
+    }
+  };
+
   // Stable AG Grid config objects — prevents unnecessary grid re-renders.
   // `columnFreeze.headerComponentParams` adds the freeze pin to every column
   // header; the resulting pinned state rides along in the column layout that
@@ -2375,6 +3809,10 @@ export default function InventoryPage() {
     // Collapse/expand is handled by the header renderer's own click handler.
     if ((e.data as InventoryRow | undefined)?.__group) return;
     if (gridEditMode || !e.data || e.event?.defaultPrevented) return;
+    // The tree chevron in the Name cell toggles its branch. AG Grid's row
+    // listener is native and runs before React's, so the button's own
+    // stopPropagation cannot keep this from navigating.
+    if ((e.event?.target as Element | null)?.closest?.("[data-tree-toggle]")) return;
     // A click that landed on a link inside a cell (a URL in the description)
     // is the link's. This is AG Grid's own row listener, native and fired
     // before React's, so a `stopPropagation` in the cell renderer never
@@ -2426,7 +3864,7 @@ export default function InventoryPage() {
     if (typeConfig) {
       for (const section of typeConfig.fields_schema) {
         for (const field of section.fields) {
-          if (field.readonly || calculatedKeys.has(field.key)) continue;
+          if (isWriteLockedField(field) || calculatedKeys.has(field.key)) continue;
           // Same gate the grid columns and the export use: a user without
           // costs.view must not be able to overwrite figures they cannot see.
           if (field.type === "cost" && !canViewCostsGlobally) continue;
@@ -2550,25 +3988,38 @@ export default function InventoryPage() {
           const card = data.find((d) => d.id === id);
           const name = card?.name ?? id;
           const reason = r.reason;
-          if (reason instanceof ApiError && reason.status === 400) {
-            const detail = reason.detail as
-              | {
-                  code?: string;
-                  missing_relations?: { label: string }[];
-                  missing_tag_groups?: { name: string }[];
-                }
-              | string
-              | undefined;
-            if (detail && typeof detail === "object" && detail.code === "approval_blocked_mandatory_missing") {
-              blockers.push({
-                id,
-                name,
-                missingRelations: (detail.missing_relations ?? []).map((x) => x.label),
-                missingTagGroups: (detail.missing_tag_groups ?? []).map((x) => x.name),
-                message: null,
-              });
-              return;
-            }
+          const block =
+            reason instanceof ApiError && reason.status === 400
+              ? parseApprovalBlock(reason.detail)
+              : null;
+          if (block) {
+            // The backend's list, named through the metamodel.
+            const fieldDefs = new Map(
+              // Stryker disable next-line ArrayDeclaration: equivalent, a string in place of a section flat-maps to itself and adds an undefined key, never looked up
+              (types.find((ct) => ct.key === card?.type)?.fields_schema ?? [])
+                // Stryker disable next-line ArrayDeclaration: equivalent, a string in place of a field adds an undefined key, never looked up
+                .flatMap((sec) => sec.fields ?? [])
+                .map((f) => [f.key, f] as const),
+            );
+            blockers.push({
+              id,
+              name,
+              missingRelations: block.missing_relations.map((x) => x.label),
+              missingTagGroups: block.missing_tag_groups.map((x) => x.name),
+              // Named by kind (#1527): a mandatory built-in from its key,
+              // never looked up among the fields (one may be keyed
+              // `description`); a required stakeholder role from its own
+              // label and translations ("Stakeholder: Sponsor").
+              missingRequiredFields: block.missing_required_fields.map((x) =>
+                missingRequiredName(x, (key) => {
+                  const def = fieldDefs.get(key);
+                  return def && fieldLabel(def);
+                }),
+              ),
+              dataQuality: block.data_quality,
+              message: null,
+            });
+            return;
           }
           blockers.push({
             id,
@@ -2580,7 +4031,7 @@ export default function InventoryPage() {
         });
 
         // Always reload — successful approves committed server-side.
-        await loadData();
+        await reloadAfterWrite();
 
         if (blockers.length === 0) {
           setMassEditOpen(false);
@@ -2711,7 +4162,7 @@ export default function InventoryPage() {
             message: status.firstError ?? t("massEdit.failed"),
           });
         }
-        await loadData();
+        await reloadAfterWrite();
         await fetchRelations();
         if (blockers.length === 0) {
           setMassEditOpen(false);
@@ -2758,7 +4209,7 @@ export default function InventoryPage() {
             message: r.reason instanceof Error ? r.reason.message : t("massEdit.failed"),
           });
         });
-        await loadData();
+        await reloadAfterWrite();
         if (blockers.length === 0) {
           setMassEditOpen(false);
           setMassEditField("");
@@ -2810,7 +4261,7 @@ export default function InventoryPage() {
               r.reason instanceof Error ? r.reason.message : t("massEdit.failed"),
           });
         });
-        await loadData();
+        await reloadAfterWrite();
         if (blockers.length === 0) {
           setMassEditOpen(false);
           setMassEditField("");
@@ -2850,7 +4301,7 @@ export default function InventoryPage() {
               r.reason instanceof Error ? r.reason.message : t("massEdit.failed"),
           });
         });
-        await loadData();
+        await reloadAfterWrite();
         if (blockers.length === 0) {
           setMassEditOpen(false);
           setMassEditField("");
@@ -2865,7 +4316,7 @@ export default function InventoryPage() {
       setMassEditOpen(false);
       setMassEditField("");
       setMassEditValue("");
-      loadData();
+      reloadAfterWrite();
     } catch (e) {
       setMassEditError(e instanceof Error ? e.message : t("massEdit.failed"));
     } finally {
@@ -2877,23 +4328,62 @@ export default function InventoryPage() {
     setMassArchiveOpen(false);
     setSelectedIds([]);
     gridRef.current?.api?.deselectAll();
-    loadData();
+    reloadAfterWrite();
   };
 
   const handleMassDeleteConfirmed = () => {
     setMassDeleteOpen(false);
     setSelectedIds([]);
     gridRef.current?.api?.deselectAll();
-    loadData();
+    reloadAfterWrite();
   };
 
   const handleMassRestoreConfirmed = () => {
     setMassRestoreOpen(false);
     setSelectedIds([]);
     gridRef.current?.api?.deselectAll();
-    loadData();
+    reloadAfterWrite();
   };
 
+  // One column per switched-on step, in the order switched on: its header
+  // ("<Type> · matched", numbered when two steps share a type) and the path
+  // from the row's card to the step, read with the relation verbs.
+  const viaColumnInfo = useMemo(() => {
+    const byKey = new Map(activeViaNodes.map((n) => [n.key, n]));
+    const shown = shownViaKeys
+      .map((k) => byKey.get(k))
+      .filter((n): n is MatchNode => n !== undefined);
+    const nameOf = (key: string) => typeLabel(types.find((ct) => ct.key === key)) || key;
+    return shown.map((node) => {
+      const type = types.find((ct) => ct.key === node.type);
+      const label = nameOf(node.type);
+      const sameType = shown.filter((n) => n.type === node.type);
+      const header =
+        sameType.length > 1
+          ? t("queryMatches.headerNumbered", { type: label, n: sameType.indexOf(node) + 1 })
+          : t("queryMatches.header", { type: label });
+      const parts = [nameOf(node.startType)];
+      let from = node.startType;
+      for (const step of node.path) {
+        const rt = hopRelationType(step, relationTypes);
+        const verb = hopVerb(rt, from, i18n.language, step.relation) || step.relation;
+        parts.push(`${verb} ${nameOf(step.type)}`);
+        from = step.type;
+      }
+      return {
+        key: node.key,
+        colId: viaColumnId(node.key),
+        type,
+        header,
+        tooltip: t("queryMatches.headerTooltip", { type: label, path: parts.join(PATH_SEPARATOR) }),
+      };
+    });
+  }, [activeViaNodes, shownViaKeys, types, relationTypes, typeLabel, t, i18n.language]);
+
+  // The extension field-type registry: an `ext.*` column's formatter depends
+  // on whether its type supplies `text`, and a type can register after the
+  // first render.
+  const extFieldTypes = useExtensionFieldTypes();
   const columnDefs = useMemo<ColDef[]>(() => {
     // ── Display text for "Export current view" ──────────────────────────────
     // That export reads every cell with `getCellValue({ useFormatter: true })`,
@@ -2901,6 +4391,12 @@ export default function InventoryPage() {
     // value — it never consults `cellRenderer`. So every column whose renderer
     // maps a key to a label needs a matching `valueFormatter`, or the workbook
     // gets internal keys and record ids instead of what's on screen (#887).
+    // The same formatter is now ALSO what the header filter, the sort, the
+    // quick filter and the cell menu's "Show matching" read: the defs pass
+    // through `displayColumns` (#1470), which points them all at it. So a
+    // column never gets a label only in its `cellRenderer` — the label goes in
+    // the `valueFormatter` (or a `filterValueGetter` when the filter text is
+    // deliberately more than the cell shows, as for stakeholders).
     //
     // Two rules for these formatters:
     //   1. Read `p.value` ONLY, never `p.data`/`p.node`. `agSelectCellEditor`
@@ -2977,11 +4473,30 @@ export default function InventoryPage() {
           ? { fontWeight: 500 }
           : { cursor: "pointer", fontWeight: 500 },
         cellRenderer: gridEditMode
-          ? undefined
-          : (p: { data?: Card; value: string }) => {
+          ? // Edit mode keeps AG Grid's plain value — unless the tree is on,
+            // where the indentation and chevron still frame it (no link).
+            treeActive
+            ? (p: { data?: Card; value: string; context?: GroupRowContext }) => {
+                const ti = p.data ? p.context?.getTreeInfo?.(p.data.id) : undefined;
+                if (!p.data || !ti) return <TruncatedText text={p.value ?? ""} />;
+                return (
+                  <TreeNameFrame
+                    id={p.data.id}
+                    name={p.data.name}
+                    info={ti}
+                    nameOf={(cid) => cardsById.get(cid)?.name}
+                    onToggle={p.context?.toggleParentCollapse}
+                  >
+                    <TruncatedText text={p.value} />
+                  </TreeNameFrame>
+                );
+              }
+            : (p: { value?: string | null }) => <TruncatedText text={p.value ?? ""} />
+          : (p: { data?: Card; value: string; context?: GroupRowContext }) => {
               if (!p.data) return p.value ?? "";
               const id = p.data.id;
-              return (
+              const ti = p.context?.getTreeInfo?.(id);
+              const cell = (
                 <Box
                   sx={{
                     display: "flex",
@@ -3020,6 +4535,8 @@ export default function InventoryPage() {
                       whiteSpace: "nowrap",
                       "&:hover": { textDecoration: "underline" },
                     }}
+                    // The full name on hover, only when the column cuts it.
+                    onMouseEnter={titleWhenTruncated(p.value)}
                     onClick={(e) => {
                       // Modifier-clicks: let the browser handle natively
                       // (open in new tab/window). Suppress the row-click so
@@ -3037,6 +4554,18 @@ export default function InventoryPage() {
                     {p.value}
                   </Box>
                 </Box>
+              );
+              if (!ti) return cell;
+              return (
+                <TreeNameFrame
+                  id={id}
+                  name={p.data.name}
+                  info={ti}
+                  nameOf={(cid) => cardsById.get(cid)?.name}
+                  onToggle={p.context?.toggleParentCollapse}
+                >
+                  {cell}
+                </TreeNameFrame>
               );
             },
       },
@@ -3091,6 +4620,8 @@ export default function InventoryPage() {
         sortable: true,
         editable: gridEditMode,
         hide: !selectedColumns.has("core_alias"),
+        cellRenderer: (p: { value?: string | null }) =>
+          p.value ? <TruncatedText text={p.value} /> : null,
       },
       {
         colId: "core_path",
@@ -3101,6 +4632,8 @@ export default function InventoryPage() {
         hide: !selectedColumns.has("core_path"),
         valueGetter: (p: { data?: Card }) =>
           p.data ? parentPaths.get(p.data.id) ?? "" : "",
+        cellRenderer: (p: { value?: string }) =>
+          p.value ? <TruncatedText text={p.value} /> : null,
         cellStyle: { color: "var(--mui-palette-text-secondary)" },
       },
       {
@@ -3140,7 +4673,10 @@ export default function InventoryPage() {
           parentNameOf(a).localeCompare(parentNameOf(b)),
         // …and so does the export, which would otherwise write the raw id (#887).
         valueFormatter: (p: { value?: string | null }) => parentNameOf(p.value),
-        cellRenderer: (p: { value: string | null }) => parentNameOf(p.value),
+        cellRenderer: (p: { value: string | null }) => {
+          const name = parentNameOf(p.value);
+          return name ? <TruncatedText text={name} /> : name;
+        },
       },
       ...(hierarchyLabelColumnAvailable
         ? [
@@ -3250,6 +4786,9 @@ export default function InventoryPage() {
         valueGetter: (p: { data?: Card }) => (p.data ? getLifecyclePhase(p.data) : ""),
         valueFormatter: (p: { value?: string }) =>
           p.value ? t(`common:lifecycle.${p.value}`) : "",
+        // A lifecycle is a sequence, so the column sorts in phase order, not
+        // by the phase's name (cards with no phase first).
+        comparator: compareLifecyclePhases,
         cellRenderer: (p: { data: Card }) => {
           const lifecycle = p.data?.lifecycle as
             | Record<string, string>
@@ -3268,7 +4807,7 @@ export default function InventoryPage() {
               colId: EOL_COLUMN_KEY,
               headerName: t("columns.eol"),
               width: 160,
-              hide: !selectedColumns.has(EOL_COLUMN_KEY),
+              hide: !eolColumnForced && !selectedColumns.has(EOL_COLUMN_KEY),
               ...dateColumnFilterDef,
               valueGetter: (p: { data?: Card }) =>
                 (p.data ? eolOf(p.data)?.eol_date : null) ?? "",
@@ -3283,9 +4822,9 @@ export default function InventoryPage() {
                 const color = EOL_STATUS_COLORS[entry.status];
                 const label = tReports(EOL_STATUS_LABEL_KEYS[entry.status]);
                 const title = [
-                  entry.source === "api"
-                    ? `${entry.eol_product} ${entry.eol_cycle}`
-                    : t("filter.eolManual"),
+                  entry.source === "manual"
+                    ? t("filter.eolManual")
+                    : `${eolProductLabel(entry.eol_product ?? "", entry.eol_product_title)} ${entry.eol_cycle}`,
                   entry.support_date ? `${t("columns.eolSupport")}: ${formatDate(entry.support_date)}` : null,
                 ]
                   .filter(Boolean)
@@ -3336,6 +4875,12 @@ export default function InventoryPage() {
         headerName: t("columns.dataQuality"),
         width: 130,
         hide: !selectedColumns.has("core_data_quality"),
+        // A number filter on the figure the bar is labelled with: "equals 85"
+        // finds the cell reading 85% whatever the stored float. Named, so the
+        // filter no longer depends on the first row's value being a number.
+        filter: "agNumberColumnFilter",
+        cellDataType: false,
+        filterValueGetter: (p: { data?: Card }) => Math.round(p.data?.data_quality || 0),
         // The export carries the caption the bar is labelled with, not the raw
         // float — same rounding, same "missing reads as 0%".
         valueFormatter: (p: { value?: number }) => `${Math.round(p.value || 0)}%`,
@@ -3413,9 +4958,10 @@ export default function InventoryPage() {
           cols.push({
             field: colKey,
             headerName: fieldLabel(field),
+            headerTooltip: fieldHelp(field) || undefined,
             width: 150,
             hide: !selectedColumns.has(colKey),
-            editable: gridEditMode && !field.readonly && !calculatedKeys.has(field.key),
+            editable: gridEditMode && !isWriteLockedField(field) && !calculatedKeys.has(field.key),
             valueGetter: (p: { data: Card }) =>
               (p.data?.attributes || {})[field.key] ?? "",
             valueSetter: (p) => {
@@ -3478,7 +5024,7 @@ export default function InventoryPage() {
               : {}),
             ...(field.type === "percentage"
               ? {
-                  ...percentageColumnDef,
+                  ...percentageColumn(field.key),
                   cellEditor: "agNumberCellEditor",
                   cellEditorParams: { min: 0, max: 100, precision: 2 },
                 }
@@ -3492,6 +5038,7 @@ export default function InventoryPage() {
             ...(field.type.startsWith("ext.")
               ? {
                   editable: false,
+                  ...extColumnFormatter(field),
                   cellRenderer: (p: { value: unknown }) => (
                     <ExtFieldCell field={field} value={p.value} />
                   ),
@@ -3508,6 +5055,7 @@ export default function InventoryPage() {
         cols.push({
           field: colKey,
           headerName: fieldLabel(field),
+          headerTooltip: fieldHelp(field) || undefined,
           width: 150,
           hide: !selectedColumns.has(colKey),
           valueGetter: (p: { data: Card }) =>
@@ -3541,11 +5089,12 @@ export default function InventoryPage() {
             : {}),
           ...(isFreeTextField(field.type) ? linkifiedCell : {}),
           ...(field.type === "url" ? urlCell : {}),
-          ...(field.type === "percentage" ? percentageColumnDef : {}),
+          ...(field.type === "percentage" ? percentageColumn(field.key) : {}),
           ...(field.type === "date" ? dateColumnFilterDef : {}),
           ...(field.type === "boolean" ? boolColumn : {}),
           ...(field.type.startsWith("ext.")
             ? {
+                ...extColumnFormatter(field),
                 cellRenderer: (p: { value: unknown }) => (
                   <ExtFieldCell field={field} value={p.value} />
                 ),
@@ -3555,16 +5104,16 @@ export default function InventoryPage() {
       }
     }
 
-    // Add relation columns (one per other-end type, merging grouped relation types)
-    for (const rt of relevantRelTypes) {
-      const isSource = rt.source_type_key === selectedType;
-      const otherTypeKey = isSource ? rt.target_type_key : rt.source_type_key;
+    // Relation columns: one per relation-type side, headed "<verb> <Card type>".
+    for (const side of relationSides) {
+      const { rt, isSource, otherTypeKey, sideKey: relSideKey, colId: colKey } = side;
       const otherType = types.find((t) => t.key === otherTypeKey);
-      const headerName = otherType ? typeLabel(otherType) : otherTypeKey;
-      // Edit every relation type behind this column, not just the one that
-      // survived the dedup above.
-      const relTypesRef = relTypeObjGroupMap.get(otherTypeKey) ?? [rt];
-      const colKey = `rel_${otherTypeKey}`;
+      const headerName = relationSideLabel(
+        rt,
+        isSource,
+        otherType ? typeLabel(otherType) : otherTypeKey,
+        i18n.language,
+      );
 
       cols.push({
         field: colKey,
@@ -3576,9 +5125,9 @@ export default function InventoryPage() {
           // consistently and AG Grid's own sort on this column is sane. Names,
           // not ids: two related cards sharing a name read as one value here,
           // exactly as they always have.
-          [...new Set(relatedRefsOf(p.data?.id, otherTypeKey).map((r) => r.name))]
+          [...new Set(relatedRefsOnSide(p.data?.id, relSideKey).map((r) => r.name))]
             .sort((a, b) => a.localeCompare(b, i18n.language, { sensitivity: "base" }))
-            .join("; "),
+            .join(NAMES_SEPARATOR),
         cellRenderer: (p: { value: string; data: Card }) => {
           if (gridEditMode) {
             return (
@@ -3589,7 +5138,10 @@ export default function InventoryPage() {
                   setRelEditOpen(true);
                   setRelEditFsId(p.data.id);
                   setRelEditFsName(p.data.name);
-                  setRelEditRelTypes(relTypesRef);
+                  // This column's one relation type, and its side: a
+                  // self-pair's "in" column edits the incoming rows only.
+                  setRelEditRelTypes([rt]);
+                  setRelEditIsSource(isSource);
                 }}
                 sx={{
                   display: "flex",
@@ -3610,7 +5162,12 @@ export default function InventoryPage() {
                 <Typography
                   variant="body2"
                   sx={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}
-                  title={relationsLoading && !p.value ? t("columns.relationsLoading") : p.value}
+                  // "Loading" explains the faint "…": always on. A value shows
+                  // on hover only when the column cuts it.
+                  title={relationsLoading && !p.value ? t("columns.relationsLoading") : undefined}
+                  onMouseEnter={
+                    relationsLoading && !p.value ? undefined : titleWhenTruncated(p.value)
+                  }
                 >
                   {p.value ||
                     (relationsLoading ? (
@@ -3623,61 +5180,60 @@ export default function InventoryPage() {
               </Box>
             );
           }
-          if (!p.value) {
-            // Distinguish "still loading" from "no relations" — an empty cell
-            // during the fetch window reads as missing data.
-            if (!relationsLoading) return "";
-            return (
-              <span style={{ opacity: 0.5 }} title={t("columns.relationsLoading")}>
-                …
-              </span>
-            );
-          }
-          return (
-            <Box
-              sx={{
-                display: "flex",
-                alignItems: "center",
-                gap: 0.5,
-                overflow: "hidden",
-              }}
-            >
-              {otherType && (
-                <MaterialSymbol icon={otherType.icon} size={14} color={otherType.color} />
-              )}
-              <Typography
-                variant="body2"
-                sx={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                title={p.value}
-              >
-                {p.value}
-              </Typography>
-            </Box>
-          );
+          // Distinguish "still loading" from "no relations" — an empty cell
+          // during the fetch window reads as missing data.
+          return readOnlyNamesCell({
+            type: otherType,
+            text: p.value,
+            pending: relationsLoading,
+            pendingTitle: t("columns.relationsLoading"),
+          });
         },
       });
     }
 
-    // Stakeholder columns — one per stakeholder role of the selected type.
-    // The cell value is the card's StakeholderRef[] filtered to that role
-    // (already part of the /cards list payload — no extra fetch), rendered as
-    // person chips and edited via StakeholdersCellEditor in grid-edit mode.
-    for (const role of stakeholderRoles) {
+    // Stakeholder columns — one per stakeholder role of the selected type, or,
+    // with no single type selected, one per role key over the types in play
+    // (discussion #1481). The cell value is the card's StakeholderRef[]
+    // filtered to that role (already part of the /cards list payload — no
+    // extra fetch), rendered as person chips and edited via
+    // StakeholdersCellEditor in grid-edit mode.
+    const stakeholderUnion = !selectedType;
+    for (const { role, typeKeys } of offeredStakeholderRoles) {
       const roleKey = role.key;
       const roleLabel = typeLabel(role);
       const colKey = `stakeholder_${roleKey}`;
+      // Union mode: a row whose card type does not define the role shows a
+      // blank, read-only cell (the bulk endpoint would refuse the role). The
+      // row's own type decides — from the roles of every type, so a card of a
+      // type the user cannot browse still shows its holders; `typeKeys` (the
+      // types in play) only names the types in the tooltip.
+      const rowHasRole = (card?: Card) =>
+        !stakeholderUnion || (!!card && !!stakeholderRolesOfType.get(card.type)?.has(roleKey));
+      // The types in play are metamodel types: each key finds its type.
+      const typeNames = typeKeys.map((k) => typeLabel(types.find((ct) => ct.key === k)));
+      const tooltipParts = [
+        roleDescription(role) || "",
+        stakeholderUnion && typeNames.length > 1
+          ? t("columns.stakeholderRoleTypes", { types: typeNames.join(", ") })
+          : "",
+      ].filter(Boolean);
+      const canEdit = gridEditMode && canManageStakeholders;
       cols.push({
         colId: colKey,
         field: colKey,
         headerName: t("columns.stakeholderRole", { role: roleLabel }),
+        headerTooltip: tooltipParts.join("\n") || undefined,
         width: 180,
         hide: !selectedColumns.has(colKey),
-        editable: gridEditMode && canManageStakeholders,
+        editable: stakeholderUnion
+          ? (p: { data?: Card }) => canEdit && rowHasRole(p.data)
+          : canEdit,
         cellEditor: StakeholdersCellEditor,
         cellEditorPopup: true,
         cellEditorParams: { roleKey, roleLabel },
         valueGetter: (p: { data?: Card }) =>
-          (p.data?.stakeholders || []).filter((s) => s.role === roleKey),
+          rowHasRole(p.data) ? (p.data?.stakeholders?.filter((s) => s.role === roleKey) ?? []) : [],
         valueSetter: (p: { data: Card; newValue: StakeholderRef[] }) => {
           const others = (p.data.stakeholders || []).filter((s) => s.role !== roleKey);
           p.data.stakeholders = [...others, ...(p.newValue || [])];
@@ -3687,7 +5243,11 @@ export default function InventoryPage() {
         // (either should match what the user types); sort on the visible
         // names; export/copy (valueFormatter) carries emails only.
         filterValueGetter: (p: { data?: Card }) => {
+          if (!rowHasRole(p.data)) return "";
           const refs = (p.data?.stakeholders || []).filter((s) => s.role === roleKey);
+          // No stakeholder is blank, not "; ": the filter's Blank option
+          // must find the row, and "contains ;" must not.
+          if (refs.length === 0) return "";
           return `${stakeholdersToText(refs)}; ${stakeholdersToEmails(refs)}`;
         },
         valueFormatter: (p: { value?: StakeholderRef[] }) => stakeholdersToEmails(p.value),
@@ -3778,7 +5338,9 @@ export default function InventoryPage() {
         width: 130,
         hide: !selectedColumns.has("meta_created_via"),
         valueFormatter: (p: { value?: string | null }) => originLabel(p.value),
-        cellRenderer: (p: { value?: string | null }) => <OriginChip origin={p.value} />,
+        cellRenderer: (p: { value?: string | null }) => (
+          <OriginCell origin={p.value} label={originLabel(p.value)} />
+        ),
       },
       {
         colId: "meta_updated_via",
@@ -3787,7 +5349,9 @@ export default function InventoryPage() {
         width: 130,
         hide: !selectedColumns.has("meta_updated_via"),
         valueFormatter: (p: { value?: string | null }) => originLabel(p.value),
-        cellRenderer: (p: { value?: string | null }) => <OriginChip origin={p.value} />,
+        cellRenderer: (p: { value?: string | null }) => (
+          <OriginCell origin={p.value} label={originLabel(p.value)} />
+        ),
       }
     );
 
@@ -3797,14 +5361,69 @@ export default function InventoryPage() {
       ? cols
       : cols.filter((c) => c.colId !== LOGO_COLUMN_KEY);
 
-    return gridColumnOrder.applyOrder(columnFreeze.applyFrozen(applicable));
-  }, [columnFreeze, gridColumnOrder, types, typeConfig, commonFields, gridEditMode, relevantRelTypes, relTypeObjGroupMap, relatedRefsOf, relationsLoading, selectedType, parentPaths, cardsById, parentNameOf, descendantIndex, filters.showArchived, selectedColumns, userNameMap, t, i18n.language, formatDate, formatDateTime, originLabel, canViewCostsGlobally, canManageStakeholders, canEditLogos, logoColumnAvailable, openLogoMenu, tagGroups, stakeholderRoles, typeLabel, eolColumnAvailable, eolOf, eolLoading, tReports, calculatedKeys]);
+    // `displayColumns` innermost: every column's filter, quick filter and sort
+    // read the text its cell shows (see components/grid/displayColumns.ts).
+    // The user's widths go on next, so no rebuild can reset them.
+    const ordered = gridColumnOrder.applyOrder(
+      columnFreeze.applyFrozen(
+        gridColumnWidths.applyWidths(displayColumns(applicable, { locale: i18n.language })),
+      ),
+    );
+
+    // Matched-cards columns sit right after Name, in the order they were
+    // switched on. They are placed after the stored order is applied and are
+    // not movable, so they never enter the column-order preference (they
+    // belong to the view, not to the user's layout); freezing works as on
+    // any column.
+    if (viaColumnInfo.length === 0) return ordered;
+    const failedHint = viaFailed ? ` ${t("queryMatches.loadFailed")}` : "";
+    const viaCols: ColDef[] = viaColumnInfo.map((info) => ({
+      colId: info.colId,
+      headerName: info.header,
+      headerTooltip: `${info.tooltip}${failedHint}`,
+      width: 220,
+      suppressMovable: true,
+      cellDataType: "text",
+      filter: "agTextColumnFilter",
+      // The cell's text is its value: sort, filter and export read it as shown.
+      valueGetter: (p: { data?: Card }) =>
+        viaCellText(p.data?.id ? viaMatches[p.data.id]?.[info.key] : undefined),
+      cellRenderer: (p: { value?: string; data?: Card }) => {
+        const cell = p.data?.id ? viaMatches[p.data.id]?.[info.key] : undefined;
+        const names = (cell?.cards ?? []).map((c) => c.name).join(NAMES_SEPARATOR);
+        return readOnlyNamesCell({
+          type: info.type,
+          text: p.value ?? "",
+          title: cell?.more
+            ? t("queryMatches.cellTitleMore", { names, count: cell.cards.length })
+            : names,
+          pending: viaLoading,
+          pendingTitle: t("queryMatches.loading"),
+        });
+      },
+    }));
+    const at = ordered.findIndex((c) => colIdOf(c) === "core_name");
+    const out = ordered.slice();
+    out.splice(
+      at + 1,
+      0,
+      ...columnFreeze.applyFrozen(gridColumnWidths.applyWidths(displayColumns(viaCols))),
+    );
+    return out;
+  }, [viaColumnInfo, viaMatches, viaLoading, viaFailed, columnFreeze, gridColumnOrder, gridColumnWidths, types, typeConfig, commonFields, gridEditMode, relationSides, relatedRefsOnSide, relationsLoading, selectedType, parentPaths, cardsById, parentNameOf, descendantIndex, filters.showArchived, selectedColumns, userNameMap, t, i18n.language, formatDate, formatDateTime, originLabel, canViewCostsGlobally, canManageStakeholders, canEditLogos, logoColumnAvailable, openLogoMenu, tagGroups, offeredStakeholderRoles, stakeholderRolesOfType, typeLabel, fieldHelp, roleDescription, eolColumnAvailable, eolColumnForced, eolOf, eolLoading, tReports, calculatedKeys, treeActive, extFieldTypes]);
 
   // Feeds the Columns tab's "Column order" section: only the columns actually
   // on screen, built from the grid's own defs. On this page that matters twice
   // over — the attribute, relation and stakeholder columns are metamodel-driven
   // and `core_status` only exists while archived cards are shown, so no static
   // catalogue could describe the live set.
+  // The layout a view is saved with: widths only for the columns the user
+  // sized, so applying the view later overrides nobody else's widths.
+  const explicitColumnState = useMemo(
+    () => layoutWithExplicitWidths(columnState, columnWidths),
+    [columnState, columnWidths],
+  );
+
   const columnOrderItems = useMemo<ColumnOrderItem[]>(
     () =>
       columnDefs
@@ -3816,7 +5435,18 @@ export default function InventoryPage() {
     [columnDefs],
   );
 
-  // Restore the saved column layout (order/width/pinning/sort) onto the grid.
+  // A matched-cards column just switched on is scrolled into view once the
+  // grid holds it (a wide grid would otherwise add it off screen).
+  useEffect(() => {
+    const colId = viaScrollRef.current;
+    if (!colId) return;
+    const gridApi = gridRef.current?.api;
+    if (!gridApi?.getColumn(colId)) return;
+    viaScrollRef.current = null;
+    gridApi.ensureColumnVisible(colId);
+  }, [columnDefs]);
+
+  // Restore the saved column layout's sort onto the grid.
   // Keyed on `columnDefs` so it re-applies each time the column *set* changes —
   // crucially when attribute/relation columns arrive after the metamodel loads,
   // which happens *after* the grid is ready. `restorePendingRef` stops the restore once
@@ -3829,17 +5459,43 @@ export default function InventoryPage() {
     if (!layout || layout.length === 0) return;
     const api = gridRef.current?.api;
     if (!api) return;
-    // `hide` and `pinned` are stripped, and `applyOrder` is off: visibility
-    // flows from `selectedColumns`, freezing from `frozenColumns` and order
-    // from `columnOrder`, all via colDefs. What is left for the snapshot to
-    // own is width and sort.
+    // `hide`, `pinned`, `width` and `flex` are stripped, and `applyOrder` is
+    // off: visibility flows from `selectedColumns`, freezing from
+    // `frozenColumns`, order from `columnOrder` and width from `columnWidths`,
+    // all via colDefs. What is left for the snapshot to own is sort.
     const state: ColumnState[] = layout.map(
-      ({ hide: _hide, pinned: _pinned, ...rest }) => rest,
+      ({ hide: _hide, pinned: _pinned, width: _width, flex: _flex, ...rest }) => rest,
     );
     applyingLayoutRef.current = true;
     api.applyColumnState({ state, applyOrder: false });
     applyingLayoutRef.current = false;
   }, [gridReady, columnDefs, layoutNonce]);
+
+  // A stored filter model written before column filters matched the text a
+  // cell shows holds raw keys and ids; translate those to the labels the
+  // columns now filter on, or an old saved view would open empty. Keyed like
+  // the restore effect below and placed ahead of it, so that effect applies
+  // the translated model in the same pass; the lookups the labels come from
+  // (metamodel, users) are `columnDefs` dependencies, so a model restored
+  // before they load is translated when they arrive.
+  const filterVocabulary = useMemo(
+    () =>
+      buildInventoryFilterVocabulary(columnDefs, {
+        typeKeys: types.map((tp) => tp.key),
+        subtypeKeys: (typeConfig?.subtypes ?? []).map((st) => st.key),
+        userIds: Object.keys(userNameMap),
+        fields: typeConfig ? typeConfig.fields_schema.flatMap((sec) => sec.fields) : commonFields,
+      }),
+    [columnDefs, types, typeConfig, userNameMap, commonFields],
+  );
+  useEffect(() => {
+    if (!filterModelIsStoredRef.current) return;
+    const model = columnFilterModelRef.current;
+    const next = translateStoredFilterModel(model, filterVocabulary);
+    if (next === model) return;
+    columnFilterModelRef.current = next;
+    setColumnFilterModel(next);
+  }, [filterVocabulary, filterNonce]);
 
   // Restore the saved column-filter model onto the grid. Like the layout effect
   // above, keyed on `columnDefs` so filters on attribute/relation columns land
@@ -4123,9 +5779,12 @@ export default function InventoryPage() {
             onToggleCollapse={() => setFilterDrawerOpen(false)}
             width={300}
             onWidthChange={() => {}}
-            relevantRelTypes={relevantRelTypes}
+            relationSides={relationSides}
             allRelevantRelTypes={allRelevantRelTypes}
-            stakeholderRoles={stakeholderRoles}
+            stakeholderRoles={offeredStakeholderRoleOptions}
+            stakeholderFacets={stakeholderFacets}
+            stakeholderRolesState={stakeholderRolesState}
+            knownStakeholderRoles={knownStakeholderRoles}
             relationsMap={relationsMap}
             tagGroups={tagGroups}
             canArchive={canArchive}
@@ -4144,12 +5803,32 @@ export default function InventoryPage() {
             columnOrder={gridColumnOrder.orderedIds}
             onColumnOrderChange={setColumnOrder}
             onResetColumnOrder={gridColumnOrder.resetOrder}
-            columnState={columnState}
+            hasCustomColumnWidths={gridColumnWidths.hasCustomWidths}
+            onResetColumnWidths={gridColumnWidths.resetWidths}
+            columnState={explicitColumnState}
             onApplyColumnState={applyColumnLayout}
             onApplyColumnFilters={applyColumnFilters}
-            columnFilterModel={columnFilterModel}
+            // Only saved into a view: its stored form (marked when display text).
+            columnFilterModel={storedColumnFilterModel}
             groupBy={groupBy}
             onGroupByChange={setGroupBy}
+            groupTree={groupTree}
+            onGroupTreeChange={setGroupTree}
+            groupTreeLevel={groupTreeLevel}
+            onGroupTreeLevelChange={setGroupTreeLevel}
+            onApplyQuery={applyQuery}
+            externalActiveViewId={activeQuery?.viewId ?? deepLinkedViewId ?? null}
+            relationTypes={relationTypes}
+            canManageBookmarks={canManageBookmarks}
+            onStartQueryDraft={startQueryDraft}
+            draftQuery={queryDraft?.query ?? null}
+            typesLocked={queryDraft != null}
+            pendingSave={pendingSave}
+            onPendingSaveHandled={clearPendingSave}
+            onBookmarksLoaded={indexBookmarks}
+            bookmarksRevision={bookmarksRevision}
+            viaColumnsFor={viaColumnsFor}
+            onApplyViewViaColumns={applyViewViaColumns}
           />
         </Drawer>
       ) : (
@@ -4161,9 +5840,12 @@ export default function InventoryPage() {
           onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
           width={sidebarWidth}
           onWidthChange={setSidebarWidth}
-          relevantRelTypes={relevantRelTypes}
+          relationSides={relationSides}
           allRelevantRelTypes={allRelevantRelTypes}
-          stakeholderRoles={stakeholderRoles}
+          stakeholderRoles={offeredStakeholderRoleOptions}
+          stakeholderFacets={stakeholderFacets}
+          stakeholderRolesState={stakeholderRolesState}
+          knownStakeholderRoles={knownStakeholderRoles}
           relationsMap={relationsMap}
           tagGroups={tagGroups}
           canArchive={canArchive}
@@ -4182,17 +5864,50 @@ export default function InventoryPage() {
           columnOrder={gridColumnOrder.orderedIds}
           onColumnOrderChange={setColumnOrder}
           onResetColumnOrder={gridColumnOrder.resetOrder}
-          columnState={columnState}
+          hasCustomColumnWidths={gridColumnWidths.hasCustomWidths}
+          onResetColumnWidths={gridColumnWidths.resetWidths}
+          columnState={explicitColumnState}
           onApplyColumnState={applyColumnLayout}
           onApplyColumnFilters={applyColumnFilters}
-          columnFilterModel={columnFilterModel}
+          // Only saved into a view: its stored form (marked when display text).
+          columnFilterModel={storedColumnFilterModel}
           groupBy={groupBy}
           onGroupByChange={setGroupBy}
+          groupTree={groupTree}
+          onGroupTreeChange={setGroupTree}
+          groupTreeLevel={groupTreeLevel}
+          onGroupTreeLevelChange={setGroupTreeLevel}
+          onApplyQuery={applyQuery}
+          externalActiveViewId={activeQuery?.viewId ?? deepLinkedViewId ?? null}
+          relationTypes={relationTypes}
+          canManageBookmarks={canManageBookmarks}
+          onStartQueryDraft={startQueryDraft}
+          draftQuery={queryDraft?.query ?? null}
+          typesLocked={queryDraft != null}
+          pendingSave={pendingSave}
+          onPendingSaveHandled={clearPendingSave}
+          onBookmarksLoaded={indexBookmarks}
+          bookmarksRevision={bookmarksRevision}
+          viaColumnsFor={viaColumnsFor}
+          onApplyViewViaColumns={applyViewViaColumns}
         />
       )}
 
-      {/* Main content */}
-      <Box sx={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden", p: { xs: 1, sm: 2 } }}>
+      {/* Main content. Normally everything fits and the grid takes what is
+          left; on a short screen the grid stops at GRID_MIN_HEIGHT and this
+          column scrolls instead (the grid keeps its own scrolling inside). */}
+      <Box
+        data-testid="inventory-main"
+        sx={{
+          flex: 1,
+          minWidth: 0,
+          display: "flex",
+          flexDirection: "column",
+          overflowX: "hidden",
+          overflowY: "auto",
+          p: { xs: 1, sm: 2 },
+        }}
+      >
         {/* Header */}
         <Box sx={{ display: "flex", alignItems: "center", gap: { xs: 1, sm: 2 }, mb: 1.5, flexShrink: 0, flexWrap: "wrap" }}>
           {isMobile && (
@@ -4211,7 +5926,15 @@ export default function InventoryPage() {
             groupBy={groupBy}
             onChange={setGroupBy}
             compact={isMobile}
+            tree={treeApplies ? { enabled: groupTree, onChange: setGroupTree } : undefined}
           />
+          {grouping.treeActive && grouping.treeLevel && grouping.treeLevel.max > 1 && (
+            <TreeLevelStepper
+              current={grouping.treeLevel.current}
+              max={grouping.treeLevel.max}
+              onChange={setGroupTreeLevel}
+            />
+          )}
           <Box sx={{ flex: 1 }} />
           {isMobile ? (
             <>
@@ -4323,7 +6046,7 @@ export default function InventoryPage() {
             onClick={() => {
               // No `rel:` column for a relation whose other end the user may
               // not see — it could only ever be empty for them.
-              exportToExcel(
+              const pending = exportToExcel(
                 filteredData,
                 typeConfig,
                 types,
@@ -4334,6 +6057,7 @@ export default function InventoryPage() {
                 ),
                 { canViewCosts: canViewCostsGlobally },
               );
+              reportIfExportFails(pending);
               setExportMenuAnchor(null);
             }}
           >
@@ -4345,7 +6069,7 @@ export default function InventoryPage() {
           <Divider />
           <MenuItem
             onClick={() => {
-              handleExportCurrentView();
+              reportIfExportFails(handleExportCurrentView());
               setExportMenuAnchor(null);
             }}
           >
@@ -4460,6 +6184,49 @@ export default function InventoryPage() {
           </Box>
         )}
 
+        <QueryPathStrip
+          view={activeQuery}
+          draft={queryDraft}
+          canEdit={canEditActiveView}
+          tagGroups={tagGroups}
+          onLeave={() => applyQuery(null)}
+          onEdit={editActiveQuery}
+          onDraftChange={changeDraft}
+          onSave={saveDraft}
+          onCancel={cancelDraft}
+          saving={draftSaving}
+          error={draftError}
+          queryError={queryRefusal}
+          canViewEol={canViewEol}
+          matchedKeys={viaKeys}
+          onToggleMatched={toggleViaColumn}
+          collapsed={queryStripCollapsed}
+          onCollapsedChange={setQueryStripCollapsed}
+        />
+
+        <Dialog
+          open={startConfirmOpen}
+          onClose={() => setStartConfirmOpen(false)}
+          maxWidth="xs"
+          fullWidth
+          data-testid="query-draft-confirm"
+        >
+          <DialogTitle>{t("queryView.startConfirmTitle")}</DialogTitle>
+          <DialogContent>
+            <Typography variant="body2">{t("queryView.startConfirmBody")}</Typography>
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setStartConfirmOpen(false)}>{t("common:actions.cancel")}</Button>
+            <Button
+              variant="contained"
+              data-testid="query-draft-confirm-start"
+              onClick={confirmStartQueryDraft}
+            >
+              {t("queryView.startConfirmStart")}
+            </Button>
+          </DialogActions>
+        </Dialog>
+
         {/* A failed load leaves the previous rows on screen behind the alert —
             blanking the grid would lose the user's context for no benefit. */}
         {loadError && (
@@ -4483,7 +6250,7 @@ export default function InventoryPage() {
           sx={{
             flex: 1,
             width: "100%",
-            minHeight: 0,
+            minHeight: GRID_MIN_HEIGHT,
             ...columnFreeze.sx,
             ...cellMenu.sx,
             ...grouping.sx,
@@ -4515,6 +6282,7 @@ export default function InventoryPage() {
             onModelUpdated={handleModelUpdated}
             onDragStopped={captureColumnState}
             onColumnPinned={captureColumnState}
+            onColumnResized={handleColumnResized}
             getRowId={getRowId}
             getRowStyle={getRowStyle}
             {...grouping.gridProps}
@@ -4561,7 +6329,7 @@ export default function InventoryPage() {
         anchorOrigin={{ vertical: "bottom", horizontal: "center" }}
       />
 
-      {/* Inline-edit failures (rejected re-parent, refused logo upload, …) */}
+      {/* Failures with a reason (rejected re-parent, refused logo upload, failed export, …) */}
       <Snackbar
         open={!!cellEditError}
         autoHideDuration={8000}
@@ -4611,6 +6379,19 @@ export default function InventoryPage() {
                     reasons.push(
                       t("massEdit.missingTagGroups", {
                         items: b.missingTagGroups.join(", "),
+                      }),
+                    );
+                  if (b.missingRequiredFields?.length)
+                    reasons.push(
+                      t("massEdit.missingRequiredFields", {
+                        items: b.missingRequiredFields.join(", "),
+                      }),
+                    );
+                  if (b.dataQuality)
+                    reasons.push(
+                      t("massEdit.dataQualityBelow", {
+                        score: b.dataQuality.score,
+                        minimum: b.dataQuality.minimum,
                       }),
                     );
                   if (b.message) reasons.push(b.message);
@@ -4791,8 +6572,7 @@ export default function InventoryPage() {
       <ImportDialog
         open={importOpen}
         onClose={() => setImportOpen(false)}
-        onComplete={loadData}
-        existingCards={data}
+        onComplete={reloadAfterWrite}
         allTypes={types}
         relationTypes={relationTypes}
         preSelectedType={selectedType || undefined}
@@ -4803,18 +6583,20 @@ export default function InventoryPage() {
         cardId={previewCardId}
         open={!!previewCardId}
         onClose={() => setPreviewCardId(null)}
+        onKeepCard={setPreviewCardId}
         nonModal
       />
 
       {relEditRelTypes.length > 0 && (
         <RelationCellPopover
           open={relEditOpen}
-          onClose={() => { setRelEditOpen(false); setRelEditFsId(""); setRelEditFsName(""); setRelEditRelTypes([]); }}
+          onClose={() => { setRelEditOpen(false); setRelEditFsId(""); setRelEditFsName(""); setRelEditRelTypes([]); setRelEditIsSource(undefined); }}
           cardId={relEditFsId}
           cardName={relEditFsName}
           relationTypes={relEditRelTypes}
+          isSource={relEditIsSource}
           selectedType={selectedType}
-          onRelationsChanged={fetchRelations}
+          onRelationsChanged={handleRelationsChanged}
         />
       )}
     </Box>

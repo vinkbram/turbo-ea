@@ -50,12 +50,16 @@ async def list_blobs(prefix: str = "") -> list[dict]:
     ) as container:
         blobs = []
         async for blob in container.list_blobs(name_starts_with=prefix or None):
-            blobs.append({
-                "name": blob.name,
-                "size_bytes": blob.size,
-                "last_modified": blob.last_modified.isoformat() if blob.last_modified else None,
-                "content_type": blob.content_settings.content_type if blob.content_settings else None,
-            })
+            blobs.append(
+                {
+                    "name": blob.name,
+                    "size_bytes": blob.size,
+                    "last_modified": blob.last_modified.isoformat() if blob.last_modified else None,
+                    "content_type": blob.content_settings.content_type
+                    if blob.content_settings
+                    else None,
+                }
+            )
         return blobs
 
 
@@ -85,8 +89,11 @@ async def read_blob(name: str) -> dict:
         content_type = props.content_settings.content_type or "" if props.content_settings else ""
 
         text_types = (
-            "text/", "application/json", "application/xml",
-            "application/yaml", "application/x-yaml",
+            "text/",
+            "application/json",
+            "application/xml",
+            "application/yaml",
+            "application/x-yaml",
         )
         text_extensions = (".txt", ".csv", ".json", ".xml", ".md", ".yaml", ".yml", ".log")
         is_text = any(content_type.startswith(t) for t in text_types) or any(
@@ -113,7 +120,9 @@ async def read_blob(name: str) -> dict:
         }
 
 
-async def upload_blob(name: str, content: str, content_type: str = "application/octet-stream") -> dict:
+async def upload_blob(
+    name: str, content: str, content_type: str = "application/octet-stream"
+) -> dict:
     """Upload content as a blob.
 
     Content should be a UTF-8 string for text files, or base64-encoded
@@ -123,8 +132,8 @@ async def upload_blob(name: str, content: str, content_type: str = "application/
     if not _connection_string():
         raise RuntimeError("Azure Blob Storage not configured (AZURE_STORAGE_CONNECTION_STRING)")
 
-    from azure.storage.blob.aio import BlobClient
     from azure.storage.blob import ContentSettings
+    from azure.storage.blob.aio import BlobClient
 
     # Detect if content is base64-encoded binary
     text_types = ("text/", "application/json", "application/xml", "application/yaml")

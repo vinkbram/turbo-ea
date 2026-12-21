@@ -1,6 +1,9 @@
 import { describe, it, expect } from "vitest";
 import type { TFunction } from "i18next";
 import {
+  diagramTarget,
+  restoredFromVersion,
+  documentTarget,
   formatActivityEvent,
   groupConsecutive,
   matchesFilter,
@@ -156,6 +159,14 @@ describe("formatActivityEvent", () => {
     ).toBe("document");
   });
 
+  it("renders a decision recorded as decided with its own action label", async () => {
+    const i18n = (await import("@/i18n")).default;
+    const tReal = i18n.getFixedT("en", "common") as TFunction<"common">;
+    const out = formatActivityEvent({ ...baseEvent, event_type: "adr.recorded" }, tReal);
+    expect(out.category).toBe("adr");
+    expect(out.actionText).toBe("recorded an ADR as decided");
+  });
+
   it("uses a generic 'other' category and the fallback action text for unknown event types", () => {
     const out = formatActivityEvent(
       { ...baseEvent, event_type: "weird.thing" },
@@ -265,5 +276,219 @@ describe("relativeTime", () => {
   it("uses hour granularity under one day", () => {
     const iso = new Date(Date.now() - 3 * 60 * 60_000).toISOString();
     expect(relativeTime(iso, t)).toBe("dashboard.activity.time.hoursAgo:3");
+  });
+});
+
+describe("formatActivityEvent — decision and SoAW rows", () => {
+  const realT = async () => {
+    const i18n = (await import("@/i18n")).default;
+    return i18n.getFixedT("en", "common") as TFunction<"common">;
+  };
+  const doc = (event_type: string, data: Record<string, unknown>, card_id?: string): EventEntry => ({
+    id: "e",
+    user_display_name: "Ada",
+    event_type,
+    data,
+    card_id,
+    created_at: "2026-11-01T10:00:00Z",
+  });
+
+  it("links a card-less decision row to the decision's preview under its title", async () => {
+    const out = formatActivityEvent(
+      doc("adr.signed", { id: "adr-7", title: "Use Kafka", reference_number: "ADR-007" }),
+      await realT(),
+    );
+    expect(out.cardLink).toBe("/ea-delivery/adr/adr-7/preview");
+    expect(out.cardName).toBe("Use Kafka");
+    expect(out.actionText).toBe("signed an ADR");
+  });
+
+  it("reads a created decision's id from adr_id", async () => {
+    const out = formatActivityEvent(doc("adr.created", { adr_id: "adr-8", title: "New one" }), await realT());
+    expect(out.cardLink).toBe("/ea-delivery/adr/adr-8/preview");
+    expect(out.cardName).toBe("New one");
+    expect(out.actionText).toBe("created an ADR");
+  });
+
+  it("links a SoAW row to the SoAW's preview under its name", async () => {
+    const out = formatActivityEvent(doc("soaw.signatures_requested", { id: "s1", name: "Billing SoAW" }), await realT());
+    expect(out.cardLink).toBe("/ea-delivery/soaw/s1/preview");
+    expect(out.cardName).toBe("Billing SoAW");
+    expect(out.actionText).toBe("requested signatures on a SoAW");
+  });
+
+  it("names a comment's document generically, its payload carrying no name", async () => {
+    const tReal = await realT();
+    const adr = formatActivityEvent(doc("adr.comment_added", { id: "adr-7", comment_id: "c1", kind: "comment" }), tReal);
+    expect([adr.actionText, adr.cardName, adr.cardLink]).toEqual([
+      "commented on",
+      "a decision",
+      "/ea-delivery/adr/adr-7/preview",
+    ]);
+    const soaw = formatActivityEvent(doc("soaw.comment_added", { id: "s1", comment_id: "c2" }), tReal);
+    expect([soaw.actionText, soaw.cardName, soaw.cardLink]).toEqual(["commented on", "a SoAW", "/ea-delivery/soaw/s1/preview"]);
+  });
+
+  it("keeps a link row on the card it names", async () => {
+    const tReal = await realT();
+    const linked = formatActivityEvent(
+      { ...doc("adr.linked", { adr_id: "adr-7", title: "Use Kafka" }, "card-1"), card_name: "NexaCore ERP" },
+      tReal,
+    );
+    expect([linked.actionText, linked.cardName, linked.cardLink]).toEqual(["linked an ADR to", "NexaCore ERP", "/cards/card-1"]);
+    const unlinked = formatActivityEvent(
+      { ...doc("adr.unlinked", { adr_id: "adr-7" }, "card-1"), card_name: "NexaCore ERP" },
+      tReal,
+    );
+    expect(unlinked.actionText).toBe("unlinked an ADR from");
+  });
+
+  it("labels every persisted decision and SoAW event", async () => {
+    const tReal = await realT();
+    const labels = [
+      "adr.created",
+      "adr.linked",
+      "adr.unlinked",
+      "adr.signatures_requested",
+      "adr.signed",
+      "adr.signatures_recalled",
+      "adr.rejected",
+      "adr.changes_requested",
+      "adr.withdrawn",
+      "adr.reopened",
+      "adr.recorded",
+      "adr.comment_added",
+      "soaw.signatures_requested",
+      "soaw.signed",
+      "soaw.signatures_recalled",
+      "soaw.rejected",
+      "soaw.changes_requested",
+      "soaw.withdrawn",
+      "soaw.reopened",
+      "soaw.comment_added",
+    ].map((type) => formatActivityEvent(doc(type, { id: "x" }), tReal).actionText);
+    expect(labels.some((l) => l.startsWith("performed "))).toBe(false);
+  });
+
+  it("reads the review outcome events and links them to the document", async () => {
+    const tReal = await realT();
+    const requested = formatActivityEvent(
+      doc("adr.changes_requested", { id: "adr-7", title: "Use Kafka", outcome: "changes_requested" }),
+      tReal,
+    );
+    expect([requested.actionText, requested.cardName, requested.cardLink]).toEqual([
+      "requested changes on an ADR",
+      "Use Kafka",
+      "/ea-delivery/adr/adr-7/preview",
+    ]);
+    expect(formatActivityEvent(doc("adr.withdrawn", { id: "x" }), tReal).actionText).toBe("withdrew an ADR");
+    expect(formatActivityEvent(doc("adr.reopened", { id: "x" }), tReal).actionText).toBe("reopened an ADR");
+    const soaw = formatActivityEvent(doc("soaw.withdrawn", { id: "s1", name: "Billing SoAW", outcome: "withdrawn" }), tReal);
+    expect([soaw.actionText, soaw.cardName, soaw.cardLink, soaw.category]).toEqual([
+      "withdrew a SoAW",
+      "Billing SoAW",
+      "/ea-delivery/soaw/s1/preview",
+      "soaw",
+    ]);
+    expect(formatActivityEvent(doc("soaw.changes_requested", { id: "x" }), tReal).actionText).toBe(
+      "requested changes on a SoAW",
+    );
+    expect(formatActivityEvent(doc("soaw.reopened", { id: "x" }), tReal).actionText).toBe("reopened a SoAW");
+  });
+
+  it("documentTarget: none for a row about another family, or with no id to link", async () => {
+    const tReal = await realT();
+    expect(documentTarget(doc("card.updated", { id: "x" }), tReal)).toBeNull();
+    expect(documentTarget(doc("adr.signed", { title: "T" }), tReal)).toEqual({ name: "T", link: null });
+    expect(documentTarget(doc("soaw.signed", {}), tReal)).toEqual({ name: "a SoAW", link: null });
+    expect(documentTarget({ event_type: "adr.signed", card_id: undefined, data: undefined }, tReal)).toEqual({
+      name: "a decision",
+      link: null,
+    });
+  });
+});
+
+describe("formatActivityEvent — free-draw diagram rows (#1517)", () => {
+  const realT = async () => {
+    const i18n = (await import("@/i18n")).default;
+    return i18n.getFixedT("en", "common") as TFunction<"common">;
+  };
+  // What `diagrams.py` publishes: no card, and the payload's id is the diagram's.
+  const diagramEvent = (event_type: string, data: Record<string, unknown>): EventEntry => ({
+    id: "e",
+    user_display_name: "Ada",
+    event_type,
+    card_id: undefined,
+    data,
+    created_at: "2026-04-27T10:00:00Z",
+  });
+
+  it("links an updated diagram to its viewer, never to a card", async () => {
+    const out = formatActivityEvent(diagramEvent("diagram.updated", { id: "d-1", name: "Target state" }), await realT());
+    expect([out.cardLink, out.cardName, out.actionText]).toEqual(["/diagrams/d-1", "Target state", "updated the diagram"]);
+    expect(out.category).toBe("diagram");
+    expect(out.icon).toBe("schema");
+  });
+
+  it("links a created diagram to its viewer", async () => {
+    const out = formatActivityEvent(
+      diagramEvent("diagram.created", { id: "d-2", name: "As-is", card_ids: ["c1"] }),
+      await realT(),
+    );
+    expect([out.cardLink, out.cardName, out.actionText]).toEqual(["/diagrams/d-2", "As-is", "created the diagram"]);
+  });
+
+  it("says which version a restore from the version history went back to", async () => {
+    const out = formatActivityEvent(
+      diagramEvent("diagram.updated", { id: "d-1", name: "Target state", restored_from_version: 3 }),
+      await realT(),
+    );
+    expect([out.cardLink, out.cardName, out.actionText]).toEqual([
+      "/diagrams/d-1",
+      "Target state",
+      "restored version 3 of the diagram",
+    ]);
+    expect(out.category).toBe("diagram");
+  });
+
+  it("restoredFromVersion: only an integer on a diagram.updated row", () => {
+    expect(restoredFromVersion(diagramEvent("diagram.updated", { restored_from_version: 7 }))).toBe(7);
+    expect(restoredFromVersion(diagramEvent("diagram.updated", { restored_from_version: 0 }))).toBe(0);
+    expect(restoredFromVersion(diagramEvent("diagram.updated", {}))).toBeNull();
+    expect(restoredFromVersion(diagramEvent("diagram.updated", { restored_from_version: "7" }))).toBeNull();
+    expect(restoredFromVersion(diagramEvent("diagram.updated", { restored_from_version: 1.5 }))).toBeNull();
+    expect(restoredFromVersion(diagramEvent("diagram.created", { restored_from_version: 7 }))).toBeNull();
+    expect(restoredFromVersion({ event_type: "diagram.updated", data: undefined })).toBeNull();
+  });
+
+  it("an ordinary save still reads as an update", async () => {
+    const out = formatActivityEvent(
+      diagramEvent("diagram.updated", { id: "d-1", name: "T", xml_changed: true }),
+      await realT(),
+    );
+    expect(out.actionText).toBe("updated the diagram");
+  });
+
+  it("names a deleted diagram without a link: there is nothing left to open", async () => {
+    const out = formatActivityEvent(diagramEvent("diagram.deleted", { id: "d-3", name: "Gone" }), await realT());
+    expect([out.cardLink, out.cardName, out.actionText]).toEqual([null, "Gone", "deleted the diagram"]);
+  });
+
+  it("diagramTarget: none for another family, a row naming a card, or a payload without an id", () => {
+    expect(diagramTarget(diagramEvent("process_diagram.saved", { id: "x" }))).toBeNull();
+    expect(diagramTarget({ ...diagramEvent("diagram.updated", { id: "x" }), card_id: "c1" })).toBeNull();
+    expect(diagramTarget(diagramEvent("diagram.updated", { name: "N" }))).toEqual({ name: "N", link: null });
+    expect(diagramTarget({ event_type: "diagram.updated", card_id: undefined, data: undefined })).toEqual({
+      name: null,
+      link: null,
+    });
+  });
+
+  it("reads a card-less payload id as a card only on a card event", async () => {
+    const tReal = await realT();
+    const other = formatActivityEvent(diagramEvent("rollback.delete_relation", { id: "rel-1" }), tReal);
+    expect(other.cardLink).toBeNull();
+    const legacy = formatActivityEvent(diagramEvent("card.updated", { id: "card-9", name: "Billing" }), tReal);
+    expect(legacy.cardLink).toBe("/cards/card-9");
   });
 });

@@ -28,15 +28,26 @@ from app.models.relation_type import RelationType
 from app.models.resource_type import ResourceType
 from app.models.role import Role
 from app.models.stakeholder import Stakeholder
+from app.models.stakeholder_role_definition import StakeholderRoleDefinition
 from app.models.user import User
+from app.schemas.principle import (
+    PrincipleImportRequest,
+    PrincipleImportResponse,
+    PrincipleImportResult,
+)
 from app.services import (
+    approval_gate,
+    archimate,
     audit_changes,
     audit_labels,
     audit_log,
     card_reference,
     card_type_categories,
     card_type_delete,
+    data_quality,
+    principle_service,
 )
+from app.services.extensions import contribution_guard, field_gate
 from app.services.extensions.registry import extension_registry
 from app.services.hierarchy import (
     HIERARCHY_LEVEL_KEY,
@@ -47,11 +58,13 @@ from app.services.permission_service import PermissionService
 from app.services.relation_orientation import side_key
 from app.services.seed import (
     DEFAULT_TYPE_COLORS,
+    SUCCESSOR_ARCHIMATE,
     SUCCESSOR_LABEL,
     SUCCESSOR_REVERSE_LABEL,
     SUCCESSOR_TRANSLATIONS,
     _inject_english_translations_relation,
 )
+from app.services.stakeholder_service import DEFAULT_STAKEHOLDER_ROLES, ensure_role_definitions
 
 logger = logging.getLogger("turboea.metamodel")
 
@@ -79,6 +92,9 @@ _TYPE_AUDIT_SCALARS = (
     "has_hierarchy",
     "has_successors",
     "allow_card_logo",
+    "archimate_element",
+    "approval_requires_fields",
+    "approval_min_data_quality",
     "sort_order",
     "is_hidden",
 )
@@ -104,6 +120,9 @@ _RELATION_TYPE_AUDIT_SCALARS = (
     "source_mandatory",
     "target_visible",
     "target_mandatory",
+    "lifecycle_enabled",
+    "archimate_relationship",
+    "archimate_inverse",
 )
 _RELATION_TYPE_AUDIT_JSON = (
     "source_type_key",
@@ -289,7 +308,7 @@ def _type_audit_changes(
                     before["subtypes"],
                     after["subtypes"],
                     noun="subtype",
-                    props=("color", "hidden_fields", "optional_relations"),
+                    props=("color", "hidden_fields", "optional_relations", "archimate_element"),
                 ),
                 _field_labels(after["fields_schema"], before["fields_schema"]),
             ),
@@ -400,9 +419,10 @@ def _scoring_signature(
     Used to detect when an admin edit changes how scores are computed (field
     weights, the required/readonly flags feeding the mandatory-field gate, the
     built-in contributor weights, or what a subtype drops out of the score —
-    its ``hidden_fields`` and its ``optional_relations``, #1296) so existing
-    cards can be re-scored. Label/icon/order edits leave this signature
-    unchanged, and so does reordering either subtype list.
+    its ``hidden_fields`` and its ``optional_relations``, #1296, and the
+    mandatory built-ins that apply, #1527) so existing cards can be re-scored.
+    Label/icon/order edits leave this signature unchanged, and so does
+    reordering either subtype list.
     """
     field_weights: dict[str, tuple] = {}
     for section in fields_schema or []:
@@ -425,7 +445,20 @@ def _scoring_signature(
             )
             if any(scope):
                 subtype_scope[st["key"]] = scope
-    return {"fields": field_weights, "dq": dq_cfg, "subtypes": subtype_scope}
+    # The mandatory built-ins as the scorer applies them: hiding the
+    # Description or Lifecycle section, or giving a type its first subtype,
+    # changes which of them gate the score.
+    required = tuple(
+        key
+        for key in data_quality.effective_required_builtins(section_config)
+        if key != "subtype" or subtypes
+    )
+    return {
+        "fields": field_weights,
+        "dq": dq_cfg,
+        "subtypes": subtype_scope,
+        "required": required,
+    }
 
 
 # ── Extension-gated field capabilities ─────────────────────────────────
@@ -493,6 +526,60 @@ def _enforce_field_gating(
     return new_schema
 
 
+def _guard_ext_contributions(body: dict, t: CardType, active: frozenset[str]) -> None:
+    """Run ``body``'s ``fields_schema`` / ``subtypes`` / ``section_config``
+    through :mod:`contribution_guard` against the stored type, in place."""
+    contribution_guard.guard_card_type_row(
+        body,
+        stored_schema=t.fields_schema,
+        stored_subtypes=t.subtypes,
+        stored_config=t.section_config,
+        active_keys=active,
+        mode="save",
+    )
+
+
+def _schema_with_lock_flags(type_key: str, schema: list | None) -> list:
+    """``schema`` with the two transient flags a metamodel read carries.
+
+    - ``ext_locked: true`` on every field whose values may not change because
+      the extension that contributed it is not active or licensed;
+    - ``ext_protected: true`` on every field and section an ACTIVE extension
+      stamped — what a card-type save cannot delete (``contribution_guard``),
+      so the editor offers no delete for it.
+
+    Computed per read from the live registry, never stored (the write guard
+    strips both). Returns copies — the stored schema is never mutated.
+    """
+    locked = field_gate.locked_fields(type_key, schema)
+    active = contribution_guard.active_extension_keys()
+    protected_fields, protected_sections = contribution_guard.protected_fields_and_sections(
+        schema, active
+    )
+    if not locked and not protected_fields and not protected_sections:
+        return schema or []
+    out: list = []
+    for index, section in enumerate(schema or []):
+        if not isinstance(section, dict):
+            out.append(section)
+            continue
+        fields = []
+        for f in section.get("fields", []):
+            if isinstance(f, dict):
+                flags = {}
+                if f.get("key") in locked:
+                    flags["ext_locked"] = True
+                if contribution_guard.stamp_of(f) in active:
+                    flags["ext_protected"] = True
+                f = {**f, **flags}
+            fields.append(f)
+        flagged = {**section, "fields": fields}
+        if index in protected_sections:
+            flagged["ext_protected"] = True
+        out.append(flagged)
+    return out
+
+
 # ── Helpers ────────────────────────────────────────────────────────────
 
 # The five inventory permissions a card type may override, in the order the
@@ -528,7 +615,35 @@ async def _validated_role_permissions(db: AsyncSession, raw: object) -> dict:
         raise HTTPException(400, str(exc)) from exc
 
 
-def _serialize_type(t: CardType, *, include_role_permissions: bool = True) -> dict:
+async def _required_roles_by_type(
+    db: AsyncSession, type_keys: list[str] | None = None
+) -> dict[str, list[str]]:
+    """``{type key: [role key, ...]}`` of the required, non-archived
+    stakeholder roles (#1527), in the scorer's order (``sort_order``, then
+    key). One grouped query for every type (or just ``type_keys``); a type
+    with none is absent."""
+    q = (
+        select(StakeholderRoleDefinition.card_type_key, StakeholderRoleDefinition.key)
+        .where(
+            StakeholderRoleDefinition.required.is_(True),
+            StakeholderRoleDefinition.is_archived.is_(False),
+        )
+        .order_by(StakeholderRoleDefinition.sort_order, StakeholderRoleDefinition.key)
+    )
+    if type_keys is not None:
+        q = q.where(StakeholderRoleDefinition.card_type_key.in_(type_keys))
+    out: dict[str, list[str]] = {}
+    for type_key, role_key in (await db.execute(q)).all():
+        out.setdefault(type_key, []).append(role_key)
+    return out
+
+
+def _serialize_type(
+    t: CardType,
+    *,
+    include_role_permissions: bool = True,
+    required_stakeholder_roles: list[str] | None = None,
+) -> dict:
     """Serialise a card type.
 
     ``role_permissions`` is the per-role RBAC matrix of the type — which roles
@@ -536,6 +651,11 @@ def _serialize_type(t: CardType, *, include_role_permissions: bool = True) -> di
     ``include_role_permissions=False`` for callers without ``admin.metamodel``:
     nothing outside the admin Permissions tab needs it, and it would tell any
     user which types are hidden from which role.
+
+    ``required_stakeholder_roles`` (#1527) is read-only and derived from the
+    role definitions (:func:`_required_roles_by_type`): the keys of the type's
+    required, non-archived roles, so the card page knows without another
+    request whether a card can be missing one. A create or update ignores it.
     """
     out = {
         "key": t.key,
@@ -547,9 +667,15 @@ def _serialize_type(t: CardType, *, include_role_permissions: bool = True) -> di
         "has_hierarchy": t.has_hierarchy,
         "has_successors": t.has_successors,
         "allow_card_logo": t.allow_card_logo,
-        "subtypes": t.subtypes or [],
+        "archimate_element": t.archimate_element,
+        # Approval requirements (#1494): always present, off by default.
+        "approval_requires_fields": bool(t.approval_requires_fields),
+        "approval_min_data_quality": t.approval_min_data_quality,
+        "subtypes": contribution_guard.flag_protected_subtypes(
+            t.subtypes or [], contribution_guard.active_extension_keys()
+        ),
         "hierarchy_labels": t.hierarchy_labels or [],
-        "fields_schema": t.fields_schema or [],
+        "fields_schema": _schema_with_lock_flags(t.key, t.fields_schema),
         "stakeholder_roles": t.stakeholder_roles or [],
         "section_config": t.section_config or {},
         "reference_config": t.reference_config or {},
@@ -561,6 +687,7 @@ def _serialize_type(t: CardType, *, include_role_permissions: bool = True) -> di
         # Seed default for built-in types (None for custom types) — powers the
         # admin "reset to default color" affordance.
         "default_color": DEFAULT_TYPE_COLORS.get(t.key),
+        "required_stakeholder_roles": list(required_stakeholder_roles or []),
     }
     if not include_role_permissions:
         out.pop("role_permissions", None)
@@ -585,7 +712,82 @@ def _serialize_relation_type(r: RelationType) -> dict:
         "source_mandatory": r.source_mandatory,
         "target_visible": r.target_visible,
         "target_mandatory": r.target_mandatory,
+        "lifecycle_enabled": bool(r.lifecycle_enabled),
+        "archimate_relationship": r.archimate_relationship,
+        "archimate_inverse": bool(r.archimate_inverse),
     }
+
+
+def _validate_type_archimate(body: dict, t: CardType | None = None) -> None:
+    """400 for an ``archimate_element`` — on the type or inside a subtype
+    object — that is not an ArchiMate element id (``services/archimate``).
+
+    ``None`` clears a mapping. Re-sending exactly what ``t`` already stores is
+    accepted, so a value that arrived another way (a workspace bundle) cannot
+    block an unrelated edit — the rule ``category`` follows."""
+    try:
+        if "archimate_element" in body and not (
+            t is not None and body["archimate_element"] == t.archimate_element
+        ):
+            archimate.validate_element(body["archimate_element"])
+        if "subtypes" in body:
+            archimate.validate_subtypes(body["subtypes"], None if t is None else t.subtypes)
+    except archimate.ArchimateMappingError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _validated_approval_policy(body: dict) -> dict:
+    """The approval-requirement keys ``body`` carries, checked (#1494): 400
+    for a switch that is not a JSON boolean, or a minimum that is not null or
+    a JSON integer 1-100. An absent key is left out — unchanged on a PATCH."""
+    try:
+        return approval_gate.validate_policy(body)
+    except approval_gate.ApprovalPolicyError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _validate_required_builtins(body: dict, stored_config: object = None) -> None:
+    """400 for a ``section_config.__required`` the body carries that is not a
+    list of distinct mandatory built-ins (#1527). An absent key is left alone,
+    and so is re-sending the value ``stored_config`` already carries: an import
+    may store a malformed one, and every other section-config save echoes it
+    back, so it must not block an unrelated edit of the type."""
+    key = data_quality.REQUIRED_BUILTINS_KEY
+    config = body.get("section_config")
+    if not isinstance(config, dict) or key not in config:
+        return
+    if isinstance(stored_config, dict) and key in stored_config:
+        if config[key] == stored_config[key]:
+            return
+    try:
+        data_quality.validate_required_builtins(config[key])
+    except data_quality.RequiredBuiltinsError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _validate_relation_archimate(body: dict, r: RelationType | None = None) -> None:
+    """400 for an ``archimate_relationship`` that is not an ArchiMate
+    relationship id, or an ``archimate_inverse`` that is not a boolean.
+    ``None`` clears the relationship; re-sending the stored value is accepted."""
+    if "archimate_relationship" in body and not (
+        r is not None and body["archimate_relationship"] == r.archimate_relationship
+    ):
+        try:
+            archimate.validate_relationship(body["archimate_relationship"])
+        except archimate.ArchimateMappingError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    if "archimate_inverse" in body and not isinstance(body["archimate_inverse"], bool):
+        raise HTTPException(400, "archimate_inverse must be a boolean")
+
+
+def _validate_lifecycle_enabled(body: dict) -> None:
+    """``lifecycle_enabled`` is a switch: only a JSON boolean is accepted.
+
+    It is never locked, built-in relation types included — it decides only
+    whether the UI offers the relation lifecycle editor, and an admin may turn
+    that on for a shipped relation type as for their own."""
+    if "lifecycle_enabled" in body and not isinstance(body["lifecycle_enabled"], bool):
+        raise HTTPException(400, "lifecycle_enabled must be a boolean")
 
 
 # Fields of a built-in attribute *definition* (field or option) that admins may
@@ -883,7 +1085,13 @@ async def list_types(
         q = q.where(CardType.is_hidden == False)  # noqa: E712
     result = await db.execute(q)
     rbac = await PermissionService.has_app_permission(db, user, "admin.metamodel")
-    return [_serialize_type(t, include_role_permissions=rbac) for t in result.scalars().all()]
+    required = await _required_roles_by_type(db)
+    return [
+        _serialize_type(
+            t, include_role_permissions=rbac, required_stakeholder_roles=required.get(t.key)
+        )
+        for t in result.scalars().all()
+    ]
 
 
 @router.get("/types/{key}")
@@ -895,7 +1103,10 @@ async def get_type(
     if not t:
         raise HTTPException(404, "Card type not found")
     rbac = await PermissionService.has_app_permission(db, user, "admin.metamodel")
-    return _serialize_type(t, include_role_permissions=rbac)
+    required = await _required_roles_by_type(db, [t.key])
+    return _serialize_type(
+        t, include_role_permissions=rbac, required_stakeholder_roles=required.get(t.key)
+    )
 
 
 @router.get("/types/{key}/permissions")
@@ -1226,6 +1437,9 @@ async def create_type(
 ):
     await PermissionService.require_permission(db, user, "admin.metamodel")
     _validate_color(body)
+    _validate_type_archimate(body)
+    approval_policy = _validated_approval_policy(body)
+    _validate_required_builtins(body)
     existing = await db.execute(select(CardType).where(CardType.key == body.get("key", "")))
     if existing.scalar_one_or_none():
         raise HTTPException(400, "Type key already exists")
@@ -1234,14 +1448,17 @@ async def create_type(
     max_order = await db.execute(select(func.max(CardType.sort_order)))
     next_order = (max_order.scalar() or 0) + 1
 
-    default_roles = [
-        {"key": "responsible", "label": "Responsible"},
-        {"key": "observer", "label": "Observer"},
-    ]
+    default_roles = [dict(r) for r in DEFAULT_STAKEHOLDER_ROLES]
     await extension_registry.refresh_from_db(db)
+    # Nothing is stored yet, so the guard strips every stamp a body sends: a
+    # new type cannot claim fields or subtypes for an extension.
+    active = contribution_guard.active_extension_keys()
     fields_schema = _enforce_field_gating(
-        body.get("fields_schema", []), [], extension_registry.granted_capabilities()
+        contribution_guard.preserve_ext_schema(body.get("fields_schema", []), [], active).schema,
+        [],
+        extension_registry.granted_capabilities(),
     )
+    subtypes = contribution_guard.preserve_ext_subtypes(body.get("subtypes", []), [], active)
     # Auto-add the readonly hierarchyLevel field for hierarchical types (after
     # gating, which only rewrites ext.* field types — a plain number field is safe).
     if body.get("has_hierarchy"):
@@ -1262,7 +1479,10 @@ async def create_type(
         has_hierarchy=body.get("has_hierarchy", False),
         has_successors=body.get("has_successors", False),
         allow_card_logo=body.get("allow_card_logo", False),
-        subtypes=body.get("subtypes", []),
+        archimate_element=body.get("archimate_element"),
+        approval_requires_fields=approval_policy.get("approval_requires_fields", False),
+        approval_min_data_quality=approval_policy.get("approval_min_data_quality"),
+        subtypes=subtypes,
         hierarchy_labels=body.get("hierarchy_labels", []),
         fields_schema=fields_schema,
         stakeholder_roles=body.get("stakeholder_roles", default_roles),
@@ -1274,6 +1494,12 @@ async def create_type(
         translations=body.get("translations", {}),
     )
     db.add(t)
+    await db.flush()
+    # The roles need definition rows, not just the legacy JSONB list: without
+    # them they grant nothing and vanish once an admin adds a role (#1437).
+    # An empty or malformed list gets the defaults the picker showed for it.
+    roles = t.stakeholder_roles if isinstance(t.stakeholder_roles, list) else []
+    await ensure_role_definitions(db, t.key, roles or default_roles)
     if t.has_successors:
         # Auto-provide the lineage relation type so the card detail lineage
         # section renders (issue #729).
@@ -1308,6 +1534,9 @@ async def update_type(
     t = result.scalar_one_or_none()
     if not t:
         raise HTTPException(404, "Type not found")
+    _validate_type_archimate(body, t)
+    _validated_approval_policy(body)
+    _validate_required_builtins(body, t.section_config)
 
     # Prevent removing stakeholder roles that are in use
     if "stakeholder_roles" in body:
@@ -1338,6 +1567,13 @@ async def update_type(
     audit_fields = _TYPE_AUDIT_SCALARS + _TYPE_AUDIT_JSON
     audit_before = _audit_snapshot(t, audit_fields)
 
+    # What an active extension contributed survives the save (stamps, sections,
+    # fields, subtypes, the section order) — before anything else reads the
+    # body, so neither the cleanup nor anything after it can see a field the
+    # body tried to delete, unlock or claim.
+    await extension_registry.refresh_from_db(db)
+    _guard_ext_contributions(body, t, contribution_guard.active_extension_keys())
+
     # ── Clean up card attributes when fields or options are removed ──
     if "fields_schema" in body:
         await _cleanup_removed_fields_and_options(
@@ -1348,7 +1584,6 @@ async def update_type(
         )
         # Downgrade custom ext.* field types that aren't unlocked by a licensed
         # extension — grandfathering stored values. Help text is core (#1297).
-        await extension_registry.refresh_from_db(db)
         body["fields_schema"] = _enforce_field_gating(
             body["fields_schema"] or [],
             t.fields_schema or [],
@@ -1371,6 +1606,11 @@ async def update_type(
         "has_hierarchy",
         "has_successors",
         "allow_card_logo",
+        "archimate_element",
+        # Approval requirements (#1494), validated above. Not part of the
+        # scoring signature: changing them rescores nothing.
+        "approval_requires_fields",
+        "approval_min_data_quality",
         "subtypes",
         "hierarchy_labels",
         "fields_schema",
@@ -1494,7 +1734,8 @@ async def update_type(
     if new_signature != old_signature:
         await _recompute_data_quality_for_type(db, key)
 
-    return _serialize_type(t)
+    required = await _required_roles_by_type(db, [key])
+    return _serialize_type(t, required_stakeholder_roles=required.get(key))
 
 
 async def _recompute_data_quality_for_type(db: AsyncSession, type_key: str) -> None:
@@ -1729,6 +1970,7 @@ async def _ensure_successor_relation_type(db: AsyncSession, card_type_key: str) 
             # Deep-copy: assigning the module constant by reference would let an
             # in-place edit of one row's translations corrupt it process-wide.
             translations=copy.deepcopy(_SUCCESSOR_TRANSLATIONS),
+            **SUCCESSOR_ARCHIMATE,
         )
     )
 
@@ -1780,6 +2022,9 @@ async def create_relation_type(
         if not exists.scalar_one_or_none():
             raise HTTPException(400, f"Type '{type_key}' does not exist")
 
+    _validate_lifecycle_enabled(body)
+    _validate_relation_archimate(body)
+
     max_order = await db.execute(select(func.max(RelationType.sort_order)))
     next_order = (max_order.scalar() or 0) + 1
 
@@ -1800,6 +2045,9 @@ async def create_relation_type(
         source_mandatory=body.get("source_mandatory", False),
         target_visible=body.get("target_visible", True),
         target_mandatory=body.get("target_mandatory", False),
+        lifecycle_enabled=body.get("lifecycle_enabled", False),
+        archimate_relationship=body.get("archimate_relationship"),
+        archimate_inverse=body.get("archimate_inverse", False),
     )
     db.add(rt)
     labels = await audit_labels.card_type_labels(db, (rt.source_type_key, rt.target_type_key))
@@ -1868,7 +2116,12 @@ async def update_relation_type(
         "source_mandatory",
         "target_visible",
         "target_mandatory",
+        "lifecycle_enabled",
+        "archimate_relationship",
+        "archimate_inverse",
     ]
+    _validate_lifecycle_enabled(body)
+    _validate_relation_archimate(body, r)
     for field in updatable:
         if field not in body:
             continue
@@ -2044,6 +2297,7 @@ class PrincipleUpdate(BaseModel):
 def _serialize_principle(p: EAPrinciple) -> dict:
     return {
         "id": str(p.id),
+        "reference_number": p.reference_number,
         "title": p.title,
         "description": p.description,
         "rationale": p.rationale,
@@ -2077,6 +2331,7 @@ async def create_principle(
     await PermissionService.require_permission(db, user, "admin.metamodel")
     p = EAPrinciple(
         id=uuid.uuid4(),
+        reference_number=await principle_service.next_principle_reference(db),
         title=body.title,
         description=body.description,
         rationale=body.rationale,
@@ -2096,6 +2351,63 @@ async def create_principle(
     await db.commit()
     await db.refresh(p)
     return _serialize_principle(p)
+
+
+@router.post("/principles/bulk-import", response_model=PrincipleImportResponse)
+async def bulk_import_principles(
+    body: PrincipleImportRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> PrincipleImportResponse:
+    """Spreadsheet importer for EA principles (admin only).
+
+    Each row is matched on ``reference_number``, then on title
+    (case-insensitive). A matched principle is updated when a value differs
+    and skipped when nothing does; any other row creates a principle with a
+    fresh ``P-NNN`` reference. A column missing from the sheet leaves that
+    field untouched. ``dry_run=True`` validates and matches every row, then
+    rolls back, so the dialog can preview exactly what applying will do.
+    """
+    await PermissionService.require_permission(db, user, "admin.metamodel")
+    # Our own savepoint, so the discard at the end of a dry run only undoes
+    # this import and never reaches a wrapping transaction.
+    dry_run_savepoint = await db.begin_nested() if body.dry_run else None
+
+    outcomes = await principle_service.import_principle_rows(
+        db,
+        [principle_service.PrincipleImportRow(**item.model_dump()) for item in body.items],
+    )
+    counts = {
+        status: sum(1 for o in outcomes if o.status == status)
+        for status in ("created", "updated", "skipped", "failed")
+    }
+
+    if dry_run_savepoint is not None:
+        await dry_run_savepoint.rollback()
+    elif counts["created"] or counts["updated"]:
+        await audit_log.record(
+            db,
+            action="admin.principle.imported",
+            category="admin",
+            actor=user,
+            target=("principles", None, "Spreadsheet import"),
+            context={
+                "source": "Spreadsheet",
+                "created": counts["created"],
+                "updated": counts["updated"],
+                "skipped": counts["skipped"],
+                "failed": counts["failed"],
+            },
+        )
+        await db.commit()
+    else:
+        await db.rollback()
+
+    return PrincipleImportResponse(
+        results=[PrincipleImportResult(**vars(o)) for o in outcomes],
+        dry_run=body.dry_run,
+        **counts,
+    )
 
 
 @router.patch("/principles/{principle_id}")

@@ -98,6 +98,12 @@ ai:
   searchUrl: ""
   autoConfigure: false
 
+# Custom languages: the community language library listed (and installed from)
+# in Admin → Settings → General → Custom Languages. Read only when an administrator opens
+# or refreshes that list. Set to "" to switch it off (air-gapped clusters).
+customLanguages:
+  catalogueUrl: "https://raw.githubusercontent.com/vincentmakes/turbo-ea-translations/main/index.json"
+
 backend:
   image:
     name: backend
@@ -119,7 +125,11 @@ backend:
   trustProxyHeaders: true
   #
   # Extra environment for SMTP_*, TURBO_EA_PROXY_AUTH_*, NVD_API_KEY,
-  # EXTENSION_*, … — the same names as docker-compose.yml.
+  # EXTENSION_*, … — the same names as docker-compose.yml. For example
+  # EXTENSION_LOCAL_PUBLIC_KEYS: public keys allowed to sign self-built
+  # `local-*` extensions (see docs/admin/extension-authoring.md).
+  # EXTENSION_COMMUNITY_URL: the community extension catalogue's index.json
+  # (unset uses the built-in default; an empty value switches it off).
   extraEnv: []
   #  - name: SMTP_HOST
   #    value: smtp.example.com
@@ -269,11 +279,24 @@ mcp:
     pullPolicy: ""
   replicaCount: 1
   writesEnabled: true
+  # Let call_extension_write run the operations an installed extension marks
+  # destructive. Off by default: an extension's own records are not
+  # reversible by rollback_batch.
+  allowExtensionDestructive: false
   logoFetch:
     enabled: true
     # Comma-separated exact-match host allow-list; empty keeps the built-in
     # list of public icon CDNs.
     hosts: ""
+  # Reading uploaded files (read_card_file, read_adr_file,
+  # get_document_image). enabled: false keeps file content out of AI tools;
+  # names and sizes are still listed.
+  fileContent:
+    enabled: true
+    # Most characters of a file's text one call returns.
+    maxCharsPerCall: 50000
+    # Largest picture, in bytes, returned as an image.
+    maxImageBytes: 3145728
   # Comma-separated static redirect URIs for non-registering OAuth clients.
   oauthAllowedRedirectUris: ""
   extraEnv: []
@@ -282,7 +305,10 @@ mcp:
       cpu: 50m
       memory: 128Mi
     limits:
-      memory: 256Mi
+      # One uploaded file is read at a time, in a reading process capped at
+      # 512 MiB of address space, beside the server itself and the file (up
+      # to 20 MB) it holds.
+      memory: 768Mi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}

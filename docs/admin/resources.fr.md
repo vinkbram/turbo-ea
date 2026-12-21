@@ -50,14 +50,15 @@ La barre latérale gauche reprend celle de la grille Inventaire. Le filtrage, le
 | **Cartes archivées** | **Toutes** (par défaut), **Actives** seulement ou **Archivées** seulement |
 | **Date d'ajout** | Une plage du/au, bornes incluses |
 
-L'onglet **Colonnes** de la barre latérale affiche et masque les colonnes de la grille. Vos filtres, vos choix de colonnes, la largeur de la barre latérale et la taille de page sont mémorisés dans votre navigateur.
+L'onglet **Colonnes** de la barre latérale affiche et masque les colonnes de la grille, et son **Réinitialiser** → **Réinitialiser les largeurs** ramène à sa largeur par défaut chaque colonne que vous avez redimensionnée. Vos filtres, vos choix de colonnes, les largeurs de colonnes, la largeur de la barre latérale et la taille de page sont mémorisés dans votre navigateur, et une cellule dont le texte est tronqué l'affiche en entier au survol.
 
 !!! tip "Les fiches archivées sont incluses par défaut"
     Archiver une fiche ne supprime pas ses ressources, et leurs fichiers continuent d'occuper du stockage en base de données. Elles sont donc listées par défaut — sinon, **Stockage utilisé** sous-estimerait la consommation réelle. Les lignes portant sur une fiche archivée affichent une puce **Archivée**.
 
 ## Travailler avec les ressources
 
-- **Télécharger un fichier** — cliquez sur son nom, ou utilisez le bouton de téléchargement dans la colonne Actions.
+- **Afficher un aperçu d’un fichier** — cliquez sur son nom, ou sur le bouton en forme d’œil dans la colonne Actions. Les images, PDF, fichiers texte et tableurs s’ouvrent dans une boîte de dialogue ; voir [Aperçu des fichiers](../guide/card-details.md#file-preview) pour les formats et leurs limites.
+- **Télécharger un fichier** — utilisez le bouton de téléchargement dans la colonne Actions, ou **Télécharger** dans l’aperçu. Un clic sur le nom d’un fichier qui ne peut pas être prévisualisé le télécharge.
 - **Ouvrir un lien** — cliquez sur son nom pour ouvrir l'URL dans un nouvel onglet.
 - **Aller à la fiche** — cliquez sur le nom de la fiche pour l'ouvrir sur son onglet Ressources.
 - **Supprimer une ressource** — le bouton de suppression dans la colonne Actions, avec confirmation.
@@ -73,14 +74,16 @@ La page réutilise les mêmes permissions que l'onglet Ressources d'une fiche �
 | Action | Nécessite |
 |--------|-----------|
 | Accéder à l'onglet | `admin.settings` (il se trouve dans Admin → Paramètres) |
-| Voir la liste, les statistiques et télécharger | `documents.view` |
+| Voir la liste, les statistiques, l’aperçu et télécharger | `documents.view` |
 | Supprimer, à l'unité ou en masse | `documents.manage`, **ou** la permission au niveau fiche `card.manage_documents` sur cette fiche précise |
 
 La suppression en masse est vérifiée **ligne par ligne**. Si votre sélection contient des ressources rattachées à des fiches que vous n'avez pas le droit de gérer, ces lignes sont ignorées plutôt que de faire échouer toute l'opération, et un avertissement indique précisément lesquelles et pourquoi.
 
-## Lorsque les téléversements de fichiers sont désactivés
+## Lorsque les téléversements de fichiers sont désactivés {: #when-file-uploads-are-disabled }
 
 Désactiver les **Téléversements de fichiers** dans **Admin → Paramètres → Général** bloque uniquement les nouveaux téléversements. Les fichiers existants restent listés ici, téléchargeables et supprimables, ce qui vous permet de continuer à auditer et à faire le ménage. Une bannière d'information s'affiche sur la page tant que la bascule est désactivée.
+
+La même bascule masque aussi les commandes qui insèrent des images dans le texte des [décisions](../guide/grc.md#decision-pictures) et des [SoAW](../guide/delivery.md#soaw-pictures). Les images déjà présentes dans un document restent visibles.
 
 ## Voir aussi
 

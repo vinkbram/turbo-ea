@@ -5,6 +5,947 @@ All notable changes to Turbo EA are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.247.1] - 2026-12-17
+
+### Changed
+- Deactivating a user is refused when it would leave no active administrator, from the user's row as from the bulk action.
+
+### Fixed
+- A deactivated administrator can be deleted, or given another role, while another administrator is active ([#1543](https://github.com/vincentmakes/turbo-ea/issues/1543)).
+
+## [2.247.0] - 2026-12-16
+
+### Added
+- Self-built extensions: an operator can build an extension for their own instance, sign it with their own key registered in the new `EXTENSION_LOCAL_PUBLIC_KEYS` setting, and upload it on **Admin → Extensions → Installed**. Its key must start with `local-`, it needs no license, it is marked **Self-built**, and it runs at the operator's own risk.
+- An extension authoring guide in the user manual, and a small sample extension (`examples/extensions/local-hello`) to start from.
+- `teax lint` reports any backend import of Turbo EA internals other than the extension SDK.
+- A **Community** section on the Extensions Store tab lists extensions shared by other Turbo EA users through the community library, marked as not built or reviewed by Turbo EA; installing one asks you to confirm the risk and always stops on the preview.
+- Data-only packs from the community library install from the Community section out of the box: they add card types, fields, tags, cards and other data, and never change what is already in your workspace.
+- Full extensions from the community library install once the operator trusts their publisher by adding `<publisher>=<key>` to `EXTENSION_LOCAL_PUBLIC_KEYS`; **Trust publisher…** shows the entry to add and the key's fingerprint.
+- Installed extensions from the community library carry a **Community** or **Third-party** chip naming their publisher, and one withdrawn from the library shows a notice and sends administrators a notification; it keeps running until you disable or uninstall it.
+- The `EXTENSION_COMMUNITY_URL` setting points the Community section at the library, or switches it off when empty.
+- `teax lint` checks a `community-` pack against the limits of a data-only community extension.
+- The authoring guide explains how to publish an extension to the community library.
+
+### Changed
+- The Extensions page shows license notices and purchase hints only when something on the instance needs a license; otherwise **Enter license…** is a plain button.
+- The Extensions page shows the **Free** label, and the price of a free listing, only when something on the instance or in the Store needs a license.
+- The documentation now states that the Store's extensions are free, each from a named release.
+- The note at the top of the Extensions page is shorter and no longer carries a link.
+
+### Security
+- Installing from the Store refuses a bundle whose extension key is not the one its listing names.
+- Each extension key shape is accepted only from its own signer: a publisher's key signs only that publisher's extensions, and the community library's key signs only data-only packs and never a license.
+- A data-only community pack is held to an allow-list of contents at install and at every start, and is applied append-only.
+- An install from the community library is checked against the size and checksum the library lists before its signature is verified.
+- A data-only community pack's new rows may only link to rows the same install creates, checked on the rows as the importer resolved them, and its flags that reach beyond its own rows are never applied.
+- A data-only community pack's fields on existing card types are never required and never count toward data quality, and its manifest text is limited to short plain text.
+- Every extension bundle's unpacked size is checked before any of its files is read, and a data-only community pack has its own size and row limits.
+- An extension key of the form `local-<publisher>--<name>` is reserved for that publisher on every instance.
+- A withdrawal in the community library refuses a library install of any extension and a file upload of a data-only pack; an operator's file upload of a full extension is not refused.
+- A data-only community pack's update sends no notification, and its release notes are readable by administrators only.
+- Uploading an extension bundle is rate-limited.
+- A refused content-pack install no longer announces cards that were never created.
+
+## [2.246.0] - 2026-12-16
+
+### Added
+- UI SDK 1.48 for extensions: an extension form can show and edit a card field with the same value display and input the card page uses for that field's type, and check whether a field is locked, required or a valid link with the rules the card page applies.
+
+### Fixed
+- **Last Login** in Users & Roles, and the admin dashboard's **Active users** and **Idle users**, now follow a person who stays signed in: the time moves when their session is used, not only when they sign in again ([#1537](https://github.com/vincentmakes/turbo-ea/issues/1537)).
+
+### Security
+- Updated the semver library used by the process-flow (BPMN) editor to a version that fixes a denial-of-service weakness in version-range parsing (GHSA-rfgr-cjwv-66j6).
+
+## [2.245.0] - 2026-12-15
+
+### Added
+- A card type can make Description, Lifecycle and Subtype required from each one's row in the card-type editor, and mark each of its stakeholder roles **Required**: like a required field, an empty attribute or a required role nobody holds is named in the card's warning, holds the data quality score at 0 and blocks approval when **Required fields must be filled** is on ([#1527](https://github.com/vincentmakes/turbo-ea/discussions/1527)).
+
+### Fixed
+- Deleting a user, and a platform migration import that assigns stakeholders, now record the stakeholder change on each card's history and recalculate the data quality of the cards concerned.
+
+## [2.244.2] - 2026-12-15
+
+### Fixed
+- On a process's **Process Flow** tab, the coloured dots that mark a step's linked cards now also show in **View Full Size** (and in a draft's preview and full-size view) and on the **Print / PDF** page, which adds a legend naming the card type behind each colour ([#1530](https://github.com/vincentmakes/turbo-ea/issues/1530)).
+
+## [2.244.1] - 2026-12-15
+
+### Changed
+- A relation that has not started yet now satisfies a mandatory relation — for approval, the data quality score and the card's required hint. An ended relation does so only on a card that has itself reached its End of Life; on a card still in use it is flagged as missing, as before. Data quality scores are recalculated once on the first startup after upgrading ([#1429](https://github.com/vincentmakes/turbo-ea/discussions/1429)).
+
+## [2.244.0] - 2026-12-15
+
+### Added
+- Diagram version history: every save of a diagram keeps a version, the last 20 per diagram with all their pages. **Version history**, in the diagram editor's More menu and in the diagram viewer, lists them with date, person and page count, previews a version and restores it; a restore is itself a new version, so it can be undone. It needs the permission to manage diagrams ([#1526](https://github.com/vincentmakes/turbo-ea/discussions/1526)).
+- PPM: a work package or a task can carry an external reference, a link to the item in another tool such as Jira, Planner or Azure DevOps with an optional display name, shown as a link in the new **Reference** column of the Gantt and on the task's card on the board. It is a link only: nothing is synchronised. The AI assistant (MCP) can read and set it through its PPM tools ([#1525](https://github.com/vincentmakes/turbo-ea/discussions/1525)).
+
+### Fixed
+- Restoring unsaved changes in the diagram editor brings back every page of a multi-page diagram instead of replacing it with the page that was on screen; the offer to restore appears only when there are changes that were not saved, and no longer right after a save ([#1526](https://github.com/vincentmakes/turbo-ea/discussions/1526)).
+- In a multi-page diagram, cards on a page other than the first are no longer unlinked into grey placeholder shapes when you switch to that page or duplicate a page.
+- **Save & Exit** in the diagram editor (Ctrl+S) now stays in the editor when the save fails, instead of leaving it with the changes unsaved.
+
+### Security
+- The frontend and edge nginx images now run **nginx 1.30.9**, which fixes six medium-severity nginx CVEs. CVE-2026-141128 (a worker crash on TLS 1.3 keep-alive connections) can be reached only when the built-in TLS is switched on (`TURBO_EA_TLS_ENABLED=true`); the other five (CVE-2026-137663, CVE-2026-141132, CVE-2026-141133, CVE-2026-141135, CVE-2026-141138) concern features Turbo EA's nginx configuration does not use (the mp4 module, HTTP/3 with OCSP, `underscores_in_headers` with FastCGI, SCGI or uwsgi, a variable `root` or `alias`, subrequests). Pull the new images to pick up the fix.
+
+## [2.243.0] - 2026-12-11
+
+### Changed
+- Dark mode uses a lighter blue for links, tabs, buttons and selected controls, so blue text is readable on the dark background.
+
+### Fixed
+- The Process Map and Capability Map are readable in dark mode: card headers are shaded on a dark scale with light text, a process with no value no longer has a dark title on a dark header, and the chips on a header are no longer white on white.
+- On the Process Map and Capability Map, a card title keeps a readable colour on every shade, in light mode too.
+- In dark mode, coloured labels and chips are readable across the app: a card's type under its title, the process bands of the Process Navigator, role, status and category chips, the End-of-Life report's figures, countdowns and bar labels, saved-report and web-portal chips, change highlights in the History tab and in document version comparisons.
+- The level chips of a card's hierarchy keep a readable text colour on every level, and the path chips no longer fade out on deep levels.
+- The selected icon in the icon picker, drop targets in the card layout editor and the recommended option in TurboLens Architect are highlighted again.
+
+## [2.242.1] - 2026-12-11
+
+### Fixed
+- Clicking a diagram change in **Recent activity** opens the diagram instead of a "Card not found" page; diagram changes have their own icon and wording, and are listed only for people who can view diagrams.
+
+## [2.242.0] - 2026-12-10
+
+### Added
+- A cell whose text is cut off shows its full text on hover, in every table ([#1514](https://github.com/vincentmakes/turbo-ea/discussions/1514)).
+- **Reset** in the Columns tab of every table offers **Reset columns** and **Reset widths**; **Reset widths** returns all columns to their default width once one has been resized ([#1514](https://github.com/vincentmakes/turbo-ea/discussions/1514)).
+- A workspace import lists the extensions the imported workspace uses that are not installed here, with a link to **Admin → Extensions**: what an extension added to cards travels with the transfer, the extension itself does not.
+
+### Changed
+- The Store tile of an installed extension that has a newer version shows the installed version next to "update available".
+
+### Fixed
+- A column width you set in any table, by dragging or double-clicking the header's edge, no longer snaps back: it is remembered per column and stays when you sort, page, filter, change columns, switch card type or open a saved view ([#1514](https://github.com/vincentmakes/turbo-ea/discussions/1514)).
+- In the Resources, Audit log and Security & admin log tables, the default newest-first sort no longer replaces a sort you have chosen.
+
+## [2.241.2] - 2026-12-10
+
+### Changed
+- A card type's approval requirements are now set at the top of the **Data quality** tab of the card-type editor, and each change is saved as soon as it is made.
+
+## [2.241.1] - 2026-12-10
+
+### Changed
+- On a dashboard **Map**, the mouse wheel scrolls the dashboard again instead of zooming the map; drag still pans.
+- A map location whose place is not in the city list and whose last part is a two- or three-letter code (`Satigny, GE`, `Smalltown, US`) is now counted as not placed instead of landing on the country the code names. Write the country out (`Satigny, Switzerland`) to place the card on it.
+- The map editor's **Only beneath** picker lists cards as an indented hierarchy.
+- The third-party notices, including the credit for the map's GeoNames city list, now ship inside the backend and frontend images and the guide names the source.
+
+## [2.241.0] - 2026-12-10
+
+### Added
+- Approval requirements per card type: administrators can require every required field to be filled and a minimum data quality score before a card can be approved; both are off by default ([#1494](https://github.com/vincentmakes/turbo-ea/discussions/1494)).
+- The Approve action is disabled while a card is not ready for approval, and its menu lists what is missing, each entry leading to where it is filled ([#1494](https://github.com/vincentmakes/turbo-ea/discussions/1494)).
+- The data quality breakdown shows how many points a card still needs to reach its card type's minimum for approval ([#1494](https://github.com/vincentmakes/turbo-ea/discussions/1494)).
+- The AI assistant (MCP) previews an approval the card is not ready for and reports what blocks it instead of failing ([#1494](https://github.com/vincentmakes/turbo-ea/discussions/1494)).
+
+### Security
+- Creating cards in bulk through the API with an approval status now needs the approval permission and passes the same checks as the Approve action; otherwise the card is created as a draft and the result says why ([#1494](https://github.com/vincentmakes/turbo-ea/discussions/1494)).
+
+## [2.240.0] - 2026-12-09
+
+### Added
+- A **Map** chart on dashboards places cards on a world map from a location text field ("City, Country" or a country alone), one dot per place, sized by a number field summed over the cards with nothing else placed beneath them (so a division's head count is not counted twice) or by the number of cards. **Only beneath** narrows it to one card and its hierarchy, so two maps can show two divisions side by side. Locations are matched offline against a bundled list of cities and countries; the cards that could not be placed are counted under the map. A ready-made **Organizations on a map** chart sits in the catalogue.
+
+## [2.239.1] - 2026-12-09
+
+### Fixed
+- A workspace bundle no longer carries an instance's single sign-on configuration (client ID, endpoints, role mapping), AI provider connection, e-mail settings (including the public base URL used in e-mailed links), self-registration switch, MCP switch or update-notice state, and an import no longer overwrites them on the target, including from a bundle exported by an earlier version. The target keeps its own, and a new instance is configured by hand. Which card types offer AI suggestions still travels ([#1507](https://github.com/vincentmakes/turbo-ea/issues/1507)).
+- Previewing a workspace import no longer switches the running e-mail server and public base URL to the ones in the bundle.
+
+### Changed
+- The export from the operations API (`GET /api/v1/ops/export`) follows the same rule: a backup taken through it no longer contains the SSO, AI provider and e-mail settings.
+## [2.239.0] - 2026-12-09
+
+### Added
+- UI SDK 1.46 for extensions: an extension report can leave an opened saved report and return to the viewer's own layout, as core reports do, without discarding that layout.
+
+## [2.238.0] - 2026-12-09
+
+### Added
+- UI SDK 1.45 for extensions: an extension page can read the metamodel through the shared hook, name card types, relation types and subtypes with the same translated labels core shows, and apply the rule core uses to decide whether a card or relation is in effect on a date.
+
+## [2.237.0] - 2026-12-09
+
+### Added
+- Uploaded files can be previewed without downloading them: pictures, PDFs, text files (TXT, Markdown, JSON, XML) and spreadsheets (CSV, XLSX, XLS, ODS) open in a dialog from a card's Resources tab, the Resources page in Admin → Settings and a decision's Files section. Click the file's name or its eye icon; other formats download as before.
+
+### Changed
+- On the Resources page in Admin → Settings, clicking the name of a file that can be previewed now opens the preview instead of downloading it. The download button in the Actions column is unchanged.
+
+## [2.236.0] - 2026-12-09
+
+### Added
+- AI tools connected through the MCP server can read the files uploaded to Turbo EA: list a card's files, read the text of a PDF, Word, PowerPoint, Excel, OpenDocument or text file on a card or a decision page by page, and view uploaded pictures and the pictures in decision and SoAW text, within each user's own permissions (`MCP_FILE_CONTENT_ENABLED=false` turns it off).
+
+### Changed
+- The MCP server's default memory limit is now 768 Mi in the Helm chart and 768M in Docker Compose (`MCP_MEMORY_LIMIT`), to leave room for reading uploaded files.
+
+## [2.235.0] - 2026-12-08
+
+### Added
+- The dependency view can be shown in ArchiMate® notation from View options: cards and relations whose types have an ArchiMate mapping are drawn as ArchiMate elements and relationships, and everything else stays as it is.
+
+### Fixed
+- In the dependency view, a View option changed right after another one (for example Notation right after Show relationship values) could leave the cards showing the old setting until the page was reloaded.
+
+## [2.234.0] - 2026-12-08
+
+### Added
+- Duplicate a Statement of Architecture Work from its menu on the EA Delivery tab: the copy is a new draft with the same initiative, sections and document information, ready to be renamed.
+
+### Fixed
+- The SoAW menu on the EA Delivery tab opened in the top-left corner of the screen instead of next to its button.
+
+## [2.233.0] - 2026-12-08
+
+### Added
+- Card types and their subtypes can be mapped to ArchiMate® 4 elements, and relation types to ArchiMate relationships, in the metamodel admin; the built-in types come mapped.
+- An ArchiMate element can be assigned when creating a card type and when adding a subtype, and the element picker shows a small drawing of each element.
+- An "Apply ArchiMate colours" action in the metamodel admin's More actions menu recolours mapped card types by ArchiMate layer, optionally in shades per type, and "Restore default colours" puts the built-in types back.
+- Diagrams can be drawn in ArchiMate notation, chosen per diagram when it is created (including from the dependency view's Create diagram): cards as ArchiMate 4 shapes filled in their ArchiMate layer's colour and relations as ArchiMate relationship lines.
+- The diagram editor's More actions menu converts an existing diagram to ArchiMate notation or back to standard notation in one undoable step, and "Update ArchiMate shapes and lines" redraws an ArchiMate diagram after its mapping changes.
+
+### Fixed
+- Initiative icons and the selection bar in EA Delivery, the Apps and Data tabs of the Process Navigator drawer, the card icon on the survey response page and the uncoloured cards in the Portfolio report now use the card type's configured colour instead of the default palette.
+- Updating a diagram's drawing through the MCP server no longer deletes the diagram's other settings (colour view, card labels, hidden relation labels and thumbnail).
+
+## [2.232.0] - 2026-12-08
+
+### Added
+- **New chart kinds on homepage dashboards**: Radar (one shape per grouping, or one per value of an optional second grouping), Stacked bars (the horizontal form of stacked columns, for long names such as organizations) and Area (a line with its area filled, also for a KPI's history).
+- **Bubble charts** place the cards of one type on two measures, with an optional third for the bubble size and an optional grouping for the colour; dashed lines split the chart into quadrants and clicking a bubble opens the card. A cost measure needs the permission to view costs and counts the current fiscal year.
+- **Calendar heatmaps** show how many cards were changed on each day of the last three months, counted from the change history and limited to the cards you may see, optionally for one card type.
+- **Ready-made widgets** in **Add widget**: Applications by TIME model, Functional vs technical fit (offered when the Application type has those fields), Data quality by card type and Cards updated per day.
+- **The default Overview dashboard shows Data quality by card type and Applications by TIME model** next to the Data quality leaderboard. Existing dashboards keep their layout: add the two tiles from **Add widget** or use **Reset to default**, which leaves out a default tile whose card type or field no longer exists.
+
+## [2.231.0] - 2026-12-04
+
+### Added
+- **Licensed extensions that mirror an outside system can undo their own changes**: an extension may now bring back a card it archived and remove a relation it created, through the same rules, history entries and audit batches as the web app; both are reversed by the batch's **Rollback**.
+- **Rollback puts a deleted relation back**: rolling back a batch that deleted a relation recreates it with its attributes, description and dates. A relation deleted before this version, in bulk (a spreadsheet import, an AI assistant) or by a survey, is still listed as not reversible.
+
+## [2.230.3] - 2026-12-04
+
+### Fixed
+- **An extension you hold a directly issued license for can now be bought from the Store tab.** Buy was offered only when the instance held no license for the extension, so the holder of an evaluation or offline license could not subscribe — not before its end date, not during the grace window, and not after it. Buy now shows whenever no subscription renews the extension, and the Installed tab's **Renew** offers it too when the store has no newer license.
+- **A purchase whose license would replace one covering other extensions** now asks for confirmation, listing them, instead of waiting ten minutes and reporting that no payment confirmation was received.
+
+## [2.230.2] - 2026-12-04
+
+### Fixed
+- Importing an Excel workbook no longer lists existing cards as new when the inventory is filtered, searched or showing another view than the one it was exported from: the import now compares the file with the whole inventory, and matches an archived card by its id ([#1488](https://github.com/vincentmakes/turbo-ea/issues/1488)).
+
+## [2.230.1] - 2026-12-04
+
+### Fixed
+- **Recalculating a calculation that is not active** no longer reports a successful run: the Recalculate button is unavailable on an inactive calculation's row with a hint to switch it on, and a run that computed nothing says so instead of showing "0 succeeded, 0 failed" in green ([#1487](https://github.com/vincentmakes/turbo-ea/issues/1487)). The manual now lists which field types a calculation can target.
+
+### Security
+- **DOMPurify updated to 3.5.1**, which closes two advisories about its `SAFE_FOR_TEMPLATES` option (GHSA-hrxw-jjj6-2g2j, GHSA-qm7q-q8h9-jg8q). Turbo EA does not use that option, so no stored content was exposed.
+
+## [2.230.0] - 2026-12-03
+
+### Added
+- **Stakeholders filter** in the Portfolio, Flexible Portfolio and Lifecycle reports and on the PPM portfolio board: keep the cards where a stakeholder role is held by one of the people you pick, or by nobody ([#1481](https://github.com/vincentmakes/turbo-ea/discussions/1481)).
+- **Stakeholders in the inventory across card types**: a Stakeholders filter in the inventory's left panel keeps the cards where a role is held by the people you pick (or by nobody), with one card type, several or all of them, and is saved with a view; stakeholder role columns are now offered with several card types or none selected, and the Portfolio report's "View in inventory" link carries its Stakeholders filter. A pick only matches card types that have the role, and a pick that cannot be applied stays listed as not applied ([#1481](https://github.com/vincentmakes/turbo-ea/discussions/1481)).
+- **Stakeholders filter on card-list web portals**: an administrator who may see stakeholders can narrow a portal to the cards where a role is held by the people they pick, and can offer visitors a Stakeholders filter that lists people by name while the portal shows stakeholders; visitors can filter by stakeholders only where it is offered. An administrator without that permission keeps such a filter unchanged when saving, and cannot change it, change the view or card type of a portal that has one, or switch on the visitors' Stakeholders filter ([#1481](https://github.com/vincentmakes/turbo-ea/discussions/1481)).
+
+### Changed
+- Web portals name custom stakeholder roles by their label instead of their key.
+- A stakeholder role column you ticked in the inventory with one card type selected now also shows when no type, or several, are selected.
+- Filling a value down a column skips the rows whose cell cannot be edited, in the inventory and in extension grids, and no longer counts them.
+
+### Fixed
+- Filling a value down a stakeholder column no longer reports a card the server refused as saved: the row is listed as failed, with the reason.
+
+## [2.229.0] - 2026-12-02
+
+### Added
+- **Pools and lanes of a process flow can be linked to Organization cards**, in the editor while a draft is open (**Linked cards** / **Link cards** on the selected pool or lane) and in the new **Pools and lanes** table above the steps table ([#1478](https://github.com/vincentmakes/turbo-ea/discussions/1478)).
+- **Steps inherit the Organizations of the lane or pool they sit in**, shown as dashed chips in the step tables, the viewer, the process navigator and web portals, and counted in the Process × Organization report, where inherited entries are marked ([#1478](https://github.com/vincentmakes/turbo-ea/discussions/1478)).
+- The MCP tools `get_process_flow_elements` and `link_process_flow_elements` now cover pools and lanes, so an AI assistant can link a draft's pools and lanes to Organizations.
+
+### Changed
+- `GET /bpm/processes/{id}/elements` and the draft-elements endpoint now also return pool and lane rows (`element_type` `participant` / `lane`), and every row carries two new fields, `lane_element_id` and `inherited_organizations`.
+- A step inside a sub-process now reports the lane its sub-process sits in, instead of no lane.
+
+## [2.228.0] - 2026-12-01
+
+### Added
+- Calculations can work with dates: `TODAY()` returns today's date, `DAYS_BETWEEN(start, end)` the days between two dates, and `YEAR(date)`, `MONTH(date)` and `DAY(date)` one part of a date, so a field can show the days left until an end date or whether it falls in the current year.
+- A calculation can be set to **Recalculate every night**, so a value that depends on today's date stays current without anyone saving the card. It is off by default and set per calculation.
+- A calculation that uses `TODAY()` without the nightly switch shows a warning in the calculations list.
+- Calculations can read the lifecycle dates of related cards, child cards and the parent card, and the dates a relation itself carries; `EARLIEST(list)` and `LATEST(list)` return the first and last date of a list, for example the first end of life among an application's IT components.
+- The formula editor lists a card's lifecycle dates under Available Fields and suggests them after `data.lifecycle.`.
+
+### Changed
+- Validating a formula now uses real dates for date fields and lifecycle dates, so a date formula previews a result, and arithmetic on a date (which fails on every card) is reported when you validate instead of at the first run.
+
+### Fixed
+- A calculation's **Treat blank numbers as zero** setting was not carried by workspace export and import, nor by content packs.
+
+## [2.227.1] - 2026-12-01
+
+### Fixed
+- The `frontend` container of 2.227.0 did not start, and 2.227.0 was published without its `nginx` image and without its Helm chart: an Alpine package update on 1 December replaced the official nginx inside both images while they were built. Both images are built on the official nginx again, and their build now fails if any other nginx ends up in them. If you pulled `latest` or `2.227.0` on 1 December, pull again.
+
+## [2.227.0] - 2026-12-01
+
+### Added
+- UI SDK 1.43 for extensions: an extension's grid can filter and sort on the text its cells show, with the same helper the built-in grids use; a custom field type can say how its value reads as text, which the Inventory grid then filters, sorts and exports; and the cell menu's actions receive the cell's stored value as well as the text shown.
+
+### Changed
+- Upgraded the bundled DrawIO editor from v32.6.9 to v32.7.10.
+- Upgraded `bpmn-js` from 18.31.1 to 18.33.1.
+- **Show matching** on a column backed by a left-panel filter now selects the value in the panel only, without also adding a column filter, so the filter survives a change of language and a saved view works for colleagues in any language: in the Inventory (card type, subtype, lifecycle, approval status, data quality, a single-select or Yes/No field), the Risk Register (category, status, source), Compliance (severity, status, decision), Users (status, sign-in method) and an initiative's risks (status).
+- The Inventory's **Created via** / **Modified via** columns, and the Risk Register's origin column, now read "Web UI" for a change made in the web interface, instead of an empty cell.
+- The Inventory's Data quality and percentage columns now filter as numbers, on the figure shown, so "greater than 80" works.
+- The Inventory's Lifecycle column sorts in phase order (Plan to End of Life), and severities sort by rank (Compliance severity, custom end-of-life product status), instead of alphabetically.
+
+### Fixed
+- A column filter now matches the text shown in the cell, in every grid ([#1470](https://github.com/vincentmakes/turbo-ea/issues/1470)): in the Inventory, Type, Subtype, Lifecycle, select and Yes/No fields, Created by / Modified by and Created via / Modified via; the Role, Auth and Status columns of Users; Compliance severity, status and decision; and the Security & admin log. In the Risk Register and the audit log's Changes tab, eight column filters that failed to open now work.
+- Sorting those columns follows the text shown, not stored codes or ids (#1470).
+- **Show matching** and **Filter out** in the cell menu filter on the text shown (#1470).
+- Saved views and remembered column filters from earlier versions keep working: filters saved with stored codes are read as the labels they stand for (#1470).
+- In Compliance, **Clear filter** in a cell's menu no longer hides every finding: it selects every severity, status or decision again, as the filter panel's own clear does.
+
+### Security
+- The routing library (React Router) is updated to 8.5.3, which fixes three advisories (GHSA-2rq8-3rm6-2w8f, GHSA-qhgm-jj2j-75wj, GHSA-mjj8-rxh9-q8f5). They affect its server-rendering modes, which Turbo EA does not use, so no installation was exposed; the normal upgrade is enough.
+
+## [2.226.0] - 2026-11-29
+
+### Changed
+- The web app's live connection now carries only the events addressed to the signed-in user, which lets many more people work at once.
+- The event stream API (`GET /api/v1/events/stream`) takes a `scope` parameter: `self` sends only your own events; `all`, the default, is unchanged.
+- The message shown when a card you have open is changed by someone else no longer lists Approval Status; a change of the approval status alone shows no message.
+- The server now gives up on an event stream client that stops reading for a minute, instead of holding its stream open indefinitely.
+
+### Fixed
+- A browser tab that fell behind on the live connection stopped receiving notifications until it was reloaded; it now reconnects by itself.
+
+## [2.225.0] - 2026-11-28
+
+### Added
+- When another user, an integration or an automation changes a card you have open, a short message now says what changed — and who, when it can tell — with a Show button that jumps to it.
+
+## [2.224.0] - 2026-11-28
+
+### Added
+- An open card now updates by itself when someone else, an integration or an automation changes it — its fields and its Relations, Hierarchy and Lineage sections, with no refresh needed; a section you are editing is left alone until you finish.
+
+### Fixed
+- Notifications, badges and open cards keep updating after the server restarts — the live connection now reconnects by itself instead of stopping until the page is reloaded.
+
+## [2.223.0] - 2026-11-28
+
+### Added
+- An installed extension can keep chosen lifecycle dates of a card up to date automatically. Those dates show as set automatically and cannot be edited by hand — in the card, bulk edit, imports or through an AI assistant — while the extension is active; disabling or uninstalling it, or a lapsed licence, makes them editable again, and the dates are kept.
+- Survey apply, ServiceNow sync and platform-migration imports skip a lifecycle date an installed extension maintains, keep the stored date and report the skip; rolling back a change restores the other dates and reports the ones it kept.
+- The survey results page warns when an applied answer was skipped because its lifecycle date is maintained by an installed extension.
+- A card's History shows a "Dates set automatically" entry when an installed extension starts or stops maintaining its lifecycle dates.
+- The Excel import warns, row by row, that the sheet's values for lifecycle dates an installed extension maintains are ignored.
+
+## [2.222.1] - 2026-11-27
+
+### Fixed
+- In the **@** mention list of a decision or SoAW, the row picked with the arrow keys is scrolled into view even when the key is pressed just as the results appear, instead of the first card row.
+- In a process's **Process Flow** element tables (published and draft), a cell opened while another cell's change is still saving stays open when that save finishes.
+- Applying a saved inventory view keeps the view's column order when it is applied while the card type's fields are still loading.
+- The **Stakeholder Roles** tab of a card type no longer reloads, and briefly hides the role being edited, each time the drawer around it updates, for example to show a failed save's error.
+
+## [2.222.0] - 2026-11-27
+
+### Added
+- **PPM through an AI assistant**: the MCP server reads a project's plan (work packages, milestones, tasks and dependencies), status reports, project risks and task comments, creates and updates work packages, milestones, tasks, status reports and risks, comments on a task, and adds or removes dependency links — each change previewed first, and only while the PPM module is switched on ([#1457](https://github.com/vincentmakes/turbo-ea/discussions/1457)).
+- An MCP server setting, `MCP_MAX_PPM_ROWS_PER_CALL` (default 200), caps how many PPM rows or dependency links one AI assistant call may change (#1457).
+
+### Changed
+- The Description field of a PPM task, and the other long text fields in the PPM dialogs, grow with their content instead of showing a fixed few lines (#1457).
+
+### Fixed
+- A PPM task can no longer be placed in a work package of another project through the API.
+- An unknown assignee or risk owner sent to the PPM API is refused with a clear message instead of a server error.
+- Rolling back an AI assistant's change no longer resets a project's calculated fields (its budget, actual costs and calculated progress fields) while its PPM rows stay as they are.
+
+## [2.221.0] - 2026-11-27
+
+### Added
+- Decisions and Statements of Architecture Work record how a review ended without a signature — **Changes requested**, **Rejected** or **Withdrawn** — with who, when and why, shown on the status chip, in a banner on the document, on its History timeline, in the exports and as an **Outcome** filter and group in the decisions register.
+- A pending signatory can **Request changes**, which sends the document back to an editable draft, besides **Sign** and **Reject**.
+- **Withdraw** closes a saved draft or a document in review with a reason, cancelling its pending signature requests, and **Reopen** turns a rejected or withdrawn document back into a plain draft.
+- The decisions register hides rejected and withdrawn decisions until **Show closed** is switched on.
+- Extension SDK 1.21: decisions read through the decisions bridge carry their review outcome; UI SDK 1.40: decision panels receive the outcome and are read-only on a rejected or withdrawn decision.
+
+### Changed
+- **Reject** now closes the decision or SoAW (locked and kept on record until reopened) instead of returning it to draft; returning it to draft is the new **Request changes**, and `POST /adr/{id}/reject` and `POST /soaw/{id}/reject` changed meaning accordingly (the former behaviour is `POST /{id}/request-changes`). Drafts whose last review was rejected before this version read **Changes requested**.
+
+## [2.220.0] - 2026-11-27
+
+### Added
+- The **Lifecycle report** lists each card's dated relations beneath it as foldable rows, each led by the other card's name and drawn as its own phase bar on the report's time axis — in *All types* as well as for one card type, in the table view with their state and dates, and in exports; a card with no dates of its own is listed when it has dated relations.
+- A card's **Lifecycle** section shows its dated relations on one time axis with the card itself — grouped by verb, with a Today line, their phase chips and the clock to edit them — and flags a relation still in effect after the card's own End of Life.
+- The **Add relation** dialog takes relation dates for a relation type that tracks lifecycle, applied to every card added and to those already added.
+- The inventory's relation cell popover carries the clock that sets or edits a relation's dates.
+- The NexaTech demo data includes dated relations in every state, with Track lifecycle switched on for their relation types.
+
+### Changed
+- **Track lifecycle** is switched on and off right in the relation list (the Relations tab and a card type's own Relations tab), in place of the read-only Lifecycle chip.
+- The Excel export of a report's table leaves icon names out of its headers and cells.
+- Right to left, the Lifecycle report's timeline opens on the last five years instead of the oldest dates.
+
+## [2.219.2] - 2026-11-27
+
+### Fixed
+- The PPM portfolio board, grouped by a related card type, lists an initiative under every card it is related to — an initiative related to two Applications appears in both groups, matching the Applications' own Relations — where it showed under only one ([#1452](https://github.com/vincentmakes/turbo-ea/issues/1452)).
+
+## [2.219.1] - 2026-11-27
+
+### Fixed
+- A card section with several empty required fields can be saved after filling only some of them: a required field that is still empty now carries a note instead of blocking Save, and only emptying a required field that already has a value is refused ([#1451](https://github.com/vincentmakes/turbo-ea/issues/1451)).
+
+## [2.219.0] - 2026-11-27
+
+### Added
+- **Active connections** in Admin → Settings → AI → MCP Integration lists every AI tool signed in to the MCP server, with its person and when it connected, was last used and ends, and lets an administrator revoke any of them ([#1449](https://github.com/vincentmakes/turbo-ea/issues/1449)).
+- Two backend settings, `MCP_SESSION_IDLE_DAYS` (default 30) and `MCP_SESSION_MAX_DAYS` (default 180, `0` = no limit), set how long an AI tool's connection may stay unused and how long it may last at most (#1449).
+- The Security & admin log records an AI tool connecting, a connection being revoked, and a reused MCP refresh token (#1449).
+
+### Changed
+- AI tool connections to the MCP server, Copilot Studio and Claude included, now survive MCP container restarts and upgrades and renew themselves while they are used at least once every 30 days, instead of having to be recreated (#1449).
+- **After upgrading, reconnect each existing AI tool connection once** (in Copilot Studio, recreate the connection); connections made from this version on are kept (#1449).
+
+### Security
+- MCP refresh tokens are rotated on every use, and a replaced refresh token that is presented again ends the connection at once and is logged (#1449).
+- An AI tool's access stops at once when its connection is revoked or the person's account is disabled or expires (#1449).
+
+## [2.218.0] - 2026-11-26
+
+### Added
+- **Native SSO sign-in can take each user's role from the identity provider's groups or app roles**: set a claim name, an ordered list of directory values and the roles they grant, and any additional scopes in Admin → Settings → Authentication ([#1446](https://github.com/vincentmakes/turbo-ea/discussions/1446)).
+
+### Changed
+- A directory role map, for SSO or reverse-proxy sign-in, never demotes the last active administrator.
+- While a role map is in force, the role of an SSO user is locked in Admin → Users, instead of being silently replaced at the next sign-in; a bulk role change skips those accounts and an Excel import leaves their role as it is, and both say so.
+- The MCP server's sign-in requests the scopes configured for SSO.
+
+### Fixed
+- A reverse-proxy sign-in that is refused (disabled or expired account) no longer changes that account's role first.
+
+## [2.217.1] - 2026-11-26
+
+### Fixed
+- Inventory **Export → All fields**, and other requests that send a long list of cards, no longer fail behind a sign-in proxy that adds large headers, such as Azure App Service authentication (#1445).
+- An Inventory export that fails now says why, instead of producing no file and no message (#1445).
+- An Inventory export that cannot be written because one value is longer than an Excel cell allows (32,767 characters) now names the card and the column (#1445).
+- The MCP server accepts the large request headers a sign-in proxy adds, instead of answering 400 (#1445).
+
+## [2.217.0] - 2026-11-26
+
+### Added
+- Relations can carry their own lifecycle dates — the five card phases — to record when a relation is planned, in effect and ended, for example one application adopted by several organisations at different times.
+- A **Track lifecycle** switch on each relation type (Admin → Metamodel, built-in types included) gives relations of that type their own lifecycle; a clock on each relation in a card's Relations section sets or clears its dates, and relation types that track it show a Lifecycle chip in the list.
+- A relation row shows a chip when its dates say something — *Planned · from …*, *Until …* or *Ended …* — and ended relations are tucked behind a **Show ended** toggle in each group.
+- The LeanIX import keeps a relation's active-from and active-until dates.
+- Workspace transfer exports and imports relation dates and the Track lifecycle switch.
+
+### Changed
+- A relation that is planned or has ended no longer counts in reports, dashboards, the orphaned flag, calculated fields or the data-quality score; a mandatory relation met only by planned or ended relations is flagged as missing. Cards are refreshed overnight when a relation's start or end date arrives.
+- A card's History shows a change to a relation's dates or attributes under the relation it belongs to.
+- Expanding a card on a diagram draws only the relations in effect today, matching the counts in the expand menu.
+- Time travel follows a relation's own dates: in the Dependencies report a card reached from the centred card only through relations not in effect at the selected date is treated as a planned or retired card — hidden, or ghosted and badged when **Preview planned cards** or **Persist retired cards** is on — the Portfolio report groups and filters applications by the relations in effect at that date, and the Capability Map places an application under a capability only while their link is in effect and matches its relation filters through the relations in effect at that date.
+- The time-travel slider marks the dates on which relations start or end: in the Dependencies report a relation that brings a card into the centred view, or takes the last one away, is marked and named as that card going live or retiring, and only a link starting or ending between two cards that both stay shows a gained or lost connection.
+- The Layered Dependency View draws a relation that has not started or has ended in a faded style of its own and names its dates on hover; a card's Dependencies section shows only the relations in effect today.
+- The inventory's relation cells and relation filters show only relations in effect today; a cell's edit popover still lists every relation, with its phase.
+- The PPM board's and the Lifecycle report's filters, the MCP impact analysis and the capability heatmap's counts and costs for AI assistants follow only the relations in effect today. "Today" is the UTC day everywhere, in the browser as on the server.
+
+## [2.216.0] - 2026-11-26
+
+### Added
+- Stakeholder roles can be reordered with up and down arrows in the card type editor; a card's Stakeholders tab and the role picker follow that order.
+- On a card's Stakeholders tab, roles that don't count toward data quality (Observer by default) now come last under **Following this card**, apart from the card's owners.
+
+### Fixed
+- Adding a stakeholder role to a card type you created no longer hides its **Responsible** and **Observer** roles and the people assigned to them; on upgrade, the roles and assignments that had disappeared come back.
+- A **Responsible** or **Observer** on a card of a type you created now gets that role's permissions, as on the built-in types.
+
+## [2.215.2] - 2026-11-26
+
+### Fixed
+- Workspace import no longer fails when the bundle holds a cost line, to-do, comment or other item saved with an empty text field, such as a cost line without a description (#1435).
+
+### Changed
+- The workspace import preview and result now say how many users will be (or were) created deactivated, and where to activate them.
+
+## [2.215.1] - 2026-11-26
+
+### Security
+- The frontend and edge nginx images now run **nginx 1.30.8**, which fixes CVE-2026-132779 (excessive CPU usage in TLS 1.3 when `ssl_early_data` is on). Turbo EA's nginx configuration does not switch that setting on, so no installation was exposed; the normal upgrade is enough.
+
+## [2.215.0] - 2026-11-26
+
+### Added
+- Custom languages: a **Community languages** block lists the language packs of the community library, with each one's coverage and the version it was made for, and installs or updates one in a click — checked like an imported file, added switched off, marked as community-provided and not reviewed.
+- An update from the community library keeps the strings you corrected by hand, unless you choose to replace them; the review table now shows where each translation came from.
+- `LANGUAGE_CATALOGUE_URL` (Helm `customLanguages.catalogueUrl`) sets the community library's address; empty switches the feature off.
+- MCP: `start_ai_translation` and `stop_ai_translation` run the server's AI translation job for a whole custom language in one call.
+- MCP: a custom language's English text that appears in many places is listed once by `get_untranslated_strings`, and one translation from `submit_translations` fills every untranslated string with the same English (never one already translated; `fill_identical=false` turns it off).
+
+### Changed
+- MCP: `start_ai_translation` is marked destructive and, for a job above the confirmation threshold, needs the preview's `confirm_token` to start; the token is valid only for the language and mode that were previewed.
+- MCP: `submit_translations` saves on its first call with no preview or confirm token, takes up to 2000 strings per call (`MCP_MAX_TRANSLATIONS_PER_CALL`), attaches the source hashes itself and answers with counts per section instead of every key.
+
+### Fixed
+- Importing a language pack the browser cannot read now says so, instead of reporting invalid JSON.
+
+## [2.214.0] - 2026-11-25
+
+### Added
+- Custom languages: administrators can add a language that does not ship with Turbo EA under **Settings → General** — in any script, right-to-left included — translate it, review and correct its strings, and offer it to users once it is ready.
+- A custom language also translates the names of card types, fields and their options, relations, stakeholder roles and the other labels stored in the metamodel.
+- Custom languages can be exported as a language-pack file (new and changed strings, all strings, the current translations, or a share pack without anything specific to your installation) and imported back after translating it anywhere; each string is checked and a report lists what was applied or rejected.
+- **Translate with AI** fills a custom language with the configured AI provider — only the new and changed strings by default, keeping manual corrections — so after an upgrade only what changed needs translating.
+- MCP: `list_custom_languages`, `get_untranslated_strings` and `submit_translations` let an AI assistant translate a custom language (cap `MCP_MAX_TRANSLATIONS_PER_CALL`, default 200).
+
+## [2.213.0] - 2026-11-24
+
+### Added
+- Card Layout editor: a **Hidden from filters** switch on a section keeps its fields out of the report, PPM board and portal filter rows by default, without removing them.
+- An **Add filter** chip at the end of a filter block's Fields row lists the fields not shown yet, searchable by field or section name, in the Portfolio, Flexible Portfolio, Capability Map and Lifecycle reports, the PPM board and the web portal filter dialog.
+- Added filter fields are remembered with each report and saved report (and in the PPM board's link), and **Clear all** keeps them while it clears their values.
+- **Add filter** also offers text, number and date fields: a text field filters on "contains", a number or percentage field on a min–max range and a date field on a from–to range, in the reports, the PPM board and the web portal filter dialog.
+- Cost fields can be added as number filters only by people who may see costs; a saved report or shared link carrying a cost filter narrows nothing for anyone else, and a web portal never filters on costs.
+- **View in inventory** from the Portfolio report does not carry text, number or date filters, which the inventory has no equivalent for.
+- Web portals: a **Visitor filter** column in the portal's display table chooses which filters visitors see, including the subtype, tags, relations and any shown field.
+- Web portal visitors can add more filters through **Add filter** (unless the portal switches it off), and their browser remembers the fields they added.
+- Web portal visitors can filter on text, number and date fields: "contains", a min–max range and a from–to range.
+
+### Changed
+- Web portal filters now take several values each and offer "(empty)" for cards with no value.
+- In a web portal's filter bar, tags picked from different tag groups must all match; tags from one group still match any of them.
+- The web portal editor's display table groups the fields under their card-layout sections, each with a checkbox per column that ticks or unticks the whole section; a section can be folded away.
+
+### Fixed
+- A web portal filter on a multiple-select field never matched any card.
+- A malformed tag or card id in a web portal filter returned an error instead of the cards.
+
+### Security
+- A web portal that hides tags no longer publishes the tag names nor accepts a tag filter.
+- The public card list of a web portal is rate limited.
+
+## [2.212.0] - 2026-11-23
+
+### Added
+- AI description suggestions are written in the language you use Turbo EA in.
+
+### Fixed
+- Applying an AI suggestion saves the description even when a suggested Hosting Type or other value no longer exists on the card type, and a save that fails is now shown instead of doing nothing.
+
+### Security
+- The translation library (i18next) is updated to a version that fixes a denial-of-service advisory (GHSA-6jcc-5g8w-32mx); Turbo EA did not use the affected function.
+
+## [2.211.0] - 2026-11-23
+
+### Added
+- The Layered Dependency View's filter menu lists relation types below card types: untick a relation type to take its lines off the view, along with the cards only those lines kept on it.
+- A card comment can be deleted from the Comments tab by its author and by anyone allowed to manage comments; its replies, its in-app notifications and its text in the history go with it, and the history records the deletion.
+
+### Fixed
+- Editing, deleting or posting a comment on a card you cannot see, or with a malformed id, now answers "not found" instead of an error or a refusal that confirmed the comment exists; a reply can no longer be attached to a comment on another card.
+- A card whose comments hold a reply thread four or more levels deep lists its comments again instead of showing none.
+
+## [2.210.0] - 2026-11-22
+
+### Added
+- An extension page can open a card in the side panel directly on the field, section or relation group to fill, as the data-quality score already does on the card page (UI SDK 1.37).
+
+## [2.209.0] - 2026-11-22
+
+### Added
+- A change an extension makes for a signed-in person can be recorded under that person's name, so the card history shows who applied it; changes an extension makes on its own keep showing System.
+
+### Security
+- Rolling back a change set that has no author, such as one an extension made, now needs the audit-log permission, as reading it already did.
+
+## [2.208.1] - 2026-11-21
+
+### Fixed
+- Going back from the EA Delivery tab to the Portfolio tab on the PPM page left the page link pointing at EA Delivery, so a reload or a shared link opened the wrong tab.
+
+## [2.208.0] - 2026-11-21
+
+### Added
+- A **Filters** section on the PPM portfolio narrows the board by related cards (with their sub-cards), tags and the initiatives' own fields; it starts folded, and the active filters are kept in the page link and listed in print and export headers.
+- The PPM portfolio now remembers its search, grouping, subtype, hierarchy and filters between visits, like the reports, and offers a Reset button to return to the defaults.
+
+### Changed
+- The PPM portfolio's tiles (initiatives, budget, schedule health) now follow the search, the subtype pick and the filters, on public portfolio portals too, so a portal set to a default subtype opens with the tiles for that subtype.
+
+## [2.207.1] - 2026-11-20
+
+### Fixed
+- Fields and subtypes an extension adds to a card type are no longer lost when that card type is saved in the metamodel editor or overwritten by a workspace import, and are restored automatically at startup if they were.
+
+## [2.207.0] - 2026-11-20
+
+### Added
+- AI assistants connected through the MCP server can use the operations of installed, licensed extensions (`list_extension_tools`, `call_extension_read`, `call_extension_write`), within the user's permissions. Extension configuration is not exposed.
+- MCP tools to create tags and tag groups (`create_tag_groups`) and to add, remove or replace the tags on cards (`set_card_tags`).
+- A clear button on each section of the grid filter panels.
+- The query strip above the Inventory can be folded.
+
+### Fixed
+- Fields an extension adds to card types could still be edited while that extension was disabled or unlicensed; they are now read-only until it is active again.
+- A query view with several lines no longer squeezes the Inventory grid to a single row.
+- Creating a tag group or tag through the API with an unknown group, mode or card type now returns 404 / 422 instead of a server error.
+
+## [2.206.0] - 2026-11-19
+
+### Security
+- **Making yourself an Observer no longer reveals a card's costs.** Cost fields on cards and relations were shown to anyone holding *any* stakeholder role on the card, even without the `costs.view` permission — and since anyone who can view a card can make themselves its Observer with one click, every user could reveal the costs of any card they could open ([#1412](https://github.com/vincentmakes/turbo-ea/issues/1412)). A stakeholder role now shows costs only when it is allowed to (see below), and the built-in **Observer** role is not.
+- **Cost values no longer reach a reader through a card's history or an activity feed.** A card's **History** tab, the dashboard's recent activity, the admin summary, **My Workspace** and a change batch read by its own author (including its rollback preview) all returned the old and new cost values of an edit to users who could not see them on the card itself.
+- **The Portfolio and Lifecycle reports no longer return cost fields** of cards and relations to users who may not see them on the card.
+- **Cost values can no longer be overwritten or wiped by a user who cannot see them** by adding the same relation again, through a bulk relation import (Excel, MCP) or with a bulk card edit that sends empty attributes; a bulk edit's preview no longer shows them either.
+- **A role denied View on a card type no longer gets that type's costs through `costs.view`** on the cards it still opens through a stakeholder role; the card already said it could not.
+
+### Added
+- **A stakeholder role's cost access is now a permission of the role.** Each role under **Admin → Metamodel → [card type] → Stakeholder Roles** has a new **card.view_costs** checkbox: holders see (and, with edit rights, change) the cost fields of their own cards without the app-level `costs.view` permission. On upgrade every existing role keeps showing costs, except Observer; a role you create afterwards starts without it. The editor warns on the Observer role that whatever it allows is open to everyone who can view the card.
+
+### Changed
+- **Check who may assign stakeholder roles.** A user who can manage stakeholders (`stakeholders.manage`, which Member has by default) can assign a role that shows costs to anyone, themselves included. Where costs must stay closed to them, remove that permission or untick **card.view_costs** on the roles they can assign.
+- A stakeholder whose role has no definition for its card type — the default Responsible / Observer of a custom card type whose roles were never set up — no longer sees that card's costs. Define the role under **Stakeholder Roles** and tick **card.view_costs**, or grant the user's role `costs.view`.
+- A workspace bundle exported before this release keeps the cost access its stakeholder roles had when it is imported (Observer excepted).
+
+## [2.205.3] - 2026-11-18
+
+### Security
+- The frontend and edge nginx images now run **nginx 1.30.7**, fixing the "nginx2root" vulnerabilities (CVE-2026-123007, CVE-2026-123633, CVE-2026-123634, CVE-2026-121810, CVE-2026-113425) and CVE-2026-118899, CVE-2026-125283, CVE-2026-120967 and CVE-2026-123640. Installs that use the built-in TLS (`TURBO_EA_TLS_ENABLED=true`) serve HTTP/2 and were exposed to the critical HTTP/2 remote code execution: run `docker compose pull && docker compose up -d` (or upgrade the Helm release) now. Reloading nginx is not enough.
+- The Azure Container Apps, Cloud Run, ECS Fargate and Terraform deployment examples now default to this release instead of 2.141.0, whose nginx is affected. Raise `ImageTag` / `image_tag` / `chart_version` on an existing deployment made from them.
+
+## [2.205.2] - 2026-11-17
+
+### Fixed
+- **A relation type's key is now shown in its edit dialog**, with a note that it is the `rel:` column name and the `relation_type` value in Excel exports and imports, so the key of a custom relation type can be found after it is created ([#1406](https://github.com/vincentmakes/turbo-ea/discussions/1406)).
+- **An Excel import no longer calls a relation type "unknown" when its `rel:` column is on the wrong sheet**: the preview now names the card type whose sheet the column belongs on ([#1406](https://github.com/vincentmakes/turbo-ea/discussions/1406)).
+- **A relation type's verb typed in the `Relations` sheet's `relation_type` column** is now reported with the key to enter instead ([#1406](https://github.com/vincentmakes/turbo-ea/discussions/1406)).
+
+## [2.205.1] - 2026-11-17
+
+### Fixed
+- Dragging a row in the project Gantt's task list now saves it: reorder work packages and tasks among their siblings, or move them into another work package or to the top level.
+
+## [2.205.0] - 2026-11-15
+
+### Added
+- Pictures in decision and SoAW sections: insert one with the toolbar button, by pasting or by drag-and-drop, then resize it and align it left, centre or right. Pictures show in the preview, the printed copy and PDF, the Word export and the history, and travel with a workspace transfer.
+- Links on selected text in decision and SoAW sections and in discussion comments: the Link button or Ctrl/Cmd+K sets, edits or removes a link to a web or e-mail address.
+- Inline code button in decision and SoAW sections and in comments; code block and sub-heading buttons in sections.
+- Tables in decision and SoAW sections: insert, select, add, move and delete rows and columns, header row, merge and split cells, and resizable columns, from the toolbar, a right-click menu in the table or the row and column handles beside it.
+- Diagrams on a decision: attach existing diagrams from a searchable picker; each shows its thumbnail and name, always as the diagram is now, and can change while the decision is a draft or in review.
+
+### Changed
+- The Word export of decisions and SoAWs keeps formatting and clickable links in lists, quotes and headings too, keeps code in a monospace font and writes tables as Word tables.
+- While editing decision or SoAW text, a click on a link places the caret; Ctrl/Cmd+click opens it.
+- Extension UI SDK 1.35: `sanitizeRichHtml` keeps a picture only when it is one stored in Turbo EA for a decision or a SoAW, and removes style tags, forms, media and every inline style other than a table's column widths and a cell's alignment.
+
+### Fixed
+- In the Word export, a nested list's text is no longer repeated in its parent item, a numbered list no longer counts nested items, and line breaks and code blocks keep their lines.
+- A web address pasted without a scheme (`www.…`) is linked with https, as a typed one is.
+
+### Security
+- Decision and SoAW text keeps only pictures stored in Turbo EA: a picture from any other address is removed when the text is saved and is never displayed.
+- Stored rich text keeps only the markup the editor writes: style tags, forms, media, address-taking attributes other than a link's or a stored picture's, and inline styles other than table widths and cell alignment are removed when it is displayed.
+
+## [2.204.0] - 2026-11-13
+
+### Added
+- **Initiative Report**: a **Report** button on a PPM initiative opens a report page of its overview, status reports, budget and costs, risks and schedule, with a toggle for each section (Risk Management alone gives a risk report), that prints or saves as PDF like the other reports ([#1398](https://github.com/vincentmakes/turbo-ea/discussions/1398)).
+- The Initiative Report exports to PowerPoint: a title slide with the initiative's details, then each section shown on its own slides, as it looks on the page.
+- The PPM Risk Management tab exports the risks shown to Excel and imports them back: a row with a Risk ID updates that risk, a row without one creates a risk, nothing is ever deleted, and a preview shows every row before anything is written ([#1398](https://github.com/vincentmakes/turbo-ea/discussions/1398)).
+- The PPM Risk Management tab has a filter panel (search, status, score band, owner), grouping by status, owner or score band, and columns you can freeze, reorder, show and hide, remembered in your browser.
+
+### Changed
+- A report export shows a spinner while it is built and a message if it fails.
+- The PPM Risk Management tab shows each risk's description and mitigation in full, wrapping long text instead of cutting it, with clickable web addresses ([#1398](https://github.com/vincentmakes/turbo-ea/discussions/1398)).
+
+### Fixed
+- Charts in a report printed or saved as PDF no longer show as white boxes in Apple Preview and on iPhone and iPad, and are no longer cut off.
+- The report **Print / Save as PDF** button now opens the print sheet in Safari on iPhone, iPad and Mac.
+- The PPM Budget & Costs charts no longer draw the labels of two nearly equal budget lines on top of each other.
+- A report printed in the dark theme now shows its title, print parameters and the Initiative Report's section headings and their icons, which printed light on the white page and could not be seen.
+- PowerPoint exports of reports with charts (Cost Analysis, Data Quality, the Initiative Report) made in Safari now include the charts, which came out blank.
+
+## [2.203.4] - 2026-11-13
+
+### Fixed
+- An Initiative card no longer shows the SoAW tab to a role that cannot view SoAW documents, and the tab's New SoAW and delete actions follow the SoAW permission instead of the right to edit the card ([#1400](https://github.com/vincentmakes/turbo-ea/issues/1400)).
+- EA Delivery opens for a role that can view architecture decisions but not SoAWs, lists only the kinds of artefact the role may view, and offers to create only the kinds it may create; its tab in PPM follows the same rule instead of opening onto a failed page.
+
+## [2.203.3] - 2026-11-13
+
+### Fixed
+- The card preview panel asks before discarding unsaved edits when you preview another card, close the panel or leave the page ([#1397](https://github.com/vincentmakes/turbo-ea/issues/1397)).
+
+## [2.203.2] - 2026-11-12
+
+### Fixed
+- The Cost report counts an Initiative's Budget and Actual Cost for the current fiscal year only — its PPM budget lines for that year and its cost lines dated in it — instead of the total across all years, and dashboard tiles summing an Initiative's Budget or Actual Cost now show the year's figure too ([#1362](https://github.com/vincentmakes/turbo-ea/discussions/1362)).
+- The Cost report's help icons open on a tap, so they work on an iPad and other touch screens, and tapping a note beside a card's name shows the note instead of opening the card.
+- With the PPM module on, the Cost report marks an Initiative whose Budget or Actual Cost is a figure typed on the card (it has no PPM lines) and therefore counts in full; a calculated figure is taken as it is.
+- With the PPM module on, the Cost report labels an Initiative's Budget and Actual Cost "(PPM)" where a cost field or cost source is picked.
+- Dashboard trends of tiles summing or averaging an Initiative's Budget or Actual Cost restart once, instead of showing a drop that never happened.
+
+## [2.203.1] - 2026-11-12
+
+### Fixed
+- Excel import clears a lifecycle date whose cell was emptied, even when the row is left with no lifecycle date at all, and leaves a date untouched when the sheet omits its `lifecycle_` column instead of clearing it ([#1393](https://github.com/vincentmakes/turbo-ea/issues/1393)).
+
+## [2.203.0] - 2026-11-12
+
+### Added
+- **MCP step links on process flows**: two new tools let an AI assistant read the steps of a draft process flow with their linked cards (`get_process_flow_elements`) and link them to Applications, Data Objects, IT Components, Organizations and called Business Processes (`link_process_flow_elements`), with the usual dry-run preview ([#1390](https://github.com/vincentmakes/turbo-ea/discussions/1390)).
+
+### Changed
+- MCP tools refuse an argument they do not take, naming it and listing the valid ones, instead of silently ignoring it.
+
+### Fixed
+- Links returned by MCP tools open the address the instance is reached at when `MCP_PUBLIC_URL` names it and `TURBO_EA_PUBLIC_URL` is unset or left at a local address such as the `http://localhost` that `.env.example` ships, instead of pointing at localhost.
+- Linking a step of a draft process flow refuses a card of the wrong type for that link (an IT Component as the step's Application, for example), a value that is not a card id, and an archived card, instead of storing them; such a link could make approving the draft fail. A draft that already links a card archived since stays editable and approvable.
+
+## [2.202.0] - 2026-11-12
+
+### Changed
+- **MCP BPMN import saves a draft**: `import_bpmn` no longer submits and publishes the diagram it imports; it saves it as a draft, based on the published flow when there is one, and returns the draft's revision and a link that opens it in the editor ([#1390](https://github.com/vincentmakes/turbo-ea/discussions/1390)).
+
+### Added
+- **MCP process-flow tools**: `import_bpmn` can update an existing draft in place (`draft_version_id`) or start a new draft from a chosen version (`based_on_version_id`), and four new tools list and read a process's flow versions (`list_process_flow_versions`, `get_process_flow_version`) and submit or approve a draft as separate steps (`submit_process_flow`, `approve_process_flow`) under the usual BPM permissions.
+
+### Fixed
+- Notifications and to-dos about a process flow being submitted, approved, rejected or withdrawn open the card's Process Flow tab on the Drafts or Published sub-tab instead of the Card tab.
+
+## [2.201.2] - 2026-11-11
+
+### Fixed
+- The role marked as default in Users & Roles is now applied when a user is created from the application: the Create user dialog opens with it selected, and a user invited from a card's Stakeholders tab receives it instead of always becoming a Member ([#1388](https://github.com/vincentmakes/turbo-ea/issues/1388)).
+
+## [2.201.1] - 2026-11-11
+
+### Fixed
+- Azure Hosted OpenAI works with the endpoint the Azure portal shows for newer deployments, the one ending in `/openai/v1/`: Test Connection, AI suggestions and TurboLens no longer fail with 404, and the API Version field is switched off for it because that endpoint takes none ([#1386](https://github.com/vincentmakes/turbo-ea/issues/1386)).
+- A Provider URL pasted with a trailing `/openai` or as a deployment's full target URI is accepted.
+- An Azure 404 in Test Connection says what to check — the Provider URL and whether API Version holds an API version rather than the model's version — instead of always reporting a missing deployment.
+
+## [2.201.0] - 2026-11-11
+
+### Changed
+- **History of decisions and SoAWs** opens from a **History** button at the top of the page, in one view with the timeline and the selected version (or what changed in it) side by side; the side panel now holds the discussion only.
+- **Mentions**: the **@** list shows each card's type, icon, subtype and parent and each decision's reference, title and standing, lists the decision's linked cards and the document's signatories, decision makers and participants first, and a **Browse…** entry and a **Mention…** toolbar button open the standard pickers to insert several mentions at once.
+- **Discussion sections**: a thread is tagged to a section with a chip instead of the *About* dropdown, and chips at the top of the discussion, each with its thread count, filter the threads by section; every section shows a chat icon beside its heading (its open-thread count, or muted once all are resolved) that opens the discussion on it with the section already selected for a new comment.
+- **Deleted comments** in the discussion of decisions and SoAWs shrink to one small line with their author and date, and a thread whose first comment is deleted can no longer be replied to, resolved or reopened; the replies already there stay.
+
+## [2.200.1] - 2026-11-11
+
+### Fixed
+- A card whose children are all archived can be archived or deleted again: the dialog no longer asks for a child strategy it does not offer. Archived children stay under an archived parent, so restoring both brings the hierarchy back, and are detached — never deleted — when the parent is deleted ([#1382](https://github.com/vincentmakes/turbo-ea/issues/1382)).
+- When a card has children the dialog cannot list, such as cards of a type you may not view, the archive and delete dialog now shows the child strategy choices instead of only an error.
+
+## [2.200.0] - 2026-11-10
+
+### Added
+- **Discussion on decisions and SoAWs** ([#1376](https://github.com/vincentmakes/turbo-ea/discussions/1376)): threads with replies, tagged to a section, resolved and reopened in a panel beside the document; the discussion stays open in review and after signing, and requesting signatures, signing or rejecting warns about open threads.
+- **Mentions**: type **@** in a decision or SoAW to mention a card or another decision, and in a comment to mention a colleague; a card the reader may not see reads *Restricted card* everywhere.
+- **Mentioned in** lists, on a card's ADRs tab and on a decision's preview, the decisions and SoAWs that mention them; the decision editor offers **Link this card** for a mentioned card that is not linked.
+- **History** of decisions and SoAWs: a timeline of everything that happened to the document, a version each time a draft is saved with changes, word-by-word comparison of two versions, and restoring an earlier version onto a draft.
+- Two notification types: **Comments on decisions and SoAWs** and **Mentions in discussions**.
+- Permissions `adr.comment` and `soaw.comment` (on for members and admins, off for viewers); a document's signatories can always comment on it.
+- MCP: `get_document_discussion`, `get_document_history` and `add_document_comment` read and post the discussion and read the timeline of a decision or SoAW.
+- The demo dataset (`SEED_DEMO=true`) shows open, resolved and rejection threads, mentions and three versions of a draft on its decisions, and an open thread on a SoAW; an existing demo install gets them once on its next start.
+
+### Changed
+- Review events of decisions and SoAWs (sent for review, signed, recalled, rejected) are now kept, and recent activity shows them to readers who may open the document.
+- A rejection reason opens a thread in the discussion and a signing note becomes a comment, so neither is lost when signatures are recalled; signing a SoAW can now carry a note.
+- Any signatory holding the sign permission may reject a SoAW, as for decisions.
+- The decision editor links cards through the standard card picker.
+
+### Fixed
+- Review events of decisions and SoAWs were shown live but never stored.
+- A signer's note was wiped when signatures were recalled.
+
+## [2.199.0] - 2026-11-10
+
+### Added
+- **The decision register shows what is in force** ([#1376](https://github.com/vincentmakes/turbo-ea/discussions/1376)): every signed decision has a standing — Scheduled, In force, In force (amended), Superseded, Revoked or Expired — worked out from its dates, its revisions and the decisions that act on it, never set by hand; the register gains a Standing column, filter and grouping, and an **In force** preset.
+- Decisions link to each other by kind — **Replaces**, **Amends**, **Revokes** or **Relates to**, with an optional note for partial cases — shown on both decisions and taking effect once the acting decision is signed and effective.
+- A signed decision is revoked or replaced through a new signed decision: **Revise → Replace with a new decision** or **Revoke** opens a pre-filled draft.
+- An amended decision offers **Create consolidated revision**, a revision that folds the amendment in, names the amending decision and carries a change summary.
+- Decisions carry a **Decided on**, an **Effective from** and an optional **Valid until** date: a decision not yet effective is Scheduled, one past its date is Expired.
+- Decisions record their **decision makers** and **participants**, as users or plain names, separately from the signatories; **Add decision makers** adds them as signatories in one click.
+- Files can be attached to a draft decision, with the same formats and 20 MB limit as card attachments; they lock with the decision and carry into its revisions.
+- **Record as decided** enters a decision taken outside Turbo EA without signatures, labelled Recorded; it needs the new `adr.record` permission (Admin role by default) and is logged in the Security & admin log.
+- The author of a decision is notified when a signed decision replaces, amends or revokes it (**ADR Standing Changed**).
+- The register has Decided on, Effective from, Valid until and Decision makers columns, and a **Show earlier revisions** switch.
+- The decisions spreadsheet export adds the standing, the three dates, decision makers, participants and the replaces / amends / revokes / consolidates links; the Word and PDF exports show the dates, people, linked decisions, file names and the recorded line.
+- Statements of Architecture Work follow the same revision rules as decisions: one open revision at a time, a banner on an earlier revision pointing to the current one, and a revisions strip.
+- MCP: a `revise_adr` tool starts the next revision of a signed decision; `list_adrs` filters by standing; `create_adr` and `update_adr` take typed links, dates, decision makers and participants.
+- Extension SDK 1.17: decisions read through the decisions bridge carry their standing, whether they are the current revision, their decided-on / effective-from / valid-until dates and whether they were recorded rather than signed.
+- UI SDK 1.34: decision panels and the `adr.header` slot receive the decision's standing and whether it is the current revision.
+
+### Changed
+- A revision keeps its decision's number, shown as *ADR-012 · Rev 2*; decisions revised earlier keep the numbers they were issued and read as one decision.
+- The register, a card's ADRs tab and the initiative views list the current revision of each decision (and a revision being drafted); earlier revisions show a banner pointing to the current one.
+- A decision or SoAW sent for review can no longer be edited: recall the signatures first. Only its linked cards (a SoAW's initiative) can still change.
+- Extension panels on a decision are read-only whenever it is not a draft (UI SDK 1.34).
+- Signatures can only be requested from a draft decision, and from a draft or approved SoAW.
+- A rejection returns a decision or SoAW to draft without changing its revision number.
+- Only draft SoAWs can be deleted.
+- MCP `list_adrs` and `list_soaws` hide earlier revisions by default (`include_earlier` adds them).
+- Related decisions on a decision are shown as **Relates to** links; TurboLens assessment references on decisions are no longer stored.
+
+### Fixed
+- A signed decision or SoAW could be revised twice in parallel, after which its revision list failed to load.
+- Related decisions were stored but never shown.
+- Signing, recalling or rejecting one decision or SoAW could close the signature to-dos of another with the same name or reference.
+
+## [2.198.2] - 2026-11-10
+
+### Fixed
+- AI suggestions work with OpenAI-compatible servers that refuse JSON mode or a custom temperature — LM Studio, and gateways in front of it such as Bionic — whatever form their error takes: the request is sent again without the refused parameter, with no setting to change ([#1372](https://github.com/vincentmakes/turbo-ea/discussions/1372)).
+- **Test Connection** for OpenAI-compatible and Azure OpenAI providers sends the same request a suggestion does, so it no longer passes while every suggestion is refused, and it names any parameter the provider does not accept.
+- An AI answer that wraps its JSON in a sentence or in the model's reasoning is read correctly instead of producing an empty suggestion.
+
+## [2.198.1] - 2026-11-10
+
+### Fixed
+- In the Layered Dependency View, a card keeps its type line when another **Show on card** option such as Alias is ticked beside it: the type is the first of the card's two lines instead of disappearing as soon as anything else is shown (#1377).
+
+## [2.198.0] - 2026-11-10
+
+### Changed
+- Inventory relation columns are now one per relationship, headed by its verb and card type (*uses IT Component*), so two relation types between the same card types, or the two directions of a self-referencing one, each get their own column; saved views and layouts keep their relation columns.
+
+## [2.197.0] - 2026-11-10
+
+### Added
+- In a query view, click a card type in the query string to add a column after Name listing, for each row, the cards at that step that made it match — such as the Applications and the end-of-life IT Components behind each Organization; click it again to remove the column, and the choice is saved with the view.
+
+## [2.196.0] - 2026-11-10
+
+### Added
+- Query views can combine several query lines — AND within a group, OR between groups — so one view can list several card types, such as Applications and Organizations together; add a line with the plus in the inventory query builder, or through the MCP server with `all_of` / `any_of`.
+- Query views can filter on end-of-life status — End of Life, Approaching EOL, Supported, Unknown or none — at the start card or at any relation step, such as *Applications that use an IT Component at End of Life*; the Views list shows how many conditions a query view has.
+- An **Inventory views** dashboard widget lists your saved inventory views — all you can open, your own or those shared with you, optionally query views only — and opens one in a click.
+
+## [2.195.0] - 2026-11-09
+
+### Added
+- **Multi-hop query views in the inventory**: a saved view can carry a chain of relations with lifecycle, subtype, field-value, approval-status, data-quality band, tag and specific-card conditions (with an *Include sub-cards* switch) at each step — such as *Organizations that use an active Application which an On Track Initiative affects* — re-run every time the view opens; build or edit one with the query builder above the grid (**New query view** in the Views tab), or have an assistant create it through the MCP server ([#1366](https://github.com/vincentmakes/turbo-ea/discussions/1366)).
+- Four MCP tools, `query_cards`, `list_inventory_views`, `save_inventory_view` and `list_tag_groups`, answer multi-hop questions in one call and save the query as an inventory view.
+- A `/inventory?view=<id>` link opens a saved inventory view directly.
+
+### Fixed
+- A saved view's OData feed now returns only the cards its query selects.
+
+## [2.194.0] - 2026-11-08
+
+### Added
+- **Layer boxes in the Layered Dependency View follow their cards**: a layer box (and a box of grouped relations) grows by itself as you drag a card against its edge, so cards can be moved beyond where the box first ended, and shrinks back as you move the card back, never below its original size; Create diagram keeps the size ([#1295](https://github.com/vincentmakes/turbo-ea/issues/1295)).
+
+### Changed
+- **Relation values include yes/no details**: with "Show relationship values" on, the Layered Dependency View lists every ticked yes/no detail after the verb, so a CRUD relation reads *CRUD [Create · Read]* instead of a bare *CRUD* ([#1285](https://github.com/vincentmakes/turbo-ea/issues/1285)).
+- **Long relation labels wrap instead of being cut off** in the Layered Dependency View: a label too long for one line continues on a second line, the values below the verb, so *is supported by [Create · Read · Update · Delete]* reads in full.
+
+## [2.193.0] - 2026-11-06
+
+### Added
+- Inventory: **Parent** in the Group by menu shows cards as a tree, alone or within any grouping; a child whose parent is elsewhere shows its ancestors before its name.
+- Inventory: a level stepper next to Group by expands or collapses the parent tree one level at a time.
+
+## [2.192.0] - 2026-11-06
+
+### Added
+- Cost Report and Capability Map: an **Attribution** choice (Full or Split equally) decides how a related card linked to several cards is counted; shared sources are marked, and the choice is saved with the report ([#1362](https://github.com/vincentmakes/turbo-ea/discussions/1362)).
+- The `get_cost_treemap` and `get_capability_heatmap` MCP tools take the same `attribution` option.
+
+### Fixed
+- The Cost Report's Total Cost no longer adds a related card once per card it links to; it counts each related card once.
+- Grouping the cost treemap by a related type lists a card under every group it links to, in a fixed order, instead of one arbitrary group.
+
+## [2.191.0] - 2026-11-05
+
+### Added
+- The six built-in stakeholder roles now come with a default description in every language, filled in on existing workspaces wherever the role has none.
+
+### Fixed
+- The card type drawer's Save button now also saves a stakeholder role being edited on the Stakeholder roles tab.
+- Clearing a stakeholder role's description and saving now removes it, instead of keeping the old text.
+- A translation you entered for a built-in stakeholder role's name or description is no longer overwritten when the server restarts.
+
+## [2.190.0] - 2026-11-05
+
+### Added
+- A field's help text is now shown while a card is read, as an info icon beside the field's label, and as a tooltip on the field's column header in the Inventory.
+- Stakeholder role descriptions are shown to users: as an info icon beside the role on a card's Stakeholders tab, under the role's name in the role picker, on the role's Inventory column header, in My roles and in the stakeholder directory; descriptions can be translated per language ([#1351](https://github.com/vincentmakes/turbo-ea/discussions/1351)).
+- Admin → Metamodel → Lifecycle phases lets administrators explain what each lifecycle phase means in their organisation, per language; the text appears as an info icon beside the phase on every card's Lifecycle section ([#1351](https://github.com/vincentmakes/turbo-ea/discussions/1351)).
+- Each lifecycle phase comes with a default explanation in every language; administrators can edit or clear it under Admin → Metamodel → Lifecycle phases.
+
+### Changed
+- The collapsible **Help** note under a field while editing a card or answering a survey is replaced by the same info icon shown beside the field when reading, so help looks and works the same in both modes.
+
+### Fixed
+- Role names in My roles, the stakeholder hover card and the stakeholder directory now follow the user's language.
+
+## [2.189.0] - 2026-11-05
+
+### Added
+- The task list in an initiative's Gantt tab can be sorted by title, completion, responsible, start date or end date by clicking a column header; nested work packages and tasks stay under their parent.
+
+### Fixed
+- The expand/collapse arrow in the Gantt task list no longer shows as an emoji play button on iOS Safari.
+
+## [2.188.0] - 2026-11-04
+
+### Added
+- Custom EOL products: when endoflife.date has no entry for a product, define it yourself with its release cycles and link cards to it like any endoflife.date product. Its status shows on the card, in the inventory's End of life column, in the EOL report and in the data quality figures.
+- Define a custom EOL product straight from a card's End of Life section, through a quiet link under the product search that opens the form with the card's name (or what you typed) filled in, and add a missing cycle from the cycle list.
+- Settings → EOL → Custom products: one row per product with its cycle count, latest cycle and version, worst status and linked cards, with filters, column freeze and reorder. Click a product to open a side panel where its details and release cycles are edited in place. A product or a cycle that cards still link cannot be deleted; rename the cycle instead, and its cards move with it.
+- The product panel's Contribute tab drafts the product's endoflife.date file, with a readiness checklist, the category and a release policy summary saved on the product, and opens it on GitHub so you can contribute the product from your own account.
+- "Switch to endoflife.date product…" moves a custom product's cards onto endoflife.date once it tracks the product, cycle by cycle; the grid points out custom products that endoflife.date now appears to cover.
+- The EOL report's Source filter and badges distinguish custom products from endoflife.date and from dates entered by hand.
+- A custom EOL product's description can be suggested by AI, like a card's, when AI suggestions are enabled.
+- End of Life can be tracked on any card type, custom ones included: turn on the End of Life section in the type's card layout and the type joins the card section, the EOL report, coverage figures, dashboards, the inventory column, bulk linking and the extension SDK's EOL status. It stays on by default for Applications and IT Components only.
+
+### Changed
+- The data quality and dashboard end-of-life coverage label "Linked to endoflife.date" now reads "Linked to an EOL product", since a link to a custom product counts too.
+- A card's End of Life status chip follows the same rule as the EOL report, the inventory column and the dashboards: Supported, Approaching EOL (within six months of the EOL date, or once active support has ended) or End of Life. The card no longer shows a "Security fixes only" status of its own.
+- A cycle whose active support is marked as already ended counts as Approaching EOL until its end of life, as endoflife.date treats it, on custom and endoflife.date products alike.
+- Every custom EOL cycle now needs an End of life value: a date, No end of life announced, or Already ended. Active support may stay unknown.
+- The card's End of Life section only offers Link, Change and Unlink to users who may edit the card.
+
+### Fixed
+- The card layout's End of Life switch showed the section as visible on card types where it never appeared; it now shows the section's real state.
+
+## [2.187.0] - 2026-11-04
+
+### Added
+- EA principles can be exported to Excel and imported back from Admin → Metamodel → EA Principles: a re-import updates the principles you edited, skips the unchanged ones and creates the new ones, with a preview of every change before anything is saved.
+- Every EA principle now has a reference number (P-001, P-002, …), shown next to its title; existing principles are numbered on upgrade.
+- Architecture decisions can be exported to Excel and imported from GRC → Governance → Decisions: the export follows the current filters, and the import creates a draft decision per row, linking cards by name and related decisions by reference, while skipping decisions that already exist.
+
+## [2.186.7] - 2026-11-04
+
+### Fixed
+- AI suggestions and portfolio insights work again with Anthropic Claude models that no longer accept a custom temperature, and Test Connection now fails or passes the same way a real suggestion does.
+- When the AI provider refuses a request, the error now says so and gives the provider's reason instead of reporting the provider as unreachable.
+
+## [2.186.6] - 2026-11-02
+
+### Changed
+- The dashboard's to-do, active-user and data-quality tiles use the same green as every other success indicator; it was a near-identical shade of its own.
+- A few near-identical shades were merged into the palette colour they stood next to: the matrix report's diagonal highlight in light mode, the extension-update notification orange, the timeline's reset mark, the ink, rules and secondary text of printed reports, the approved-signature fill, and the BPMN properties panel's dark surface. None of them differs by more than a barely perceptible step.
+
 ## [2.186.5] - 2026-11-02
 
 ### Fixed
@@ -898,7 +1839,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- **`cosign verify` on a published image or chart no longer fails with *no signatures found* on an up-to-date client — and the documentation now says which client that is.** Every image since 1.37.0 and every Helm chart is signed, but in the Sigstore *bundle* format that cosign 3 writes (the publish workflow moved to cosign 3 with a routine installer update in June); cosign 2.5 and older cannot see that format and reported the images as unsigned, while nothing in the manual mentioned a minimum version. The Supply Chain page, the README and the release checklist now state the floor — **cosign 2.6 or newer, or any 3.x** — explain the format and show how to inspect what is attached to an image, and the Supply Chain page is available in all ten languages. Every publish additionally verifies its own signature with cosign 2.6 before it is reported green, so a future change of format fails the build rather than an operator's deployment. ([#1136](https://github.com/vincentmakes/turbo-ea/issues/1136))
+- **`cosign verify` on a published image or chart no longer fails with *no signatures found* on an up-to-date client — and the documentation now says which client that is.** Every image since 1.37.0 and every Helm chart is signed, but in the Sigstore *bundle* format that cosign 3 writes (the publish workflow moved to cosign 3 with a routine installer update in June); cosign 2.5 and older cannot see that format and reported the images as unsigned, while nothing in the manual mentioned a minimum version. The Supply Chain page and the release checklist now state the floor — **cosign 2.6 or newer, or any 3.x** — explain the format and show how to inspect what is attached to an image, and the Supply Chain page is available in all ten languages. Every publish additionally verifies its own signature with cosign 2.6 before it is reported green, so a future change of format fails the build rather than an operator's deployment. ([#1136](https://github.com/vincentmakes/turbo-ea/issues/1136))
 - **Helm chart 2.141.0 is signed.** The first chart release was pushed and then failed at the signing step, and was the very example the Kubernetes guide used for `cosign verify`. The chart workflow can now sign an already-published version on request, the guide's example names no particular version, and 2.141.0 is signed from `main` (its certificate identity is the branch, not the tag; the documented `--certificate-identity-regexp` accepts both).
 
 ## [2.147.2] - 2026-09-21
@@ -3787,7 +4728,6 @@ Finishes the TurboLens CVE scanner removal that started in `1.11.1`. The CVE fea
 - **`security_cve` from the Risk `source_type` enum.** The Pydantic `SourceLiteral` in `schemas/risk.py` still listed the dead source variant — meaning `/risks?source_type=security_cve` was still accepted by FastAPI's request validator even though migration 084 had purged every row carrying it. Drops the literal, regenerates `docs/api/openapi.json` to match. The Risk model's docstring loses its "promoted from a TurboLens CVE / compliance finding" line for the same reason.
 
 ### Fixed
-- **README + CLAUDE.md feature claims.** The README's TurboLens bullet still advertised "On-demand CVE scans (NIST NVD-backed with deterministic probability scoring)" as a shipping feature, and the EA Risk Register bullet still mentioned "promote-from-finding for CVE and compliance findings". CLAUDE.md likewise listed `list_cve_findings` in the MCP cluster description with a stale tool count of 26. Both files now describe the post-removal reality.
 - **Frontend comments referencing a CVE scan card and CVE gating.** `SecurityScanCard.tsx`'s file header claimed "Used twice on the Security Overview: once for the CVE scan, once for the compliance scan" — there is only one usage now. `ComplianceTab.tsx` had a paragraph explaining why CVE scanning lived behind the AI gate. Both removed.
 - **`54_grc_compliance` screenshot was capturing the wrong sub-tab.** PR 558 added a `nth: 5` click into the inner Compliance sub-tab on `/grc?tab=compliance` based on the assumption that the order was `[3 outer GRC tabs, Overview, CVEs, Compliance]`. The CVEs sub-tab no longer exists, so the actual order is `[3 outer, Overview, Compliance]` (index 4). Index 5 silently no-oped via the `try/catch` in `capture.ts`, so every capture since PR 558 has been the Overview pane, not the Compliance register. Corrected to `nth: 4`.
 
@@ -4368,7 +5308,6 @@ This release is a stress-test pass: shaking out a real-world large-dataset workf
 - **PR template adds a `Type` checkbox row and a free-text `Test plan` section** above the existing 10-item conventions checklist. The checklist is unchanged — it already covered CLAUDE.md's permission-check, migration, async, i18n, and screenshot requirements.
 
 ### Changed
-- **README ServiceNow callout updated and linked to the new integration-tester issue template** (the SSO half of the prior callout had already been resolved earlier in the `0.x` line). SSO and ServiceNow are both shipping; the maintainer just has limited access to real-world identity providers and ServiceNow instances, so volunteer testers in those environments are the bottleneck on integration-bug feedback.
 - **Rewrote the user-manual installation guide to match the actual deployment.** `docs/getting-started/setup.md` (and all 7 locale variants) had drifted significantly: it documented installation via a non-existent `docker-compose.db.yml` file and pinned `0.65.3` as the version-pinning example. The page now describes the canonical `docker compose pull && docker compose up -d` flow from GHCR images, the `--profile ai` and `--profile mcp` opt-ins, the `SEED_DEMO` / `SEED_BPM` / `SEED_PPM` / `RESET_DB` seed flow, the 0.71.0 direct-HTTPS env vars, and points readers at `docs/admin/supply-chain.md` for cosign verification. The Quick Reference table is rebuilt around the actual commands (no stray `--build` flags in production rows).
 - **Expanded the user-manual first page to cover the platform's actual surface.** The Key Concepts table on `docs/index.md` (and all 7 locale variants) now defines Inventory, Reports, PPM, TurboLens, EA Delivery, ADR, Risk Register, Web Portal, MCP Server, and RBAC alongside the existing Card / Card Type / Relationship / Metamodel / Lifecycle / BPM / SoAW rows. Operators landing on the index page can now see what the project ships without having to discover each feature by clicking through the nav.
 
@@ -4414,7 +5353,7 @@ This release is a stress-test pass: shaking out a real-world large-dataset workf
 
 ### Changed
 - **Production and development Docker Compose are now explicitly separated.** The root `docker-compose.yml` is now production-only and pulls published GHCR images without any `build:` sections, while the new `dev/docker-compose.dev.yml` adds local source builds for `backend`, `frontend`, and `mcp-server` only when developers opt in. The Docker publish workflow now builds all three images from the root multi-target `Dockerfile`, and `latest` tagging is delegated to `docker/metadata-action`'s safe automatic semver handling so older hotfix tags can no longer overwrite the current `latest` image.
-- **Docker helper files are now grouped by role.** The test-only PostgreSQL harness moved to `test/docker-compose.test.yml`, with a short README beside it, and the Makefile now exposes symmetric production shortcuts (`pull-prod`, `up-prod`, `down-prod`) alongside the existing development helpers.
+- **Docker helper files are now grouped by role.** The test-only PostgreSQL harness moved to `test/docker-compose.test.yml`, and the Makefile now exposes symmetric production shortcuts (`pull-prod`, `up-prod`, `down-prod`) alongside the existing development helpers.
 
 ## [0.65.3] - 2026-05-04
 
@@ -4934,7 +5873,7 @@ This release is a stress-test pass: shaking out a real-world large-dataset workf
 ## [0.34.1] - 2026-03-12
 
 ### Added
-- Installation & Setup guide in README and user documentation covering seed demo data (BPM, PPM), Docker Compose options (embedded vs external database), environment configuration, and optional AI/MCP profiles — available in all 8 supported languages
+- Installation & Setup guide in the user documentation covering seed demo data (BPM, PPM), Docker Compose options (embedded vs external database), environment configuration, and optional AI/MCP profiles — available in all 8 supported languages
 
 ## [0.34.0] - 2026-03-12
 
@@ -4960,7 +5899,6 @@ This release is a stress-test pass: shaking out a real-world large-dataset workf
 
 ### Changed
 - Added MCP server conventions, ADR and file attachment routes, and missing env vars to CLAUDE.md
-- Fixed DrawIO version in README (v29.5.1 → v26.0.9) and expanded environment variables table
 - Added MCP server tests and docs build validation to CI pipeline
 - Added version bump, i18n, and docs update reminders to PR template checklist
 - Set mkdocs.yml site_url to actual docs domain instead of placeholder
@@ -5180,7 +6118,6 @@ This release is a stress-test pass: shaking out a real-world large-dataset workf
 
 ### Added
 - MCP Integration admin documentation page with full setup guide, tool reference, security details, and troubleshooting (all 7 locales)
-- MCP Server section in README with feature description and project structure entry
 - MCP glossary term added to all 7 locale glossaries
 - Navigation entry for MCP Integration in mkdocs.yml with translated labels for all 6 non-English locales
 
@@ -5256,8 +6193,6 @@ This release is a stress-test pass: shaking out a real-world large-dataset workf
 ### Changed
 - User manual introduction rewritten for all users (architects, analysts, admins) instead of only executives and decision makers
 - Expanded AI-powered descriptions benefit to cover commercial LLM providers and confidence scoring
-- README AI section updated to list all supported LLM providers and admin controls
-- README SSO section updated to list all supported identity providers (Microsoft Entra ID, Google Workspace, Okta, Generic OIDC) and removed outdated untested warning
 
 ## [0.22.1] - 2026-02-27
 

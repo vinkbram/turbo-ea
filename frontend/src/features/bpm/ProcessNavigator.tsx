@@ -20,7 +20,8 @@ import { alpha, useTheme, type Theme } from "@mui/material/styles";
 import Typography from "@mui/material/Typography";
 import LinkifiedText from "@/components/LinkifiedText";
 import ElementTypeChip from "./ElementTypeChip";
-import { elementTypeInfo } from "./elementTypes";
+import { elementTypeInfo, splitLaneRows } from "./elementTypes";
+import InheritedOrgChips from "./InheritedOrgChips";
 import { calledProcessPath } from "./calledProcess";
 import { useLinkTypeColors } from "./useLinkTypeColors";
 import TextField from "@mui/material/TextField";
@@ -91,6 +92,7 @@ import type {
 } from "./ProcessNavigatorContext";
 import type { ProcessElement, ProcessFlowVersion } from "@/types";
 import { readableTextColor } from "@/lib/color";
+import { useReadableColor } from "@/hooks/useReadableColor";
 import {
   BPM_AUTOMATED_STEP_TINT,
   BPM_CALLED_PROCESS_COLOR,
@@ -1143,6 +1145,13 @@ function DrawerSteps({
                             }}
                           />
                         ))}
+                        {/* Inherited from the step's pool or lane: read-only,
+                            outlined, with "from lane X" on hover. */}
+                        <InheritedOrgChips
+                          organizations={el.inherited_organizations}
+                          // Stryker disable next-line ObjectLiteral,StringLiteral: the denser chip size is presentation
+                          chipSx={{ height: 20, fontSize: "0.65rem" }}
+                        />
                       </Box>
                     </Box>
                   </Box>
@@ -1353,7 +1362,8 @@ function FlowPreviewDialog({
       .then((flow) => {
         if (cancelled) return;
         setBpmnXml(flow.bpmnXml);
-        setElements(flow.steps);
+        // The viewer draws the pools' and lanes' link dots too.
+        setElements([...flow.steps, ...(flow.lanes ?? [])]);
       })
       .catch((err) => {
         if (!cancelled) setError(failureMessage(err, "common:errors.generic"));
@@ -1452,6 +1462,9 @@ function DrawerApps({
   const theme = useTheme();
   const { t } = useTranslation(["bpm", "common"]);
   const subtypeLabel = useCardSubtypeLabel();
+  // The configured type colour the source carries (the app reads it from the
+  // metamodel; a portal has none and gets the default palette).
+  const appColor = useNavigatorSource().typeColors?.application || CARD_TYPE_COLORS.Application;
   const apps = useMemo(
     () => Array.from(node.deepUniqueApps.values()).sort((a, b) => a.name.localeCompare(b.name)),
     [node],
@@ -1486,7 +1499,7 @@ function DrawerApps({
             "&:hover": { bgcolor: "action.hover" },
           }}
         >
-          <MaterialSymbol icon="apps" size={18} color={CARD_TYPE_COLORS.Application} />
+          <MaterialSymbol icon="apps" size={18} color={appColor} />
           <Box sx={{ flex: 1, minWidth: 0 }}>
             <Typography variant="body2" sx={{ fontWeight: 500, fontSize: "0.85rem" }}>
               {app.name}
@@ -1523,6 +1536,8 @@ function DrawerData({
 }) {
   const theme = useTheme();
   const { t } = useTranslation(["bpm", "common"]);
+  const dataColor =
+    useNavigatorSource().typeColors?.data_object || CARD_TYPE_COLORS.DataObject;
   const dataObjs = useMemo(
     () => Array.from(node.deepDataObjects.values()).sort((a, b) => a.name.localeCompare(b.name)),
     [node],
@@ -1557,7 +1572,7 @@ function DrawerData({
             "&:hover": { bgcolor: "action.hover" },
           }}
         >
-          <MaterialSymbol icon="database" size={18} color={CARD_TYPE_COLORS.DataObject} />
+          <MaterialSymbol icon="database" size={18} color={dataColor} />
           <Typography variant="body2" sx={{ fontWeight: 500, fontSize: "0.85rem" }}>
             {d.name}
           </Typography>
@@ -2017,6 +2032,7 @@ function OverlayLegend({ overlay }: { overlay: ColorOverlay }) {
  */
 export function ProcessNavigatorBody() {
   const theme = useTheme();
+  const readable = useReadableColor();
   const { t } = useTranslation(["bpm", "common"]);
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -2523,7 +2539,9 @@ export function ProcessNavigatorBody() {
                         variant="subtitle2"
                         sx={{
                           fontWeight: 700,
-                          color: rowOption.color,
+                          // The band's hue written on the page: lifted in
+                          // the dark theme, where the deep ones sink.
+                          color: readable(rowOption.color),
                           textTransform: "uppercase",
                           letterSpacing: 0.5,
                           fontSize: "0.75rem",
@@ -2729,10 +2747,14 @@ export default function ProcessNavigator() {
             .get<{ id: string }[]>(`/bpm/processes/${processId}/flow/drafts`)
             .catch(() => [] as { id: string }[]),
         ]);
+        // Pools and lanes come in the same payload; they are not steps, so
+        // they are split off here, once, and only the viewer gets them.
+        const { steps, lanes } = splitLaneRows((els ?? []) as NavigatorStep[]);
         return {
           bpmnXml: pub?.bpmn_xml ?? null,
           svgThumbnail: pub?.svg_thumbnail ?? null,
-          steps: (els ?? []) as NavigatorStep[],
+          steps,
+          lanes,
           hasDrafts: (drafts?.length ?? 0) > 0,
         };
       },

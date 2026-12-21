@@ -1,10 +1,7 @@
 {
   "required": "هذا الحقل مطلوب",
-  "requiredEmpty": "هذا الحقل مطلوب — املأه للحفظ.",
-  "invalidEmail": "عنوان بريد إلكتروني غير صالح",
-  "tooLong": "طويل جدًا (الحد الأقصى {{max}} حرفًا)",
-  "tooShort": "قصير جدًا (الحد الأدنى {{min}} حرفًا)",
-  "invalidUrl": "عنوان URL غير صالح",
+  "requiredCleared": "هذا الحقل مطلوب — لا يمكن إفراغه.",
+  "requiredStillEmpty": "مطلوب — يمكنك الحفظ الآن وملء الحقل لاحقًا.",
 
   "key.mustStartWithLetter": "يجب أن يبدأ بحرف",
   "key.noUnderscores": "الشرطات السفلية غير مسموح بها — استخدم نمط camelCase",

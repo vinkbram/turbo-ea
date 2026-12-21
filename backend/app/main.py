@@ -57,6 +57,8 @@ def _archive_purge_cutoff(retention_days, now):
 
 _OLLAMA_PULL_TIMEOUT = 600  # 10 minutes max for model pull
 _KPI_SNAPSHOT_HOUR_UTC = 2  # Capture daily snapshot at 02:00 UTC
+_RELATION_SWEEP_STARTUP_DELAY_SECONDS = 60  # first relation lifecycle sweep after boot
+_CALCULATION_SWEEP_STARTUP_DELAY_SECONDS = 90  # first nightly calculation run after boot
 _TASK_PROMOTION_HOUR_UTC = 3  # Promote scheduled task occurrences at 03:00 UTC
 _AUDIT_PURGE_HOUR_UTC = 4  # Purge security audit log rows past retention at 04:00 UTC
 
@@ -109,6 +111,34 @@ async def _purge_mutation_batches_loop() -> None:
             raise
         except Exception:
             logger.exception("Error in mutation-batch purge loop")
+
+
+async def _purge_document_images_once(db, *, now=None) -> int:
+    """Delete the pictures uploaded for decision / SoAW text that no save ever
+    stored, once past their grace period (``document_image_service``). Returns
+    the number deleted; commits only when there were any."""
+    from app.services import document_image_service
+
+    deleted = await document_image_service.purge_unused_once(db, now=now)
+    if deleted:
+        await db.commit()
+        logger.info("Auto-purged %d never-used document picture(s).", deleted)
+    return deleted
+
+
+async def _purge_document_images_loop() -> None:
+    """Background loop that deletes never-used document pictures, hourly."""
+    from app.database import async_session
+
+    while True:
+        try:
+            await asyncio.sleep(_PURGE_INTERVAL_SECONDS)
+            async with async_session() as db:
+                await _purge_document_images_once(db)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error in document picture purge loop")
 
 
 async def _purge_audit_log_once(db, *, now=None) -> int:
@@ -390,6 +420,67 @@ async def _kpi_snapshot_loop() -> None:
             await asyncio.sleep(3600)
 
 
+async def _relation_lifecycle_sweep_loop() -> None:
+    """Recalculate the cards whose relations started or ended today.
+
+    A relation's ``active`` / ``endOfLife`` date arriving changes what counts
+    without anyone writing, while calculated fields and data-quality scores are
+    stored. Runs once shortly after startup (catching up on any missed days)
+    and then just after every midnight UTC. The work and its short sessions
+    live in ``services/relation_lifecycle_sweep.py``.
+    """
+    from datetime import datetime, timezone
+
+    from app.services.relation_lifecycle_sweep import (
+        run_relation_lifecycle_sweep,
+        seconds_until_next_run,
+    )
+
+    delay = _RELATION_SWEEP_STARTUP_DELAY_SECONDS
+    while True:
+        try:
+            await asyncio.sleep(delay)
+            swept = await run_relation_lifecycle_sweep()
+            if swept:
+                logger.info("Relation lifecycle sweep recalculated %d card(s)", swept)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error in relation lifecycle sweep loop")
+        delay = seconds_until_next_run(datetime.now(timezone.utc))
+
+
+async def _calculation_daily_sweep_loop() -> None:
+    """Re-run the calculations switched to recalculate every night.
+
+    A formula that reads the date (``TODAY()``) changes its result when the
+    day turns, with no write to trigger a recalculation. Runs once shortly
+    after startup (a no-op when today's run already completed) and then just
+    after every midnight UTC, after the relation lifecycle sweep. The work and
+    its short sessions live in ``services/calculation_daily_sweep.py``.
+    """
+    from datetime import datetime, timezone
+
+    from app.services.calculation_daily_sweep import (
+        RUN_MINUTE_UTC,
+        run_calculation_daily_sweep,
+    )
+    from app.services.relation_lifecycle_sweep import seconds_until_next_run
+
+    delay = _CALCULATION_SWEEP_STARTUP_DELAY_SECONDS
+    while True:
+        try:
+            await asyncio.sleep(delay)
+            swept = await run_calculation_daily_sweep()
+            if swept:
+                logger.info("Nightly calculation run recalculated %d card(s)", swept)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error in nightly calculation run loop")
+        delay = seconds_until_next_run(datetime.now(timezone.utc), minute=RUN_MINUTE_UTC)
+
+
 async def _license_refresh_loop() -> None:
     """Daily loop that auto-renews the extension license from the store.
 
@@ -528,7 +619,13 @@ async def _promote_recurring_tasks_loop() -> None:
 #   V2 (2.52.0) — the mandatory-field gate that pins incomplete cards to 0.
 #   V3 (2.59.0) — the stakeholders bucket became a single yes/no slot instead
 #                 of one slot per role defined on the card type.
-_DQ_RESCORE_FLAG = "dataQualityCanonicalRescoreDoneV3"
+#   V4 (2.216.0) — migration 179 gave custom card types the stakeholder role
+#                 definitions they lacked (#1437), so their cards gained a
+#                 stakeholders slot.
+#   V5 (2.244.1) — a planned relation now holds a mandatory relation side
+#                 (#1429); an ended one leaves it missing, except on a card
+#                 that has itself reached its End of Life, where it holds it.
+_DQ_RESCORE_FLAG = "dataQualityCanonicalRescoreDoneV5"
 
 
 async def _one_shot_upgrade_announcement() -> None:
@@ -1038,6 +1135,24 @@ async def _migrate_and_seed(extension_load_report) -> list[asyncio.Task]:
             else:
                 print(f"[seed_workspace] Skipped: {result.get('reason', 'unknown')}")
 
+    # Seed the discussion, mentions and edit history of the demo decisions and
+    # SoAW. After the base seeder (its decisions) and the admin user (the
+    # services run as a person); its own marker, so an existing demo install
+    # gets it once on its next start.
+    if settings.SEED_DEMO:
+        from app.services.seed_demo_collab import seed_collab_demo_data
+
+        async with async_session() as db:
+            result = await seed_collab_demo_data(db)
+            if not result.get("skipped"):
+                print(
+                    f"[seed_collab] Seeded {result['threads']} discussion threads, "
+                    f"{result['replies']} replies, {result['mentions']} mentions, "
+                    f"{result['versions']} versions"
+                )
+            else:
+                print(f"[seed_collab] Skipped: {result.get('reason', 'unknown')}")
+
     # ── Extension Store: mint/load the instance ID (licensing identity —
     # must exist before the registry evaluates license binding), then
     # reconcile statuses, load license/registry, run per-extension
@@ -1048,6 +1163,15 @@ async def _migrate_and_seed(extension_load_report) -> list[asyncio.Task]:
     async with async_session() as db:
         await ensure_instance_id(db)
     return await initialize_extensions(extension_load_report)
+
+
+async def _mark_interrupted_translation_jobs() -> None:
+    from app.database import async_session
+    from app.services.custom_locale_store import mark_interrupted_jobs
+
+    async with async_session() as db:
+        if await mark_interrupted_jobs(db):
+            await db.commit()
 
 
 @asynccontextmanager
@@ -1069,6 +1193,10 @@ async def lifespan(app: FastAPI):
     async with startup_lock(engine):
         extension_job_tasks = await _migrate_and_seed(extension_load_report)
 
+    # A custom-language AI translation job lives in this process only: one
+    # still marked running after a restart was cut off.
+    await _mark_interrupted_translation_jobs()
+
     # Auto-configure bundled Ollama AI when AI_AUTO_CONFIGURE=true
     ollama_task = None
     if settings.AI_AUTO_CONFIGURE:
@@ -1084,6 +1212,10 @@ async def lifespan(app: FastAPI):
     # have their batch_id NULLed (FK is ON DELETE SET NULL).
     batch_purge_task = asyncio.create_task(_purge_mutation_batches_loop())
 
+    # Hourly purge of pictures uploaded for decision / SoAW text that no save
+    # ever stored (older than the 7-day grace period).
+    image_purge_task = asyncio.create_task(_purge_document_images_loop())
+
     # Daily security & admin audit log retention purge (04:00 UTC; the window
     # is ``general_settings.auditLogRetentionDays``, default 365, 0 = forever).
     audit_purge_task = asyncio.create_task(_purge_audit_log_loop())
@@ -1093,6 +1225,14 @@ async def lifespan(app: FastAPI):
     await _ensure_initial_kpi_snapshot()
     await _ensure_initial_dashboard_kpi_snapshot()
     kpi_task = asyncio.create_task(_kpi_snapshot_loop())
+
+    # Daily relation lifecycle sweep: a relation whose start or end date
+    # arrives changes calculated fields and data-quality scores with no write.
+    relation_sweep_task = asyncio.create_task(_relation_lifecycle_sweep_loop())
+
+    # Nightly run of the calculations switched to recalculate every night: a
+    # formula that reads the date changes its result with no write.
+    calculation_sweep_task = asyncio.create_task(_calculation_daily_sweep_loop())
 
     # Start the daily mitigation-task promotion loop that lifts
     # scheduled cycles to open once their lead window opens.
@@ -1141,6 +1281,11 @@ async def lifespan(app: FastAPI):
         await batch_purge_task
     except asyncio.CancelledError:
         pass
+    image_purge_task.cancel()
+    try:
+        await image_purge_task
+    except asyncio.CancelledError:
+        pass
     audit_purge_task.cancel()
     try:
         await audit_purge_task
@@ -1149,6 +1294,16 @@ async def lifespan(app: FastAPI):
     kpi_task.cancel()
     try:
         await kpi_task
+    except asyncio.CancelledError:
+        pass
+    relation_sweep_task.cancel()
+    try:
+        await relation_sweep_task
+    except asyncio.CancelledError:
+        pass
+    calculation_sweep_task.cancel()
+    try:
+        await calculation_sweep_task
     except asyncio.CancelledError:
         pass
     promote_task.cancel()

@@ -10,6 +10,15 @@ dependencies = [
     # namespace abuse). Pin away from that single release; re-evaluate
     # when upstream ships a clean version.
     "fastapi>=0.115.0,!=0.136.3",
+    # Reaches the image only through fastapi, which asks for `>=1.44.0` and no
+    # more. 1.46.0 made the logs API keyword-only (`get_logger(name, *,
+    # version=…)`), and fastapi's request telemetry (0.165.1,
+    # `fastapi/telemetry/_asgi.py`) still passes the version and the provider
+    # positionally, so EVERY request raises `TypeError` before it reaches a
+    # route. Capped here for the same reason as the major caps below: the
+    # images install from this file with no lockfile. Lift the cap once a
+    # fastapi release calls the 1.46 signature, after running the suite on it.
+    "opentelemetry-api>=1.44.0,<1.46",
     "uvicorn[standard]>=0.32.0",
     "sqlalchemy[asyncio]>=2.0.36",
     "asyncpg>=0.30.0",
@@ -67,6 +76,11 @@ dev = [
     "pip-audit>=2.7.0",
     "pip-tools>=7.4.0",
     "mypy>=1.11.0",
+    # tests/services/test_sample_local_extension.py builds the sample
+    # extension's wheel offline (`pip wheel --no-build-isolation --no-index`),
+    # which needs the build backend installed. pip-tools pulls it in today;
+    # named here so that test never depends on a transitive dependency.
+    "setuptools>=75.0",
 ]
 
 [tool.setuptools.packages.find]
@@ -76,7 +90,7 @@ include = ["app*"]
 # Docker image already gets them by copying the whole `app` tree, so this is
 # what makes a plain `pip install backend/` correct too.
 [tool.setuptools.package-data]
-"app.services" = ["data/*.json", "data/*.pack"]
+"app.services" = ["data/*.json", "data/*.pack", "data/*.gz"]
 
 [build-system]
 requires = ["setuptools>=75.0"]

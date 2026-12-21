@@ -5,29 +5,41 @@ The **PPM** module provides a complete project portfolio management solution for
 !!! note
     The PPM module can be enabled or disabled by an administrator in [Settings](../admin/settings.md). When disabled, PPM navigation and features are hidden.
 
+!!! tip
+    A project's plan (work packages, milestones, tasks and dependencies, with their external references), status reports, risks and task comments can also be read and maintained from an AI assistant through the [MCP server](../admin/mcp.md#available-capabilities), with the same `ppm.view` / `ppm.manage` permissions. Every change is previewed first; work packages, tasks, reports and risks are deleted here only.
+
 ## Portfolio Dashboard
 
 ![PPM Portfolio Dashboard](../assets/img/en/40_ppm_portfolio.png)
 
 The **Portfolio Dashboard** is the main entry point for PPM. It provides:
 
-- **KPI Cards** — Total initiatives, total budget, total actual cost, and health status summaries
-- **Health Pie Charts** — Distribution of schedule, cost, and scope health (On Track / At Risk / Off Track)
-- **Status Distribution** — Breakdown by initiative subtype and status
+- **KPI Bar** — The number of initiatives, their total budget (where costs are shown to you) and how many are On Track, At Risk and Off Track on schedule. The figures follow the board: the search, the subtype pick and the **Filters** section narrow them to the initiatives you are looking at
 - **Gantt Overview** — Timeline bars showing each initiative's start and end dates, with RAG health indicators
 
 ### Grouping & Filtering
 
 Use the toolbar to:
 
-- **Group by** any related card type (e.g., Organization, Platform) to see initiatives grouped by business unit or technology platform
+- **Group by** any related card type (e.g., Organization, Platform) to see initiatives grouped by business unit or technology platform. An initiative related to several cards of that type — say two Applications — is listed in each of their groups, and counts in each group's totals; the KPI bar still counts it once
 - **Group by** an Initiative subtype (e.g., Program), listed in a second section of the same menu, to see each program with every initiative beneath it (see below)
 - **Filter by subtype** (Idea, Program, Project, Epic)
 - **Search** by initiative name
 - **Show hierarchy** to nest the initiatives of each group under their parent Initiative (see below)
 - **Sub-group by subtype** to split each group by subtype (see below)
 
-These filters persist in the URL, so refreshing the page retains your current view. The hierarchy, its display depth and the sub-grouping are kept in the URL too.
+These settings are kept in the URL, so refreshing the page retains your current view, and a link you share opens the same board. The board also remembers its search, grouping, subtype, hierarchy settings and filters in your browser and restores them when you come back — from the PPM menu, or with the back arrow after opening an initiative. A link that carries settings of its own opens with those, and they become the remembered ones. The **Reset to defaults** icon in the title bar returns the board to its defaults.
+
+#### The Filters section
+
+Below the toolbar sits a **Filters** section, folded the first time you open the board so the board stays in view, and afterwards the way you last left it; while it is folded, a chip on its header shows how many filters are active. Unfold it to narrow the board, with the same filters as the reports:
+
+- **Related cards** — keep the initiatives linked to the cards you pick, for example an Organization or an Application. **Include sub-cards** also keeps the initiatives linked to the cards beneath a picked card in its hierarchy
+- **Tags** — keep the initiatives carrying the tags you pick
+- **Fields** — keep the initiatives whose own fields (the Initiative type's attributes) match the values you pick. Fields of a section an administrator marked **Hidden from filters** are not shown, but the **Add filter** chip at the end of the row lists them, searchable by field or section name; an added field has a **×** button that removes it and its values. **Add filter** also offers text, number and date fields — a code that contains some text, a budget between two amounts, a date range — and cost fields to people who may see costs (see [Adding fields to filter on](reports.md#add-filter))
+- **Stakeholders** — keep the initiatives where a stakeholder role is held by one of the people you pick (one select per role; **(empty)** keeps the initiatives where nobody holds the role). It is shown only to people allowed to see who is assigned to a card and reads today's assignments (see [Filtering by stakeholders](reports.md#stakeholder-filter)). A board link carrying a Stakeholders filter shows every initiative to a reader without that permission: the filter is ignored for them
+
+Active filters are kept in the URL and remembered with the rest of the board, so a link you share opens the same board, and they are listed in the parameter line of a print or export. The fields you added travel in the link and are remembered too. **Clear all** empties the values in the Filters section, keeps the fields you added and leaves the rest of the toolbar as it is; **Reset to defaults** also removes the added fields.
 
 #### Showing the Initiative hierarchy
 
@@ -57,7 +69,7 @@ The derived figures exist only on the PPM board and on the initiative's own **Ov
 
 The portfolio offers the same title-bar actions as the reports:
 
-- **Print / Save as PDF** — the printer icon prints the portfolio the way it looks on screen. The tab strip, the filter toolbar and hover popovers are dropped, the active grouping / subtype / search are printed as a compact parameter line, and the timeline grid is unclipped so every column fits the page instead of being cut off at the scroll edge. When the hierarchy or the sub-grouping is switched on, the parameter line names it too, with the display depth.
+- **Print / Save as PDF** — the printer icon prints the portfolio the way it looks on screen. The tab strip, the filter toolbar and hover popovers are dropped, the active grouping / subtype / search and the filters of the Filters section are printed as a compact parameter line, and the timeline grid is unclipped so every column fits the page instead of being cut off at the scroll edge. When the hierarchy or the sub-grouping is switched on, the parameter line names it too, with the display depth.
 - **Export to PowerPoint (.pptx)** — from the **⋮** menu. The first slide carries the title, the generation timestamp and the active filters together with the portfolio at presentation quality; long portfolios continue onto further slides, split only between initiatives — never through a row, a group header or a totals line.
 - **Export to Excel (.xlsx)** — also from the **⋮** menu. One row per initiative with its group, subtype, project manager, start and end dates, the three health ratings, CapEx / OpEx planned vs. actual, and the date of the latest status report. The rows follow the order on screen; while the hierarchy is shown, a **Parent** column names each initiative's parent. Three columns, **Budget from**, **Costs from** and **Dates from**, say whether a row's budget, actuals and dates are its own or the total of the initiatives beneath it. When the board is grouped by an Initiative subtype, the grouping initiative is the **first row of its group**, with the figures its bottom line shows.
 
@@ -106,7 +118,7 @@ Both tables are grouped by fiscal year. Each year has a header row with its CapE
 
 When the initiative has **no budget lines of its own**, the budget table shows the budget of the initiatives beneath it in place of its empty state: a caption names how many initiatives it comes from, one read-only row per fiscal year gives the CapEx, OpEx and total in italic, and the **Total, all fiscal years** row adds them up. The cost table does the same with their actuals when the initiative has **no cost lines of its own**, with an **Undated** row for their cost lines without a date. The summary bar marks those figures in italic, with a tooltip. Each table decides on its own, nothing is stored or added to the initiative's own figures, and only the initiatives you can see count. Recording a first line with **Add Budget Line** or **Add Cost Item** switches that table back to the initiative's own lines; the spend charts always show the initiative's own lines.
 
-Budget and cost totals automatically roll up to the Initiative card's `costBudget` and `costActual` attributes. When PPM cost lines exist, these card fields are marked as auto-computed and become read-only in the card detail view.
+Budget and cost totals automatically roll up to the Initiative card's `costBudget` and `costActual` attributes. When PPM cost lines exist, these card fields are marked as auto-computed and become read-only in the card detail view. These card fields are **totals across all fiscal years**. The [Cost report](reports.md#fiscal-year) and dashboard cost tiles, which show the current fiscal year, count only the current year's budget lines and the cost lines dated in it; undated cost lines count in no year.
 
 #### Spend Over Time
 
@@ -127,17 +139,93 @@ Two things to be aware of when reading the charts:
 
 ![PPM Risk Management](../assets/img/en/44_ppm_risk_management.png)
 
-The risk register tracks project risks with:
+The risk register tracks the initiative's risks. Each risk has:
 
 | Field | Description |
 |-------|-------------|
 | **Title** | Brief description of the risk |
+| **Description** | The risk in full |
 | **Probability** | Likelihood score (1–5) |
 | **Impact** | Impact score (1–5) |
-| **Risk Score** | Auto-calculated as probability x impact |
+| **Risk Score** | Auto-calculated as probability × impact |
 | **Status** | Open, Mitigating, Mitigated, Closed, or Accepted |
 | **Mitigation** | Planned mitigation actions |
 | **Owner** | User responsible for managing the risk |
+
+A summary strip above the grid counts the **Total Risks**, the **Open** ones and the **High Risks**.
+
+#### The risk grid
+
+The risks are listed in a grid built like the [Inventory](inventory.md) and the [Risk Register](risks.md#register-grid). Text is never cut: each row shows the risk's title in bold with its **full description** beneath it, and the **full mitigation**, wrapping onto as many lines as they need. Web addresses in the description and the mitigation are clickable.
+
+| Column | Shows |
+|--------|-------|
+| **Risk** | The title, with the description beneath it |
+| **Risk Score** | The score as a coloured chip, with *probability × impact* beside it (for example **20** *4 × 5*) |
+| **Status** | The status chip |
+| **Owner** | The risk owner, or a dash |
+| **Mitigation** | The planned mitigation, or a dash |
+| *(buttons)* | **Edit** and **Delete** |
+
+**Probability** and **Impact** are also available as separate columns; they are hidden by default — switch them on in the **Columns** tab of the filter panel.
+
+- **Sort** — click a column header. Until you pick a sort of your own, the highest score comes first.
+- **Filter a column** — use the header filters, as on the other grids.
+- **Freeze a column** — click the pin on its header to keep it at the left edge while you scroll sideways; click it again to release it.
+- **Reorder columns** — drag a column header.
+- **Resize a column** — drag a header's right edge, or double-click it to fit the content; **Reset** → **Reset widths** in the **Columns** tab returns every column to its default width. A cell whose text is cut off shows all of it when you hover it; the **Risk**, **Owner** and **Mitigation** columns wrap instead.
+- **Cell menu** — right-click a cell (long-press on a touch device) for the same cell menu as on the other grids.
+
+#### Filter panel
+
+The panel on the left has two tabs:
+
+- **Filters**
+    - **Search** — matches the title, description, mitigation and owner.
+    - **Status** — tick one or more status chips.
+    - **Risk Score** — the score bands **High** (15 or more), **Medium** (6 to 14) and **Low** (below 6).
+    - **Owner** — the owners present in the list, plus **No owner**.
+    - **Clear all filters** resets every filter at once.
+- **Columns** — the **Column order** list (drag a row to move a column, use its pin to freeze it, **Reset order** to restore the default order) and the **Visible columns** list to show or hide columns, with **Select all** to show every column. The Risk column and the buttons are always shown. Once the visible columns differ from the default, **Reset** returns to it: every column except Probability and Impact.
+
+The panel collapses to a narrow rail, which shows how many filters are active, and its edge can be dragged to resize it. On a phone the panel is a drawer, opened with the filter button in the toolbar.
+
+#### Toolbar
+
+The toolbar shows how many risks are listed and offers:
+
+- **Group by** — group the rows by **Status**, **Owner** or **Score band**.
+- **Export** — download the risks currently shown as an `.xlsx` (see below).
+- **Import** — load risks from an `.xlsx` (see below).
+- **Add Risk** — open the dialog to record a new risk.
+
+The sort, frozen columns, column order, column widths, visible columns, panel width and grouping are remembered in your browser.
+
+#### Exporting risks to Excel
+
+**Export** downloads the risks the grid currently shows — after the panel's filters, in the grid's order — as an `.xlsx` with one row per risk and the columns **Risk ID**, **Risk Title**, **Description**, **Probability**, **Impact**, **Risk Score**, **Status**, **Owner** and **Mitigation**. The file is also a valid import file: export, edit in Excel, and import it again.
+
+#### Importing risks from Excel {: #importing-risks }
+
+**Import** loads an `.xlsx` to add or update the initiative's risks. **Download template** in the dialog gives a workbook with the right headers and an example row.
+
+- A row with a **Risk ID** from an export **updates** that risk, and only the fields that changed.
+- A row with **no Risk ID** **creates** a new risk.
+- A Risk ID the initiative does not have, or one used twice in the file, **rejects** the row.
+- Risks missing from the file are left alone: **the import never deletes**.
+
+Before anything is written, a preview lists each row as **New**, **Update** (with the fields that change), **Unchanged** or **Rejected** (with the reason), and counts the warnings. Rejected rows are skipped; the button imports the other changes. A result then shows how many risks were created, updated and failed.
+
+| Column | Rule |
+|--------|------|
+| **Risk Title** | Required |
+| **Probability**, **Impact** | A whole number from 1 to 5. Blank means 3 on a new row and leaves the value unchanged on an update |
+| **Status** | Open, Mitigating, Mitigated, Closed or Accepted. Blank means Open on a new row and leaves the status unchanged on an update |
+| **Owner** | Matched by email, then by name. An owner that matches nobody, or several people, is a warning: the row still imports and the owner is left unchanged |
+| **Description**, **Mitigation**, **Owner** | A blank cell clears the field on an update |
+| **Risk Score**, any other column | Ignored — the score is always calculated |
+
+Columns are recognised by their header in your language or in English. A column the file leaves out is left unchanged on every risk it updates.
 
 ### Tasks Tab
 
@@ -152,11 +240,21 @@ The task manager supports both **Kanban board** and **list** views with four sta
 
 Tasks can be filtered and grouped by Work Breakdown Structure (WBS) item. When grouped, every work package appears as a group — including one that holds no tasks yet, which shows a hint and an **Add Task** button that opens the task dialog with that package preselected. Milestones appear only once they hold a task. Drag and drop cards between columns to update status. Each task supports:
 
+- A description, whose field in the task dialog grows as you type — up to 16 lines, then it scrolls
 - Priority levels (Critical, High, Medium, Low)
 - Assignee (with notification on assignment)
 - Start and due dates
 - Tags for categorization
 - Comments for discussion
+- An **external reference** (see below)
+
+#### External reference {: #external-reference }
+
+Teams often keep the project structure here and the detailed execution in another tool — Jira, Microsoft Planner, Azure DevOps or similar. A task or work package can point at the item that tracks it there: in its dialog, fill **External link** with the item's web address (it must start with `http://` or `https://`) and, optionally, **Display name** with a short label such as `PROJ-123`. A display name needs a link; to remove the reference, clear both fields (clearing the link alone also clears the name). While the link is valid, the button at the end of the field opens it in a new tab.
+
+The reference is shown as a link that opens in a new tab: on a task's card on the board and in the **Reference** column of the [Gantt chart](#gantt-tab) — the display name when there is one, a link icon otherwise (hover it to see the address). Clicking it opens the item without opening the task.
+
+It is a link only: Turbo EA does not connect to the other tool, does not read or update the item, and creates nothing there. It is not part of the printed [Initiative Report](#initiative-report) and is not published on a web portal. This is a different thing from the [Jira Todo Sync](../extensions/jira-todos.md) extension, which mirrors to-dos to Jira.
 
 Display filters (view mode, WBS filter, group-by toggle) persist in the URL across page refreshes.
 
@@ -174,7 +272,10 @@ The Gantt chart visualizes the project timeline with:
 
 Interact with the Gantt chart using:
 
+- **Click a column header** (Title, %, Responsible, Start Date, End Date or Reference) to sort the list by it: ascending on the first click, descending on the second, and back to the planned order on the third. An arrow next to the header shows the active sort. Items are sorted among their siblings, so a nested work package or task stays under its parent. Items with no responsible person, no date of their own or no external reference come last either way, and the **+** row stays at the bottom. Reference sorts by what the column shows: the display name, or the address when there is none. The choice is remembered in your browser. On a phone, where only Title and % are shown, only those two can be sorted
+- **Click a link in the Reference column** to open the work package's or task's [external reference](#external-reference) in a new tab. The click opens neither the item's dialog nor a drag. The column is not shown on a phone
 - **Drag** bars to reschedule items
+- **Drag a row in the task list** to reorder it: drop it above or below another row to place it there, or onto a work package to move it inside, at the end. Dropped just below an open work package, it becomes that package's first item; dropped onto a task, it goes right after that task. Work packages always stay above the tasks that share their parent, so a task dropped next to a work package goes to the top of that parent's tasks. A milestone cannot hold other items. While the list is sorted by a column header, clear the sort first
 - **Resize** bar edges to change duration (1-day granularity)
 - **Right-click** for context menu (edit, add task, mark done, delete)
 - **Today button** to scroll to the current date
@@ -187,6 +288,26 @@ Interact with the Gantt chart using:
 
 The last tab shows the full card detail view, including all standard sections (description, lifecycle, attributes, relations, stakeholders, comments, history).
 
+### Initiative Report
+
+![PPM Initiative Report](../assets/img/en/103_ppm_initiative_report.png)
+
+The **Report** button in the initiative's header, next to the subtype chip (an icon on a phone), opens the **Initiative Report**: one read-only page that gathers what the tabs show, laid out like the other reports, with the initiative's name as its title and a back arrow to return to the initiative. The **Sections** chips in the toolbar show or hide each section; all are shown the first time, and your choice is remembered in your browser:
+
+| Section | What it shows |
+|---------|---------------|
+| **Overview** | Tiles for **Total Budget**, **Total Actual**, **Variance** and **Completion**; the **Health Summary** with the three ratings of the latest status report in colour and in words; the **Financials** bars for Total, CapEx and OpEx; the **Timeline** card with the start and end dates, subtype and initiative status; and the description. Figures taken from the initiatives beneath are marked, with a note explaining them |
+| **Status Reports** | The latest report in full, with its ratings, then the earlier reports in a table of date, reporter and health ratings |
+| **Budget & Costs** | Tiles for the total budget, actual and variance and for CapEx and OpEx spent against their budget; the **Spend over time** charts for the fiscal year named in their chip and for the whole project; then the **Planned Budget** and **Cost Items** tables with every fiscal year expanded |
+| **Risk Management** | Tiles for **Total Risks**, **Open** and **High Risks**; the **Risk heat map** of probability against impact, each cell coloured by score band and showing how many risks it holds, beside a **By status** count; then every risk with its score (and probability × impact), status, owner, full description and full mitigation, highest score first |
+| **Tasks & Schedule** | A table of work packages, each with its tasks beneath it, then the tasks with no work package, alongside a timeline on a quarter scale: a bar for each work package filled to its completion, a bar for each task in its status colour, a diamond for a milestone (as on the Gantt chart), a dot for an item with only one date, and a line for today when it falls inside the range. Each row also shows its progress or status and its priority, and a legend explains the marks |
+
+To print the report or save it as PDF, use the **Print / Save as PDF** button in the title bar, as on every report; it opens the browser's print dialog, or the print sheet in Safari on an iPhone or iPad, where you can also save as PDF. The page prints in landscape without the toolbar and the app's navigation, with its charts at print size, and a line under the title gives the subtype, initiative status, start and end dates and when the report was printed. A section with nothing recorded says so.
+
+To take the report into a presentation, choose **Export to PowerPoint (.pptx)** from the **⋮** menu in the title bar. The deck opens with a title slide giving the initiative's name, the date it was generated and its subtype, status and start and end dates. Each section shown on the page follows on its own slide, headed by the section's name, as a picture of the section as you see it; a long section continues on further slides ("Budget & Costs — Page 2 / 3"), and a table that runs on repeats its header row. The deck follows the **Sections** chips: a section you have hidden, or one with nothing recorded, is left out. While the deck is built the menu button shows a spinner; if the export fails, a message says so and you can try again.
+
+To hand out a **risk report**, show **Risk Management** only.
+
 ## Work Breakdown Structure (WBS)
 
 The WBS provides a hierarchical decomposition of project scope:
@@ -194,6 +315,7 @@ The WBS provides a hierarchical decomposition of project scope:
 - **Work Packages** — Logical groupings of tasks with start/end dates and completion tracking
 - **Milestones** — Significant events or completion points
 - **Hierarchy** — Parent-child relationships between WBS items
+- **External reference** — An optional link to the item that tracks the work package in another tool such as Jira or Planner, with an optional display name; set in the work package's dialog and shown in the Gantt's Reference column. A link only, never synchronised; see [External reference](#external-reference)
 - **Auto-completion** — Completion is calculated automatically from the tasks in a work package's subtree: each task counts as 0% (To Do, Blocked), 50% (In Progress) or 100% (Done), weighted by its duration in days (one day when a date is missing), then rolled up recursively to parent items. A work package with no tasks anywhere below it keeps the value typed by hand. The average of the top-level work packages is the initiative's overall progress — the number on the Overview tab, and the `ppm.completion` variable a [calculated field](../admin/calculations.md#ppm-data-on-initiative-cards) can show on the card and in a portal
 
 ## Card Detail Integration

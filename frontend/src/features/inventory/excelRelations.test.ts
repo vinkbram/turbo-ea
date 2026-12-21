@@ -20,6 +20,8 @@ import type {
 import {
   buildExportWorkbook,
   encodePathSegment as exportEncode,
+  EXCEL_CELL_MAX_LENGTH,
+  ExportCellTooLongError,
 } from "./excelExport";
 
 vi.mock("@/api/client", () => ({
@@ -2378,5 +2380,436 @@ describe("relations: one rule for every relation type (#1089)", () => {
     expect(report.errors).toEqual([]);
     expect(report.relationOps).toHaveLength(0);
     expect(report.warnings.filter((w) => /relation/i.test(w.message))).toHaveLength(0);
+  });
+
+  // #1406: a user created a custom card type and a custom relation type, then
+  // could not find the key to use. The export is right; these pin it for a
+  // custom, value-less type, and pin the import messages that point the user
+  // at the right sheet and the right key.
+  describe("a custom relation type between a custom and a built-in card type (#1406)", () => {
+    /** Custom card type, lowercase key as in the report. */
+    const FUNC_TYPE: CardType = {
+      ...ORG_TYPE,
+      key: "functionality",
+      label: "Functionality",
+      built_in: false,
+      sort_order: 9,
+    };
+    /** Custom, value-less, functionality → Application. The English
+     * translations differ from the columns on purpose, so each of the four
+     * spellings a label hint accepts is reachable on its own. */
+    const FUNC_TO_APP: RelationType = {
+      ...base,
+      key: "relFunctionalityToApp",
+      label: "realises",
+      reverse_label: "is realised by",
+      translations: {
+        label: { en: "implements" },
+        reverse_label: { en: "is implemented by" },
+      },
+      source_type_key: "functionality",
+      target_type_key: "Application",
+      attributes_schema: [],
+      built_in: false,
+      sort_order: 9,
+    };
+    const TYPES = [...ALL_TYPES, FUNC_TYPE];
+    const RELS = [...ALL_RELS, FUNC_TO_APP];
+
+    const featA = makeCard({
+      id: "99999999-9999-9999-9999-999999999999",
+      type: "functionality",
+      name: "Feature A",
+    });
+    const realises = {
+      id: "rel-func",
+      type: "relFunctionalityToApp",
+      source_id: featA.id,
+      target_id: app.id,
+      source: { id: featA.id, type: "functionality", name: featA.name },
+      target: { id: app.id, type: "Application", name: app.name },
+    };
+
+    function relationsOnlyWorkbook(relationType: string): ArrayBuffer {
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.json_to_sheet([
+          {
+            relation_type: relationType,
+            source_type: "functionality",
+            source_ref: "Feature A",
+            target_type: "Application",
+            target_ref: "Salesforce",
+            description: "",
+          },
+        ]),
+        "Relations",
+      );
+      return XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
+    }
+
+    it("exports it as a rel: column on its source type's sheet, with the linked names", async () => {
+      mockBackend([realises, usesApp], [acme]);
+      const wb = await buildExportWorkbook([featA, app], undefined, TYPES, RELS);
+
+      expect(headersOf(wb, "Functionality")).toContain("rel:relFunctionalityToApp");
+      const row = sheetRows(wb, "Functionality").find((r) => r.name === "Feature A")!;
+      expect(row["rel:relFunctionalityToApp"]).toBe("Salesforce");
+    });
+
+    it("gives it no column on the target type's sheet", async () => {
+      mockBackend([realises, usesApp], [acme]);
+      const wb = await buildExportWorkbook([featA, app], undefined, TYPES, RELS);
+
+      expect(headersOf(wb, "Application")).toContain("name");
+      expect(headersOf(wb, "Application")).not.toContain("rel:relFunctionalityToApp");
+    });
+
+    it("gives it no row on the Relations sheet, which lists only types with values", async () => {
+      mockBackend([realises, usesApp], [acme]);
+      const wb = await buildExportWorkbook([featA, app], undefined, TYPES, RELS);
+
+      // The incoming value-bearing relation keeps the sheet present, so the
+      // absence of the custom type is a real assertion, not an empty sheet.
+      expect(sheetRows(wb, "Relations").map((r) => r.relation_type)).toEqual(["relOrgToApp"]);
+    });
+
+    it("round-trips an untouched workbook to zero ops", async () => {
+      mockBackend([realises, usesApp], [acme]);
+      const wb = await buildExportWorkbook([featA, app], undefined, TYPES, RELS);
+
+      const buf = XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
+      const parsed = parseWorkbookSheets(buf, TYPES);
+      postMock.mockImplementation(buildResolveRefsMock([acme, featA, app]));
+      const report = await validateMultiSheet(parsed, [featA, app], TYPES, RELS, [
+        realises,
+        usesApp,
+      ] as never);
+
+      expect(report.errors).toEqual([]);
+      expect(report.relationOps).toHaveLength(0);
+      expect(report.warnings.filter((w) => /relation/i.test(w.message))).toHaveLength(0);
+    });
+
+    it("names the source type's sheet when its rel: column sits on the target type's sheet", async () => {
+      postMock.mockImplementation(buildResolveRefsMock([featA, app]));
+      const buf = buildWorkbook(
+        [
+          {
+            id: app.id,
+            type: "Application",
+            name: "Salesforce",
+            "rel:relFunctionalityToApp": "Feature A",
+          },
+        ],
+        "Application",
+      );
+      const parsed = parseWorkbookSheets(buf, TYPES);
+      const report = await validateMultiSheet(parsed, [featA, app], TYPES, RELS, []);
+
+      expect(report.warnings).toContainEqual({
+        row: 2,
+        column: "rel:relFunctionalityToApp",
+        message:
+          'Relation type "relFunctionalityToApp" starts from Functionality, so its rel: column belongs on the Functionality sheet — column ignored',
+      });
+      expect(report.warnings.some((w) => /Unknown relation type/.test(w.message))).toBe(false);
+      expect(report.relationOps).toHaveLength(0);
+    });
+
+    it("falls back to the source type's key when that card type is not in the metamodel", async () => {
+      postMock.mockImplementation(buildResolveRefsMock([featA, app]));
+      const buf = buildWorkbook(
+        [
+          {
+            id: app.id,
+            type: "Application",
+            name: "Salesforce",
+            "rel:relFunctionalityToApp": "Feature A",
+          },
+        ],
+        "Application",
+      );
+      const parsed = parseWorkbookSheets(buf, ALL_TYPES);
+      const report = await validateMultiSheet(parsed, [featA, app], ALL_TYPES, RELS, []);
+
+      expect(report.warnings.map((w) => w.message)).toContain(
+        'Relation type "relFunctionalityToApp" starts from functionality, so its rel: column belongs on the functionality sheet — column ignored',
+      );
+      expect(report.relationOps).toHaveLength(0);
+    });
+
+    it("keeps the unknown-type warning for a rel: key no relation type has", async () => {
+      postMock.mockImplementation(buildResolveRefsMock([acme, app]));
+      const buf = buildWorkbook(
+        [{ id: acme.id, type: "Organization", name: "Acme Group", "rel:relNoSuchType": "Salesforce" }],
+        "Organization",
+      );
+      const parsed = parseWorkbookSheets(buf, TYPES);
+      const report = await validateMultiSheet(parsed, [acme], TYPES, RELS, []);
+
+      expect(report.warnings).toContainEqual({
+        row: 2,
+        column: "rel:relNoSuchType",
+        message: 'Unknown relation type "relNoSuchType" — column ignored',
+      });
+      expect(report.warnings.some((w) => /starts from/.test(w.message))).toBe(false);
+      expect(report.relationOps).toHaveLength(0);
+    });
+
+    it.each([
+      ["the label", "Realises"],
+      ["the reverse label", "is realised by"],
+      ["the label in the current language", "Implements"],
+      ["the reverse label in the current language", "IS IMPLEMENTED BY"],
+    ])("names the key when relation_type holds %s", async (_what, typed) => {
+      postMock.mockImplementation(buildResolveRefsMock([featA, app]));
+      const parsed = parseWorkbookSheets(relationsOnlyWorkbook(typed), TYPES);
+      const report = await validateMultiSheet(parsed, [featA, app], TYPES, RELS, [
+        realises,
+      ] as never);
+
+      expect(report.errors).toEqual([
+        {
+          row: 2,
+          column: "relation_type",
+          message: `Unknown relation type: ${typed} — that is the label of the relation type with key "relFunctionalityToApp". Enter the key in relation_type.`,
+        },
+      ]);
+      expect(report.relationOps).toHaveLength(0);
+    });
+
+    it("still names the key when another relation type has no reverse label", async () => {
+      // `reverse_label` is optional: a type without one must be skipped by the
+      // label lookup, not crash it.
+      const oneWay: RelationType = {
+        ...FUNC_TO_APP,
+        key: "relFunctionalityToAppOneWay",
+        label: "feeds",
+        reverse_label: undefined,
+        translations: {},
+      };
+      postMock.mockImplementation(buildResolveRefsMock([featA, app]));
+      const parsed = parseWorkbookSheets(relationsOnlyWorkbook("Realises"), TYPES);
+      const report = await validateMultiSheet(parsed, [featA, app], TYPES, [oneWay, ...RELS], [
+        realises,
+      ] as never);
+
+      expect(report.errors).toEqual([
+        {
+          row: 2,
+          column: "relation_type",
+          message:
+            'Unknown relation type: Realises — that is the label of the relation type with key "relFunctionalityToApp". Enter the key in relation_type.',
+        },
+      ]);
+    });
+
+    it.each([
+      // `reverse` is the reverse label of three relation types in this block.
+      ["an ambiguous label", "reverse"],
+      ["a string that names nothing", "nonsense"],
+    ])("keeps the plain unknown-type error for %s", async (_what, typed) => {
+      postMock.mockImplementation(buildResolveRefsMock([featA, app]));
+      const parsed = parseWorkbookSheets(relationsOnlyWorkbook(typed), TYPES);
+      const report = await validateMultiSheet(parsed, [featA, app], TYPES, RELS, []);
+
+      expect(report.errors).toEqual([
+        {
+          row: 2,
+          column: "relation_type",
+          message: `Unknown relation type: ${typed}`,
+        },
+      ]);
+      expect(report.relationOps).toHaveLength(0);
+    });
+  });
+});
+
+describe("buildExportWorkbook relation requests (#1445)", () => {
+  const getMock = api.get as unknown as ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    getMock.mockReset();
+  });
+
+  it("chunks a large export's relation fetch so no request line passes 8 KB", async () => {
+    const cards = Array.from({ length: 201 }, (_, i) =>
+      makeCard({ id: crypto.randomUUID(), type: "Application", name: `App ${i}` }),
+    );
+    getMock.mockImplementation(async (url: string): Promise<unknown> => {
+      if (url.startsWith("/cards?")) return { items: [] };
+      return [];
+    });
+
+    await buildExportWorkbook(cards, APP_TYPE, [APP_TYPE, ITC_TYPE], [DEPENDS_ON_TYPE]);
+
+    const relationUrls = getMock.mock.calls
+      .map(([url]) => url as string)
+      .filter((url) => url.startsWith("/relations?card_ids="));
+    expect(relationUrls).toHaveLength(2);
+    const sent = relationUrls.flatMap((url) =>
+      url.slice("/relations?card_ids=".length).split(","),
+    );
+    expect(sent).toEqual(cards.map((c) => c.id));
+    // The 200-id chunk keeps the line inside the 8 KB an nginx on default
+    // buffers allows — the budget kept for proxies in front of the edge.
+    const line = `GET /api/v1${relationUrls[0]} HTTP/1.1`;
+    expect(line.length).toBeLessThan(8192);
+    expect(line.length).toBeGreaterThan(7000);
+  });
+});
+
+describe("a value longer than an Excel cell takes (#1445)", () => {
+  const getMock = api.get as unknown as ReturnType<typeof vi.fn>;
+
+  const erp = makeCard({ id: "11111111-1111-1111-1111-111111111111", type: "Application", name: "ERP" });
+  const crm = makeCard({ id: "33333333-3333-3333-3333-333333333333", type: "Application", name: "CRM" });
+  const db = makeCard({ id: "22222222-2222-2222-2222-222222222222", type: "ITComponent", name: "DB" });
+
+  /** A relation type whose rows reach the `Relations` sheet. */
+  const RUNS_ON: RelationType = {
+    ...DEPENDS_ON_TYPE,
+    key: "runs_on",
+    label: "runs on",
+    attributes_schema: [{ key: "note", label: "Note", type: "text" } as FieldDef],
+  };
+
+  function relation(id: string, source: Card, target: Card, extra: Partial<Relation> = {}) {
+    return {
+      id,
+      type: "depends_on",
+      source_id: source.id,
+      target_id: target.id,
+      source: { id: source.id, type: source.type, name: source.name },
+      target: { id: target.id, type: target.type, name: target.name },
+      ...extra,
+    };
+  }
+
+  function mockBackend(relations: unknown[], offSheet: Card[] = []) {
+    getMock.mockImplementation(async (url: string): Promise<unknown> => {
+      if (url.startsWith("/relations?")) return relations;
+      if (url.startsWith("/cards?ids=")) return { items: offSheet };
+      return [];
+    });
+  }
+
+  async function rejection(promise: Promise<unknown>): Promise<ExportCellTooLongError> {
+    const err = await promise.then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(ExportCellTooLongError);
+    return err as ExportCellTooLongError;
+  }
+
+  /** `count` IT Components whose `; `-joined names are exactly `length` long. */
+  function targetsJoinedTo(length: number, count: number): Card[] {
+    const filler = length - 2 * (count - 1);
+    const each = Math.floor(filler / count);
+    return Array.from({ length: count }, (_, i) => {
+      const width = i === count - 1 ? filler - each * (count - 1) : each;
+      const name = `T${i}-`.padEnd(width, "x");
+      return makeCard({ id: `itc-${i}`, type: "ITComponent", name });
+    });
+  }
+
+  beforeEach(() => {
+    getMock.mockReset();
+  });
+
+  it("is 32,767 characters", () => {
+    expect(EXCEL_CELL_MAX_LENGTH).toBe(32767);
+  });
+
+  it("writes a description of exactly 32,767 characters", async () => {
+    mockBackend([]);
+    const card = { ...erp, description: "d".repeat(32767) };
+    const wb = await buildExportWorkbook([card], APP_TYPE, [APP_TYPE, ITC_TYPE], [DEPENDS_ON_TYPE]);
+    expect(() => XLSX.write(wb, { type: "array", bookType: "xlsx" })).not.toThrow();
+    const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets["Application"]);
+    expect(String(rows[0].description)).toHaveLength(32767);
+  });
+
+  it("names the card, column and length of a description one character longer", async () => {
+    mockBackend([]);
+    const card = { ...erp, description: "d".repeat(32768) };
+    const err = await rejection(
+      buildExportWorkbook([card], APP_TYPE, [APP_TYPE, ITC_TYPE], [DEPENDS_ON_TYPE]),
+    );
+    expect({ sheet: err.sheet, column: err.column, rowLabel: err.rowLabel, length: err.length })
+      .toEqual({ sheet: "Application", column: "description", rowLabel: "ERP", length: 32768 });
+    expect(err.name).toBe("ExportCellTooLongError");
+    expect(err.message).toBe(
+      'ERP: column "description" on sheet "Application" holds 32768 characters, ' +
+        "more than the 32767 an Excel cell takes",
+    );
+  });
+
+  it("reports the first offending cell, by row and then by column", async () => {
+    // ERP fits. CRM's description and rel: cell are both too long, and so is
+    // HR's description further down: CRM's description comes first.
+    const hr = makeCard({ id: "55555555-5555-5555-5555-555555555555", type: "Application", name: "HR" });
+    const targets = targetsJoinedTo(40000, 1000);
+    mockBackend(targets.map((t, i) => relation(`r${i}`, crm, t)), targets);
+    const cards = [
+      { ...erp, description: "fits" },
+      { ...crm, description: "c".repeat(40001) },
+      { ...hr, description: "h".repeat(50000) },
+    ];
+    const err = await rejection(
+      buildExportWorkbook(cards, APP_TYPE, [APP_TYPE, ITC_TYPE], [DEPENDS_ON_TYPE]),
+    );
+    expect({ sheet: err.sheet, column: err.column, rowLabel: err.rowLabel, length: err.length })
+      .toEqual({ sheet: "Application", column: "description", rowLabel: "CRM", length: 40001 });
+  });
+
+  it("writes a rel: cell of exactly 32,767 characters", async () => {
+    const targets = targetsJoinedTo(32767, 1000);
+    mockBackend(targets.map((t, i) => relation(`r${i}`, erp, t)), targets);
+    const wb = await buildExportWorkbook([erp], APP_TYPE, [APP_TYPE, ITC_TYPE], [DEPENDS_ON_TYPE]);
+    expect(() => XLSX.write(wb, { type: "array", bookType: "xlsx" })).not.toThrow();
+    const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets["Application"]);
+    expect(String(rows[0]["rel:depends_on"])).toHaveLength(32767);
+  });
+
+  it("names the card and the rel: column when its targets add up to 32,768 characters", async () => {
+    const targets = targetsJoinedTo(32768, 1000);
+    mockBackend(targets.map((t, i) => relation(`r${i}`, erp, t)), targets);
+    const err = await rejection(
+      buildExportWorkbook([erp], APP_TYPE, [APP_TYPE, ITC_TYPE], [DEPENDS_ON_TYPE]),
+    );
+    expect({ sheet: err.sheet, column: err.column, rowLabel: err.rowLabel, length: err.length })
+      .toEqual({ sheet: "Application", column: "rel:depends_on", rowLabel: "ERP", length: 32768 });
+  });
+
+  it("writes a Relations-sheet description of exactly 32,767 characters", async () => {
+    mockBackend(
+      [relation("r1", erp, db, { type: "runs_on", description: "r".repeat(32767) })],
+      [db],
+    );
+    const wb = await buildExportWorkbook([erp], APP_TYPE, [APP_TYPE, ITC_TYPE], [RUNS_ON]);
+    expect(() => XLSX.write(wb, { type: "array", bookType: "xlsx" })).not.toThrow();
+    const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets["Relations"]);
+    expect(String(rows[0].description)).toHaveLength(32767);
+  });
+
+  it("names the relation by its two ends on the Relations sheet", async () => {
+    mockBackend(
+      [
+        relation("r1", erp, db, { type: "runs_on", description: "s".repeat(40000) }),
+        relation("r2", crm, db, { type: "runs_on", description: "r".repeat(32768) }),
+      ],
+      [db],
+    );
+    const err = await rejection(
+      buildExportWorkbook([erp, crm], APP_TYPE, [APP_TYPE, ITC_TYPE], [RUNS_ON]),
+    );
+    // Both rows are too long; the sheet sorts by source name, so CRM → DB is
+    // its first row and the one reported.
+    expect({ sheet: err.sheet, column: err.column, rowLabel: err.rowLabel, length: err.length })
+      .toEqual({ sheet: "Relations", column: "description", rowLabel: "CRM → DB", length: 32768 });
   });
 });

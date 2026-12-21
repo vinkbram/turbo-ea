@@ -5,7 +5,10 @@ import { fetchCardsByIdsLenient } from "@/api/cardsByIds";
 import i18n from "@/i18n";
 import { typeLabel } from "@/hooks/useResolveLabel";
 import type { Card, CardType, Relation, RelationType, StakeholderRoleOption } from "@/types";
+import { assertCellsFitExcel } from "./excelCellLimit";
 import { escapeListItem, LIST_SEPARATOR, WORKBOOK_FORMAT_VERSION } from "./listCell";
+
+export { EXCEL_CELL_MAX_LENGTH, ExportCellTooLongError } from "./excelCellLimit";
 
 /**
  * Excel export — LeanIX-style multi-sheet workbook.
@@ -18,9 +21,11 @@ import { escapeListItem, LIST_SEPARATOR, WORKBOOK_FORMAT_VERSION } from "./listC
  * Card sheets carry:
  *   - core columns (id, type, name, parent_path, …)
  *   - `attr_<key>` columns derived from `fields_schema`
- *   - `rel:<relation_type_key>` columns, one per relation type whose source
- *     is this card type, holding the target refs separated by `; ` (the cell
- *     grammar lives in `listCell.ts`)
+ *   - `rel:<relation_type_key>` columns, one per non-hidden relation type
+ *     whose source is this card type, whether or not it carries values,
+ *     holding the target refs separated by `; ` (the cell grammar lives in
+ *     `listCell.ts`). This column is where a relation is created or removed;
+ *     the target type's sheet has no column for it.
  *   - a `tags` column of `Group: Tag` entries, also separated by `; `
  *   - `stakeholder:<role_key>` columns — one per stakeholder role of the
  *     sheet's type, cells of semicolon-separated email addresses
@@ -30,14 +35,13 @@ import { escapeListItem, LIST_SEPARATOR, WORKBOOK_FORMAT_VERSION } from "./listC
  *     `parseStakeholderEntry` in excelImport.ts are the two halves of the
  *     round-trip.
  *
- * The `Relations` sheet carries **one row per relation** of the exported
- * cards — every relation type, not only those with attributes — because it is
- * the only place a relation's own values (`attr_<key>`) and `description` can
- * be read or filled in. A relation type that carries values has no inline
- * card-sheet column, since that cell is a list of names with nowhere to put
- * them; so when this sheet listed only types that ALREADY had attributes,
- * giving a relation type its first value left that value with no row anywhere
- * in the workbook (#1089).
+ * The `Relations` sheet carries **values only**: one row per relation of the
+ * exported cards whose (non-hidden) type has an `attributes_schema`, in both
+ * directions, so an export of the target type can still edit them. A row holds
+ * the relation's `attr_<key>` values and `description`, which a `rel:` cell (a
+ * list of names) has no room for. A relation type without values has no rows
+ * here, and the sheet never creates or deletes a relation (#1089; see the block
+ * comment where the sheet is built).
  *
  * Its `attr_*` columns are the union over the relation types touching the
  * exported card types only — not the whole metamodel.
@@ -58,9 +62,11 @@ import { escapeListItem, LIST_SEPARATOR, WORKBOOK_FORMAT_VERSION } from "./listC
 const FORMAT_VERSION = WORKBOOK_FORMAT_VERSION;
 const LIFECYCLE_PHASES = ["plan", "phaseIn", "active", "phaseOut", "endOfLife"] as const;
 const MAX_PATH_DEPTH = 8;
-// Card ids per `GET /relations?card_ids=` request. Keeps URLs reasonable and
-// stays under the endpoint's 500-id cap. (Cards by id go through
-// `fetchCardsByIdsLenient`, which chunks on its own.)
+// Card ids per `GET /relations?card_ids=` request: the same 8 KB request-line
+// budget as `CARD_IDS_CHUNK`, kept for proxies in front on nginx's default
+// buffers (the bundled edge allows 16 KB per line so a sign-in proxy's headers
+// fit beside it, #1445), and under the endpoint's 500-id cap. (Cards by id go
+// through `fetchCardsByIdsLenient`, which chunks on its own.)
 const RELATION_ID_CHUNK = 200;
 const META_SHEET_NAME = "_Meta";
 const RELATIONS_SHEET_NAME = "Relations";
@@ -510,8 +516,8 @@ export async function buildExportWorkbook(
     const costSet = costKeysByType.get(type.key) ?? new Set();
     for (const k of attrFieldKeys) attrIsCost.set(k, costSet.has(k));
 
-    // Relation types whose forward direction starts from this type. Hidden
-    // types and attribute-bearing types are excluded.
+    // Relation types whose forward direction starts from this type, valued or
+    // not. Only hidden types are excluded.
     const inlineForType = inlineRelTypes.filter((rt) => rt.source_type_key === type.key);
 
     // Stakeholder roles for this type — one `stakeholder:<role>` column each.
@@ -578,6 +584,9 @@ export async function buildExportWorkbook(
             stakeholderRoleKeys,
           ),
         ];
+    const sheetName = sheetNameForType(type, takenSheetNames);
+    // `rows[i]` is `cardsOfType[i]`; the placeholder row holds no values.
+    assertCellsFitExcel(sheetName, rows, (_row, i) => cardsOfType[i].name);
     const ws = XLSX.utils.json_to_sheet(headerSeed);
     if (rows.length === 0) {
       // Strip the placeholder row but keep the header.
@@ -586,7 +595,7 @@ export async function buildExportWorkbook(
       ws["!ref"] = XLSX.utils.encode_range(range);
     }
     ws["!cols"] = autoSizeColumns(headerSeed);
-    XLSX.utils.book_append_sheet(wb, ws, sheetNameForType(type, takenSheetNames));
+    XLSX.utils.book_append_sheet(wb, ws, sheetName);
   }
 
   // Relations sheet — what a relation HOLDS, never who is linked.
@@ -672,6 +681,11 @@ export async function buildExportWorkbook(
       return 0;
     });
     for (const { row } of sortable) relRows.push(row);
+    assertCellsFitExcel(
+      RELATIONS_SHEET_NAME,
+      relRows,
+      (row) => `${row.source_ref} → ${row.target_ref}`,
+    );
     if (relRows.length > 0) {
       const ws = XLSX.utils.json_to_sheet(relRows);
       ws["!cols"] = autoSizeColumns(relRows);
@@ -787,6 +801,8 @@ export function buildCurrentViewWorkbook(
   );
   const wb = XLSX.utils.book_new();
   const label = (options.sheetLabel || "View").replace(/[\\/?*[\]:]/g, "_").slice(0, 31) || "View";
+  // The data rows start under the header, so row 1 is the first grid row.
+  assertCellsFitExcel(label, sheetRows, (_row, i) => String(i + 1));
   XLSX.utils.book_append_sheet(wb, ws, label);
   return wb;
 }

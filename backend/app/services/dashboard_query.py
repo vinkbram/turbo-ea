@@ -44,7 +44,9 @@ Card ids appear in a *response* only (``labels`` and the keys of card-keyed
 rows), always resolved through the caller's read scope; a widget config never
 holds one. A sum or average of a cost field counts only the cards
 ``is_live_in_fiscal_year`` keeps for the current fiscal year, like the Cost
-report, and names that year in the response.
+report, and names that year in the response; an Initiative's PPM-owned
+``costBudget`` / ``costActual`` count only that year's PPM lines when it has
+lines of that kind (``ppm_fiscal_costs``), as in the Cost report.
 """
 
 from __future__ import annotations
@@ -58,7 +60,7 @@ from datetime import date, datetime, timezone
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import case, exists, func, not_, select
+from sqlalchemy import and_, case, exists, func, not_, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -69,13 +71,13 @@ from app.models.relation import Relation
 from app.models.relation_type import RelationType
 from app.services.card_flags import (
     EOL_BUCKETS,
-    EOL_TYPES,
     eol_bucket_condition,
     has_eol_link,
     has_manual_eol,
     orphaned_condition,
     stakeholder_condition,
     stale_condition,
+    type_tracks_eol,
 )
 from app.services.card_read_scope import CardReadScope
 from app.services.cost_value import cost_value, is_numeric_text
@@ -84,8 +86,11 @@ from app.services.lifecycle import (
     PHASE_CHRONOLOGICAL,
     current_lifecycle_phase,
     is_live_in_fiscal_year,
+    lifecycle_in_effect_sql,
     parse_lifecycle_date,
 )
+from app.services.ppm_fiscal_costs import EMPTY as EMPTY_FISCAL_COSTS
+from app.services.ppm_fiscal_costs import FiscalCosts, load_fiscal_costs
 
 STATIC_DIMENSIONS: frozenset[str] = frozenset(
     {
@@ -450,6 +455,10 @@ class ResolvedQuery:
     metric_is_cost: bool = False
     relation: RelationType | None = None
     hidden_types: frozenset[str] = field(default_factory=frozenset)
+    # The card types that track End of Life (``card_flags.type_tracks_eol``),
+    # read from the same metamodel load — what the EOL flags, the EOL
+    # coverage dimension and its SQL twin narrow to.
+    eol_types: tuple[str, ...] = ()
     # Relation spec (``rel`` / ``rel__out``) → the side it names.
     sides: dict[str, RelationSide] = field(default_factory=dict)
 
@@ -475,7 +484,12 @@ async def resolve_query(db: AsyncSession, query: DashboardQuery) -> ResolvedQuer
         raise DashboardQueryError(problem)
     types = {t.key: t for t in (await db.execute(select(CardType))).scalars().all()}
     hidden = frozenset(k for k, t in types.items() if t.is_hidden)
-    resolved = ResolvedQuery(query=query, hidden_types=hidden)
+    eol_types = tuple(
+        sorted(
+            k for k, t in types.items() if not t.is_hidden and type_tracks_eol(k, t.section_config)
+        )
+    )
+    resolved = ResolvedQuery(query=query, hidden_types=hidden, eol_types=eol_types)
 
     if query.relation_type is not None:
         rel = (
@@ -571,15 +585,15 @@ def phase_month_key(lifecycle: Any, phase: str, window: Sequence[str]) -> str | 
     return key if key in window else None
 
 
-def eol_coverage_key(raw: Any) -> str | None:
+def eol_coverage_key(raw: Any, eol_types: Sequence[str]) -> str | None:
     """A card's EOL coverage bucket from ``[type, attributes, lifecycle]`` —
     the Python twin of the ``eol_bucket_condition`` ``case`` the fast path
     groups by; ``None`` (the card is dropped) for a type outside
-    ``EOL_TYPES``."""
+    ``eol_types``, the types that track End of Life."""
     if not isinstance(raw, (list, tuple)) or len(raw) != 3:
         return None
     card_type, attributes, lifecycle = raw
-    if card_type not in EOL_TYPES:
+    if card_type not in eol_types:
         return None
     if has_eol_link(attributes if isinstance(attributes, dict) else None):
         return "linked"
@@ -637,7 +651,12 @@ def month_key(value: Any) -> str | None:
 
 
 def dimension_key(
-    dimension: str, raw: Any, months: Sequence[str], phase_window: Sequence[str] = ()
+    dimension: str,
+    raw: Any,
+    months: Sequence[str],
+    phase_window: Sequence[str] = (),
+    *,
+    eol_types: Sequence[str],
 ) -> str | None:
     """The row key ``raw`` (the dimension's column for one card) falls under.
     ``None`` drops the card: created before the 12-month window, a phase date
@@ -650,7 +669,7 @@ def dimension_key(
         key = month_key(raw)
         return key if key in months else None
     if dimension == "eol_coverage":
-        return eol_coverage_key(raw)
+        return eol_coverage_key(raw, eol_types)
     phase = phase_month_phase(dimension)
     if phase is not None:
         return phase_month_key(raw, phase, phase_window)
@@ -929,58 +948,114 @@ def _visible(card: Any, resolved: ResolvedQuery, read_scope: CardReadScope) -> l
     return clauses
 
 
-def _side_columns(side: RelationSide) -> tuple[Any, Any]:
-    """``(the counted card's end, the other end)`` of a relation row."""
+def _side_columns(side: RelationSide, relation: Any) -> tuple[Any, Any]:
+    """``(the counted card's end, the other end)`` of a relation row —
+    ``relation`` being ``Relation`` or an ``aliased(Relation)``."""
     if side.card_is_source:
-        return Relation.source_id, Relation.target_id
-    return Relation.target_id, Relation.source_id
+        return relation.source_id, relation.target_id
+    return relation.target_id, relation.source_id
 
 
-def _related_exists(
-    card: Any, side: RelationSide, resolved: ResolvedQuery, read_scope: CardReadScope
+def relation_join(
+    statement: Any, near_card: Any, side: RelationSide, other: Any, *, today: date | None = None
 ) -> Any:
-    """``card`` has a relation on ``side`` whose other end is visible."""
-    other = aliased(Card)
-    mine, theirs = _side_columns(side)
+    """``statement`` joined from ``near_card`` through a relation on ``side``
+    (a fresh ``aliased(Relation)``, keyed by relation type, never by card-type
+    pair) to ``other`` (a fresh ``aliased(Card)``): one row per relation in
+    effect on ``today`` (default: today, UTC — ``lifecycle_in_effect_sql``).
+    The join twin of ``relation_exists``, for a caller that needs the far
+    card itself rather than its existence (``card_query_matches``)."""
+    relation = aliased(Relation)
+    mine, theirs = _side_columns(side, relation)
+    return statement.join(
+        relation,
+        and_(
+            relation.type == side.relation_type,
+            mine == near_card.id,
+            lifecycle_in_effect_sql(relation, today=today),
+        ),
+    ).join(other, other.id == theirs)
+
+
+def relation_exists(
+    near_card: Any,
+    side: RelationSide,
+    other: Any,
+    *conditions: Any,
+    today: date | None = None,
+) -> Any:
+    """``EXISTS`` a relation in effect on ``today`` (default: today, UTC) on
+    ``side`` from ``near_card`` whose far end is ``other`` (a fresh
+    ``aliased(Card)``) meeting ``conditions`` — correlated to ``near_card``.
+    The one builder behind the dashboards' relation flags and the multi-hop
+    card query's hops (``card_query``). A planned or ended relation relates
+    nothing (``lifecycle_in_effect_sql``)."""
+    mine, theirs = _side_columns(side, Relation)
     return exists(
         select(Relation.id)
+        .select_from(Relation)
         .join(other, other.id == theirs)
         .where(
             Relation.type == side.relation_type,
-            mine == card.id,
-            *_visible(other, resolved, read_scope),
+            mine == near_card.id,
+            lifecycle_in_effect_sql(Relation, today=today),
+            *conditions,
         )
     )
 
 
-def flag_conditions(card: Any, resolved: ResolvedQuery, read_scope: CardReadScope) -> list[Any]:
+def _related_exists(
+    card: Any,
+    side: RelationSide,
+    resolved: ResolvedQuery,
+    read_scope: CardReadScope,
+    *,
+    today: date | None = None,
+) -> Any:
+    """``card`` has a relation in effect on ``today`` on ``side`` whose other
+    end is visible."""
+    other = aliased(Card)
+    return relation_exists(card, side, other, *_visible(other, resolved, read_scope), today=today)
+
+
+def flag_conditions(
+    card: Any, resolved: ResolvedQuery, read_scope: CardReadScope, *, today: date | None = None
+) -> list[Any]:
     """One SQL condition per flag — the ``card_flags`` definitions, so a flag
-    reads exactly what the inventory filter and the Data Quality report do."""
+    reads exactly what the inventory filter and the Data Quality report do.
+    ``today`` is the query's own day (default: today, UTC): the relation flags
+    and the orphaned flag count only relations in effect on it."""
     clauses: list[Any] = []
     for flag in flag_list(resolved.query.flags):
         if flag == "orphaned":
-            clauses.append(orphaned_condition(card=card))
+            clauses.append(orphaned_condition(card=card, today=today))
         elif flag == "stale":
             clauses.append(stale_condition(card=card))
         elif flag in STAKEHOLDER_FLAGS:
             clauses.append(stakeholder_condition(flag == "with_stakeholders", card=card))
         elif flag in EOL_FLAGS:
-            clauses.append(eol_bucket_condition(EOL_FLAGS[flag], card=card))
+            clauses.append(
+                eol_bucket_condition(EOL_FLAGS[flag], card=card, eol_types=resolved.eol_types)
+            )
         else:
             present, spec = relation_flag(flag)  # type: ignore[misc]
-            condition = _related_exists(card, resolved.sides[spec], resolved, read_scope)
+            condition = _related_exists(
+                card, resolved.sides[spec], resolved, read_scope, today=today
+            )
             clauses.append(condition if present else not_(condition))
     return clauses
 
 
-def _live(card: Any, resolved: ResolvedQuery, read_scope: CardReadScope) -> list[Any]:
+def _live(
+    card: Any, resolved: ResolvedQuery, read_scope: CardReadScope, *, today: date | None = None
+) -> list[Any]:
     """ACTIVE, of a visible type, readable by the caller, matching the filters
     (both ends of a sankey: the approval status and the flags hold for each)."""
     q = resolved.query
     clauses = _visible(card, resolved, read_scope)
     if q.approval_status:
         clauses.append(card.approval_status == q.approval_status)
-    clauses.extend(flag_conditions(card, resolved, read_scope))
+    clauses.extend(flag_conditions(card, resolved, read_scope, today=today))
     return clauses
 
 
@@ -1015,7 +1090,7 @@ def fast_path_applies(resolved: ResolvedQuery) -> bool:
     )
 
 
-def _sql_dimension(dimension: str, card: Any) -> Any:
+def _sql_dimension(dimension: str, card: Any, eol_types: Sequence[str]) -> Any:
     """The dimension as a groupable SQL expression. The quality buckets, the
     month, the EOL buckets and the stakeholder split mirror
     ``data_quality_bucket``, ``month_key``, ``eol_coverage_key`` and the
@@ -1031,7 +1106,10 @@ def _sql_dimension(dimension: str, card: Any) -> Any:
     if dimension == "created_month":
         return func.to_char(func.timezone("UTC", card.created_at), "YYYY-MM")
     if dimension == "eol_coverage":
-        return case(*((eol_bucket_condition(b, card=card), b) for b in EOL_BUCKETS), else_=None)
+        return case(
+            *((eol_bucket_condition(b, card=card, eol_types=eol_types), b) for b in EOL_BUCKETS),
+            else_=None,
+        )
     if dimension == "stakeholders":
         return case((stakeholder_condition(True, card=card), "true"), else_="false")
     if dimension.startswith(FIELD_PREFIX):
@@ -1050,15 +1128,18 @@ def sql_dimension_key(dimension: str, raw: Any, months: Sequence[str]) -> str | 
     return value_key(raw)
 
 
-def grouped_statement(resolved: ResolvedQuery, read_scope: CardReadScope) -> Any:
-    """``SELECT dim…, COUNT(cards.id) … GROUP BY dim…`` for the fast path."""
+def grouped_statement(
+    resolved: ResolvedQuery, read_scope: CardReadScope, *, today: date | None = None
+) -> Any:
+    """``SELECT dim…, COUNT(cards.id) … GROUP BY dim…`` for the fast path,
+    with the flags read on ``today`` (the query's own day)."""
     q = resolved.query
     dims = [
-        _sql_dimension(d, Card).label(f"dim_{i}")
+        _sql_dimension(d, Card, resolved.eol_types).label(f"dim_{i}")
         for i, d in enumerate((q.group_by, q.group_by_2))
         if d is not None
     ]
-    stmt = select(*dims, func.count(Card.id)).where(*_live(Card, resolved, read_scope))
+    stmt = select(*dims, func.count(Card.id)).where(*_live(Card, resolved, read_scope, today=today))
     if q.card_type:
         stmt = stmt.where(Card.type == q.card_type)
     if q.subtype:
@@ -1095,7 +1176,8 @@ async def _grouped_records(
 ) -> Records:
     dim_1, dim_2 = resolved.query.group_by, resolved.query.group_by_2
     records: list[tuple[Any, ...]] = []
-    for row in (await db.execute(grouped_statement(resolved, read_scope))).all():
+    statement = grouped_statement(resolved, read_scope, today=window.today)
+    for row in (await db.execute(statement)).all():
         *raws, count = row
         key_1 = sql_dimension_key(dim_1, raws[0], window.months) if dim_1 else None
         key_2 = sql_dimension_key(dim_2, raws[1], window.months) if dim_2 else None
@@ -1127,8 +1209,9 @@ async def _sankey_records(
         .join(tgt, Relation.target_id == tgt.id)
         .where(
             Relation.type == relation.key,
-            *_live(src, resolved, read_scope),
-            *_live(tgt, resolved, read_scope),
+            lifecycle_in_effect_sql(Relation, today=window.today),
+            *_live(src, resolved, read_scope, today=window.today),
+            *_live(tgt, resolved, read_scope, today=window.today),
         )
     )
     out = Records([])
@@ -1136,8 +1219,20 @@ async def _sankey_records(
         # A lifecycle filter holds for both ends of the pair.
         if phase and (lifecycle_key(lc_src) != phase or lifecycle_key(lc_tgt) != phase):
             continue
-        key_1 = dimension_key(dim_1, raw_1, window.months, window.phase_window)  # type: ignore[arg-type]
-        key_2 = dimension_key(dim_2, raw_2, window.months, window.phase_window)  # type: ignore[arg-type]
+        key_1 = dimension_key(
+            dim_1,  # type: ignore[arg-type]
+            raw_1,
+            window.months,
+            window.phase_window,
+            eol_types=resolved.eol_types,
+        )
+        key_2 = dimension_key(
+            dim_2,  # type: ignore[arg-type]
+            raw_2,
+            window.months,
+            window.phase_window,
+            eol_types=resolved.eol_types,
+        )
         if key_1 is None or key_2 is None:
             continue
         out.records.append((key_1, key_2, None))
@@ -1148,12 +1243,19 @@ async def _sankey_records(
     return out
 
 
-def _related_pairs(side: RelationSide, resolved: ResolvedQuery, read_scope: CardReadScope) -> Any:
-    """``(card_id, other_id, other_name)`` for every relation on ``side``
-    whose other end is visible — outer-joined, so a card with none keeps a
-    ``NULL`` (the ``none`` key) and a hidden related card is simply absent."""
+def _related_pairs(
+    side: RelationSide,
+    resolved: ResolvedQuery,
+    read_scope: CardReadScope,
+    *,
+    today: date | None = None,
+) -> Any:
+    """``(card_id, other_id, other_name)`` for every relation in effect on
+    ``today`` (default: today, UTC) on ``side`` whose other end is visible —
+    outer-joined, so a card with none keeps a ``NULL`` (the ``none`` key) and a
+    hidden related card is simply absent."""
     other = aliased(Card)
-    mine, theirs = _side_columns(side)
+    mine, theirs = _side_columns(side, Relation)
     return (
         select(
             mine.label("card_id"),
@@ -1162,12 +1264,18 @@ def _related_pairs(side: RelationSide, resolved: ResolvedQuery, read_scope: Card
         )
         .select_from(Relation)
         .join(other, other.id == theirs)
-        .where(Relation.type == side.relation_type, *_visible(other, resolved, read_scope))
+        .where(
+            Relation.type == side.relation_type,
+            lifecycle_in_effect_sql(Relation, today=today),
+            *_visible(other, resolved, read_scope),
+        )
         .subquery()
     )
 
 
-def _measure_column(resolved: ResolvedQuery, read_scope: CardReadScope) -> Any:
+def _measure_column(
+    resolved: ResolvedQuery, read_scope: CardReadScope, *, today: date | None = None
+) -> Any:
     """What a sum / average reads for one card: a field, or a ``@`` measure."""
     field_key = resolved.query.metric_field
     if not field_key:
@@ -1179,13 +1287,14 @@ def _measure_column(resolved: ResolvedQuery, read_scope: CardReadScope) -> Any:
     spec = relations_measure_spec(field_key)
     if spec is not None:
         other = aliased(Card)
-        mine, theirs = _side_columns(resolved.sides[spec])
+        mine, theirs = _side_columns(resolved.sides[spec], Relation)
         return (
             select(func.count(Relation.id))
             .join(other, other.id == theirs)
             .where(
                 Relation.type == resolved.sides[spec].relation_type,
                 mine == Card.id,
+                lifecycle_in_effect_sql(Relation, today=today),
                 *_visible(other, resolved, read_scope),
             )
             .scalar_subquery()
@@ -1210,7 +1319,8 @@ async def _card_records(
     the dates), the phase months, the card itself, related cards, ``@``
     measures, and sums /
     averages read through ``cost_value``. A cost counts only for the cards
-    ``is_live_in_fiscal_year`` keeps in the current fiscal year."""
+    ``is_live_in_fiscal_year`` keeps in the current fiscal year, and an
+    Initiative's PPM-owned cost field only for that year's PPM lines."""
     q = resolved.query
     dims = (q.group_by, q.group_by_2)
     columns: list[Any] = []
@@ -1219,7 +1329,7 @@ async def _card_records(
     for dimension in dims:
         spec = related_spec(dimension)
         if spec is not None:
-            pairs = _related_pairs(resolved.sides[spec], resolved, read_scope)
+            pairs = _related_pairs(resolved.sides[spec], resolved, read_scope, today=window.today)
             joins.append(pairs)
             columns.append(pairs.c.other_id)
             names.append(pairs.c.other_name)
@@ -1229,23 +1339,21 @@ async def _card_records(
     stmt = select(
         Card.id,
         *columns,
-        _measure_column(resolved, read_scope),
+        _measure_column(resolved, read_scope, today=window.today),
         Card.lifecycle,
         *names,
     ).select_from(Card)
     for pairs in joins:
         stmt = stmt.outerjoin(pairs, pairs.c.card_id == Card.id)
-    stmt = stmt.where(*_live(Card, resolved, read_scope))
+    stmt = stmt.where(*_live(Card, resolved, read_scope, today=window.today))
     if q.card_type:
         stmt = stmt.where(Card.type == q.card_type)
     if q.subtype:
         stmt = stmt.where(Card.subtype == q.subtype)
 
-    out = Records([])
-    per_card: dict[Any, tuple[Any, ...]] = {}
-    for card_id, raw_1, raw_2, raw_metric, lifecycle, name_1, name_2 in (
-        await db.execute(stmt)
-    ).all():
+    rows: list[Sequence[Any]] = []
+    for row in (await db.execute(stmt)).all():
+        lifecycle = row[4]
         if q.lifecycle_phase and lifecycle_key(lifecycle) != q.lifecycle_phase:
             continue
         if window.fiscal is not None:
@@ -1253,16 +1361,31 @@ async def _card_records(
             lc = lifecycle if isinstance(lifecycle, dict) else None
             if not is_live_in_fiscal_year(lc, fiscal_year, start_month):
                 continue
+        rows.append(row)
+    fiscal_costs = await _fiscal_costs_for(db, resolved, window, [r[0] for r in rows])
+
+    out = Records([])
+    per_card: dict[Any, tuple[Any, ...]] = {}
+    for card_id, raw_1, raw_2, raw_metric, lifecycle, name_1, name_2 in rows:
         keys: list[str | None] = []
         for dimension, raw in zip(dims, (raw_1, raw_2)):
             keys.append(
-                dimension_key(dimension, raw, window.months, window.phase_window)
+                dimension_key(
+                    dimension,
+                    raw,
+                    window.months,
+                    window.phase_window,
+                    eol_types=resolved.eol_types,
+                )
                 if dimension
                 else None
             )
         if any(d and k is None for d, k in zip(dims, keys)):
             continue
         metric = measure_value(q.metric_field, raw_metric, window.today)
+        if q.metric_field and fiscal_costs.is_sliced(card_id, q.metric_field):
+            # An Initiative's PPM-owned field: this fiscal year's lines only.
+            metric = sliced_metric(fiscal_costs.value(card_id, q.metric_field, None))
         out.records.append((keys[0], keys[1], metric))
         per_card.setdefault(card_id, (None, None, metric))
         for dimension, raw, name in zip(dims, (raw_1, raw_2), (name_1, name_2)):
@@ -1271,6 +1394,34 @@ async def _card_records(
     if any(related_spec(d) is not None for d in dims):
         out.totals = list(per_card.values())
     return out
+
+
+def sliced_metric(year_value: float) -> float | None:
+    """The metric of a card whose cost is the year's slice of its PPM lines:
+    ``None`` (no figure this year) when nothing falls in the year, so the card
+    leaves the sum and an average's denominator alike — as the Cost report
+    drops a zero-cost item — rather than counting as a zero."""
+    return year_value if year_value else None
+
+
+async def _fiscal_costs_for(
+    db: AsyncSession, resolved: ResolvedQuery, window: Window, card_ids: list[Any]
+) -> FiscalCosts:
+    """The current fiscal year's slice of an Initiative's PPM-owned cost
+    field (``ppm_fiscal_costs``) when the query sums or averages one, else
+    the empty slice — loaded with no query at all."""
+    q = resolved.query
+    if not resolved.metric_is_cost or window.fiscal is None or not q.metric_field:
+        return EMPTY_FISCAL_COSTS
+    fiscal_year, start_month = window.fiscal
+    return await load_fiscal_costs(
+        db,
+        card_type=q.card_type,
+        field_keys=[q.metric_field],
+        initiative_ids=list(dict.fromkeys(card_ids)),
+        fiscal_year=fiscal_year,
+        start_month=start_month,
+    )
 
 
 async def fiscal_year_keys(
@@ -1283,6 +1434,55 @@ async def fiscal_year_keys(
     start_month = await get_fiscal_year_start(db)
     day = today or datetime.now(timezone.utc).date()
     return {"fiscal_year": fiscal_year_for(day, start_month), "fiscal_year_start": start_month}
+
+
+def window_for(day: date, fiscal: Mapping[str, int]) -> Window:
+    """The ``Window`` one resolved query runs in on ``day``: the fiscal year
+    only when ``fiscal`` (``fiscal_year_keys``) names one — a cost measure."""
+    return Window(
+        months=last_months(day),
+        phase_window=phase_months(day),
+        today=day,
+        fiscal=(fiscal["fiscal_year"], fiscal["fiscal_year_start"]) if fiscal else None,
+    )
+
+
+@dataclass
+class CardValues:
+    """One measure read card by card (``card_values``): the raw metric of each
+    card (``None`` when it has none — the caller decides what is a number),
+    the card's key on the query's second dimension, the readable cards' names
+    and the fiscal year a cost measure counts in."""
+
+    values: dict[str, Any]
+    colors: dict[str, str | None]
+    labels: dict[str, str]
+    fiscal: dict[str, int]
+
+
+async def card_values(
+    db: AsyncSession,
+    resolved: ResolvedQuery,
+    read_scope: CardReadScope,
+    *,
+    today: date | None = None,
+) -> CardValues:
+    """The per-card values of a resolved ``group_by="card"`` sum, read by the
+    very reader the charts use (``_card_records``): the same filters, read
+    scope, flags, ``@relations`` lifecycle, fiscal-year liveness for a cost
+    (in this query's own window — only a cost measure narrows to the cards
+    live in the fiscal year) and PPM fiscal costs. Card ids are keys of the
+    response only, every one through ``read_scope``. The query must not name
+    a ``related:`` dimension (one record per card is assumed), which
+    ``dashboard_points.points_problem`` guarantees."""
+    day = today or datetime.now(timezone.utc).date()
+    fiscal = await fiscal_year_keys(db, resolved, day)
+    read = await _card_records(db, resolved, read_scope, window_for(day, fiscal))
+    out = CardValues(values={}, colors={}, labels=read.labels, fiscal=fiscal)
+    for card, color, raw in read.records:
+        out.values[card] = raw
+        out.colors[card] = color
+    return out
 
 
 async def _compute(
@@ -1360,12 +1560,7 @@ async def run_query(
     """
     day = today or datetime.now(timezone.utc).date()
     fiscal = await fiscal_year_keys(db, resolved, day)
-    window = Window(
-        months=last_months(day),
-        phase_window=phase_months(day),
-        today=day,
-        fiscal=(fiscal["fiscal_year"], fiscal["fiscal_year_start"]) if fiscal else None,
-    )
+    window = window_for(day, fiscal)
     q = resolved.query
     if q.metric == "share":
         count = q.model_copy(update={"metric": "count"})

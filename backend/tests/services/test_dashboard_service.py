@@ -26,6 +26,8 @@ from app.services.dashboard_service import (
     new_key,
     next_sort_order,
     normalize_widget,
+    query_resolves,
+    resolvable_widgets,
     role_labels,
     roles_holding,
     slugify,
@@ -33,7 +35,7 @@ from app.services.dashboard_service import (
     widget_config_problem,
     widget_items,
 )
-from tests.conftest import create_role
+from tests.conftest import create_card_type, create_role
 
 
 def _dash(**kw):
@@ -100,6 +102,8 @@ class TestVisibility:
 
 
 QUERY = {"card_type": "Application", "group_by": "approval_status"}
+BUBBLE = {"card_type": "Application", "group_by": "card", "metric": "sum", "metric_field": "cost"}
+MAP = {"card_type": "Organization", "group_by": "card"}
 
 
 class TestWidgetConfig:
@@ -153,7 +157,247 @@ class TestWidgetConfig:
             ("kpi", {"query": {}, "good_direction": "left"}, "invalid_good_direction"),
             ("kpi", {"query": {}, "format": "money"}, "invalid_format"),
             ("chart", {"query": QUERY, "chart": "bar", "drill": True, "max": 10}, None),
-            ("chart", {"query": QUERY, "chart": "radar"}, "unknown_chart"),
+            ("chart", {"query": QUERY, "chart": "pyramid"}, "unknown_chart"),
+            # A radar takes one dimension or two, an area is drawn like a line.
+            ("chart", {"query": QUERY, "chart": "radar"}, None),
+            ("chart", {"query": {**QUERY, "group_by_2": "type"}, "chart": "radar"}, None),
+            ("chart", {"query": QUERY, "chart": "area"}, None),
+            # A calendar counts cards updated per day, of one type at most.
+            ("chart", {"query": {}, "chart": "calendar"}, None),
+            ("chart", {"query": {"card_type": "Application"}, "chart": "calendar"}, None),
+            (
+                "chart",
+                {
+                    "query": {"card_type": "Application", "metric": "count"},
+                    "chart": "calendar",
+                    "drill": False,
+                    "max": 10,
+                    "show_values": True,
+                },
+                None,
+            ),
+            *[
+                ("chart", {"query": q, "chart": "calendar"}, "calendar_takes_card_type_only")
+                for q in (
+                    QUERY,
+                    {"card_type": "Application", "group_by": "type", "group_by_2": "subtype"},
+                    {"metric": "sum", "metric_field": "@data_quality"},
+                    {"metric": "share", "flags": "stale"},
+                    {"approval_status": "APPROVED"},
+                    {"lifecycle_phase": "active"},
+                    {"card_type": "Application", "subtype": "x"},
+                    {"relation_type": "r"},
+                    {"flags": "stale"},
+                )
+            ],
+            ("chart", {"query": {}, "chart": "calendar", "drill": "yes"}, "invalid_drill"),
+            ("chart", {"query": {}, "chart": "calendar", "max": "5"}, "invalid_max"),
+            (
+                "chart",
+                {"query": {}, "chart": "calendar", "show_values": 1},
+                "invalid_show_values",
+            ),
+            (
+                "chart",
+                {"source": "risks_metrics", "series": "by_level", "chart": "calendar"},
+                "source_chart_kind",
+            ),
+            ("chart", {"query": QUERY, "chart": "area", "y_field": 3}, None),
+            # A stacked bar needs two dimensions, like a stacked column.
+            ("chart", {"query": QUERY, "chart": "stacked_bar"}, "stacked_bar_needs_two_dimensions"),
+            (
+                "chart",
+                {"query": {**QUERY, "group_by_2": "lifecycle_phase"}, "chart": "stacked_bar"},
+                None,
+            ),
+            (
+                "chart",
+                {"query": {"relation_type": "r"}, "chart": "stacked_bar"},
+                "sankey_needs_relation_type",
+            ),
+            # A bubble: cards of one type on the query's measure and ``y_field``.
+            ("chart", {"query": BUBBLE, "chart": "bubble", "y_field": "users"}, None),
+            (
+                "chart",
+                {
+                    "query": {**BUBBLE, "group_by_2": "field:timeModel"},
+                    "chart": "bubble",
+                    "y_field": "@data_quality",
+                    "size_field": "cost",
+                    "drill": True,
+                    "max": 50,
+                },
+                None,
+            ),
+            ("chart", {"query": BUBBLE, "chart": "bubble", "y_field": "u" * 100}, None),
+            (
+                "chart",
+                {"query": BUBBLE, "chart": "bubble", "y_field": "users", "size_field": None},
+                None,
+            ),
+            (
+                "chart",
+                {"query": BUBBLE, "chart": "bubble", "y_field": "users", "size_field": "s" * 100},
+                None,
+            ),
+            ("chart", {"query": BUBBLE, "chart": "bubble"}, "bubble_needs_two_measures"),
+            (
+                "chart",
+                {"query": BUBBLE, "chart": "bubble", "y_field": ""},
+                "bubble_needs_two_measures",
+            ),
+            (
+                "chart",
+                {"query": BUBBLE, "chart": "bubble", "y_field": "u" * 101},
+                "bubble_needs_two_measures",
+            ),
+            (
+                "chart",
+                {"query": BUBBLE, "chart": "bubble", "y_field": ["users"]},
+                "bubble_needs_two_measures",
+            ),
+            (
+                "chart",
+                {"query": BUBBLE, "chart": "bubble", "y_field": "users", "size_field": ""},
+                "invalid_size_field",
+            ),
+            (
+                "chart",
+                {"query": BUBBLE, "chart": "bubble", "y_field": "users", "size_field": 5},
+                "invalid_size_field",
+            ),
+            (
+                "chart",
+                {"query": BUBBLE, "chart": "bubble", "y_field": "users", "size_field": "s" * 101},
+                "invalid_size_field",
+            ),
+            # ...whose query ``/dashboards/points`` must answer.
+            (
+                "chart",
+                {"query": QUERY, "chart": "bubble", "y_field": "users"},
+                "points_need_card_dimension",
+            ),
+            (
+                "chart",
+                {
+                    "query": {**BUBBLE, "group_by_2": "created_month"},
+                    "chart": "bubble",
+                    "y_field": "u",
+                },
+                "points_color_dimension",
+            ),
+            (
+                "chart",
+                {"query": BUBBLE, "chart": "bubble", "y_field": "@bogus"},
+                "unknown_field",
+            ),
+            (
+                "chart",
+                {"query": {"relation_type": "r"}, "chart": "bubble", "y_field": "users"},
+                "points_relation_type",
+            ),
+            (
+                "chart",
+                {"query": BUBBLE, "chart": "bubble", "y_field": "users", "drill": 1},
+                "invalid_drill",
+            ),
+            (
+                "chart",
+                {"query": BUBBLE, "chart": "bubble", "y_field": "users", "max": "5"},
+                "invalid_max",
+            ),
+            # A map: cards of one type placed by a text field, optionally
+            # sized and kept beneath one parent named by name or path.
+            ("chart", {"query": MAP, "chart": "map", "location_field": "location"}, None),
+            (
+                "chart",
+                {
+                    "query": MAP,
+                    "chart": "map",
+                    "location_field": "location",
+                    "size_field": "headCount",
+                    "beneath": "Group / Sales",
+                    "drill": True,
+                },
+                None,
+            ),
+            (
+                "chart",
+                {"query": MAP, "chart": "map", "location_field": "l" * 100, "size_field": None},
+                None,
+            ),
+            ("chart", {"query": MAP, "chart": "map"}, "map_needs_location_field"),
+            (
+                "chart",
+                {"query": MAP, "chart": "map", "location_field": ""},
+                "map_needs_location_field",
+            ),
+            (
+                "chart",
+                {"query": MAP, "chart": "map", "location_field": "l" * 101},
+                "map_needs_location_field",
+            ),
+            (
+                "chart",
+                {"query": MAP, "chart": "map", "location_field": ["location"]},
+                "map_needs_location_field",
+            ),
+            (
+                "chart",
+                {"query": MAP, "chart": "map", "location_field": "location", "size_field": 3},
+                "invalid_size_field",
+            ),
+            (
+                "chart",
+                {"query": MAP, "chart": "map", "location_field": "location", "size_field": ""},
+                "invalid_size_field",
+            ),
+            (
+                "chart",
+                {"query": MAP, "chart": "map", "location_field": "location", "beneath": 7},
+                "places_invalid_beneath",
+            ),
+            (
+                "chart",
+                {"query": MAP, "chart": "map", "location_field": "location", "beneath": " "},
+                "places_invalid_beneath",
+            ),
+            (
+                "chart",
+                {"query": MAP, "chart": "map", "location_field": "location", "beneath": "z" * 301},
+                "places_invalid_beneath",
+            ),
+            (
+                "chart",
+                {"query": MAP, "chart": "map", "location_field": "location", "size_field": "@x"},
+                "unknown_field",
+            ),
+            # A parent is named, never identified: an id is refused like anywhere.
+            (
+                "chart",
+                {
+                    "query": MAP,
+                    "chart": "map",
+                    "location_field": "location",
+                    "beneath": "6f1c1a52-8c33-4d55-9a3e-0b1f1f5e2c11",
+                },
+                "config_holds_an_id",
+            ),
+            (
+                "chart",
+                {"query": QUERY, "chart": "map", "location_field": "location"},
+                "places_need_card_dimension",
+            ),
+            (
+                "chart",
+                {"source": "risks_metrics", "series": "by_level", "chart": "map"},
+                "source_chart_kind",
+            ),
+            (
+                "chart",
+                {"query": MAP, "chart": "map", "location_field": "location", "drill": "yes"},
+                "invalid_drill",
+            ),
             ("chart", {"chart": "bar"}, "chart_needs_query_or_source"),
             ("chart", {"query": None, "chart": "bar"}, "query_required"),
             (
@@ -200,8 +444,20 @@ class TestWidgetConfig:
             ),
             (
                 "chart",
-                {"source": "risks_metrics", "series": "by_level", "chart": "radar"},
+                {"source": "risks_metrics", "series": "by_level", "chart": "pyramid"},
                 "unknown_chart",
+            ),
+            ("chart", {"source": "risks_metrics", "series": "by_level", "chart": "radar"}, None),
+            ("chart", {"source": "risks_metrics", "series": "by_level", "chart": "area"}, None),
+            (
+                "chart",
+                {"source": "risks_metrics", "series": "by_level", "chart": "stacked_bar"},
+                "source_chart_kind",
+            ),
+            (
+                "chart",
+                {"source": "risks_metrics", "series": "by_level", "chart": "bubble"},
+                "source_chart_kind",
             ),
             (
                 "chart",
@@ -424,6 +680,28 @@ class TestWidgetConfig:
                 {"card_types": ["0b8e1c5e-8f7a-4c1b-9d3e-2f6a7b8c9d0e"]},
                 "config_holds_an_id",
             ),
+            ("inventory_views", {}, None),
+            ("inventory_views", {"filter": "all", "query_only": False}, None),
+            ("inventory_views", {"filter": "my"}, None),
+            ("inventory_views", {"filter": "shared", "query_only": True}, None),
+            ("inventory_views", {"query_only": True}, None),
+            ("inventory_views", {"filter": "public"}, "inventory_views_filter"),
+            ("inventory_views", {"filter": None}, "inventory_views_filter"),
+            ("inventory_views", {"filter": ["my"]}, "inventory_views_filter"),
+            ("inventory_views", {"query_only": 1}, "inventory_views_query_only"),
+            ("inventory_views", {"query_only": "true"}, "inventory_views_query_only"),
+            ("inventory_views", {"query_only": None}, "inventory_views_query_only"),
+            ("inventory_views", {"max_rows": 6}, "inventory_views_unknown_key"),
+            (
+                "inventory_views",
+                {"filter": "bogus", "views": ["Mine"]},
+                "inventory_views_unknown_key",
+            ),
+            (
+                "inventory_views",
+                {"filter": "my", "view": "0b8e1c5e-8f7a-4c1b-9d3e-2f6a7b8c9d0e"},
+                "config_holds_an_id",
+            ),
             ("my_todos", {}, None),
             ("bogus", {}, "unknown_widget_type"),
             ("my_todos", ["x"], "invalid_config"),
@@ -638,3 +916,72 @@ class TestAudit:
         snap = audit_snapshot(_dash(widgets=[{"id": "a", "layout": {"x": 0}}]))
         moved = audit_snapshot(_dash(widgets=[{"id": "a", "layout": {"x": 6}}]))
         assert audit_changes_for(snap, moved, {}) == ({}, [])
+
+
+class TestResolvableWidgets:
+    TIME = {
+        "id": "time",
+        "type": "chart",
+        "config": {
+            "query": {"card_type": "Application", "group_by": "field:timeModel"},
+            "chart": "donut",
+        },
+    }
+    RADAR = {
+        "id": "radar",
+        "type": "chart",
+        "config": {
+            "query": {"group_by": "type", "metric": "avg", "metric_field": "@data_quality"},
+            "chart": "radar",
+        },
+    }
+    TODOS = {"id": "todos", "type": "my_todos", "config": {}}
+    NO_CONFIG = {"id": "bare", "type": "my_todos"}
+    SOURCE = {
+        "id": "risks",
+        "type": "chart",
+        "config": {"source": "risks_metrics", "series": "by_level", "chart": "bar"},
+    }
+    SCHEMA = [
+        {
+            "section": "Assessment",
+            "fields": [{"key": "timeModel", "type": "single_select", "options": []}],
+        }
+    ]
+
+    @property
+    def widgets(self):
+        return [self.TODOS, self.TIME, self.RADAR, self.NO_CONFIG, self.SOURCE]
+
+    async def test_keeps_every_widget_that_resolves_in_order(self, db):
+        await create_card_type(db, key="Application", fields_schema=self.SCHEMA)
+        assert await resolvable_widgets(db, self.widgets) == self.widgets
+
+    async def test_drops_a_query_naming_a_missing_type(self, db):
+        kept = await resolvable_widgets(db, self.widgets)
+        assert [w["id"] for w in kept] == ["todos", "radar", "bare", "risks"]
+
+    async def test_drops_a_query_naming_a_hidden_type(self, db):
+        await create_card_type(db, key="Application", fields_schema=self.SCHEMA, is_hidden=True)
+        kept = await resolvable_widgets(db, self.widgets)
+        assert [w["id"] for w in kept] == ["todos", "radar", "bare", "risks"]
+
+    async def test_drops_a_query_naming_a_missing_field(self, db):
+        await create_card_type(db, key="Application")
+        kept = await resolvable_widgets(db, self.widgets)
+        assert [w["id"] for w in kept] == ["todos", "radar", "bare", "risks"]
+
+    async def test_drops_a_query_that_is_no_query(self, db):
+        bad = {"id": "bad", "type": "kpi", "config": {"query": {"bogus": 1}}}
+        broken = {"id": "broken", "type": "kpi", "config": {"query": {"group_by": "name"}}}
+        assert await resolvable_widgets(db, [bad, broken, self.TODOS]) == [self.TODOS]
+
+    async def test_returns_copies(self, db):
+        kept = await resolvable_widgets(db, [self.TODOS])
+        kept[0]["id"] = "changed"
+        assert self.TODOS["id"] == "todos"
+
+    async def test_query_resolves(self, db):
+        assert await query_resolves(db, self.RADAR["config"]["query"]) is True
+        assert await query_resolves(db, self.TIME["config"]["query"]) is False
+        assert await query_resolves(db, {"bogus": 1}) is False

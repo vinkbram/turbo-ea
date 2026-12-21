@@ -24,7 +24,7 @@ Die Unterregisterkarte **Änderungen** ist das Register der Mutations-Batches. J
 | **KI-Werkzeug** | Ein KI-Assistent, der über den [MCP-Server](mcp.md) verbunden ist |
 | **Erweiterung** | Eine installierte [Erweiterung](extensions.md), aufgezeichnet als `ext:<key>`-Batch |
 
-Klicken Sie auf einen Batch, um seine Seitenleiste zu öffnen: Der Diff pro Ereignis zeigt den alten und neuen Wert jedes Felds, und **Rollback** nimmt die Schreibvorgänge an Karten, Beziehungen, Risiken, Stakeholder-Rollen, Tags und Entscheidungsentwürfen zurück, die er vorgenommen hat, und löscht ein Diagramm, das er angelegt hat (es sei denn, das Diagramm wurde seither veröffentlicht). Bearbeitungen und Löschungen von Diagrammen werden ebenfalls aufgeführt, lassen sich aber nicht zurücknehmen: Die bisherige Zeichenfläche wird nicht aufbewahrt. Ein Diagramm-Ereignis hält fest, welche Kartenverknüpfungen sich geändert haben und wie groß die Zeichenfläche ist, nie aber die Zeichnung selbst.
+Klicken Sie auf einen Batch, um seine Seitenleiste zu öffnen: Der Diff pro Ereignis zeigt den alten und neuen Wert jedes Felds, und **Rollback** nimmt die Schreibvorgänge an Karten, Beziehungen, Risiken, Stakeholder-Rollen, Tags und Entscheidungsentwürfen zurück, die er vorgenommen hat, und löscht ein Diagramm, das er angelegt hat (es sei denn, das Diagramm wurde seither veröffentlicht). Eine Beziehung, die der Batch gelöscht hat, wird mit ihren Attributen, ihrer Beschreibung und ihren Datumsangaben wiederhergestellt; eine Beziehung, die vor Version 2.231.0, in einem Massenvorgang (Tabellenimport, KI-Assistent) oder durch eine Umfrage gelöscht wurde, wird als nicht umkehrbar aufgeführt. Bearbeitungen und Löschungen von Diagrammen werden ebenfalls aufgeführt, lassen sich aber von hier aus nicht zurücknehmen. Eine frühere Version eines Diagramms lässt sich stattdessen über seinen [Versionsverlauf](../guide/diagrams.md#version-history) wiederherstellen; ein gelöschtes Diagramm lässt sich nicht neu aufbauen. Ein Diagramm-Ereignis hält fest, welche Kartenverknüpfungen sich geändert haben und wie groß die Zeichenfläche ist, nie aber die Zeichnung selbst.
 
 Jeder Aufruf, den ein KI-Werkzeug über den MCP-Server ausführt, ist hier ein Batch, einschließlich seiner **Trockenläufe**: Eine Vorschau erscheint als Batch vom Typ *Trockenlauf*, sodass Sie sehen, was ein Agent vorgeschlagen hat und was er übernommen hat.
 
@@ -43,7 +43,7 @@ Die Unterregisterkarte **Sicherheit & Administration** listet einen Eintrag pro 
 - Kontosperrungen nach wiederholten Fehlversuchen;
 - Registrierungen sowie das Festlegen, Zurücksetzen und Ändern von Passwörtern;
 - Rollenübernahme — eine Administratorin, die **Als Rolle anzeigen…** startet und beendet;
-- administrative Aktionen — Änderungen an Benutzern, Rollen, Einstellungen, dem Metamodell, Tags, Berechnungen, Erweiterungen, Importen, Integrationen, öffentlichen Portalen und veröffentlichten Diagrammen, Umfragen und dem Betreiberzugang (siehe [Administrative Aktionen](#administrative-actions));
+- administrative Aktionen — Änderungen an Benutzern, Rollen, Einstellungen, dem Metamodell, Tags, Berechnungen, Erweiterungen, Importen, Integrationen, öffentlichen Portalen und veröffentlichten Diagrammen, Umfragen, als entschieden erfassten Entscheidungen und dem Betreiberzugang (siehe [Administrative Aktionen](#administrative-actions));
 - Datenexporte — die CSV- und JSON-Exporte von Karten, Workspace-Exporte und Exporte für eine andere EA-Plattform (siehe [Datenexporte](#data-exports)) — sowie Exporte dieses Protokolls selbst.
 
 ### Spalten
@@ -61,7 +61,7 @@ Die Unterregisterkarte **Sicherheit & Administration** listet einen Eintrag pro 
 | **Herkunft** | Woher die Anfrage kam: Web, API, KI-Werkzeug, Erweiterung, Ops oder System |
 | **Übernommene Rolle** | Wenn eine Administratorin die App als andere Rolle betrachtete, diese Rolle. Akteur bleibt die tatsächliche Administratorin |
 
-Spalten lassen sich wie in jeder anderen Datentabelle ein- und ausblenden, umsortieren und fixieren; **Wann** und **Aktion** werden immer angezeigt.
+Spalten lassen sich wie in jeder anderen Datentabelle ein- und ausblenden, umsortieren, fixieren und in der Breite ändern; **Wann** und **Aktion** werden immer angezeigt. Eine Spalte behält die Breite, die Sie ihr geben, **Zurücksetzen** → **Breiten zurücksetzen** in der Registerkarte **Spalten** der Seitenleiste setzt jede Spalte auf ihre Standardbreite zurück, und eine Zelle mit abgeschnittenem Text zeigt beim Darüberfahren den vollständigen Text.
 
 ### Filter
 
@@ -106,6 +106,9 @@ Die Leiste bietet keine Aktionen. Einträge können weder bearbeitet noch gelös
 | `auth.password.changed` | ein angemeldeter Benutzer sein eigenes Passwort ändert |
 | `auth.impersonation.started` | eine Administratorin **Als Rolle anzeigen…** startet. Ziel ist die gewählte Rolle |
 | `auth.impersonation.stopped` | die Administratorin zu ihrer eigenen Rolle zurückkehrt |
+| `auth.mcp.connected` | sich eine Person von einem KI-Werkzeug aus am MCP-Server anmeldet und damit eine Verbindung öffnet. Ziel ist der Name des KI-Werkzeugs |
+| `auth.mcp.revoked` | eine Verbindung in der Tabelle [Aktive Verbindungen](mcp.md#active-connections) von ihrem Besitzer oder einer Administratorin beendet wird. Betreff ist die Person, der die Verbindung gehörte |
+| `auth.mcp.replay_detected` | ein bereits ersetztes Erneuerungstoken erneut vorgelegt wird und die Verbindung daher beendet wird. Als Fehlschlag erfasst: Möglicherweise besitzt jemand eine Kopie des Tokens |
 
 **Grundcodes** bei `auth.login.failed`:
 
@@ -148,7 +151,7 @@ Eine Speicherung, die nichts ändert, wird nicht erfasst, ebenso wenig wie ein B
 |------|---------|------------------|
 | **Benutzer & Rollen** | `admin.user.created`, `.updated`, `.deleted`, `.bulk_updated`, `.bulk_deleted`, `.unlocked`; `admin.user.invitation.resent`, `.deleted`; `admin.role.created`, `.updated`, `.archived`, `.restored`; `admin.stakeholder_role.created`, `.updated`, `.deleted`, `.archived`, `.restored` | Konten, die erstellt, bearbeitet, aktiviert oder deaktiviert, gelöscht (einzeln oder in Masse) und entsperrt werden, mit den geänderten Feldern — Rolle, E-Mail, Name, Aktivstatus; erneut gesendete oder widerrufene Einladungen; Anwendungsrollen und Stakeholder-Rollen je Typ, mit den erteilten oder entzogenen Berechtigungen |
 | **Einstellungen** | `admin.settings.updated` | Ein Eintrag pro gespeicherter Einstellung — E-Mail, Authentifizierung und SSO, Registrierung, KI, MCP, Sprachen, Modulschalter, Branding, Logo und Favicon, Aufbewahrungsfristen. Das Ziel ist die Einstellung; die Details sind ihr alter und neuer Wert, mit maskierten Geheimnissen |
-| **Metamodell** | `admin.metamodel.type.*` (including `.references_generated`), `admin.metamodel.relation_type.*`, `admin.metamodel.resource_type.*`, `admin.metamodel.category.*` (including `.reordered`), `admin.principle.*` (including `.imported`), `admin.regulation.*` | Kartentypen, Beziehungstypen und Ressourcentypen, die erstellt, geändert, gelöscht oder wiederhergestellt werden, mit den geänderten Eigenschaften; für einen Typ generierte Kartenreferenzen; EA-Prinzipien, einschließlich der aus dem Katalog importierten; Compliance-Regulierungen; Kartentyp-Kategorien (Architekturebenen), die erstellt, umbenannt, umgefärbt, neu angeordnet oder gelöscht werden |
+| **Metamodell** | `admin.metamodel.type.*` (including `.references_generated`), `admin.metamodel.relation_type.*`, `admin.metamodel.resource_type.*`, `admin.metamodel.category.*` (including `.reordered`), `admin.principle.*` (including `.imported`), `admin.regulation.*` | Kartentypen, Beziehungstypen und Ressourcentypen, die erstellt, geändert, gelöscht oder wiederhergestellt werden, mit den geänderten Eigenschaften; für einen Typ generierte Kartenreferenzen; EA-Prinzipien, einschließlich der aus dem Katalog oder aus einer Tabelle importierten (ein Eintrag pro Import, mit der Anzahl erstellter, aktualisierter, übersprungener und fehlgeschlagener Prinzipien); Compliance-Regulierungen; Kartentyp-Kategorien (Architekturebenen), die erstellt, umbenannt, umgefärbt, neu angeordnet oder gelöscht werden |
 | **Tags & Berechnungen** | `admin.tag_group.*`, `admin.tag.*`, `admin.calculation.*` | Tag-Gruppen und Tags; berechnete Felder, die erstellt, geändert, gelöscht, aktiviert oder deaktiviert werden, mit alter und neuer Formel, sowie eine Ausführung einer Berechnung über alle Karten (`.recalculated`) |
 | **Erweiterungen** | `admin.extension.install.uploaded`, `.applied`, `.discarded`; `admin.extension.store.claimed`, `.refreshed`, `.installed`; `admin.extension.enabled`, `.disabled`, `.uninstalled`; `admin.extension.license.updated`, `.removed` | Hochgeladene, installierte oder verworfene Pakete; Lizenzen und Downloads aus dem Erweiterungs-Store; aktivierte, deaktivierte und deinstallierte Erweiterungen; ersetzte oder entfernte Lizenz — mit der Erweiterung und ihrer Version, nie mit dem Lizenztext |
 | **Workspace-Transfer & Migration** | `admin.workspace.import.uploaded`, `.applied`, `.completed`, `.discarded`; `admin.migration.uploaded`, `.field_mappings.updated`, `.applied`, `.deleted` | Ein hochgeladenes [Workspace-Paket](workspace-transfer.md), dessen Import gestartet, abgeschlossen oder verworfen wird; eine hochgeladene [Plattformmigration](migration.md), deren Feldzuordnungen bearbeitet werden, die angewendet oder gelöscht wird |
@@ -156,6 +159,7 @@ Eine Speicherung, die nichts ändert, wird nicht erfasst, ebenso wenig wie ein B
 | **Öffentliche Freigabe** | `admin.web_portal.created`, `.updated`, `.deleted`; `admin.diagram.published`, `.unpublished` | [Web-Portale](web-portals.md) und veröffentlichte Diagramme — alles, was Daten ohne Konto erreichbar macht |
 | **Dashboards der Startseite** | `admin.dashboard.created`, `.updated`, `.deleted`, `.duplicated`, `.reset` | [Dashboards](../guide/dashboard.md#customizing-dashboards) erstellt, bearbeitet, gelöscht, dupliziert oder auf den Standard zurückgesetzt, mit dem geänderten Namen, der Beschreibung, dem Symbol, der Sichtbarkeit, der Reihenfolge und den Zugriffsrollen; jedes hinzugefügte oder entfernte Widget wird mit Namen aufgeführt (Verschieben oder Größenänderung eines Widgets wird nicht aufgezeichnet) |
 | **Umfragen** | `admin.survey.sent`, `admin.survey.closed` | Eine Umfrage, die an ihre Empfänger gesendet oder geschlossen wird |
+| **Architekturentscheidungen** | `admin.adr.recorded` | Eine außerhalb von Turbo EA getroffene Entscheidung, die ohne Unterschriften [als entschieden erfasst](../guide/grc.md#recording-a-past-decision) wurde, mit ihren Daten „Entschieden am“ und „Wirksam ab“ und ihren Entscheidungsträgern |
 | **Betreiberzugang** | `admin.ops.rescue_access.granted`, `.revoked` | Über die [Betriebs-API](ops-api.md) gewährter oder widerrufener Notfallzugang, erfasst neben den bestehenden `ops.*`-Ereignissen |
 
 ### Datenexporte { #data-exports }
@@ -171,7 +175,7 @@ Jedes Mal, wenn Daten die Instanz in großem Umfang verlassen, hält ein `access
 
 ## Was nicht aufgezeichnet wird
 
-- **Token-Erneuerung.** Die Web-App erneuert ihre Sitzung zeitgesteuert, sodass jede offene Registerkarte Einträge erzeugen würde, von denen keiner etwas bedeutet.
+- **Token-Erneuerung.** Die Web-App erneuert ihre Sitzung zeitgesteuert, sodass jede offene Registerkarte Einträge erzeugen würde, von denen keiner etwas bedeutet. Dasselbe gilt für ein KI-Werkzeug, das seine MCP-Verbindung stündlich erneuert; nur ein wiederverwendetes Erneuerungstoken wird erfasst (`auth.mcp.replay_detected`).
 - **Anfragen, die wegen eines abgelaufenen oder ungültigen Sitzungstokens abgewiesen werden.** Sie entstehen jedes Mal, wenn eine Sitzung regulär endet.
 - **Abrufe von OData-Feeds.** Excel und Power BI fragen den OData-Feed einer gespeicherten Ansicht zeitgesteuert ab, sodass jede Aktualisierung einen Eintrag erzeugen würde.
 - **Im Browser erstellte Tabellen und Präsentationen.** Die Excel- und PowerPoint-Downloads des Inventars und der Berichte entstehen aus Daten, die die Seite bereits geladen hat; sie sind Lesezugriffe, keine Exporte vom Server.

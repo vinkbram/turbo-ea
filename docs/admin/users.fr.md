@@ -14,7 +14,7 @@ La liste des utilisateurs est un **AG Grid** (la même mise en page Quartz que s
 | **E-mail** | Adresse e-mail (utilisée pour la connexion) |
 | **Rôle** | Rôle attribué (sélectionnable en ligne via une liste déroulante) |
 | **Auth** | Méthode d'authentification : « Local », « SSO », « SSO + Mot de passe » ou « Configuration en attente » |
-| **Dernière connexion** | Date et heure de la dernière connexion de l'utilisateur. Affiche « — » si l'utilisateur ne s'est jamais connecté |
+| **Dernière connexion** | Date et heure de la dernière connexion de l'utilisateur ou de sa dernière utilisation d'une session ouverte (une session laissée ouverte dans le navigateur se renouvelle d'elle-même toutes les quelques minutes). Affiche « — » si l'utilisateur ne s'est jamais connecté. |
 | **Statut** | Actif ou Désactivé |
 | **Actions** | Modifier, activer/désactiver ou supprimer l'utilisateur |
 
@@ -29,7 +29,7 @@ Une barre latérale à deux onglets (**Filtres** et **Colonnes**) se trouve à g
 - **Configuration de mot de passe en attente uniquement** — bascule rapide pour trouver les utilisateurs invités qui n'ont pas encore terminé leur onboarding.
 - Onglet **Colonnes** — afficher/masquer les colonnes individuelles.
 
-L'état des filtres, les colonnes visibles, la largeur de la barre latérale et son état réduit sont persistés **par utilisateur** dans `localStorage` sous la clé `turboea_usersAdmin` — ils survivent aux déconnexions et aux rechargements de page.
+L'état des filtres, les colonnes visibles, la largeur des colonnes, la largeur de la barre latérale et son état réduit sont persistés **par utilisateur** dans `localStorage` sous la clé `turboea_usersAdmin` — ils survivent aux déconnexions et aux rechargements de page. **Réinitialiser** → **Réinitialiser les largeurs** dans l'onglet **Colonnes** ramène chaque colonne à sa largeur par défaut, et une cellule dont le texte est tronqué l'affiche en entier au survol.
 
 #### Créer un utilisateur
 
@@ -38,7 +38,7 @@ L'état des filtres, les colonnes visibles, la largeur de la barre latérale et 
    - **Nom d'affichage** (obligatoire) : Le nom complet de l'utilisateur
    - **E-mail** (obligatoire) : L'adresse e-mail qu'il utilisera pour se connecter
    - **Mot de passe** (optionnel) : Laissez vide pour que l'utilisateur choisisse son propre mot de passe à la première connexion. Si le SSO est activé, un utilisateur sans mot de passe peut se connecter via son fournisseur SSO à la place
-   - **Rôle** : Sélectionnez le rôle à attribuer (Admin, Membre, Lecteur, ou tout rôle personnalisé)
+   - **Rôle** : Sélectionnez le rôle à attribuer (Admin, Membre, Lecteur, ou tout rôle personnalisé). Le rôle marqué **Par défaut** dans l'onglet **Rôles** est présélectionné.
    - **Envoyer un e-mail d'invitation** : Cochez cette case pour envoyer une notification par e-mail à l'utilisateur avec les instructions de connexion
 3. Cliquez sur **Créer un utilisateur** pour créer le compte.
 
@@ -78,6 +78,8 @@ Cochez les cases en début de ligne pour sélectionner plusieurs utilisateurs. U
 - **Supprimer** — supprimer définitivement les utilisateurs sélectionnés (seuls les utilisateurs désactivés sont supprimés ; les utilisateurs actifs présents dans la sélection sont ignorés avec un message explicatif)
 
 Le garde-fou « dernier administrateur » s'applique : un changement de rôle en masse qui laisserait zéro administrateur actif est refusé. Il en va de même pour la désactivation ou la suppression du dernier administrateur. Pour la même raison, votre propre compte est ignoré par les changements de rôle et les désactivations en masse.
+
+Supprimer un utilisateur, seul ou en masse, le retire aussi de chaque fiche sur laquelle il occupe un rôle de partie prenante. Chaque retrait est consigné dans l'onglet **Historique** de la fiche concernée, et le score de qualité des données de la fiche est recalculé immédiatement — une fiche dont le seul titulaire d'un [rôle de partie prenante obligatoire](metamodel.md#required-stakeholder-roles) a été supprimé manque alors de ce rôle.
 
 #### Importer des utilisateurs depuis un tableur
 
@@ -121,6 +123,10 @@ L'onglet **Rôles** permet de gérer les rôles au niveau de l'application. Chaq
 | **Lecteur** | Accès en lecture seule dans tous les domaines |
 
 Des rôles personnalisés peuvent être créés avec un contrôle granulaire des permissions sur l'inventaire, les relations, les parties prenantes, les commentaires, les documents, les diagrammes, le BPM, les rapports, et plus encore.
+
+Un rôle peut être marqué comme rôle **par défaut**. Tout nouveau compte démarre avec lui : les utilisateurs qui s'inscrivent ou se connectent pour la première fois via SSO, ceux invités depuis l'onglet **Parties prenantes** d'une fiche, et le rôle présélectionné dans la boîte de dialogue **Créer un utilisateur**. Un rôle disposant de tous les droits d'administration ne peut pas être le rôle par défaut.
+
+**Commenter les décisions d'architecture** (`adr.comment`) et **Commenter les documents SoAW** (`soaw.comment`) permettent à un rôle de publier, répondre, résoudre et rouvrir des fils dans la discussion d'une décision ou d'un Statement of Architecture Work. Les deux sont activées pour les rôles Admin, BPM Admin et Membre, et désactivées pour Lecteur ; lors d'une mise à niveau, chaque rôle existant qui pouvait déjà modifier ou signer ces documents les a reçues. Les signataires d'un document peuvent toujours le commenter, quel que soit leur rôle. Voir [Discussion](../guide/grc.md#decision-discussion).
 
 La permission **Gérer les tableaux de bord de la page d’accueil** (`admin.dashboards`, accordée par défaut au rôle Admin) permet à un rôle de personnaliser la page d’accueil : modifier les widgets et la disposition de chaque tableau de bord, créer, dupliquer, masquer, réordonner, réinitialiser et supprimer des tableaux de bord, et choisir quels rôles voient chacun d’eux. Voir un tableau de bord ne demande aucune permission particulière — chaque widget qu’il contient exige toujours la sienne (par exemple `reports.ea_dashboard` pour les graphiques de la vue d’ensemble). Voir [Personnaliser les tableaux de bord](../guide/dashboard.md#customizing-dashboards).
 

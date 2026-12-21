@@ -9,7 +9,9 @@ import {
   CARD_TYPES,
   RELATION_TYPES,
   makeCardType,
+  makeField,
   makeRelationType,
+  makeSection,
 } from "@/test/fixtures/metamodel";
 import {
   CATALOGUE,
@@ -82,6 +84,16 @@ describe("CATALOGUE", () => {
       single: false,
     });
     expect(entry("my_todos").config).toEqual({});
+    // The inventory views list starts from INVENTORY_VIEWS_DEFAULT_CONFIG.
+    expect(entry("inventory_views").config).toEqual({ filter: "all", query_only: false });
+    expect(entry("inventory_views")).toMatchObject({
+      type: "inventory_views",
+      family: "workspace",
+      labelKey: "dashboard.widgets.inventoryViews",
+      icon: "view_list",
+      needsConfig: false,
+      single: false,
+    });
   });
 });
 
@@ -163,6 +175,14 @@ describe("isAlreadyAdded", () => {
   it("never greys the leaderboard: a dashboard may hold several", () => {
     expect(isAlreadyAdded(entry("quality_leaderboard"), [w("quality_leaderboard")])).toBe(false);
   });
+
+  it("never greys the inventory views list: My views may sit beside Shared with me", () => {
+    const mine = w("inventory_views", { filter: "my", query_only: false });
+    expect(isAlreadyAdded(entry("inventory_views"), [mine])).toBe(false);
+    expect(isAlreadyAdded(entry("inventory_views"), [mine, w("inventory_views")])).toBe(false);
+    // Control: a single section is still greyed once on the dashboard.
+    expect(isAlreadyAdded(entry("my_saved_reports"), [w("my_saved_reports")])).toBe(true);
+  });
 });
 
 describe("catalogueFor", () => {
@@ -213,6 +233,7 @@ describe("catalogueFor", () => {
   it("offers only the workspace family without permissions", () => {
     const out = ids({});
     expect(out).toContain("my_todos");
+    expect(out).toContain("inventory_views");
     expect(out).toContain("kpi:favorites");
     expect(out).not.toContain("kpi");
     expect(out).not.toContain("chart");
@@ -355,7 +376,10 @@ describe("presetsFor — metamodel-aware charts", () => {
   it("joins the catalogue after the built-in charts, single, and only for chart readers", () => {
     const meta = { types: TYPES, relationTypes: RELS };
     const all = catalogueFor(COSTS, undefined, meta).map((e) => e.id);
-    const at = all.indexOf("chart:lifecycle");
+    // The built-in charts end with the data quality radar, then the update calendar.
+    expect(all[all.indexOf("chart:lifecycle") + 1]).toBe("chart:quality_by_type");
+    expect(all[all.indexOf("chart:quality_by_type") + 1]).toBe("chart:update_calendar");
+    const at = all.indexOf("chart:update_calendar");
     expect(all.slice(at + 1, at + 7)).toEqual([
       "chart:applications_per_organization",
       "chart:end_of_life_calendar",
@@ -371,6 +395,126 @@ describe("presetsFor — metamodel-aware charts", () => {
     expect(catalogueFor({ "costs.view": true }, undefined, meta).filter((e) => e.type === "chart")).toEqual([]);
     // Without a metamodel, nothing extra.
     expect(catalogueFor(COSTS).map((e) => e.id)).not.toContain("chart:stale_by_type");
+  });
+
+  describe("the application assessment", () => {
+    const select = (key: string) => makeField({ key, type: "single_select" });
+    const assessed = (fields: ReturnType<typeof makeField>[], extra: Partial<typeof APPLICATION_TYPE> = {}) => [
+      ...TYPES.filter((t) => t.key !== "Application"),
+      { ...APPLICATION_TYPE, fields_schema: [...(APPLICATION_TYPE.fields_schema ?? []), makeSection({ fields })], ...extra },
+    ];
+    const ALL = assessed([select("timeModel"), select("technicalSuitability"), select("functionalSuitability")]);
+
+    it("charts the TIME model as the donut the Overview seeds, and the two fits as a heatmap", () => {
+      expect(preset("time_model", ALL)).toEqual({
+        query: { card_type: "Application", group_by: "field:timeModel" },
+        chart: "donut",
+        drill: true,
+        title_key: "dashboard.preset.timeModel",
+      });
+      expect(preset("application_fit", ALL)).toEqual({
+        query: {
+          card_type: "Application",
+          group_by: "field:technicalSuitability",
+          group_by_2: "field:functionalSuitability",
+        },
+        chart: "heatmap",
+        show_values: true,
+        title_key: "dashboard.preset.applicationFit",
+      });
+      expect(ids(presetsFor(ALL, RELS))).toEqual([
+        "applications_per_organization",
+        "end_of_life_calendar",
+        "stale_by_type",
+        "time_model",
+        "application_fit",
+        "organization_to_application",
+        "data_quality_gauge",
+        "approved_applications_gauge",
+      ]);
+    });
+
+    it("offers each only when Application has its single-select fields and is shown", () => {
+      expect(preset("time_model", assessed([select("timeModel")]))).toBeDefined();
+      expect(preset("application_fit", assessed([select("timeModel")]))).toBeUndefined();
+      expect(preset("time_model", assessed([makeField({ key: "timeModel", type: "text" })]))).toBeUndefined();
+      expect(preset("time_model", assessed([makeField({ key: "timeModel", type: "multiple_select" })]))).toBeUndefined();
+      // Both fits are needed for the heatmap.
+      expect(preset("application_fit", assessed([select("technicalSuitability")]))).toBeUndefined();
+      expect(preset("application_fit", assessed([select("functionalSuitability")]))).toBeUndefined();
+      expect(
+        preset("application_fit", assessed([select("technicalSuitability"), select("functionalSuitability")])),
+      ).toBeDefined();
+      // A hidden Application offers neither; nor does another type carrying the fields.
+      const hidden = assessed([select("timeModel"), select("technicalSuitability"), select("functionalSuitability")], {
+        is_hidden: true,
+      });
+      expect(preset("time_model", hidden)).toBeUndefined();
+      expect(preset("application_fit", hidden)).toBeUndefined();
+      const other = [
+        { ...BUSINESS_CAPABILITY_TYPE, fields_schema: [makeSection({ fields: [select("timeModel")] })] },
+      ];
+      expect(preset("time_model", other, [])).toBeUndefined();
+    });
+  });
+
+  describe("the organization map", () => {
+    const located = (fields: ReturnType<typeof makeField>[], extra: Partial<typeof ORGANIZATION> = {}) => [
+      ...TYPES.filter((t) => t.key !== "Organization"),
+      { ...ORGANIZATION, fields_schema: [makeSection({ fields })], ...extra },
+    ];
+    const LOCATION = makeField({ key: "location", type: "text" });
+    const HEADS = makeField({ key: "headCount", type: "number" });
+
+    it("places Organizations by location, sized by head count when it exists", () => {
+      expect(preset("organization_map", located([LOCATION, HEADS]))).toEqual({
+        query: { card_type: "Organization", group_by: "card" },
+        chart: "map",
+        drill: true,
+        location_field: "location",
+        size_field: "headCount",
+        title_key: "dashboard.preset.organizationMap",
+      });
+      expect(preset("organization_map", located([LOCATION]))).toEqual({
+        query: { card_type: "Organization", group_by: "card" },
+        chart: "map",
+        drill: true,
+        location_field: "location",
+        title_key: "dashboard.preset.organizationMap",
+      });
+      // A head count of another field type does not size the dots.
+      expect(preset("organization_map", located([LOCATION, makeField({ key: "headCount", type: "text" })]))).not.toHaveProperty(
+        "size_field",
+      );
+      const all = ids(presetsFor(located([LOCATION, HEADS]), RELS));
+      expect(all.indexOf("organization_map")).toBe(all.indexOf("organization_to_application") + 1);
+    });
+
+    it("needs a visible Organization whose location is a text field", () => {
+      expect(preset("organization_map")).toBeUndefined();
+      expect(preset("organization_map", located([makeField({ key: "location", type: "multiline_text" })]))).toBeUndefined();
+      expect(preset("organization_map", located([LOCATION], { is_hidden: true }))).toBeUndefined();
+      expect(
+        preset("organization_map", [{ ...APPLICATION_TYPE, fields_schema: [makeSection({ fields: [LOCATION] })] }], []),
+      ).toBeUndefined();
+    });
+  });
+
+  it("names the radar and the update calendar among the built-in charts", () => {
+    expect(entry("chart:quality_by_type").config).toEqual({
+      query: { group_by: "type", metric: "avg", metric_field: "@data_quality" },
+      chart: "radar",
+      title_key: "dashboard.preset.qualityByType",
+    });
+    expect(entry("chart:update_calendar").config).toEqual({
+      query: {},
+      chart: "calendar",
+      title_key: "dashboard.preset.updateCalendar",
+    });
+    expect(CHART_PRESETS.at(-1)?.id).toBe("update_calendar");
+    for (const key of ["qualityByType", "updateCalendar", "timeModel", "applicationFit"]) {
+      expect(i18n.exists(`common:dashboard.preset.${key}`), key).toBe(true);
+    }
   });
 
   it("greys a preset already on the dashboard by its title key", () => {

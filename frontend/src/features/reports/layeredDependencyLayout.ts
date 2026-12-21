@@ -12,7 +12,10 @@
 import type { Node, Edge } from "@xyflow/react";
 import { getCurrentPhase } from "@/components/LifecycleBadge";
 import type { CardType, RelationType, FieldOption } from "@/types";
-import type { TimelineChange } from "./timelineRange";
+import type { ArchimateElementId } from "@/lib/archimate";
+import type { RelationTimelineState, TimelineChange } from "./timelineRange";
+import { relationAttributeSuffix } from "@/lib/relationAttributeBadges";
+import type { BoxBase } from "./ldvLaneSizing";
 import { LDV_NODE_W, LDV_NODE_H } from "./ldvHandles";
 import {
   alignLanesX,
@@ -34,6 +37,7 @@ import {
   type LdvLayers,
 } from "./ldvLayoutShared";
 import type { LdvEdgeLineStyle } from "./ldvLineStyle";
+import type { LdvArchimateEdge } from "./ldvArchimateEdges";
 import {
   routeLdvEdges,
   type OrientedEdge,
@@ -89,6 +93,16 @@ export interface GEdge {
   reverse_label?: string;
   description?: string;
   attributes?: Record<string, unknown>;
+  /** The relation's own lifecycle (the five card phases), sent by
+   *  `GET /reports/dependencies` only for a relation that has dates; absent
+   *  means always in effect. */
+  lifecycle?: Record<string, string>;
+  /** How this relation presents at the date the view is drawn as of, when it
+   *  is NOT in effect there: "planned" (not started) or "ended". Set by the
+   *  consumer that decided to draw it anyway (the report's "preview planned"
+   *  / "keep retired" toggles) or derived by the view from `lifecycle`. Drawn
+   *  in its own dimmed state, never as an ordinary line. */
+  relationState?: RelationTimelineState;
 }
 
 /**
@@ -174,6 +188,106 @@ export function filterHiddenTypes(
   };
 }
 
+/**
+ * The edge type of the synthetic parent/child (containment) line the Reveal
+ * tools draw. Not a relation type: the relation-type filter never drops it and
+ * the Relation types menu never lists it. The one definition — the consumers
+ * that create the line and the view-model helpers that skip it all read it.
+ */
+export const HIERARCHY_EDGE_TYPE = "hierarchy";
+
+/** Every card reachable from `start` over `edges`, following them either way. */
+function reachableFrom(start: string, edges: GEdge[]): Set<string> {
+  const adjacency = new Map<string, string[]>();
+  const link = (a: string, b: string) => {
+    const list = adjacency.get(a);
+    if (list) list.push(b);
+    else adjacency.set(a, [b]);
+  };
+  for (const e of edges) {
+    link(e.source, e.target);
+    link(e.target, e.source);
+  }
+  const seen = new Set([start]);
+  const queue = [start];
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    for (const next of adjacency.get(id) ?? []) {
+      if (seen.has(next)) continue;
+      seen.add(next);
+      queue.push(next);
+    }
+  }
+  return seen;
+}
+
+/** Every card that is an endpoint of at least one of `edges`. */
+function endpointsOf(edges: GEdge[]): Set<string> {
+  const ids = new Set<string>();
+  for (const e of edges) {
+    ids.add(e.source);
+    ids.add(e.target);
+  }
+  return ids;
+}
+
+/**
+ * Drop every line whose relation type the reader unticked in the Relation
+ * types menu, then drop the cards THOSE lines disconnected — and only those.
+ *
+ * The filters upstream leave cards stranded by design (`filterHiddenTypes`
+ * drops a line that lost an endpoint and keeps the card at its other end), so
+ * "not connected" alone is not a reason to go: a card that already had no path
+ * to the centre, or no line at all, before this filter stays exactly as it
+ * was. Otherwise whether it showed would hinge on an unrelated toggle.
+ *
+ *  - With a `centerId` on the view, a card goes when it was reachable from the
+ *    centre (over the lines, either direction) before the filter and is not
+ *    after it. That reaches past the first hop: hide centre —X→ B and B —Y→ C
+ *    goes with B, because C was only on the view through B. The centre itself
+ *    is never removed.
+ *  - Without one (TurboLens draws a whole proposed architecture), a card goes
+ *    when it had a line before and has none now.
+ *
+ * Lines are keyed by relation type, never by card pair: a card linked to a
+ * kept card through two relation types stays while either one is visible.
+ * The synthetic `HIERARCHY_EDGE_TYPE` line is never dropped.
+ *
+ * With nothing hidden, or no line actually removed, this returns the very
+ * arrays it was given; when lines go but no card does, `nodes` is still the
+ * array it was given (see `filterHiddenTypes` — the layout memos key on it).
+ */
+export function filterHiddenRelationTypes(
+  nodes: GNode[],
+  edges: GEdge[],
+  hidden: Set<string>,
+  centerId?: string,
+): { nodes: GNode[]; edges: GEdge[] } {
+  if (hidden.size === 0) return { nodes, edges };
+  const keptEdges = edges.filter((e) => e.type === HIERARCHY_EDGE_TYPE || !hidden.has(e.type));
+  if (keptEdges.length === edges.length) return { nodes, edges };
+
+  // Only ids that are cards on this view can be dropped: a line whose endpoint
+  // is not among `nodes` must not make `nodes` look changed (a fresh array with
+  // the same cards would rebuild every layout memo for nothing).
+  const nodeIds = new Set(nodes.map((n) => n.id));
+  const dropped = new Set<string>();
+  const dropIfGone = (before: Iterable<string>, after: Set<string>) => {
+    for (const id of before) if (!after.has(id) && nodeIds.has(id)) dropped.add(id);
+  };
+  if (centerId !== undefined && nodeIds.has(centerId)) {
+    dropIfGone(reachableFrom(centerId, edges), reachableFrom(centerId, keptEdges));
+  } else {
+    dropIfGone(endpointsOf(edges), endpointsOf(keptEdges));
+  }
+
+  if (dropped.size === 0) return { nodes, edges: keptEdges };
+  return {
+    nodes: nodes.filter((n) => !dropped.has(n.id)),
+    edges: keptEdges.filter((e) => !dropped.has(e.source) && !dropped.has(e.target)),
+  };
+}
+
 /* ------------------------------------------------------------------ */
 /*  Custom node data                                                   */
 /* ------------------------------------------------------------------ */
@@ -200,12 +314,18 @@ export interface LdvNodeData {
   isCenter?: boolean;
   /** A card the reader expanded, pulling its relations onto the canvas. */
   isExpanded?: boolean;
+  /** The ArchiMate element the card is drawn as — injected by the view while
+   *  the reader has the ArchiMate notation on and the card's type or subtype
+   *  is mapped; null (or absent) draws the house card. */
+  archimateElement?: ArchimateElementId | null;
   [key: string]: unknown;
 }
 
 export interface LdvGroupData {
   label: string;
   color: string;
+  /** The lane as the layout drew it, set once a drag refits it (`ldvLaneSizing.ts`). */
+  fitBase?: BoxBase;
   [key: string]: unknown;
 }
 
@@ -213,7 +333,7 @@ export interface LdvEdgeData {
   /** Relation type key this line stands for. Each line is exactly one relation
    *  type (several may connect the same card pair), so anything derived from the
    *  view — notably "Create diagram" — can stamp the real type instead of
-   *  guessing one per card pair. `"hierarchy"` marks a synthetic parent/child line. */
+   *  guessing one per card pair. `HIERARCHY_EDGE_TYPE` marks a synthetic parent/child line. */
   relType?: string;
   relLabel: string;
   /**
@@ -227,6 +347,11 @@ export interface LdvEdgeData {
   /** One endpoint is retired at the viewed date: this dependency is being
    *  severed by the transformation. Rendered in the error colour. */
   severed?: boolean;
+  /** The relation is not in effect at the viewed date by its own dates:
+   *  "planned" (not started yet) or "ended". A state, drawn dimmed in its own
+   *  colour (`ldvEdgeStroke` / `edgeColors`). On an aggregate connector, set
+   *  only when every merged relation shares it. */
+  relationState?: RelationTimelineState;
   description?: string;
   /**
    * Aggregate mode: how many relations this one connector stands for. Unset on
@@ -246,6 +371,9 @@ export interface LdvEdgeData {
   highlightMode?: boolean;
   /** Idle line style, injected by the view from the shared display settings. */
   lineStyle?: LdvEdgeLineStyle;
+  /** Set on screen only, in ArchiMate notation, on a line drawn as its
+   *  relation type's ArchiMate relationship (`decorateArchimateEdges`). */
+  archimate?: LdvArchimateEdge;
   pathOffset?: number;
   minOffset?: number; // minimum offset to clear obstructing nodes
   labelT?: number;
@@ -291,32 +419,24 @@ export function stripEdgeLabels(edges: Edge[]): Edge[] {
 /* ------------------------------------------------------------------ */
 
 /**
- * Build the bracketed suffix for a relation's single-select attribute value(s),
- * e.g. `" [Leading]"` or `" [Owner · Leading]"`. Returns undefined when the
- * relation has no displayable value. `flowDirection` is intentionally excluded —
- * it is shown as a direction arrow, not a bracketed value.
+ * Build the bracketed suffix an edge label carries when "Show relation values"
+ * is on, e.g. `" [Leading]"`, `" [Owner · Leading]"` or, for the CRUD flags,
+ * `" [Create · Read]"`. Every `single_select` value and every `boolean` flag
+ * that is switched on contributes its label — the very values card detail shows
+ * as badges (`relationAttributeBadges`), in schema order. Returns undefined when
+ * the relation has no displayable value. `flowDirection` is intentionally
+ * excluded — it is shown as a direction arrow, not a bracketed value.
  *
- * `resolveOptionLabel` localises an option to its display text (the caller binds
- * it to the current locale). Pure (no React) so it is unit-testable.
+ * `resolveOptionLabel` localises an option (or, for a flag, the field) to its
+ * display text; the caller binds it to the current locale. Pure (no React) so
+ * it is unit-testable.
  */
 export function relationValueSuffix(
   edge: GEdge,
   relTypeByKey: Map<string, RelationType>,
   resolveOptionLabel: (opt: FieldOption) => string,
 ): string | undefined {
-  const rt = relTypeByKey.get(edge.type);
-  const attrs = edge.attributes;
-  if (!rt || !attrs) return undefined;
-  const parts: string[] = [];
-  for (const field of rt.attributes_schema || []) {
-    if (field.type !== "single_select" || field.key === "flowDirection") continue;
-    const raw = attrs[field.key];
-    if (raw == null || raw === "") continue;
-    const opt = field.options?.find((o) => o.key === raw);
-    if (!opt) continue;
-    parts.push(resolveOptionLabel(opt));
-  }
-  return parts.length > 0 ? ` [${parts.join(" · ")}]` : undefined;
+  return relationAttributeSuffix(relTypeByKey.get(edge.type), edge.attributes, resolveOptionLabel);
 }
 
 export function buildLdvFlow(
@@ -325,8 +445,8 @@ export function buildLdvFlow(
   types: CardType[],
   /**
    * Optional resolver that returns a bracketed suffix for a relation's
-   * single-select attribute value(s), e.g. `" [Leading]"`. Returns undefined
-   * when the relation has no displayable value. When omitted, labels render
+   * attribute values (selects and ticked yes/no flags), e.g. `" [Leading]"`.
+   * Returns undefined when the relation has no displayable value. When omitted, labels render
    * exactly as before (label-only).
    */
   relValueResolver?: (edge: GEdge) => string | undefined,
@@ -537,7 +657,7 @@ export function buildLdvFlow(
     const tP = absPos.get(e.target);
     // Source→target preserved; flipped when target is above source visually
     const flipped = !!(sP && tP && tP.y < sP.y);
-    // Append the relation's single-select attribute value (e.g. " [Leading]").
+    // Append the relation's attribute values (e.g. " [Leading]", " [Create · Read]").
     const valueSuffix = relValueResolver?.(e) ?? "";
     // The direction is carried on `flowDirection` and rendered as a vector SVG
     // arrow next to the label by the edge component, so it survives image
@@ -550,6 +670,7 @@ export function buildLdvFlow(
       description: e.description,
       flipped,
       flowDirection: readFlowDir(e.attributes),
+      ...(e.relationState ? { relationState: e.relationState } : {}),
     };
   });
 
@@ -618,6 +739,7 @@ export function buildLdvFlow(
         flowDirection: e.flowDirection,
         description: e.description,
         severed,
+        ...(e.relationState ? { relationState: e.relationState } : {}),
         ...routeEdgeData(routes[i]),
       } satisfies LdvEdgeData,
       animated: false,
@@ -667,6 +789,10 @@ export {
 // laying them out (#1140); exported from here so a consumer building its own
 // graph from these builders can do the same.
 export { orientEdgesToRelationTypes } from "./ldvLayoutShared";
+
+// The view stamps each edge's `relationState` from its own `lifecycle` at the
+// date it is drawn as of; exported for a consumer calling the builders directly.
+export { withRelationStates } from "./ldvLayoutShared";
 
 // Lane order, names and colours from the category registry; exported so an
 // extension calling the builders can pass its instance's layers too.

@@ -41,7 +41,8 @@ export interface PageDef {
    * Route to navigate to. Placeholders are replaced at runtime with ids looked
    * up in the demo data: `{{cardId:<key>}}` (CARD_LOOKUPS), `{{draftId:<key>}}`
    * (a draft flow version of that process card), `{{diagramId:<key>}}`
-   * (DIAGRAM_LOOKUPS) and `{{riskId:<key>}}` (RISK_LOOKUPS).
+   * (DIAGRAM_LOOKUPS), `{{riskId:<key>}}` (RISK_LOOKUPS) and
+   * `{{bookmarkId:<key>}}` (BOOKMARK_LOOKUPS).
    */
   route: string;
 
@@ -81,6 +82,9 @@ export const CARD_LOOKUPS = {
   // application subtypes, so the drawer shows real grouping rather than one
   // undifferentiated list.
   sampleParentCapability: { name: "Service & After-Sales", type: "BusinessCapability" },
+  // The demo Application whose IT components carry their own dates in every
+  // state (seed_demo.py) — the card Lifecycle section's relation lifecycles.
+  relationLifecycleApp: { name: "NexaCloud IoT Platform", type: "Application" },
 } as const;
 
 /** Demo diagrams looked up by exact name at runtime (`{{diagramId:<key>}}`). */
@@ -96,6 +100,21 @@ export const RISK_LOOKUPS = {
   // plus a quarterly recurring one with completed cycles — so the mitigation
   // panel shows both kinds and a real occurrence history.
   nis2Playbook: "R-000006",
+} as const;
+
+/** Demo saved inventory views looked up by exact name at runtime (`{{bookmarkId:<key>}}`). */
+export const BOOKMARK_LOOKUPS = {
+  // Public view carrying a multi-hop query, marked as saved through MCP —
+  // seed_demo_extras.py. The 98d shot shows its path strip above the grid.
+  mcpQueryView: "Organizations using active apps in flight",
+  // Public view carrying a stacked query (an Application AND group, OR an
+  // Organization line) — seed_demo_extras.py. The 98f shot opens it in the
+  // query builder.
+  stackedQueryView: "Active apps on aging tech, and the organizations using apps",
+  // Public view saved with its two matched-cards columns on (Applications and
+  // IT Components behind each Organization) — seed_demo_extras.py. The 98g
+  // shot shows the filled pills and the columns after Name.
+  matchedColumnsView: "Organizations on applications with components at or near end of life",
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -197,6 +216,7 @@ const TAB_BPM_DASHBOARD = tabSelector(...i18nLabels("bpm:tabs.dashboard"));
 const TAB_METAMODEL_GRAPH = tabSelector(...i18nLabels("admin:metamodel.tabs.graph"));
 const MANAGE_CATEGORIES_BUTTON = buttonSelector(...i18nLabels("admin:metamodel.categories.manage"));
 const TAB_ROLES = tabSelector(...i18nLabels("admin:users.tabs.roles"));
+const TAB_EOL_CUSTOM = tabSelector(...i18nLabels("admin:eol.tabs.customProducts"));
 const TAB_RESOURCES = tabSelector(
   ...i18nLabels(
     "cards:tabs.resources",
@@ -241,6 +261,11 @@ function ariaSelector(tag: string, ...labels: string[]): string {
   return labels.map((l) => `${tag}[aria-label="${hasTextArg(l)}"]`).join(", ");
 }
 
+const TAB_MM_RELATIONS = tabSelector(...i18nLabels("admin:metamodel.tabs.relationTypes"));
+const EXPAND_ALL_RELATIONS = ariaSelector(
+  "button",
+  ...i18nLabels("reports:lifecycle.expandAllRelations"),
+);
 const TAB_MM_CALCULATIONS = tabSelector(...i18nLabels("admin:metamodel.tabs.calculations"));
 const TAB_MM_TAGS = tabSelector(...i18nLabels("admin:metamodel.tabs.tags"));
 // The card-type drawer's Permissions tab (per-card-type RBAC, discussion #1068).
@@ -378,6 +403,46 @@ export const DOC_PAGES: PageDef[] = [
       ru: "04_panel_reyting_kachestva",
     },
   },
+  {
+    // The Inventory views widget is on no shipped dashboard, so it is added to
+    // the Workspace dashboard in Customize mode and captured as an unsaved
+    // draft: nothing is saved, the next page load discards it, and the run is
+    // idempotent on any instance.
+    id: "04b_dashboard_inventory_views",
+    route: "/?tab=workspace",
+    waitFor: ".react-grid-item",
+    actions: [
+      { type: "wait", ms: 800 },
+      {
+        type: "click",
+        selector: [
+          buttonSelector(...i18nLabels("common:dashboard.customize.customize")),
+          ariaSelector("button", ...i18nLabels("common:dashboard.customize.customize")),
+        ].join(", "),
+      },
+      { type: "wait", ms: 500 },
+      {
+        type: "click",
+        selector: buttonSelector(...i18nLabels("common:dashboard.customize.addWidget")),
+      },
+      { type: "wait", ms: 500 },
+      { type: "click", selector: '[data-testid="catalogue-inventory_views"]' },
+      { type: "waitFor", selector: '[data-testid="inventory-views"]' },
+      { type: "scroll", target: '[data-testid="inventory-views"]' },
+      { type: "wait", ms: 600 },
+    ],
+    clipSelector: '.react-grid-item:has([data-testid="inventory-views"])',
+    filenames: {
+      en: "04b_dashboard_inventory_views",
+      de: "04b_dashboard_inventarsichten",
+      fr: "04b_tableau_de_bord_vues_inventaire",
+      es: "04b_panel_vistas_inventario",
+      it: "04b_dashboard_viste_inventario",
+      pt: "04b_painel_vistas_inventario",
+      zh: "04b_dashboard_inventory_views",
+      ru: "04b_panel_predstavleniya_inventarya",
+    },
+  },
 
   // ── Inventory ──────────────────────────────────────────────────────────
   // NOTE: the plain `03_inventory` grid shot was removed — `23_inventory_filters`
@@ -400,6 +465,28 @@ export const DOC_PAGES: PageDef[] = [
       pt: "04_detalhe_ficha",
       zh: "04_card_detail",
       ru: "04_detali_kartochki",
+    },
+  },
+  {
+    // The Lifecycle section's relation lifecycles: NexaCloud's IT components
+    // dated in every state (seed_demo.py), on one axis with the card itself.
+    id: "106_card_relation_lifecycles",
+    route: "/cards/{{cardId:relationLifecycleApp}}",
+    waitFor: "[data-testid='card-detail'], [class*='CardDetail'], h5, h4",
+    actions: [
+      { type: "waitFor", selector: "[data-testid='relation-lifecycles']", timeout: 15000 },
+      { type: "scroll", target: "#card-section-lifecycle", align: "start" },
+      { type: "wait", ms: 600 },
+    ],
+    filenames: {
+      en: "106_card_relation_lifecycles",
+      de: "106_karte_beziehungslebenszyklen",
+      fr: "106_fiche_cycles_vie_relations",
+      es: "106_ficha_ciclos_vida_relaciones",
+      it: "106_scheda_cicli_vita_relazioni",
+      pt: "106_ficha_ciclos_vida_relacoes",
+      zh: "106_card_relation_lifecycles",
+      ru: "106_kartochka_zhiznennye_tsikly_svyazey",
     },
   },
   {
@@ -580,6 +667,35 @@ export const DOC_PAGES: PageDef[] = [
     },
   },
   {
+    // Applications with every card's dated relations unfolded; the demo's four
+    // parents (NexaCloud, the Commerce Portal, the Engagement Hub, Outreach)
+    // sit together alphabetically, so the shot starts at the first of them.
+    id: "105_lifecycle_relations",
+    route: "/reports/lifecycle",
+    waitFor: "[role='combobox']",
+    actions: [
+      { type: "wait", ms: 800 },
+      { type: "click", selector: "[role='combobox']" },
+      { type: "wait", ms: 300 },
+      { type: "click", selector: "li[data-value='Application']" },
+      { type: "waitFor", selector: EXPAND_ALL_RELATIONS, timeout: 15000 },
+      { type: "click", selector: EXPAND_ALL_RELATIONS },
+      { type: "wait", ms: 800 },
+      { type: "scroll", target: "[data-export-row]:has(+ [data-relation-row])", align: "start" },
+      { type: "wait", ms: 600 },
+    ],
+    filenames: {
+      en: "105_lifecycle_relations",
+      de: "105_lebenszyklus_beziehungen",
+      fr: "105_cycle_de_vie_relations",
+      es: "105_ciclo_vida_relaciones",
+      it: "105_ciclo_vita_relazioni",
+      pt: "105_ciclo_vida_relacoes",
+      zh: "105_lifecycle_relations",
+      ru: "105_zhiznennyy_tsikl_svyazi",
+    },
+  },
+  {
     id: "13_dependencies",
     route: "/reports/dependencies",
     waitFor: "canvas, svg, [class*='Dependency']",
@@ -673,6 +789,46 @@ export const DOC_PAGES: PageDef[] = [
       pt: "13c_dependencias_agregadas",
       zh: "13c_dependencies_aggregate",
       ru: "13c_zavisimosti_agregirovannye",
+    },
+  },
+  {
+    id: "13d_dependencies_archimate",
+    route: "/reports/dependencies",
+    waitFor: "[value='c4']",
+    // Same path into the Layered Dependency View as 13b, then switch the
+    // notation to ArchiMate so the shot shows the mapped cards as ArchiMate
+    // elements and the mapped lines as ArchiMate relationships.
+    actions: [
+      { type: "click", selector: "[value='c4']" },
+      { type: "wait", ms: 800 },
+      { type: "type", selector: "input[role='combobox']", text: "SAP S/4HANA" },
+      { type: "wait", ms: 700 },
+      { type: "click", selector: "[role='option']" },
+      { type: "wait", ms: 2500 },
+      // View options → Notation → ArchiMate. The notation buttons carry text,
+      // not an aria-label, so the ArchiMate one is reached by its value, which
+      // no other control in the popover uses.
+      {
+        type: "click",
+        selector: ariaSelector("button", ...i18nLabels("reports:dependency.viewSettings")),
+      },
+      { type: "wait", ms: 400 },
+      { type: "click", selector: ".MuiPopover-root button[value='archimate']" },
+      { type: "wait", ms: 400 },
+      // Close the popover so it does not sit over the diagram. There is no
+      // key-press action, so click its backdrop.
+      { type: "click", selector: ".MuiPopover-root .MuiBackdrop-root" },
+      { type: "wait", ms: 1500 },
+    ],
+    filenames: {
+      en: "13d_dependencies_archimate",
+      de: "13d_abhaengigkeiten_archimate",
+      fr: "13d_dependances_archimate",
+      es: "13d_dependencias_archimate",
+      it: "13d_dipendenze_archimate",
+      pt: "13d_dependencias_archimate",
+      zh: "13d_dependencies_archimate",
+      ru: "13d_zavisimosti_archimate",
     },
   },
 
@@ -836,6 +992,36 @@ export const DOC_PAGES: PageDef[] = [
       pt: "20_admin_metamodelo",
       zh: "20_admin_metamodel",
       ru: "20_admin_metamodel",
+    },
+  },
+  {
+    // The relation list's Track lifecycle switches, on the first relation
+    // type the demo dates (switched on by the demo seed).
+    id: "104_admin_relation_track_lifecycle",
+    route: "/admin/metamodel",
+    waitFor: ".MuiPaper-root",
+    actions: [
+      { type: "waitFor", selector: TAB_MM_RELATIONS, timeout: 15000 },
+      { type: "click", selector: TAB_MM_RELATIONS },
+      { type: "waitFor", selector: ".MuiCard-root input[aria-describedby]:checked" },
+      {
+        type: "scroll",
+        target: ".MuiCard-root:has(input[aria-describedby]:checked)",
+        align: "start",
+      },
+      // Off the switches, so no tooltip covers the rows.
+      { type: "hover", selector: "header" },
+      { type: "wait", ms: 600 },
+    ],
+    filenames: {
+      en: "104_admin_relation_track_lifecycle",
+      de: "104_admin_beziehung_lebenszyklus_verfolgen",
+      fr: "104_admin_relation_suivre_cycle_vie",
+      es: "104_admin_relacion_seguir_ciclo_vida",
+      it: "104_admin_relazione_traccia_ciclo_vita",
+      pt: "104_admin_relacao_acompanhar_ciclo_vida",
+      zh: "104_admin_relation_track_lifecycle",
+      ru: "104_admin_svyaz_otslezhivat_tsikl",
     },
   },
   {
@@ -1054,6 +1240,47 @@ export const DOC_PAGES: PageDef[] = [
       ru: "29_admin_nastroyki_eol",
     },
   },
+  {
+    id: "29b_admin_settings_eol_custom",
+    route: "/admin/settings?tab=eol",
+    waitFor: "[role='tablist']",
+    actions: [
+      { type: "wait", ms: 600 },
+      { type: "click", selector: TAB_EOL_CUSTOM },
+      { type: "wait", ms: 1000 },
+    ],
+    filenames: {
+      en: "29b_admin_settings_eol_custom",
+      de: "29b_admin_einstellungen_eol_eigene",
+      fr: "29b_admin_parametres_eol_personnalises",
+      es: "29b_admin_config_eol_personalizados",
+      it: "29b_admin_impostazioni_eol_personalizzati",
+      pt: "29b_admin_config_eol_personalizados",
+      zh: "29b_admin_settings_eol_custom",
+      ru: "29b_admin_nastroyki_eol_sobstvennye",
+    },
+  },
+  {
+    id: "29c_admin_settings_eol_custom_panel",
+    route: "/admin/settings?tab=eol&eolTab=custom",
+    waitFor: ".ag-row",
+    actions: [
+      { type: "wait", ms: 800 },
+      { type: "click", selector: ".ag-center-cols-container .ag-row" },
+      { type: "waitFor", selector: ".MuiDrawer-paper" },
+      { type: "wait", ms: 600 },
+    ],
+    filenames: {
+      en: "29c_admin_settings_eol_custom_panel",
+      de: "29c_admin_einstellungen_eol_eigene_panel",
+      fr: "29c_admin_parametres_eol_personnalises_panneau",
+      es: "29c_admin_config_eol_personalizados_panel",
+      it: "29c_admin_impostazioni_eol_personalizzati_pannello",
+      pt: "29c_admin_config_eol_personalizados_painel",
+      zh: "29c_admin_settings_eol_custom_panel",
+      ru: "29c_admin_nastroyki_eol_sobstvennye_panel",
+    },
+  },
 
   // ── Admin Settings: Web Portals ─────────────────────────────────────────
   {
@@ -1080,7 +1307,15 @@ export const DOC_PAGES: PageDef[] = [
     waitFor: ".MuiPaper-root",
     actions: [
       { type: "waitFor", selector: "button:has(span.material-symbols-outlined:text-is('edit'))" },
-      { type: "click", selector: "button:has(span.material-symbols-outlined:text-is('edit'))", nth: -1 },
+      // Open the "Application Catalogue" demo portal (seed_demo_workspace.py;
+      // a data name, the same in every locale) by its row: the seeded portals
+      // share one created_at, so their list order — and "the last edit
+      // button" — is arbitrary on a fresh database.
+      {
+        type: "click",
+        selector:
+          ".MuiCard-root:has-text(\"Application Catalogue\") button:has(span.material-symbols-outlined:text-is('edit'))",
+      },
       { type: "waitFor", selector: ".MuiDialog-root span.material-symbols-outlined:text-is('filter_alt')" },
       {
         type: "scroll",
@@ -1450,6 +1685,26 @@ export const DOC_PAGES: PageDef[] = [
       pt: "46_ppm_gantt",
       zh: "46_ppm_gantt",
       ru: "46_ppm_gantt",
+    },
+  },
+  {
+    // The Initiative Report page. It shows a spinner until its data has
+    // loaded and only then renders the sections, each a
+    // `<section data-report-section>`, so the wait cannot fire on the spinner.
+    // The spend charts load lazily: give them time to draw.
+    id: "103_ppm_initiative_report",
+    route: "/ppm/{{cardId:sampleInitiative}}/report",
+    waitFor: "[data-report-section]",
+    actions: [{ type: "wait", ms: 1500 }],
+    filenames: {
+      en: "103_ppm_initiative_report",
+      de: "103_ppm_initiativbericht",
+      fr: "103_ppm_rapport_initiative",
+      es: "103_ppm_informe_iniciativa",
+      it: "103_ppm_report_iniziativa",
+      pt: "103_ppm_relatorio_iniciativa",
+      zh: "103_ppm_initiative_report",
+      ru: "103_ppm_otchet_initsiativy",
     },
   },
 
@@ -2526,6 +2781,25 @@ export const DOC_PAGES: PageDef[] = [
     },
   },
   {
+    id: "98c_inventory_group_by_parents",
+    // The demo seed gives parents to Business Processes (not to
+    // Applications); grouping by Process Type on top shows the two layers
+    // together, which is the point of the option.
+    route: "/inventory?type=BusinessProcess&group_by=attr_processType&group_tree=1",
+    waitFor: ".ag-root",
+    actions: [{ type: "wait", ms: 1500 }],
+    filenames: {
+      en: "98c_inventory_group_by_parents",
+      de: "98c_inventar_gruppierung_eltern",
+      fr: "98c_inventaire_regroupement_parents",
+      es: "98c_inventario_agrupacion_padres",
+      it: "98c_inventario_raggruppamento_genitori",
+      pt: "98c_inventario_agrupamento_pais",
+      zh: "98c_inventory_group_by_parents",
+      ru: "98c_inventarizatsiya_gruppirovka_roditeli",
+    },
+  },
+  {
     id: "98b_inventory_import",
     route: "/inventory?type=Application",
     waitFor: ".ag-root",
@@ -2549,6 +2823,95 @@ export const DOC_PAGES: PageDef[] = [
       pt: "98b_inventario_importacao",
       zh: "98b_inventory_import",
       ru: "98b_inventarizatsiya_import",
+    },
+  },
+  {
+    id: "98d_inventory_mcp_view",
+    // A saved view whose filters are a multi-hop query (the demo one was
+    // created through MCP): the path strip above the grid shows the chain.
+    route: "/inventory?view={{bookmarkId:mcpQueryView}}",
+    waitFor: '[data-testid="query-path-strip"]',
+    actions: [{ type: "wait", ms: 1200 }],
+    filenames: {
+      en: "98d_inventory_mcp_view",
+      de: "98d_inventar_mcp_ansicht",
+      fr: "98d_inventaire_vue_mcp",
+      es: "98d_inventario_vista_mcp",
+      it: "98d_inventario_vista_mcp",
+      pt: "98d_inventario_visao_mcp",
+      zh: "98d_inventory_mcp_view",
+      ru: "98d_inventarizatsiya_predstavlenie_mcp",
+    },
+  },
+  {
+    id: "98e_inventory_query_builder",
+    // The same query view switched into the in-place query builder via the
+    // pencil on the path strip. The demo view is owned by the demo admin the
+    // capture logs in as, so the pencil is shown.
+    route: "/inventory?view={{bookmarkId:mcpQueryView}}",
+    waitFor: '[data-testid="query-path-strip"]',
+    actions: [
+      { type: "click", selector: '[data-testid="query-path-edit"]' },
+      { type: "wait", ms: 800 },
+    ],
+    filenames: {
+      en: "98e_inventory_query_builder",
+      de: "98e_inventar_abfrage_editor",
+      fr: "98e_inventaire_editeur_requete",
+      es: "98e_inventario_editor_consulta",
+      it: "98e_inventario_editor_query",
+      pt: "98e_inventario_editor_consulta",
+      zh: "98e_inventory_query_builder",
+      ru: "98e_inventarizatsiya_konstruktor_zaprosa",
+    },
+  },
+  {
+    id: "98f_inventory_query_stack",
+    // A view stacking several query lines (an Application AND group, OR an
+    // Organization group), opened in the query builder via the pencil so the
+    // AND markers, the OR divider and the per-group plus are shown.
+    route: "/inventory?view={{bookmarkId:stackedQueryView}}",
+    waitFor: '[data-testid="query-path-strip"]',
+    actions: [
+      { type: "click", selector: '[data-testid="query-path-edit"]' },
+      { type: "wait", ms: 800 },
+      // Sort by Type so the one matching Application is listed above the
+      // Organizations instead of below the fold (the view sorts by name).
+      { type: "click", selector: '.ag-header-cell[col-id="core_type"] .ag-header-cell-label' },
+      { type: "wait", ms: 800 },
+    ],
+    filenames: {
+      en: "98f_inventory_query_stack",
+      de: "98f_inventar_abfragen_kombiniert",
+      fr: "98f_inventaire_requetes_combinees",
+      es: "98f_inventario_consultas_combinadas",
+      it: "98f_inventario_query_combinate",
+      pt: "98f_inventario_consultas_combinadas",
+      zh: "98f_inventory_query_stack",
+      ru: "98f_inventarizatsiya_kombinirovannye_zaprosy",
+    },
+  },
+  {
+    id: "98g_inventory_query_matches",
+    // A query view saved with matched-cards columns: clicking a card type in
+    // the query string adds a column after Name listing the cards at that
+    // step that made each row match. The demo view opens with both on, so
+    // the pills are filled and no click is needed.
+    route: "/inventory?view={{bookmarkId:matchedColumnsView}}",
+    waitFor: '[data-testid="query-path-match-switch"][aria-pressed="true"]',
+    actions: [
+      { type: "waitFor", selector: '.ag-header-cell[col-id="via:0:0.0"]', timeout: 15000 },
+      { type: "wait", ms: 1500 },
+    ],
+    filenames: {
+      en: "98g_inventory_query_matches",
+      de: "98g_inventar_abfrage_treffer",
+      fr: "98g_inventaire_correspondances_requete",
+      es: "98g_inventario_coincidencias_consulta",
+      it: "98g_inventario_corrispondenze_query",
+      pt: "98g_inventario_correspondencias_consulta",
+      zh: "98g_inventory_query_matches",
+      ru: "98g_inventarizatsiya_sovpadeniya_zaprosa",
     },
   },
 
@@ -2634,6 +2997,33 @@ export const DOC_PAGES: PageDef[] = [
       pt: "99b_diagrama_visualizacao_legenda",
       zh: "99b_diagram_viewer_legend",
       ru: "99b_diagramma_prosmotr_legenda",
+    },
+  },
+  {
+    id: "99c_diagram_version_history",
+    // The version history opened from view mode. The demo diagram has versions
+    // only once it has been saved: 99b saves it just before this entry, which
+    // leaves the canvas as it was before version history and that save.
+    route: "/diagrams/{{diagramId:landscape}}",
+    waitFor: "iframe",
+    actions: [
+      { type: "wait", ms: 2500 },
+      {
+        type: "click",
+        selector: ariaSelector("button", ...i18nLabels("diagrams:versions.openTooltip")),
+      },
+      { type: "waitFor", selector: "[data-testid^='diagram-version-']", timeout: 10000 },
+      { type: "wait", ms: 800 },
+    ],
+    filenames: {
+      en: "99c_diagram_version_history",
+      de: "99c_diagramm_versionsverlauf",
+      fr: "99c_diagramme_historique_versions",
+      es: "99c_diagrama_historial_versiones",
+      it: "99c_diagramma_cronologia_versioni",
+      pt: "99c_diagrama_historico_versoes",
+      zh: "99c_diagram_version_history",
+      ru: "99c_diagramma_istoriya_versiy",
     },
   },
 

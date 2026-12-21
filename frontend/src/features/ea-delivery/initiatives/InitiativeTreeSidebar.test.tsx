@@ -16,7 +16,7 @@ import {
 } from "@/test/fixtures/metamodel";
 import type { Card, DiagramSummary, SoAW } from "@/types";
 import { createTheme } from "@mui/material/styles";
-import { DASHBOARD_KPI_COLORS, STATUS_COLORS } from "@/theme/tokens";
+import { CARD_TYPE_COLORS, FAVORITE_COLOR, STATUS_COLORS } from "@/theme/tokens";
 import InitiativeTreeSidebar, { UNLINKED_KEY } from "./InitiativeTreeSidebar";
 import type { InitiativeTreeNode } from "./useInitiativeData";
 
@@ -451,15 +451,15 @@ describe("InitiativeTreeSidebar — colours", () => {
 
     renderSidebar({ filter: { ...FILTER, favoritesOnly: true } });
     expect(favouritesOnly()).toHaveStyle({
-      color: DASHBOARD_KPI_COLORS.favorites,
-      border: `1px solid ${DASHBOARD_KPI_COLORS.favorites}`,
+      color: FAVORITE_COLOR,
+      border: `1px solid ${FAVORITE_COLOR}`,
     });
   });
 
   it("paints a favourite's star in the favourites colour and leaves the others in currentColor", () => {
     renderSidebar();
     const star = (name: string) => within(screen.getByRole("button", { name })).getByText("cards_star");
-    expect(star("Remove Lift and shift from favorites")).toHaveStyle({ color: DASHBOARD_KPI_COLORS.favorites });
+    expect(star("Remove Lift and shift from favorites")).toHaveStyle({ color: FAVORITE_COLOR });
     expect(star("Mark Cloud Migration as favorite").style.color).toBe("currentcolor");
   });
 
@@ -674,5 +674,30 @@ describe("InitiativeTreeSidebar — a metamodel that is incomplete or arrives la
     );
     expect(screen.queryByLabelText("paused")).not.toBeInTheDocument();
     expect(screen.getByLabelText("Paused by board")).toHaveStyle({ backgroundColor: "#6a1b9a" });
+  });
+});
+
+describe("InitiativeTreeSidebar — the Initiative type's configured colour", () => {
+  // Not the default palette's Initiative colour: an admin re-coloured the type.
+  const CONFIGURED = "#c2185b";
+  const rocket = (name: string) =>
+    within(screen.getByRole("treeitem", { name })).getByText("rocket_launch");
+
+  it("paints the row icon and the selection bar in the colour the metamodel row carries", () => {
+    withMetamodel([{ ...INITIATIVE_TYPE, color: CONFIGURED }]);
+    renderSidebar({ selectedId: "init-1" });
+    expect(rocket("Cloud Migration")).toHaveStyle({ color: CONFIGURED });
+    expect(rocket("Lift and shift")).toHaveStyle({ color: CONFIGURED });
+    expect(screen.getByRole("treeitem", { name: "Cloud Migration" })).toHaveStyle({
+      borderLeft: `3px solid ${CONFIGURED}`,
+    });
+    // An archived initiative stays grey whatever the type's colour.
+    expect(rocket("Old programme")).toHaveStyle({ color: STATUS_COLORS.neutral });
+  });
+
+  it("falls back to the default palette while the metamodel has not loaded", () => {
+    withMetamodel([]);
+    renderSidebar();
+    expect(rocket("Cloud Migration")).toHaveStyle({ color: CARD_TYPE_COLORS.Initiative });
   });
 });

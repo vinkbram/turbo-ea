@@ -432,9 +432,12 @@ describe("CostReport fiscal year", () => {
     await waitFor(() => expect(chip()).toHaveTextContent("Current fiscal year: FY 2027"));
   });
 
-  it("explains the year on hover", async () => {
+  it("explains the year on hover over the help beside the chip", async () => {
     renderCost();
-    fireEvent.mouseOver(await screen.findByTestId("cost-fiscal-year"));
+    const chipEl = await screen.findByTestId("cost-fiscal-year");
+    const help = chipEl.parentElement?.querySelector('[data-testid="help-tip"]');
+    expect(help).not.toBeNull();
+    fireEvent.mouseOver(help as Element);
     expect(await screen.findByRole("tooltip")).toHaveTextContent(
       /Annual costs of the cards live in this fiscal year/,
     );
@@ -516,6 +519,7 @@ describe("CostReport print parameters", () => {
         ["Type", "Application"],
         ["Fiscal year", "FY 2026"],
         ["Cost Source", "Contract · Contract Value + IT Component · License Cost"],
+        ["Attribution", "Full"],
       ]),
     );
     // Summing related sources replaces the direct field, so its picker goes.
@@ -980,6 +984,7 @@ describe("CostReport saved configuration", () => {
         sortD: "desc",
         drillStack: [],
         scopeIds: [],
+        attribution: "full",
       }),
     );
   });
@@ -1311,7 +1316,7 @@ describe("CostReport toolbar", () => {
     await findChart();
     const help = screen.getByLabelText(/Sum costs from related cards/);
     fireEvent.mouseOver(help);
-    expect(await screen.findByRole("tooltip")).toHaveTextContent(/Each entry targets a unique/);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(/choose an Attribution to decide how/);
   });
 
   it("lets several sources be ticked in one opening of the picker", async () => {

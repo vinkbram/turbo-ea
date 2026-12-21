@@ -161,26 +161,38 @@ Sur un portail **Liste de fiches**, la section **Filtres des fiches** restreint 
 |-------|---------------------------|
 | **Lié par** | liées à l'une des fiches choisies — un contrôle par type de fiche lié, plus un par relation lorsque plusieurs relations mènent au même type. **Inclure les sous-fiches** compte aussi une fiche liée à un élément situé sous une sélection |
 | **Étiquettes** | portant une étiquette choisie : n'importe quelle étiquette d'un même groupe, et une de chaque groupe dans lequel vous choisissez |
-| **Champs** | ayant un sous-type choisi, ou une valeur choisie dans l'un des champs de sélection ou oui/non de la fiche |
+| **Champs** | ayant un sous-type choisi, ou une valeur choisie dans l'un des champs de sélection ou oui/non de la fiche Les champs texte, nombre et date peuvent être ajoutés via **Ajouter un filtre** : un champ texte conserve les fiches dont la valeur contient ce que vous saisissez (sans tenir compte de la casse), un champ nombre ou pourcentage les fiches comprises entre un minimum et un maximum, un champ date les fiches comprises entre deux jours |
 | **Sous-types de relation** | ayant une relation dont l'attribut (par exemple *Type d'usage*) porte une valeur choisie |
+| **Parties prenantes** | où l'une des personnes choisies tient le rôle — un contrôle par rôle de partie prenante du type de fiche, proposant les personnes qui tiennent ce rôle sur ses fiches. Les choix au sein d'un rôle sont des alternatives ; les choix dans deux rôles doivent être tous deux satisfaits. **(vide)** conserve les fiches où personne ne tient le rôle |
 
-Chaque contrôle propose aussi **(vide)**, pour les fiches sans valeur, sans relation ou sans sous-type. Les visiteurs ne voient jamais que les fiches correspondantes : les filtres qu'ils choisissent sur le portail restreignent davantage la liste, sans jamais l'élargir, et les réglages de filtre eux-mêmes ne sont jamais envoyés au navigateur du visiteur.
+Chaque contrôle de sélection propose aussi **(vide)**, pour les fiches sans valeur, sans relation ou sans sous-type ; un filtre texte, nombre ou date ne conserve que les fiches qui ont une valeur. Un portail ne filtre jamais sur les champs de coût : la boîte de dialogue ne les propose pas, quelles que soient vos propres permissions. Les visiteurs ne voient que les fiches correspondantes : les filtres qu'ils choisissent sur le portail restreignent encore la liste, jamais ne l'élargissent, et les réglages de filtre eux-mêmes ne sont jamais envoyés au navigateur du visiteur.
 
 !!! note
     Un portail créé avant la version 2.178.0 conserve ses filtres de sous-types et d'étiquettes tels quels jusqu'à son prochain enregistrement. Ensuite, des étiquettes choisies dans deux groupes différents doivent toutes deux figurer sur une fiche, comme dans le rapport de portefeuille.
+
+La ligne **Parties prenantes** n'est affichée qu'à un administrateur autorisé à voir qui est affecté aux fiches du type du portail (**Voir les parties prenantes**). Un administrateur sans cette permission peut toujours modifier le portail, et un filtre de parties prenantes défini par quelqu'un d'autre reste exactement tel quel lorsqu'il enregistre, mais il ne peut ni le définir, ni le modifier, ni le retirer : envoyer un filtre de parties prenantes, ou changer la vue ou le type de fiche d'un portail qui en a un, est refusé. Il peut toujours dépublier ou supprimer le portail. La boîte de dialogue lui indique quand un tel filtre s'applique et combien de rôles il couvre, sans montrer qui il retient, et, sur un tel portail, verrouille le **Type de portail** et le type de fiche.
+
+Lorsqu'un filtre de parties prenantes choisit des personnes pour un rôle qui n'est plus actif sur le type de fiche, la page publiée continue de l'appliquer. La boîte de dialogue le signale au-dessus des lignes de filtre et, pour un administrateur disposant de **Voir les parties prenantes**, propose **Retirer** pour abandonner ces choix ; **Tout effacer** les laisse en place.
+
+!!! warning
+    Toute personne pouvant consulter une fiche peut s'en déclarer **Observateur**. Un filtre qui choisit des personnes pour le rôle Observateur permet donc à ces personnes d'ajouter des fiches à la page publiée, et la boîte de dialogue le signale.
 
 Les portails de portefeuille PPM et de navigateur de processus conservent leurs propres sélecteurs **Sous-types** et **Étiquettes**.
 
 ## Configuration de la visibilité
 
-Pour chaque portail, vous contrôlez exactement quelles informations sont visibles. Il y a deux contextes :
+Pour chaque portail, vous contrôlez exactement quelles informations sont visibles.
+
+Le tableau d'affichage présente les lignes par groupes : **Général** (les propriétés intégrées), puis chaque section de la mise en page du type de fiche avec ses champs, sous **Champs personnalisés**, puis **Éléments liés**. La ligne d'en-tête de chaque groupe comporte une case à cocher dans chaque colonne, qui coche ou décoche d'un coup toutes les lignes du groupe ; elle est à moitié remplie tant que seules certaines lignes sont cochées. La flèche au début d'une ligne d'en-tête replie le groupe, et ses cases continuent de fonctionner lorsqu'il est replié : une longue section, par exemple celle qu'ajoute une extension, peut ainsi être activée ou désactivée sans l'ouvrir.
+
+Il y a deux contextes :
 
 ### Propriétés de la vue liste
 
 Quelles colonnes/propriétés apparaissent dans la liste des fiches :
 
 - **Propriétés intégrées** : description, cycle de vie, tags, qualité des données, statut d'approbation
-- **Champs personnalisés** : Chaque champ du schema du type de fiche peut être activé/désactivé individuellement
+- **Champs personnalisés** : Chaque champ du schema du type de fiche, regroupé par section, peut être activé/désactivé un par un ou section par section
 
 La barre de **qualité des données** est le score de complétude de la fiche — combien de ses
 champs sont renseignés — et non l'avancement du projet. Pour publier l'avancement réel d'une
@@ -194,6 +206,21 @@ Quelles informations apparaissent lorsqu'un visiteur clique sur une fiche :
 
 - Mêmes contrôles de bascule que la vue liste, mais pour le panneau de détail développé
 
+### Filtres visiteur
+
+Sur un portail **Liste de fiches**, le tableau d'affichage comporte une troisième colonne, **Filtre visiteur**. Une ligne cochée apparaît dans la barre de filtres des visiteurs :
+
+- **Sous-type** (une ligne à part, lorsque le type de fiche a des sous-types), **Tags**, chaque **type de relation** et chaque champ filtrable : champs de sélection et oui/non (choix de valeurs, **(vide)** compris), champs texte (« contient »), champs nombre et pourcentage (une plage) et champs date (une plage).
+- **Un filtre exige que la propriété soit affichée.** Une ligne affichée ni sur la fiche résumée ni dans le détail étendu a sa case de filtre grisée : un visiteur ne peut jamais filtrer sur ce que le portail ne publie pas.
+- **Les champs de coût ne sont jamais filtrables sur un portail** et n'ont pas de case.
+- **Parties prenantes** (la ligne dans **Général**) offre aux visiteurs un filtre par rôle de partie prenante, listant les noms des personnes qui tiennent ce rôle sur les fiches affichées par le portail. Il n'est proposé que tant que le portail affiche les parties prenantes, il n'est jamais coché par défaut, et les visiteurs ne peuvent pas l'ajouter via **Ajouter un filtre** : tant que vous ne le cochez pas, le portail ignore tout filtre de parties prenantes qui lui est envoyé. Les visiteurs filtrent par nom d'affichage : deux personnes portant le même nom forment un seul choix. Seul un administrateur disposant de **Voir les parties prenantes** sur le type de fiche du portail peut le cocher ; un administrateur qui en est dépourvu peut le laisser coché ou le décocher, jamais le cocher sur un portail où il est désactivé, ni le garder coché en changeant le type de fiche.
+
+Tant que vous ne modifiez pas la colonne, elle suit la valeur par défaut : le sous-type, les tags, chaque champ de sélection affiché avec des options et chaque type de relation affiché — la barre de filtres que les portails ont toujours eue — moins les champs d'une section marquée **Masqué des filtres** dans la disposition de la fiche. Tant que la colonne reste à sa valeur par défaut, rien n'est enregistré : un champ ajouté plus tard au type de fiche suit donc la même règle.
+
+Sous le tableau, **Les visiteurs peuvent ajouter d'autres filtres** (activé par défaut) permet aux visiteurs d'ajouter tout autre champ affiché via une pastille **Ajouter un filtre** dans leur barre de filtres. Leur navigateur mémorise les champs ajoutés, jamais les valeurs. Les filtres de sous-type, de tags et de relation n'y sont pas proposés : ils n'apparaissent que s'ils sont cochés. Désactivez l'option et les visiteurs obtiennent exactement les filtres cochés ; le portail ignore tout autre filtre qui lui est envoyé.
+
+Les filtres visiteur restreignent toujours les fiches que conservent les filtres de fiches du portail, sans jamais les élargir. Un filtre de tags correspond comme dans les rapports : n'importe quel tag au sein d'un groupe, et un de chaque groupe choisi.
+
 ## Accès au portail
 
 Les portails sont accessibles à :
@@ -205,4 +232,4 @@ https://votre-domaine-turbo-ea/portal/{slug}
 Aucune connexion n'est requise. Les visiteurs peuvent parcourir la liste des fiches, rechercher et consulter les détails des fiches -- mais seules les propriétés que vous avez activées sont affichées.
 
 !!! note
-    Les portails sont en lecture seule. Les visiteurs ne peuvent pas modifier, commenter ou interagir avec les fiches. Les données sensibles (parties prenantes, commentaires, historique) ne sont jamais exposées sur les portails.
+    Les portails sont en lecture seule. Les visiteurs ne peuvent pas modifier, commenter ou interagir avec les fiches. Les commentaires et l'historique ne sont jamais exposés sur les portails. Les parties prenantes ne sont affichées que tant que la ligne **Parties prenantes** est activée, et uniquement sous la forme d'un rôle et d'un nom d'affichage — jamais l'identifiant ni l'adresse e-mail d'un utilisateur.

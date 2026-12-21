@@ -18,8 +18,14 @@ COPY VERSION ./VERSION
 # behaves identically on an air-gapped install. `.dockerignore` excludes `*.md`
 # and re-admits this one file.
 COPY CHANGELOG.md ./CHANGELOG.md
+# The credits for third-party data and code the image carries (the map's
+# GeoNames city list is CC BY 4.0, which asks for the credit to travel with it).
+COPY THIRD-PARTY-NOTICES.md ./THIRD-PARTY-NOTICES.md
 COPY backend/ ./
 RUN pip install --no-cache-dir --no-deps --prefix=/install .
+# The English UI strings: custom languages (services/language_pack.py) diff,
+# validate and export against them, so the backend needs its own copy.
+COPY frontend/src/i18n/locales/en/ ./i18n/en/
 
 
 FROM python:3.12-alpine AS backend
@@ -35,6 +41,8 @@ WORKDIR /app
 COPY --from=backend-build /install /usr/local
 COPY --from=backend-build /app/VERSION ./VERSION
 COPY --from=backend-build /app/CHANGELOG.md ./CHANGELOG.md
+COPY --from=backend-build /app/THIRD-PARTY-NOTICES.md ./THIRD-PARTY-NOTICES.md
+COPY --from=backend-build /app/i18n ./i18n
 COPY --from=backend-build /app/app ./app
 COPY --from=backend-build /app/alembic ./alembic
 COPY --from=backend-build /app/alembic.ini ./alembic.ini
@@ -116,12 +124,12 @@ COPY frontend/ ./
 RUN npm run build
 
 
-FROM alpine/git:v2.54.0 AS drawio
+FROM alpine/git:v2.56.1 AS drawio
 
-RUN git clone --depth 1 --branch v32.6.9 https://github.com/jgraph/drawio.git /drawio
+RUN git clone --depth 1 --branch v32.7.10 https://github.com/jgraph/drawio.git /drawio
 
 
-FROM nginx:1.30.6-alpine AS frontend
+FROM nginx:1.30.9-alpine AS frontend
 
 ARG APP_UID
 ARG APP_GID
@@ -131,12 +139,24 @@ ARG APP_GID
 # (the ECS health checks use busybox wget). Their dependency tree (libgd, tiff,
 # libx11, fontconfig/libexpat, libxml2/libxslt, geoip) is what produced the
 # libtiff, libexpat and libX11 image findings, so it goes before the upgrade.
+#
+# `--ignore nginx`: this nginx is nginx.org's package, pinned by version in
+# /etc/apk/world but installed from a repository the image does not keep. When
+# Alpine published its own nginx under the very same version (1.30.8-r1, on
+# 2026-12-01) an upgrade of everything replaced one with the other: no
+# /etc/nginx/conf.d, another nginx.conf. nginx comes from the FROM tag alone,
+# and the last line fails the build if any other build of it is in place
+# (nginx.org configures --prefix=/etc/nginx, Alpine --prefix=/var/lib/nginx).
 RUN apk del --no-cache nginx-module-image-filter nginx-module-xslt nginx-module-geoip \
         nginx-module-njs nginx-module-acme curl && \
-    apk upgrade --no-cache && rm -rf /var/cache/apk/*
+    apk upgrade --no-cache --ignore nginx && rm -rf /var/cache/apk/* && \
+    nginx -V 2>&1 | grep -q -- '--prefix=/etc/nginx '
 RUN addgroup -g ${APP_GID} -S appgroup && adduser -S -D -H -u ${APP_UID} -G appgroup appuser
 
 COPY --from=frontend-build /app/dist /usr/share/nginx/html
+# Credits for the third-party data and code in the bundle (the world outline,
+# fonts, libraries). Outside the web root: shipped with the image, not served.
+COPY THIRD-PARTY-NOTICES.md /usr/share/licenses/turbo-ea/THIRD-PARTY-NOTICES.md
 COPY frontend/nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=drawio /drawio/src/main/webapp /usr/share/nginx/drawio
 COPY frontend/drawio-config/PreConfig.js /usr/share/nginx/drawio/js/PreConfig.js
@@ -160,7 +180,13 @@ RUN sed -i \
     ! grep -qi 'serviceWorker' /usr/share/nginx/drawio/index.html && \
     grep -q '<!--email_off-->' /usr/share/nginx/drawio/index.html
 
-RUN mkdir -p /var/cache/nginx /var/run && \
+# `nginx -t` loads the config this image starts with, so an image that cannot
+# start fails here instead of being published (the 2.227.0 frontend image built
+# cleanly and refused its own server block). It runs before the chown, which
+# then also hands the app user the temp directories and pid file the test
+# creates as root.
+RUN nginx -t && \
+    mkdir -p /var/cache/nginx /var/run && \
     touch /var/run/nginx.pid && \
     chown -R ${APP_UID}:${APP_GID} /usr/share/nginx/html /usr/share/nginx/drawio /var/cache/nginx /var/log/nginx /run
 
@@ -170,7 +196,7 @@ EXPOSE 8080
 CMD ["nginx", "-g", "daemon off;"]
 
 
-FROM nginx:1.30.6-alpine AS nginx
+FROM nginx:1.30.9-alpine AS nginx
 
 ARG APP_UID
 ARG APP_GID
@@ -180,9 +206,18 @@ ARG APP_GID
 # (the ECS health checks use busybox wget). Their dependency tree (libgd, tiff,
 # libx11, fontconfig/libexpat, libxml2/libxslt, geoip) is what produced the
 # libtiff, libexpat and libX11 image findings, so it goes before the upgrade.
+#
+# `--ignore nginx`: this nginx is nginx.org's package, pinned by version in
+# /etc/apk/world but installed from a repository the image does not keep. When
+# Alpine published its own nginx under the very same version (1.30.8-r1, on
+# 2026-12-01) an upgrade of everything replaced one with the other: no
+# /etc/nginx/conf.d, another nginx.conf. nginx comes from the FROM tag alone,
+# and the last line fails the build if any other build of it is in place
+# (nginx.org configures --prefix=/etc/nginx, Alpine --prefix=/var/lib/nginx).
 RUN apk del --no-cache nginx-module-image-filter nginx-module-xslt nginx-module-geoip \
         nginx-module-njs nginx-module-acme curl && \
-    apk upgrade --no-cache && rm -rf /var/cache/apk/*
+    apk upgrade --no-cache --ignore nginx && rm -rf /var/cache/apk/* && \
+    nginx -V 2>&1 | grep -q -- '--prefix=/etc/nginx '
 RUN addgroup -g ${APP_GID} -S appgroup && adduser -S -D -H -u ${APP_UID} -G appgroup appuser
 
 COPY nginx/default.conf /etc/nginx/turboea-templates/default.conf.template
@@ -412,6 +447,8 @@ ${nginx_http_ipv6_line}
     server_name ${NGINX_SERVER_NAME};
     server_tokens off;
 ${nginx_real_ip_lines}
+    # Same header buffers as the HTTPS server block below (#1445).
+    large_client_header_buffers 4 16k;
     return 301 https://\$host:${NGINX_TLS_HOST_PORT}\$request_uri;
 }"
         export NGINX_HTTPS_SERVER_BLOCK="server {
@@ -421,6 +458,13 @@ ${nginx_https_ipv6_line}
     server_name ${NGINX_SERVER_NAME};
     server_tokens off;
 ${nginx_real_ip_lines}
+    # A list of card ids travels in the request line, just under 8 KB, and a
+    # sign-in proxy in front adds large token headers and cookies to every
+    # request. The default of four 8 KB buffers could not hold both, and the
+    # request was refused here with a 400 (#1445). One 16 KB buffer takes the
+    # longest request line and still has 8 KB to spare.
+    large_client_header_buffers 4 16k;
+
     # Attachments are capped at 20 MB by the backend
     # (services/attachment_validation.py); the extra megabyte lets a slightly
     # oversized upload reach it, so the user gets its readable 400 instead of
@@ -698,6 +742,13 @@ ${nginx_http_ipv6_line}
     server_name ${NGINX_SERVER_NAME};
     server_tokens off;
 ${nginx_real_ip_lines}
+    # A list of card ids travels in the request line, just under 8 KB, and a
+    # sign-in proxy in front adds large token headers and cookies to every
+    # request. The default of four 8 KB buffers could not hold both, and the
+    # request was refused here with a 400 (#1445). One 16 KB buffer takes the
+    # longest request line and still has 8 KB to spare.
+    large_client_header_buffers 4 16k;
+
     # Attachments are capped at 20 MB by the backend
     # (services/attachment_validation.py); the extra megabyte lets a slightly
     # oversized upload reach it, so the user gets its readable 400 instead of

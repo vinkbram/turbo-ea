@@ -47,19 +47,29 @@ import CardPicker from "@/components/CardPicker";
 import { useMetamodel } from "@/hooks/useMetamodel";
 import { useLinkTypeColors } from "./useLinkTypeColors";
 import { useTypeLabel } from "@/hooks/useResolveLabel";
-import { calledProcessPath } from "./calledProcess";
+import { LINK_KIND_TYPE, calledProcessPath } from "./calledProcess";
+import type { LinkKind } from "./calledProcess";
+import { drawLinkDotsSvg } from "./linkDots";
 import BpmnViewer from "./BpmnViewer";
 import BpmnTemplateChooser from "./BpmnTemplateChooser";
 import ElementTypeChip from "./ElementTypeChip";
 import MessageFlowsTable from "./MessageFlowsTable";
-import { isArtefactType } from "./elementTypes";
+import { isArtefactType, splitLaneRows } from "./elementTypes";
+import OrgLinkCell, { LINK_CELL_SX } from "./OrgLinkCell";
+import PoolsAndLanesTable from "./PoolsAndLanesTable";
+import { isEditingCell } from "./editingCell";
 import { api } from "@/api/client";
 import { failureMessage, wordFailure } from "@/lib/failureMessage";
 import { useDateFormat } from "@/hooks/useDateFormat";
 import { escapeHtml } from "@/lib/printDocument";
 // Aliased: this file already has a local STATUS_COLORS holding MUI palette
 // names, which is a different thing from the design tokens' hex values.
-import { PRINT_COLORS, STATUS_COLORS as SEMANTIC_COLORS, brand } from "@/theme";
+import {
+  BPM_LINK_DOT_OUTLINE,
+  PRINT_COLORS,
+  STATUS_COLORS as SEMANTIC_COLORS,
+  brand,
+} from "@/theme";
 import type { ProcessFlowVersion, ProcessFlowPermissions, ProcessElement } from "@/types";
 
 interface Props {
@@ -78,6 +88,17 @@ const STATUS_COLORS: Record<string, "success" | "warning" | "info" | "default" |
   // superseded by a newer approval from one that was withdrawn on purpose.
   withdrawn: "error",
 };
+
+/**
+ * "No elements" for a viewer: one stable list, because `BpmnViewer` keys its
+ * diagram import on `elements` and a fresh `[]` per render would re-import the
+ * diagram on every render.
+ */
+const NO_ELEMENTS: ProcessElement[] = [];
+
+/** True for a version whose links are still the draft's own (`draft-elements`). */
+const hasDraftLinks = (version: ProcessFlowVersion) =>
+  version.status === "draft" || version.status === "pending";
 
 export default function ProcessFlowTab({ processId, processName, initialSubTab }: Props) {
   const { t } = useTranslation(["bpm", "common"]);
@@ -231,7 +252,15 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
 
   // ── Card linking for element editing (see CardPicker for browse + search) ──
 
+  // A save closes the cell that was open when it started, once it has
+  // answered, and only if that same cell object is still the open one: a cell
+  // opened since (the next step's, while this write was still out) stays open,
+  // and a reopened cell is a new object, so it is not matched either.
+  const closeCellAfterSave = (saving: typeof editingCell) =>
+    setEditingCell((current) => (current === saving ? null : current));
+
   const handleElementUpdate = async (elementId: string, updates: Record<string, unknown>) => {
+    const saving = editingCell;
     try {
       await api.put(`/bpm/processes/${processId}/elements/${elementId}`, updates);
       try {
@@ -244,7 +273,7 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
     } catch {
       setSnack(t("flowTab.elementUpdateFailed"));
     }
-    setEditingCell(null);
+    closeCellAfterSave(saving);
   };
 
   // ── Actions ──────────────────────────────────────────────────────────
@@ -362,6 +391,11 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
       );
       setViewingVersion(data);
       setFullScreenOpen(true);
+      // A draft's or pending version's links live in its draft-elements; the
+      // dialog opens at once and the dots appear when they arrive.
+      if (hasDraftLinks(data) && (!draftElements[versionId] || draftElementsError[versionId])) {
+        loadDraftElements(versionId);
+      }
     } catch (err) {
       console.error("Failed to load version:", err);
     }
@@ -386,6 +420,7 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
   };
 
   const handleDraftElementUpdate = async (draftId: string, bpmnElementId: string, updates: Record<string, unknown>) => {
+    const saving = editingCell;
     try {
       await api.put(
         `/bpm/processes/${processId}/flow/versions/${draftId}/draft-elements/${encodeURIComponent(bpmnElementId)}`,
@@ -406,7 +441,7 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
     } catch {
       setSnack(t("flowTab.draftElementLinkFailed"));
     }
-    setEditingCell(null);
+    closeCellAfterSave(saving);
   };
 
   const toggleDraftPreview = async (draftId: string) => {
@@ -438,6 +473,18 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
     }
   };
 
+  /**
+   * The elements whose links the full-size view draws as dots: the live rows
+   * for the published version, the draft's own for a draft or pending one, and
+   * none for an archived or withdrawn revision, whose links were consumed at
+   * approval and are not kept per revision.
+   */
+  const fullScreenElements = (version: ProcessFlowVersion): ProcessElement[] => {
+    if (version.status === "published") return elements;
+    if (hasDraftLinks(version)) return draftElements[version.id] ?? NO_ELEMENTS;
+    return NO_ELEMENTS;
+  };
+
   const formatVersionDate = (iso?: string) => {
     if (!iso) return "\u2014";
     return formatDateTime(iso);
@@ -450,6 +497,7 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
 
     // Extract SVG from the bpmn-js viewer off-screen
     let svgContent = "";
+    let legendKinds: LinkKind[] = [];
     try {
       const NavigatedViewer = (await import("bpmn-js/lib/NavigatedViewer")).default;
       const el = document.createElement("div");
@@ -457,14 +505,27 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
       document.body.appendChild(el);
       const viewer = new NavigatedViewer({ container: el });
       await viewer.importXML(version.bpmn_xml);
+      // The dots on screen are HTML overlays, which `saveSVG()` never
+      // exports, so they are drawn into the SVG itself — for the published
+      // version, the one whose links are the live rows. In a try of its own:
+      // failing to draw dots must never cost the diagram its print.
+      if (version.status === "published") {
+        try {
+          legendKinds = drawLinkDotsSvg(viewer, elements, linkTypeColors);
+        } catch (err) {
+          console.error("Failed to draw link dots for print:", err);
+        }
+      }
       const result = await (viewer as any).saveSVG();
       svgContent = result.svg;
       viewer.destroy();
       document.body.removeChild(el);
     } catch {
       // Fallback: the stored thumbnail. It is client-supplied, so it is
-      // sanitised like the thumbnails this tab renders.
+      // sanitised like the thumbnails this tab renders. It carries no dots,
+      // so no legend either, even when the dots were drawn before the throw.
       svgContent = DOMPurify.sanitize(version.svg_thumbnail || "");
+      legendKinds = [];
     }
 
     if (!svgContent) return;
@@ -477,6 +538,22 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
         ? t("flowTab.revisionApprovedBy", { revision: version.revision, name: version.approved_by_name, date: formatVersionDate(version.approved_at) })
         : t("flowTab.revisionLabel", { revision: version.revision }),
     );
+
+    // One dot per card type drawn, named by the type's label: the colours
+    // alone say nothing on paper. Labels and colours come from the metamodel,
+    // so both are escaped like every other string on this page.
+    const legend = legendKinds.length
+      ? `<div class="legend">${legendKinds
+          .map((kind) => {
+            const typeKey = LINK_KIND_TYPE[kind];
+            const label = typeLabelOf(getType(typeKey)) || typeKey;
+            return (
+              `<span class="legend-item"><span class="legend-dot" style="background:${escapeHtml(linkTypeColors[kind])}"></span>` +
+              `${escapeHtml(label)}</span>`
+            );
+          })
+          .join("")}</div>`
+      : "";
 
     const printWindow = window.open("", "_blank");
     if (!printWindow) return;
@@ -501,6 +578,9 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
     .watermark span { color: ${printSuccess}; font-weight: 600; font-size: 12px; }
     .diagram { width: 100%; text-align: center; }
     .diagram svg { max-width: 100%; height: auto; }
+    .legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 16px; margin-top: 12px; font-size: 12px; color: ${PRINT_COLORS.text}; }
+    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+    .legend-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; border: 1px solid ${BPM_LINK_DOT_OUTLINE}; box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     .footer { margin-top: 16px; padding-top: 8px; border-top: 1px solid ${PRINT_COLORS.rule}; display: flex; justify-content: space-between; font-size: 11px; color: ${PRINT_COLORS.muted}; }
     @media print {
       .no-print { display: none !important; }
@@ -510,10 +590,10 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
 <body>
   <div class="no-print" style="padding:12px;text-align:center;background:${PRINT_COLORS.panel};border-bottom:1px solid ${PRINT_COLORS.rule}">
     <button id="turbo-print-btn" style="padding:8px 24px;font-size:14px;cursor:pointer;background:${brand.primary};color:${PRINT_COLORS.paper};border:none;border-radius:4px">
-      ${t("flowTab.printSaveAsPdf")}
+      ${escapeHtml(t("flowTab.printSaveAsPdf"))}
     </button>
     <button id="turbo-close-btn" style="padding:8px 24px;font-size:14px;cursor:pointer;background:${PRINT_COLORS.paper};color:${PRINT_COLORS.text};border:1px solid ${PRINT_COLORS.control};border-radius:4px;margin-left:8px">
-      ${t("common:actions.close")}
+      ${escapeHtml(t("common:actions.close"))}
     </button>
   </div>
   <div class="header">
@@ -524,8 +604,9 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
     </div>
   </div>
   <div class="diagram">${svgContent}</div>
+  ${legend}
   <div class="footer">
-    <span>${t("flowTab.printedOn", { date: formatDate(new Date()) })}</span>
+    <span>${escapeHtml(t("flowTab.printedOn", { date: formatDate(new Date()) }))}</span>
     <span>${watermarkText}</span>
   </div>
 </body>
@@ -537,18 +618,7 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
 
   // ── Element editable cell renderers ────────────────────────────────
 
-  const linkCellSx = {
-    cursor: "pointer",
-    minHeight: 32,
-    height: 32,
-    display: "flex",
-    alignItems: "center",
-    borderRadius: 1,
-    border: "1px dashed transparent",
-    px: 0.5,
-    transition: "all 0.15s ease",
-    "&:hover": { borderColor: "primary.light", bgcolor: "action.hover" },
-  };
+  const linkCellSx = LINK_CELL_SX;
 
   const renderEditableCell = (
     element: ProcessElement,
@@ -561,7 +631,7 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
     const idField = `${field}_id` as keyof ProcessElement;
     const currentName = element[nameField] as string | undefined;
     const currentId = element[idField] as string | undefined;
-    const isEditing = editingCell?.elementId === elementId && editingCell?.field === field;
+    const isEditing = isEditingCell(editingCell, elementId, field);
     // The display name of the card type, never its key ("Business Process",
     // not "BusinessProcess").
     const typeName = typeLabelOf(getType(cardTypeKey)) || cardTypeKey;
@@ -634,76 +704,13 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
     );
   };
 
-  const renderOrgCell = (
-    element: ProcessElement,
-    onUpdate: (id: string, updates: Record<string, unknown>) => void,
-    elementId: string,
-  ) => {
-    const orgs = element.organizations || [];
-    const isEditing = editingCell?.elementId === elementId && editingCell?.field === "organization";
-    // The card type's display name; the column header until the metamodel loads.
-    const orgTypeName = typeLabelOf(getType("Organization")) || t("flowTab.organization");
-
-    if (isEditing) {
-      // Picking a card adds it to the step's organizations (M:N).
-      return (
-        <CardPicker
-          types="Organization"
-          value={null}
-          excludeIds={orgs.map((o) => o.id)}
-          onChange={(val) => {
-            if (val) {
-              onUpdate(elementId, { organization_ids: [...orgs.map((o) => o.id), val.id] });
-            } else {
-              setEditingCell(null);
-            }
-          }}
-          onBlur={() => setEditingCell(null)}
-          enabled={isEditing}
-          autoFocus
-          sx={{ minWidth: 160 }}
-          placeholder={t("flowTab.searchCardType", { type: orgTypeName })}
-        />
-      );
-    }
-
-    return (
-      <Box
-        onClick={() => setEditingCell({ elementId, field: "organization" })}
-        sx={{ ...linkCellSx, height: "auto", flexWrap: "wrap", gap: 0.5, py: 0.25 }}
-      >
-        {orgs.length > 0 ? (
-          orgs.map((org) => (
-            <Chip
-              key={org.id}
-              label={org.name}
-              size="small"
-              color="info"
-              onDelete={() =>
-                onUpdate(elementId, {
-                  organization_ids: orgs.filter((o) => o.id !== org.id).map((o) => o.id),
-                })
-              }
-              sx={{ maxWidth: 160 }}
-            />
-          ))
-        ) : (
-          <Box sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
-            <MaterialSymbol icon="add_link" size={14} color={theme.palette.action.disabled} />
-            <Typography variant="caption" color="text.disabled">{t("flowTab.linkCardType", { type: orgTypeName })}</Typography>
-          </Box>
-        )}
-      </Box>
-    );
-  };
-
   const renderTCodeCell = (
     element: ProcessElement,
     onUpdate: (id: string, updates: Record<string, unknown>) => void,
     elementId: string,
   ) => {
     const currentTCode = (element.custom_fields?.tcode as string) || "";
-    const isEditing = editingCell?.elementId === elementId && editingCell?.field === "tcode";
+    const isEditing = isEditingCell(editingCell, elementId, "tcode");
 
     if (isEditing) {
       return (
@@ -753,15 +760,32 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
     title = t("flowTab.processStepsAndElements"),
     subtitle = t("flowTab.elementsTableSubtitle"),
   ) => {
+    // Pools and lanes are rows of the same payload but not steps: they get
+    // their own table (Organizations only) and never a `#` in this one. The
+    // viewer is still handed every row, so it can draw their link dots.
+    const { steps, lanes } = splitLaneRows(elems);
     // The backend already returns elements in process-flow order, but the `#`
     // column below is a position in this array — so sort a copy defensively
     // rather than trusting the caller to have kept that order.
-    const namedElements = [...elems]
+    const namedElements = [...steps]
       .sort((a, b) => (a.sequence_order ?? 0) - (b.sequence_order ?? 0))
       .filter((e) => e.name);
-    if (namedElements.length === 0) return null;
+    const lanesTable = (
+      <PoolsAndLanesTable
+        lanes={lanes}
+        idField={idField}
+        onUpdate={onUpdate}
+        editingCell={editingCell}
+        setEditingCell={setEditingCell}
+      />
+    );
+    // No named step: the lanes table alone, which renders nothing when there
+    // are no pools or lanes either.
+    if (namedElements.length === 0) return lanesTable;
 
     return (
+      <>
+      {lanesTable}
       <Box sx={{ mt: 2 }}>
         <Typography variant="subtitle2" fontWeight={600} gutterBottom>
           {title}
@@ -840,7 +864,20 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
                       )}
                     </TableCell>
                     <TableCell>{artefact ? dash : renderTCodeCell(e, onUpdate, elemKey)}</TableCell>
-                    <TableCell>{artefact ? dash : renderOrgCell(e, onUpdate, elemKey)}</TableCell>
+                    <TableCell>
+                      {artefact ? (
+                        dash
+                      ) : (
+                        <OrgLinkCell
+                          organizations={e.organizations}
+                          inherited={e.inherited_organizations}
+                          editing={isEditingCell(editingCell, elemKey, "organization")}
+                          onStartEdit={() => setEditingCell({ elementId: elemKey, field: "organization" })}
+                          onStopEdit={() => setEditingCell(null)}
+                          onChange={(ids) => onUpdate(elemKey, { organization_ids: ids })}
+                        />
+                      )}
+                    </TableCell>
                     <TableCell>{artefact ? dash : renderEditableCell(e, "application", "Application", onUpdate, elemKey)}</TableCell>
                     <TableCell>{renderEditableCell(e, "data_object", "DataObject", onUpdate, elemKey)}</TableCell>
                     <TableCell>{artefact ? dash : renderEditableCell(e, "it_component", "ITComponent", onUpdate, elemKey)}</TableCell>
@@ -854,6 +891,7 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
           </Table>
         </TableContainer>
       </Box>
+      </>
     );
   };
 
@@ -1186,7 +1224,8 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
                     {draftDetails[d.id]?.bpmn_xml ? (
                       <BpmnViewer
                         bpmnXml={draftDetails[d.id].bpmn_xml!}
-                        elements={[]}
+                        elements={draftElements[d.id] ?? NO_ELEMENTS}
+                        typeColors={linkTypeColors}
                         onElementClick={() => {}}
                         height={300}
                       />
@@ -1417,7 +1456,8 @@ export default function ProcessFlowTab({ processId, processName, initialSubTab }
               <Box sx={{ flex: 1, minHeight: 0 }}>
                 <BpmnViewer
                   bpmnXml={viewingVersion.bpmn_xml}
-                  elements={[]}
+                  elements={fullScreenElements(viewingVersion)}
+                  typeColors={linkTypeColors}
                   onElementClick={() => {}}
                   height="calc(100vh - 116px)"
                 />

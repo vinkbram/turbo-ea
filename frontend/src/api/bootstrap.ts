@@ -33,12 +33,20 @@ import { invalidatePpmEnabled } from "@/hooks/usePpmEnabled";
 import { invalidateArchiveRetentionDays } from "@/hooks/useArchiveRetentionDays";
 import { invalidateAuditLogRetentionDays } from "@/hooks/useAuditLogRetentionDays";
 import { invalidateFiscalYearStart } from "@/hooks/useFiscalYearStart";
+import { invalidateLifecyclePhaseHelp } from "@/hooks/useLifecyclePhaseHelp";
 import { invalidateFileUploadsEnabled } from "@/hooks/useFileUploadsEnabled";
 import { invalidateEnabledLocalesGlobal } from "@/hooks/useEnabledLocales";
+import { invalidateCustomLocales, sanitizeCustomLocales } from "@/hooks/useCustomLocales";
 import { invalidateLoginBranding } from "@/hooks/useLoginBranding";
 import { invalidateNavbarStyle } from "@/hooks/useNavbarStyle";
 import { SUPPORTED_LOCALES, type SupportedLocale } from "@/i18n";
-import type { CardTypeCategory, ComplianceRegulation, ResourceType } from "@/types";
+import type {
+  CardTypeCategory,
+  ComplianceRegulation,
+  CustomLocaleInfo,
+  LifecyclePhaseHelp,
+  ResourceType,
+} from "@/types";
 
 type BootstrapResponse = {
   currency: string;
@@ -54,7 +62,11 @@ type BootstrapResponse = {
   gamification_enabled: boolean;
   file_uploads_enabled: boolean;
   enabled_locales: string[];
+  /** The enabled custom (admin-added) languages. */
+  custom_locales?: CustomLocaleInfo[];
   fiscal_year_start: number;
+  /** Absent on a backend older than editable lifecycle phase help. */
+  lifecycle_phase_help?: LifecyclePhaseHelp;
   archive_retention_days: number;
   audit_log_retention_days: number;
   mutation_batch_retention_days: number;
@@ -126,12 +138,25 @@ export function primeBootstrap(): Promise<void> {
         invalidateFiscalYearStart(r.fiscal_year_start);
       }
 
+      // Only prime when the backend sent the map: an empty prime from an older
+      // backend would stop the hook fetching it.
+      if (
+        r.lifecycle_phase_help !== null &&
+        typeof r.lifecycle_phase_help === "object" &&
+        !Array.isArray(r.lifecycle_phase_help)
+      ) {
+        invalidateLifecyclePhaseHelp(r.lifecycle_phase_help);
+      }
+
       const validLocales = r.enabled_locales.filter((l): l is SupportedLocale =>
         (SUPPORTED_LOCALES as readonly string[]).includes(l),
       );
       invalidateEnabledLocalesGlobal(
         validLocales.length > 0 ? validLocales : [...SUPPORTED_LOCALES],
       );
+
+      // Also registers each language's name and direction for the pickers.
+      invalidateCustomLocales(sanitizeCustomLocales(r.custom_locales));
 
       invalidateComplianceRegulations(
         Array.isArray(r.compliance_regulations) ? r.compliance_regulations : [],
@@ -164,6 +189,19 @@ export function primeBootstrap(): Promise<void> {
     }
   })();
   return _inflight;
+}
+
+/**
+ * Read `/settings/bootstrap` again and re-prime every cache, after a change
+ * made outside the per-setting admin pages moved values it carries (a
+ * custom-language import or AI run writes category, regulation, resource-type
+ * and lifecycle-help translations). Waits for a read already in flight first,
+ * so the fresh one cannot be answered by data from before the change.
+ */
+export async function refreshBootstrap(): Promise<void> {
+  await _inflight; // null when nothing is in flight
+  _primed = false;
+  return primeBootstrap();
 }
 
 /** Reset for tests + after logout so the next session re-primes. */

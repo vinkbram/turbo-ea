@@ -5,29 +5,41 @@ O módulo **PPM** fornece uma solução completa de gerenciamento de portfólio 
 !!! note
     O módulo PPM pode ser habilitado ou desabilitado por um administrador nas [Configurações](../admin/settings.md). Quando desabilitado, a navegação e funcionalidades do PPM ficam ocultas.
 
+!!! tip
+    O plano de um projeto (pacotes de trabalho, marcos, tarefas e dependências, com as suas referências externas), os relatórios de status, os riscos e os comentários de tarefas também podem ser lidos e mantidos a partir de um assistente de IA por meio do [servidor MCP](../admin/mcp.md#available-capabilities), com as mesmas permissões `ppm.view` / `ppm.manage`. Cada alteração é primeiro pré-visualizada; pacotes de trabalho, tarefas, relatórios e riscos só são excluídos aqui.
+
 ## Painel do Portfólio
 
 ![Painel do Portfólio PPM](../assets/img/pt/40_ppm_portfolio.png)
 
 O **Painel do Portfólio** é o ponto de entrada principal para o PPM. Ele fornece:
 
-- **Cards de KPI** — Total de iniciativas, orçamento total, custo real total e resumos de status de saúde
-- **Gráficos circulares de saúde** — Distribuição de saúde de cronograma, custos e escopo (No Caminho / Em Risco / Fora do Caminho)
-- **Distribuição de status** — Detalhamento por subtipo de iniciativa e status
+- **Barra de KPIs** — O número de iniciativas, o orçamento total delas (quando os custos lhe são mostrados) e quantas estão No caminho, Em risco e Fora do caminho no cronograma. Os valores acompanham o portfólio: a pesquisa, o subtipo escolhido e a secção **Filtros** restringem-nos às iniciativas que você está consultando
 - **Visão geral Gantt** — Barras de cronograma mostrando as datas de início e fim de cada iniciativa, com indicadores de saúde RAG
 
 ### Agrupamento e filtragem
 
 Use a barra de ferramentas para:
 
-- **Agrupar por** qualquer tipo de card relacionado (ex., Organização, Plataforma)
+- **Agrupar por** qualquer tipo de card relacionado (ex., Organização, Plataforma). Uma iniciativa relacionada a vários cards desse tipo — por exemplo, duas Aplicações — é listada em cada um dos respetivos grupos e conta nos totais de cada grupo; a barra de KPIs continua a contá-la apenas uma vez
 - **Agrupar por** um subtipo de iniciativa (ex., Programa), listado numa segunda secção do mesmo menu, para ver cada programa com todas as iniciativas abaixo dele (veja abaixo)
 - **Filtrar por subtipo** (Ideia, Programa, Projeto, Épico)
 - **Pesquisar** por nome de iniciativa
 - **Mostrar hierarquia** para aninhar as iniciativas de cada grupo sob a iniciativa pai (veja abaixo)
 - **Subagrupar por subtipo** para dividir cada grupo por subtipo (veja abaixo)
 
-Esses filtros são mantidos na URL, então atualizar a página preserva sua visualização atual. A hierarquia, sua profundidade de exibição e o subagrupamento também são mantidos na URL.
+Estas definições são mantidas na URL, então atualizar a página preserva a sua visualização atual, e um link que você partilhar abre o mesmo portfólio. O portfólio também memoriza no seu navegador a pesquisa, o agrupamento, o subtipo, as definições de hierarquia e os filtros, e restaura-os quando você volta — a partir do menu PPM, ou com a seta de voltar depois de abrir uma iniciativa. Um link que traz definições próprias abre com essas, e elas passam a ser as memorizadas. O ícone **Redefinir padrões** na barra de título repõe o portfólio nas suas predefinições.
+
+#### A secção Filtros
+
+Abaixo da barra de ferramentas fica uma secção **Filtros**, recolhida na primeira vez que você abre o portfólio para que este continue à vista e, depois, tal como a deixou da última vez; enquanto está recolhida, um chip no cabeçalho indica quantos filtros estão ativos. Expanda-a para restringir o portfólio, com os mesmos filtros dos relatórios:
+
+- **Cards relacionados** — mantém as iniciativas ligadas aos cards que você escolher, por exemplo uma Organização ou uma Aplicação. **Incluir subcartões** mantém também as iniciativas ligadas aos cards situados abaixo de um card escolhido na hierarquia dele
+- **Etiquetas** — mantém as iniciativas que têm as etiquetas que você escolher
+- **Campos** — mantém as iniciativas cujos próprios campos (os atributos do tipo Iniciativa) correspondem aos valores que você escolher Os campos de uma seção que um administrador marcou como **Oculto dos filtros** não são mostrados, mas o chip **Adicionar filtro** no fim da linha lista-os, com pesquisa por nome de campo ou de seção; um campo adicionado tem um botão **×** que o remove com os seus valores. **Adicionar filtro** oferece também campos de texto, número e data — um código que contém algum texto, um orçamento entre dois montantes, um intervalo de datas — e campos de custo para quem pode ver custos (ver [Adicionar campos para filtrar](reports.md#add-filter))
+- **Partes interessadas** — mantém as iniciativas em que um papel de parte interessada é ocupado por uma das pessoas que você escolher (uma seleção por papel; **(vazio)** mantém as iniciativas em que ninguém ocupa o papel). Só é mostrado a quem pode ver quem está atribuído a um cartão e lê as atribuições de hoje (consulte [Filtrar por partes interessadas](reports.md#stakeholder-filter)). Um link do portfólio com um filtro de partes interessadas mostra todas as iniciativas a um leitor sem essa permissão: o filtro é ignorado para ele
+
+Os filtros ativos são mantidos na URL e memorizados com o resto do portfólio, de modo que um link que você partilhar abre o mesmo portfólio, e são listados na linha de parâmetros de uma impressão ou exportação. Os campos que adicionou viajam no link e também são memorizados. **Limpar tudo** esvazia os valores da secção Filtros, mantém os campos adicionados e deixa o resto da barra de ferramentas como está; **Redefinir padrões** também remove os campos adicionados.
 
 #### Mostrar a hierarquia de iniciativas
 
@@ -57,7 +69,7 @@ Os valores derivados existem apenas no quadro de PPM e nas abas **Visão geral**
 
 O portfólio oferece as mesmas ações na barra de título que os relatórios:
 
-- **Imprimir / Salvar como PDF** — o ícone de impressora imprime o portfólio como ele aparece na tela. A barra de abas, a barra de filtros e os balões exibidos ao passar o mouse são ocultados, o agrupamento, o subtipo e a busca ativos são impressos como uma linha compacta de parâmetros, e a grade de cronograma deixa de ser cortada, para que todas as colunas caibam na página. Quando a hierarquia ou o subagrupamento estão ativados, a linha de parâmetros também os indica, com a profundidade de exibição.
+- **Imprimir / Salvar como PDF** — o ícone de impressora imprime o portfólio como ele aparece na tela. A barra de abas, a barra de filtros e os balões exibidos ao passar o mouse são ocultados, o agrupamento, o subtipo e a busca ativos e os filtros da secção Filtros são impressos como uma linha compacta de parâmetros, e a grade de cronograma deixa de ser cortada, para que todas as colunas caibam na página. Quando a hierarquia ou o subagrupamento estão ativados, a linha de parâmetros também os indica, com a profundidade de exibição.
 - **Exportar para PowerPoint (.pptx)** — pelo menu **⋮**. O primeiro slide traz o título, o carimbo de data/hora de geração e os filtros ativos junto com o portfólio em qualidade de apresentação; portfólios longos continuam em outros slides, divididos apenas entre iniciativas — nunca no meio de uma linha, de um cabeçalho de grupo ou de uma linha de totais.
 - **Exportar para Excel (.xlsx)** — também pelo menu **⋮**. Uma linha por iniciativa com seu grupo, subtipo, gerente de projeto, datas de início e término, os três indicadores de saúde, CapEx/OpEx planejado e realizado, e a data do último relatório de status. As linhas seguem a ordem da tela; enquanto a hierarquia é exibida, uma coluna **Pai** indica a iniciativa pai de cada iniciativa. Três colunas, **Origem do orçamento**, **Origem dos custos** e **Origem das datas**, indicam se o orçamento, o realizado e as datas de uma linha são os próprios ou o total das iniciativas abaixo dela. Quando o painel está agrupado por um subtipo de iniciativa, a iniciativa que agrupa é a **primeira linha do seu grupo**, com os valores que a sua linha final mostra.
 
@@ -106,7 +118,7 @@ As duas tabelas são agrupadas por ano fiscal. Cada ano tem uma linha de cabeça
 
 Quando a iniciativa **não tem linhas de orçamento próprias**, a tabela de orçamento mostra, no lugar do estado vazio, o orçamento das iniciativas abaixo dela: uma legenda indica de quantas iniciativas ele vem, uma linha somente leitura por ano fiscal apresenta CapEx, OpEx e total em itálico, e a linha **Total, todos os anos fiscais** os soma. A tabela de custos faz o mesmo com o realizado delas quando a iniciativa **não tem linhas de custo próprias**, com uma linha **Sem data** para as linhas de custo sem data. A barra de resumo marca esses valores em itálico, com uma dica de ferramenta. Cada tabela decide por si, nada é armazenado nem somado aos valores próprios da iniciativa, e só contam as iniciativas que você pode ver. Registrar uma primeira linha com **Adicionar linha de orçamento** ou **Adicionar item de custo** faz essa tabela voltar às linhas próprias da iniciativa; os gráficos de gasto mostram sempre as linhas próprias da iniciativa.
 
-Os totais de orçamento e custos são automaticamente acumulados nos atributos `costBudget` e `costActual` do card de Iniciativa.
+Os totais de orçamento e custos são automaticamente acumulados nos atributos `costBudget` e `costActual` do card de Iniciativa. Estes campos do cartão são **totais de todos os exercícios fiscais**. O [relatório de custos](reports.md) e os mosaicos de custos do painel, que mostram o exercício fiscal atual, contam apenas as linhas de orçamento do ano em curso e as linhas de custo datadas nele; as linhas de custo sem data não contam em nenhum ano.
 
 #### Gastos ao longo do tempo
 
@@ -127,17 +139,93 @@ Dois aspetos a ter em conta ao ler os gráficos:
 
 ![Gestão de Riscos PPM](../assets/img/pt/44_ppm_gestao_riscos.png)
 
-O registro de riscos rastreia os riscos do projeto com:
+O registo de riscos acompanha os riscos da iniciativa. Cada risco tem:
 
 | Campo | Descrição |
 |-------|-----------|
 | **Título** | Breve descrição do risco |
+| **Descrição** | O risco por extenso |
 | **Probabilidade** | Pontuação de probabilidade (1–5) |
 | **Impacto** | Pontuação de impacto (1–5) |
-| **Pontuação de risco** | Calculada automaticamente como probabilidade x impacto |
+| **Pontuação de risco** | Calculada automaticamente como probabilidade × impacto |
 | **Status** | Aberto, Mitigando, Mitigado, Fechado ou Aceito |
 | **Mitigação** | Ações de mitigação planejadas |
 | **Responsável** | Usuário responsável pelo gerenciamento do risco |
+
+Uma faixa de resumo acima da grelha conta o **Total de riscos**, os que estão em estado **Aberto** e os **Riscos elevados**.
+
+#### A grelha de riscos
+
+Os riscos são listados numa grelha construída como o [Inventário](inventory.md) e o [Registo de riscos](risks.md#grelha-do-registo). O texto nunca é cortado: cada linha mostra o título do risco a negrito com a sua **descrição completa** por baixo, e a **mitigação completa**, que ocupam tantas linhas quantas forem necessárias. Os endereços web na descrição e na mitigação são clicáveis.
+
+| Coluna | Mostra |
+|--------|--------|
+| **Risco** | O título, com a descrição por baixo |
+| **Pontuação de risco** | A pontuação como chip colorido, com *probabilidade × impacto* ao lado (por exemplo **20** *4 × 5*) |
+| **Estado** | O chip do estado |
+| **Responsável** | O responsável pelo risco, ou um traço |
+| **Mitigação** | A mitigação planeada, ou um traço |
+| *(botões)* | **Editar** e **Excluir** |
+
+**Probabilidade** e **Impacto** também estão disponíveis como colunas separadas; estão ocultas por predefinição — ative-as no separador **Colunas** do painel de filtros.
+
+- **Ordenar** — clique no cabeçalho de uma coluna. Até escolher uma ordenação própria, a pontuação mais alta aparece primeiro.
+- **Filtrar uma coluna** — use os filtros dos cabeçalhos, como nas outras grelhas.
+- **Fixar uma coluna** — clique no pino do respetivo cabeçalho para a manter na margem esquerda enquanto desloca a tabela lateralmente; clique novamente para a libertar.
+- **Reordenar colunas** — arraste o cabeçalho de uma coluna.
+- **Redimensionar uma coluna** — arraste o limite direito de um cabeçalho ou faça duplo clique nele para ajustar ao conteúdo; **Redefinir** → **Repor larguras** no separador **Colunas** devolve todas as colunas à largura predefinida. Uma célula cujo texto está cortado mostra-o por inteiro ao passar o cursor; as colunas **Risco**, **Responsável** e **Mitigação** quebram o texto em várias linhas.
+- **Menu da célula** — clique com o botão direito numa célula (toque prolongado num dispositivo tátil) para o mesmo menu de célula das outras grelhas.
+
+#### Painel de filtros
+
+O painel à esquerda tem dois separadores:
+
+- **Filtros**
+    - **Pesquisar** — procura no título, na descrição, na mitigação e no responsável.
+    - **Estado** — assinale um ou mais chips de estado.
+    - **Pontuação de risco** — as faixas de pontuação **Alto** (15 ou mais), **Médio** (de 6 a 14) e **Baixo** (abaixo de 6).
+    - **Responsável** — os responsáveis presentes na lista, mais **Sem responsável**.
+    - **Limpar todos os filtros** repõe todos os filtros de uma só vez.
+- **Colunas** — a lista **Ordem das colunas** (arraste uma linha para mover uma coluna, use o seu pino para a fixar, **Repor ordem** para restaurar a ordem predefinida) e a lista **Colunas visíveis** para mostrar ou ocultar colunas, com **Selecionar tudo** para mostrar todas as colunas. A coluna Risco e os botões são sempre mostrados. Quando as colunas visíveis diferem das predefinidas, **Redefinir** volta a elas: todas as colunas exceto Probabilidade e Impacto.
+
+O painel recolhe-se numa barra estreita, que mostra quantos filtros estão ativos, e a sua margem pode ser arrastada para o redimensionar. Num telemóvel o painel é uma gaveta, aberta com o botão de filtros na barra de ferramentas.
+
+#### Barra de ferramentas
+
+A barra de ferramentas mostra quantos riscos estão listados e oferece:
+
+- **Agrupar por** — agrupa as linhas por **Estado**, **Responsável** ou **Faixa de pontuação**.
+- **Exportar** — transfere os riscos atualmente mostrados como `.xlsx` (ver abaixo).
+- **Importar** — carrega riscos a partir de um `.xlsx` (ver abaixo).
+- **Adicionar risco** — abre a caixa de diálogo para registar um novo risco.
+
+A ordenação, as colunas fixadas, a ordem das colunas, a largura das colunas, as colunas visíveis, a largura do painel e o agrupamento são memorizados no seu navegador.
+
+#### Exportar riscos para Excel
+
+**Exportar** transfere os riscos que a grelha mostra nesse momento — após os filtros do painel, pela ordem da grelha — como `.xlsx` com uma linha por risco e as colunas **ID do risco**, **Título do risco**, **Descrição**, **Probabilidade**, **Impacto**, **Pontuação de risco**, **Estado**, **Responsável** e **Mitigação**. O ficheiro é também um ficheiro de importação válido: exporte, edite no Excel e importe-o novamente.
+
+#### Importar riscos a partir do Excel {: #importing-risks }
+
+**Importar** carrega um `.xlsx` para adicionar ou atualizar os riscos da iniciativa. **Descarregar modelo** na caixa de diálogo fornece um livro com os cabeçalhos corretos e uma linha de exemplo.
+
+- Uma linha com um **ID do risco** proveniente de uma exportação **atualiza** esse risco, e apenas os campos que mudaram.
+- Uma linha **sem ID do risco** **cria** um novo risco.
+- Um ID do risco que a iniciativa não tem, ou um usado duas vezes no ficheiro, **rejeita** a linha.
+- Os riscos ausentes do ficheiro ficam como estão: **a importação nunca elimina**.
+
+Antes de algo ser escrito, uma pré-visualização lista cada linha como **Novo**, **Atualização** (com os campos que mudam), **Sem alterações** ou **Rejeitado** (com o motivo), e conta os avisos. As linhas rejeitadas são ignoradas; o botão importa as restantes alterações. Um resultado mostra depois quantos riscos foram criados, atualizados e falharam.
+
+| Coluna | Regra |
+|--------|-------|
+| **Título do risco** | Obrigatório |
+| **Probabilidade**, **Impacto** | Um número inteiro de 1 a 5. Vazio significa 3 numa linha nova e deixa o valor inalterado numa atualização |
+| **Estado** | Aberto, Em mitigação, Mitigado, Fechado ou Aceito. Vazio significa Aberto numa linha nova e deixa o estado inalterado numa atualização |
+| **Responsável** | Associado por e-mail e depois por nome. Um responsável que não corresponde a ninguém, ou a várias pessoas, gera um aviso: a linha é importada na mesma e o responsável fica inalterado |
+| **Descrição**, **Mitigação**, **Responsável** | Uma célula vazia limpa o campo numa atualização |
+| **Pontuação de risco**, qualquer outra coluna | Ignorada — a pontuação é sempre calculada |
+
+As colunas são reconhecidas pelo seu cabeçalho no seu idioma ou em inglês. Uma coluna que o ficheiro omite fica inalterada em todos os riscos que atualiza.
 
 ### Aba Tarefas
 
@@ -150,11 +238,27 @@ O gerenciador de tarefas suporta as visualizações **quadro Kanban** e **lista*
 - **Concluído** — Tarefas concluídas
 - **Bloqueado** — Tarefas que não podem prosseguir
 
-As tarefas podem ser filtradas e agrupadas por item da Estrutura Analítica do Projeto (EAP/WBS). Quando agrupadas, cada pacote de trabalho aparece como um grupo — inclusive um que ainda não contém tarefas, que mostra uma dica e um botão **Adicionar tarefa** que abre o diálogo de tarefa com esse pacote pré-selecionado. Os marcos aparecem apenas quando contêm uma tarefa. Arraste e solte cards entre as colunas para atualizar o status.
+As tarefas podem ser filtradas e agrupadas por item da Estrutura Analítica do Projeto (EAP/WBS). Quando agrupadas, cada pacote de trabalho aparece como um grupo — inclusive um que ainda não contém tarefas, que mostra uma dica e um botão **Adicionar tarefa** que abre o diálogo de tarefa com esse pacote pré-selecionado. Os marcos aparecem apenas quando contêm uma tarefa. Arraste e solte cards entre as colunas para atualizar o status. Cada tarefa suporta:
+
+- Uma descrição, cujo campo na caixa de diálogo da tarefa cresce enquanto você digita — até 16 linhas, depois rola
+- Níveis de prioridade (Crítica, Alta, Média, Baixa)
+- Responsável (com notificação na atribuição)
+- Datas de início e de vencimento
+- Tags para categorização
+- Comentários para discussão
+- Uma **referência externa** (veja abaixo)
+
+#### Referência externa {: #external-reference }
+
+As equipas costumam manter aqui a estrutura do projeto e a execução detalhada noutra ferramenta — Jira, Microsoft Planner, Azure DevOps ou semelhante. Uma tarefa ou um pacote de trabalho pode apontar para o item que o acompanha lá: no seu diálogo, preencha **Ligação externa** com o endereço web do item (tem de começar por `http://` ou `https://`) e, opcionalmente, **Nome de apresentação** com uma etiqueta curta como `PROJ-123`. Um nome de apresentação requer uma ligação; para remover a referência, limpe ambos os campos (limpar apenas a ligação também apaga o nome). Enquanto a ligação for válida, o botão no fim do campo abre-a num novo separador.
+
+A referência é mostrada como uma ligação que abre num novo separador: no cartão de uma tarefa no quadro e na coluna **Referência** do [diagrama de Gantt](#gantt-tab) — o nome de apresentação, quando existe, ou um ícone de ligação (passe o rato para ver o endereço). Clicar abre o item sem abrir a tarefa.
+
+É apenas uma ligação: o Turbo EA não se liga à outra ferramenta, não lê nem atualiza o item e não cria nada lá. Não faz parte do [relatório da iniciativa](#initiative-report) impresso e não é publicada num portal web. É diferente da extensão [Jira Todo Sync](../extensions/jira-todos.md), que espelha tarefas pendentes no Jira.
 
 Os filtros de exibição (modo de visualização, filtro WBS, alternância de agrupamento) são mantidos na URL entre atualizações de página.
 
-### Aba Gantt
+### Aba Gantt {: #gantt-tab }
 
 ![Diagrama de Gantt PPM](../assets/img/pt/46_ppm_gantt.png)
 
@@ -168,6 +272,9 @@ O diagrama de Gantt visualiza o cronograma do projeto com:
 
 Interaja com o diagrama de Gantt:
 
+- **Clique no cabeçalho de uma coluna** (Título, %, Responsável, Data de início, Data de término ou Referência) para ordenar a lista por ela: crescente no primeiro clique, decrescente no segundo e de volta à ordem planeada no terceiro. Uma seta junto ao cabeçalho mostra a ordenação ativa. Os itens são ordenados entre os seus irmãos, pelo que um pacote de trabalho ou uma tarefa aninhados ficam sob o seu pai. Os itens sem responsável, sem data própria ou sem referência externa ficam no fim nos dois sentidos, e a linha **+** fica em baixo. Referência ordena pelo que a coluna mostra: o nome de apresentação ou, quando não há, o endereço. A escolha é lembrada no seu navegador. Num telemóvel, onde só se mostram Título e %, só essas duas podem ser ordenadas
+- **Clique numa ligação na coluna Referência** para abrir a [referência externa](#external-reference) do pacote de trabalho ou da tarefa num novo separador. O clique não abre o diálogo do item nem inicia um arrastamento. A coluna não é mostrada num telemóvel
+- **Arraste uma linha da lista de tarefas** para a reordenar: solte-a acima ou abaixo de outra linha para a colocar aí, ou sobre um pacote de trabalho para a mover para dentro, no fim. Se for solta logo abaixo de um pacote de trabalho aberto, passa a ser o primeiro item desse pacote; se for solta sobre uma tarefa, fica logo a seguir a essa tarefa. Os pacotes de trabalho ficam sempre acima das tarefas que partilham o mesmo pai, pelo que uma tarefa solta junto a um pacote de trabalho vai para o topo das tarefas desse pai. Um marco não pode conter outros elementos. Enquanto a lista estiver ordenada pelo cabeçalho de uma coluna, remova primeiro a ordenação.
 - **Seletor de escala** — Escolha entre Dia, Semana, Mês, Trimestre e Ano; a escolha é lembrada no seu navegador
 - **Botões de zoom +/−** — Avance um nível por vez nas mesmas cinco escalas
 - **Pontos nas extremidades das barras** — Arraste do ponto direito de uma barra até o ponto esquerdo de outra para criar uma dependência «finish-to-start». Funciona entre pacotes de trabalho e tarefas em qualquer combinação. Os ciclos são rejeitados automaticamente. **Dê um clique duplo em uma seta** para removê-la.
@@ -177,6 +284,26 @@ Interaja com o diagrama de Gantt:
 
 A última aba mostra a visualização completa de detalhes do card, incluindo todas as seções padrão.
 
+### Relatório da iniciativa { #initiative-report }
+
+![Relatório da iniciativa PPM](../assets/img/pt/103_ppm_relatorio_iniciativa.png)
+
+O botão **Relatório** no cabeçalho da iniciativa, ao lado do chip do subtipo (um ícone num telemóvel), abre o **Relatório da iniciativa**: uma única página só de leitura que reúne o que os separadores mostram, organizada como os outros relatórios, com o nome da iniciativa como título e uma seta para voltar à iniciativa. Os chips **Secções** na barra de ferramentas mostram ou ocultam cada secção; da primeira vez são todas mostradas, e a sua escolha é memorizada no navegador:
+
+| Secção | O que mostra |
+|--------|--------------|
+| **Visão geral** | Mosaicos para **Orçamento total**, **Real total**, **Variância** e **Conclusão**; o **Resumo de saúde** com os três indicadores do relatório de estado mais recente, a cores e por extenso; as barras de **Finanças** para o total, CapEx e OpEx; o cartão **Linha do tempo** com as datas de início e de fim, o subtipo e o estado da iniciativa; e a descrição. Os valores obtidos das iniciativas subordinadas são assinalados, com uma nota que os explica |
+| **Relatórios de estado** | O relatório mais recente completo, com os seus indicadores, e, depois, os relatórios anteriores numa tabela com data, relator e indicadores de saúde |
+| **Orçamento e custos** | Mosaicos para o orçamento, o real e a variância totais e para a despesa CapEx e OpEx face ao respetivo orçamento; os gráficos **Gastos ao longo do tempo** para o ano fiscal indicado no respetivo chip e para o projeto inteiro; depois, as tabelas **Orçamento planejado** e **Itens de custo** com todos os anos fiscais expandidos |
+| **Gestão de riscos** | Mosaicos para **Total de riscos**, **Aberto** e **Riscos elevados**; o **Mapa de calor dos riscos** de probabilidade face ao impacto, com cada célula colorida por faixa de pontuação e a indicar quantos riscos contém, ao lado de uma contagem **Por estado**; depois, cada risco com a pontuação (e probabilidade × impacto), o estado, o responsável, a descrição completa e a mitigação completa, da pontuação mais alta para a mais baixa |
+| **Tarefas e cronograma** | Uma tabela de pacotes de trabalho, cada um com as suas tarefas por baixo, seguidos das tarefas sem pacote de trabalho, ao lado de uma linha temporal numa escala trimestral: uma barra para cada pacote de trabalho preenchida até à sua conclusão, uma barra para cada tarefa na cor do seu estado, um losango para um marco (como no diagrama de Gantt), um ponto para um item com apenas uma data e uma linha para hoje quando cai dentro do intervalo. Cada linha mostra também o progresso ou o estado e a prioridade, e uma legenda explica os símbolos |
+
+Para imprimir o relatório ou guardá-lo como PDF, use o botão **Imprimir / Salvar como PDF** na barra de título, como em todos os relatórios; abre a caixa de diálogo de impressão do navegador, ou a folha de impressão do Safari num iPhone ou iPad, onde também pode guardar como PDF. A página é impressa na horizontal, sem a barra de ferramentas nem a navegação da aplicação, com os gráficos em tamanho de impressão, e uma linha por baixo do título indica o subtipo, o estado da iniciativa, as datas de início e de fim e quando o relatório foi impresso. Uma secção sem nada registado indica-o.
+
+Para levar o relatório para uma apresentação, escolha **Exportar para PowerPoint (.pptx)** no menu **⋮** da barra de título. A apresentação abre com um diapositivo de título com o nome da iniciativa, a data em que foi gerada e o seu subtipo, estado e datas de início e de fim. Cada secção mostrada na página segue num diapositivo próprio, encabeçado pelo nome da secção, como uma imagem da secção tal como a vê; uma secção longa continua em diapositivos seguintes («Orçamento e custos — Página 2 / 3»), e uma tabela que continua repete a sua linha de cabeçalho. A apresentação segue os chips **Secções**: uma secção que ocultou, ou uma sem nada registado, fica de fora. Enquanto a apresentação é gerada, o botão do menu mostra um indicador de carregamento; se a exportação falhar, uma mensagem indica-o e pode tentar novamente.
+
+Para distribuir um **relatório de riscos**, mostre apenas **Gestão de riscos**.
+
 ## Estrutura Analítica do Projeto (EAP / WBS)
 
 A EAP fornece uma decomposição hierárquica do escopo do projeto:
@@ -184,6 +311,7 @@ A EAP fornece uma decomposição hierárquica do escopo do projeto:
 - **Pacotes de trabalho** — Agrupamentos lógicos de tarefas com datas de início/fim e acompanhamento de conclusão
 - **Marcos** — Eventos significativos ou pontos de conclusão
 - **Hierarquia** — Relações pai-filho entre itens da EAP
+- **Referência externa** — Uma ligação opcional para o item que acompanha o pacote de trabalho noutra ferramenta como o Jira ou o Planner, com um nome de apresentação opcional; definida no diálogo do pacote de trabalho e mostrada na coluna Referência do Gantt. Apenas uma ligação, nunca sincronizada; veja [Referência externa](#external-reference)
 - **Auto-conclusão** — A conclusão é calculada automaticamente a partir das tarefas na subárvore de um pacote de trabalho: cada tarefa conta como 0% (A fazer, Bloqueado), 50% (Em progresso) ou 100% (Concluído), ponderada pela sua duração em dias (um dia quando falta uma data), e depois acumulada recursivamente até os itens pai. Um pacote de trabalho sem nenhuma tarefa abaixo dele mantém o valor digitado à mão. A média dos pacotes de trabalho de nível superior é o progresso geral da iniciativa — o número da aba Visão Geral e a variável `ppm.completion` que um [campo calculado](../admin/calculations.md#ppm-data-on-initiative-cards) pode mostrar no card e em um portal
 
 ## Integração com os detalhes do card

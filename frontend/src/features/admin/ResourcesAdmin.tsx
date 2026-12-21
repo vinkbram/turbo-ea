@@ -42,8 +42,15 @@ import { api, isAbortError } from "@/api/client";
 import { useLatestRequest } from "@/hooks/useLatestRequest";
 import BulkSelectionBar, { BulkSelectionAction } from "@/components/BulkSelectionBar";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import FilePreviewDialog from "@/components/filePreview/FilePreviewDialog";
 import { useColumnFreeze } from "@/components/grid/useColumnFreeze";
+import { displayColumns } from "@/components/grid/displayColumns";
 import { useColumnOrder } from "@/components/grid/useColumnOrder";
+import { useColumnWidths } from "@/components/grid/useColumnWidths";
+import { sanitizeWidths } from "@/components/grid/columnWidths";
+import type { ColumnWidths } from "@/components/grid/columnWidths";
+import TruncatedText from "@/components/grid/TruncatedText";
+import { titleWhenTruncated } from "@/components/grid/truncatedTitle";
 import { colIdOf, isOrderableColumn } from "@/components/grid/columnOrder";
 import type { ColumnOrderItem } from "@/components/grid/ColumnOrderSection";
 import { useCellContextMenu } from "@/components/grid/useCellContextMenu";
@@ -58,6 +65,8 @@ import { useMetamodel } from "@/hooks/useMetamodel";
 import { useResourceTypes } from "@/hooks/useResourceTypes";
 import { useFieldLabel, useTypeLabel } from "@/hooks/useResolveLabel";
 import { useThemeMode } from "@/hooks/useThemeMode";
+import { downloadFile as saveFile } from "@/lib/fileDownload";
+import { previewKindFor, type PreviewFile } from "@/lib/filePreview";
 import { formatBytes, type ByteUnitKey } from "@/lib/formatBytes";
 import type {
   RepositoryResource,
@@ -75,6 +84,7 @@ import ResourcesFilterSidebar, {
   type ResourceFilters,
 } from "./ResourcesFilterSidebar";
 import ResourcesStatsPanel from "./ResourcesStatsPanel";
+import { useReadableColor } from "@/hooks/useReadableColor";
 
 // ──────────────────────────────────────────────────────────────────────────
 // localStorage prefs (filters collapsed + visible columns + page size)
@@ -95,6 +105,8 @@ interface ResourcePrefs {
   columnOrder: string[];
   pageSize: number;
   statsExpanded: boolean;
+  /** colId → px the user sized, owned by `useColumnWidths`. */
+  columnWidths: ColumnWidths;
 }
 
 function loadPrefs(): ResourcePrefs {
@@ -106,6 +118,7 @@ function loadPrefs(): ResourcePrefs {
     columnOrder: [],
     pageSize: DEFAULT_PAGE_SIZE,
     statsExpanded: false,
+    columnWidths: {},
   };
   try {
     const raw = localStorage.getItem(PREFS_STORAGE_KEY);
@@ -141,6 +154,7 @@ function loadPrefs(): ResourcePrefs {
           ? parsed.pageSize
           : DEFAULT_PAGE_SIZE,
       statsExpanded: !!parsed.statsExpanded,
+      columnWidths: sanitizeWidths(parsed.columnWidths) ?? {},
     };
   } catch {
     return defaults;
@@ -155,8 +169,23 @@ function savePrefs(p: ResourcePrefs) {
   }
 }
 
+/**
+ * The sort the grid shows before the user picks one — the same newest-first
+ * order `load()` requests (`sortBy` / `sortDir` start there). In
+ * `initialState`, not on the colDef: a colDef `sort` is re-applied on every
+ * column rebuild (a resize, a page or sort change), which would put this sort
+ * back over the user's. `partialColumnState` keeps AG Grid from resetting the
+ * columns the state does not mention (their frozen pin).
+ */
+const RESOURCES_DEFAULT_SORT = [{ colId: "created_at", sort: "desc" as const }];
+const RESOURCES_INITIAL_STATE = {
+  sort: { sortModel: RESOURCES_DEFAULT_SORT },
+  partialColumnState: true,
+};
+
 /** Rows come from two tables, so the id alone is not unique. */
 const rowKey = (r: { kind: string; id: string }) => `${r.kind}:${r.id}`;
+const fileDownloadPath = (id: string) => `/file-attachments/${id}/download`;
 
 /**
  * Cell-menu "Show matching" bindings onto the sidebar's server-side facets
@@ -239,9 +268,10 @@ export function buildResourceFacetBindings(
 // ──────────────────────────────────────────────────────────────────────────
 
 export default function ResourcesAdmin() {
-  const { t } = useTranslation(["admin", "common"]);
+  const { t, i18n } = useTranslation(["admin", "common"]);
   const { user } = useAuthContext();
   const { mode } = useThemeMode();
+  const readable = useReadableColor();
   const isRtl = useIsRtl();
   const { formatDateTime } = useDateFormat();
   const { types } = useMetamodel();
@@ -283,6 +313,15 @@ export default function ResourcesAdmin() {
     order: columnOrderIds,
     onOrderChange: setColumnOrderIds,
   });
+  // Column widths the user set. The column defs rebuild on every page, sort
+  // and filter change (the delete action closes over `load`), and AG Grid
+  // re-applies a colDef's width on each rebuild — so the widths are stamped
+  // back on every build.
+  const [columnWidthMap, setColumnWidthMap] = useState<ColumnWidths>(initialPrefs.columnWidths);
+  const columnWidths = useColumnWidths<RepositoryResource>(gridApiRef, {
+    widths: columnWidthMap,
+    onWidthsChange: setColumnWidthMap,
+  });
   // One drag can move a column *and* pin it; capture both at drag end.
   const handleDragStopped = useCallback(() => {
     columnOrder.syncFromGrid();
@@ -295,6 +334,7 @@ export default function ResourcesAdmin() {
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
 
   const [selected, setSelected] = useState<RepositoryResource[]>([]);
+  const [previewFile, setPreviewFile] = useState<PreviewFile | null>(null);
   const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -310,6 +350,7 @@ export default function ResourcesAdmin() {
       columnOrder: columnOrderIds,
       pageSize,
       statsExpanded,
+      columnWidths: columnWidthMap,
     });
   }, [
     sidebarCollapsed,
@@ -319,6 +360,7 @@ export default function ResourcesAdmin() {
     columnOrderIds,
     pageSize,
     statsExpanded,
+    columnWidthMap,
   ]);
 
   // Reset to page 1 whenever a filter, sort or page size changes —
@@ -459,19 +501,25 @@ export default function ResourcesAdmin() {
 
   // ── Actions ───────────────────────────────────────────────────────────
   const downloadFile = useCallback((id: string, name: string) => {
-    api
-      .getRaw(`/file-attachments/${id}/download`)
-      .then(async (res) => {
-        const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = name;
-        a.click();
-        URL.revokeObjectURL(url);
-      })
-      .catch(() => {});
+    saveFile(fileDownloadPath(id), name).catch(() => {});
   }, []);
+
+  /** A file's name opens its preview when it has one, and downloads it otherwise. */
+  const openFile = useCallback(
+    (row: RepositoryResource) => {
+      if (previewKindFor(row.mime_type)) {
+        setPreviewFile({
+          name: row.name,
+          mimeType: row.mime_type ?? "",
+          size: row.size,
+          downloadPath: fileDownloadPath(row.id),
+        });
+      } else {
+        downloadFile(row.id, row.name);
+      }
+    },
+    [downloadFile],
+  );
 
   const clearSelection = useCallback(() => {
     gridApiRef.current?.deselectAll();
@@ -558,15 +606,17 @@ export default function ResourcesAdmin() {
         colId: "kind",
         headerName: t("resources.columns.kind"),
         width: 110,
+        // The chip's label, as the column's text (Copy in the cell menu).
+        valueFormatter: (p) => (p.value ? t(`resources.kinds.${p.value}`) : ""),
         cellRenderer: (p: ICellRendererParams<RepositoryResource, string>) => {
           const meta = RESOURCE_KIND_META[(p.value as ResourceKind) ?? "file"];
           return (
             <Chip
               size="small"
               variant="outlined"
-              icon={<MaterialSymbol icon={meta.icon} size={14} color={meta.color} />}
+              icon={<MaterialSymbol icon={meta.icon} size={14} color={readable(meta.color)} />}
               label={t(`resources.kinds.${p.value}`)}
-              sx={{ borderColor: meta.color, color: meta.color }}
+              sx={{ borderColor: readable(meta.color), color: readable(meta.color) }}
             />
           );
         },
@@ -580,26 +630,38 @@ export default function ResourcesAdmin() {
         cellRenderer: (p: ICellRendererParams<RepositoryResource, string>) => {
           const row = p.data;
           if (!row) return p.value;
+          // The whole name on hover, only while the column cuts it. A button
+          // is an atomic box the cell clips without an ellipsis, so it draws
+          // its own; an inline link takes the ellipsis of `TruncatedText`.
+          // Every MUI `Link` already inherits the cell's font (its default
+          // `variant="inherit"` sets `font: inherit`, the button's included).
           return row.kind === "file" ? (
             <Link
               component="button"
               type="button"
               underline="hover"
-              onClick={() => downloadFile(row.id, row.name)}
-              sx={{ fontSize: "inherit" }}
+              onClick={() => openFile(row)}
+              onMouseEnter={titleWhenTruncated(row.name)}
+              sx={{
+                maxWidth: "100%",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
             >
               {row.name}
             </Link>
           ) : (
-            <Link
-              href={row.url ?? undefined}
-              target="_blank"
-              rel="noopener noreferrer"
-              underline="hover"
-              sx={{ fontSize: "inherit" }}
-            >
-              {row.name}
-            </Link>
+            <TruncatedText text={row.name}>
+              <Link
+                href={row.url ?? undefined}
+                target="_blank"
+                rel="noopener noreferrer"
+                underline="hover"
+              >
+                {row.name}
+              </Link>
+            </TruncatedText>
           );
         },
       },
@@ -614,14 +676,16 @@ export default function ResourcesAdmin() {
           if (!row) return p.value;
           return (
             <Stack direction="row" alignItems="center" spacing={0.5} component="span">
-              <Link
-                component={RouterLink}
-                to={`/cards/${row.card_id}?tab=resources`}
-                underline="hover"
-                sx={{ fontSize: "inherit" }}
-              >
-                {row.card_name}
-              </Link>
+              {/* `minWidth: 0` lets the name shrink (and cut) beside the chip. */}
+              <TruncatedText text={row.card_name} sx={{ minWidth: 0 }}>
+                <Link
+                  component={RouterLink}
+                  to={`/cards/${row.card_id}?tab=resources`}
+                  underline="hover"
+                >
+                  {row.card_name}
+                </Link>
+              </TruncatedText>
               {row.card_archived && (
                 <Chip size="small" label={t("resources.archived")} sx={{ height: 18 }} />
               )}
@@ -676,13 +740,18 @@ export default function ResourcesAdmin() {
         colId: "created_at",
         headerName: t("resources.columns.created"),
         width: 180,
-        sort: "desc",
+        // Newest first is the grid's `initialState`, not a colDef `sort`:
+        // every column rebuild would re-apply that over the user's sort.
+        // Descending first: a cleared sort shows newest first again
+        // (`handleSortChanged`), so the stock asc → desc → none cycle could
+        // never reach ascending from there.
+        sortingOrder: ["desc", "asc", null],
         valueFormatter: (p) => (p.value ? formatDateTime(p.value as string) : ""),
       },
       {
         colId: "actions",
         headerName: t("resources.columns.actions"),
-        width: 110,
+        width: 140,
         sortable: false,
         filter: false,
         suppressMovable: true,
@@ -691,6 +760,17 @@ export default function ResourcesAdmin() {
           if (!row) return null;
           return (
             <Stack direction="row" spacing={0.5}>
+              {row.kind === "file" && previewKindFor(row.mime_type) && (
+                <Tooltip title={t("common:filePreview.preview")}>
+                  <IconButton
+                    size="small"
+                    aria-label={t("common:filePreview.preview")}
+                    onClick={() => openFile(row)}
+                  >
+                    <MaterialSymbol icon="visibility" size={18} />
+                  </IconButton>
+                </Tooltip>
+              )}
               {row.kind === "file" ? (
                 <Tooltip title={t("resources.actions.download")}>
                   <IconButton size="small" onClick={() => downloadFile(row.id, row.name)}>
@@ -729,8 +809,10 @@ export default function ResourcesAdmin() {
       cardTypeLabelFor,
       categoryLabelFor,
       downloadFile,
+      openFile,
       deleteOne,
       canManage,
+      readable,
     ],
   );
 
@@ -738,13 +820,15 @@ export default function ResourcesAdmin() {
     () =>
       columnOrder.applyOrder(
         columnFreeze.applyFrozen(
-          columnDefs.map((c) => ({
-            ...c,
-            hide: !visibleColumns.has((c.colId ?? c.field) as string),
-          })),
+          columnWidths.applyWidths(
+            displayColumns(columnDefs, { serverSorted: true, locale: i18n.language }).map((c) => ({
+              ...c,
+              hide: !visibleColumns.has((c.colId ?? c.field) as string),
+            })),
+          ),
         ),
       ),
-    [columnDefs, visibleColumns, columnFreeze, columnOrder],
+    [columnDefs, visibleColumns, columnFreeze, columnOrder, columnWidths, i18n.language],
   );
 
   // Feeds the Columns tab's "Column order" section: only the columns actually
@@ -778,6 +862,10 @@ export default function ResourcesAdmin() {
     const sorted = e.api
       .getColumnState()
       .find((c) => c.sort === "asc" || c.sort === "desc");
+    // A cleared sort: the server falls back to newest first, so the grid
+    // shows that arrow again. The sortChanged this re-fires finds the same
+    // sort, so the state below does not change twice: one request.
+    if (!sorted) e.api.applyColumnState({ state: RESOURCES_DEFAULT_SORT });
     setSortBy(sorted?.colId ?? "created_at");
     setSortDir((sorted?.sort as "asc" | "desc") ?? "desc");
   }, []);
@@ -864,6 +952,8 @@ export default function ResourcesAdmin() {
           columnOrder={columnOrder.orderedIds}
           onColumnOrderChange={setColumnOrderIds}
           onResetColumnOrder={columnOrder.resetOrder}
+          hasCustomColumnWidths={columnWidths.hasCustomWidths}
+          onResetColumnWidths={columnWidths.resetWidths}
           cardTypeOptions={cardTypeOptions}
           categoryOptions={categoryOptions}
           creatorOptions={creators}
@@ -943,7 +1033,11 @@ export default function ResourcesAdmin() {
                 gridApiRef.current = e.api;
               }}
               onSelectionChanged={(e) => setSelected(e.api.getSelectedRows())}
+              // The server's first request is sorted newest first; the grid
+              // shows that sort until the user picks another.
+              initialState={RESOURCES_INITIAL_STATE}
               onSortChanged={handleSortChanged}
+              onColumnResized={columnWidths.onColumnResized}
               onDragStopped={handleDragStopped}
               {...cellMenu.gridProps}
             />
@@ -988,6 +1082,7 @@ export default function ResourcesAdmin() {
           </Button>
         </DialogActions>
       </Dialog>
+      <FilePreviewDialog file={previewFile} onClose={() => setPreviewFile(null)} />
     </Box>
   );
 }

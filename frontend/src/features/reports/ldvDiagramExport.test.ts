@@ -3,11 +3,18 @@
  * real demo landscape (the depth-1 neighbourhood of SAP S/4HANA).
  */
 import { describe, expect, it } from "vitest";
-import type { Node } from "@xyflow/react";
+import type { Edge, Node } from "@xyflow/react";
 import demo from "./__fixtures__/demoDependencies.json";
 import { buildLdvAggregateFlow } from "./ldvAggregate";
-import { buildLdvFlow, type GNode, type GEdge, type LdvEdgeData } from "./layeredDependencyLayout";
-import { collectDiagramInputs } from "./ldvDiagramExport";
+import {
+  buildLdvFlow,
+  HIERARCHY_EDGE_TYPE,
+  type GNode,
+  type GEdge,
+  type LdvEdgeData,
+} from "./layeredDependencyLayout";
+import { collectDiagramInputs, withArchimateInputs } from "./ldvDiagramExport";
+import { archimateCellLook } from "@/features/diagrams/notation";
 import type { CardType } from "@/types";
 
 const nodes = demo.nodes as unknown as GNode[];
@@ -106,5 +113,119 @@ describe("collectDiagramInputs — plain view", () => {
     const card = inputs.cards.find((c) => c.cardId === child.id)!;
     expect(card.x).toBe(lane.position.x + child.position.x);
     expect(card.y).toBe(lane.position.y + child.position.y);
+  });
+
+  it("writes a lane at its LIVE size once it grew or shrank (#1295)", () => {
+    const lane = flow.nodes.find((n) => n.type === "ldvGroup")!;
+    // React Flow's resizer (and the auto-grow) put the size on width/height,
+    // leaving the layout's style behind.
+    const grown = { ...lane, width: 1234, height: 567 };
+    const live = flow.nodes.map((n) => (n.id === lane.id ? grown : n)) as Node[];
+    const out = collectDiagramInputs(live, flow.edges);
+    const layerIdx = flow.nodes.filter((n) => n.type === "ldvGroup").indexOf(lane);
+    expect(out.layers[layerIdx]).toMatchObject({ w: 1234, h: 567 });
+  });
+});
+
+describe("collectDiagramInputs — a line's relation type", () => {
+  const card = (id: string, x: number): Node => ({
+    id,
+    type: "ldvNode",
+    position: { x, y: 0 },
+    data: { typeKey: "Application", name: id },
+  });
+  const live = [card("a", 0), card("b", 300), card("c", 600), card("d", 900)];
+
+  it("keeps a relation's type, blanks a hierarchy line's and a line without data", () => {
+    const edges: Edge[] = [
+      { id: "rel", source: "a", target: "b", data: { relType: "relAppToITC" } },
+      { id: "tree", source: "b", target: "c", data: { relType: HIERARCHY_EDGE_TYPE } },
+      { id: "bare", source: "c", target: "d" },
+    ];
+    const { rels } = collectDiagramInputs(live, edges);
+    expect(rels.map((r) => [r.sourceCardId, r.targetCardId, r.relationType])).toEqual([
+      ["a", "b", "relAppToITC"],
+      ["b", "c", ""],
+      ["c", "d", ""],
+    ]);
+  });
+
+  it("blanks a line whose data names no relation type", () => {
+    const edges: Edge[] = [{ id: "untyped", source: "a", target: "b", data: { relLabel: "x" } }];
+    expect(collectDiagramInputs(live, edges).rels[0].relationType).toBe("");
+  });
+});
+
+describe("collectDiagramInputs — subtype", () => {
+  const flow = buildLdvFlow(nodes, edges, types);
+  const inputs = collectDiagramInputs(flow.nodes as Node[], flow.edges);
+
+  it("exports each card's subtype key, and none for a card without one", () => {
+    const bySubtype = nodes.filter((n) => n.subtype);
+    expect(bySubtype.length).toBeGreaterThan(0);
+    for (const c of inputs.cards) {
+      const n = nodes.find((x) => x.id === c.cardId)!;
+      expect(c.subtype).toBe(n.subtype ?? undefined);
+      if (!n.subtype) expect("subtype" in c).toBe(false);
+    }
+  });
+});
+
+describe("withArchimateInputs", () => {
+  const base = {
+    cards: [
+      { cardId: "a", cardType: "Application", name: "A", color: "", x: 0, y: 0, w: 1, h: 1 },
+      {
+        cardId: "b",
+        cardType: "Application",
+        subtype: "microservice",
+        name: "B",
+        color: "",
+        x: 0,
+        y: 0,
+        w: 1,
+        h: 1,
+      },
+      { cardId: "c", cardType: "Provider", name: "C", color: "", x: 0, y: 0, w: 1, h: 1 },
+    ],
+    rels: [
+      { sourceCardId: "a", targetCardId: "b", relationType: "relAppToApp", label: "calls" },
+      { sourceCardId: "c", targetCardId: "a", relationType: "relProviderToApp", label: "supplies" },
+      { sourceCardId: "a", targetCardId: "c", relationType: "", label: "" },
+    ],
+    layers: [{ label: "L", color: "", x: 0, y: 0, w: 1, h: 1 }],
+    groups: [{ key: "g", label: "G", color: "", x: 0, y: 0, w: 1, h: 1 }],
+    connectors: [{ sourceKey: "g", targetKey: "a", label: "", count: 2 }],
+  };
+  const cardTypes = [
+    {
+      key: "Application",
+      archimate_element: "application-component",
+      subtypes: [{ key: "microservice", label: "Microservice", archimate_element: "application-service" }],
+    },
+    { key: "Provider", archimate_element: null },
+  ];
+  const relationTypes = [
+    { key: "relAppToApp", archimate_relationship: "flow" },
+    { key: "relProviderToApp", archimate_relationship: null },
+  ];
+  const out = withArchimateInputs(base, cardTypes, relationTypes);
+
+  it("draws a mapped card as its element, a subtype as its own", () => {
+    expect(out.cards[0].archimate).toEqual(archimateCellLook("application-component"));
+    expect(out.cards[1].archimate).toEqual(archimateCellLook("application-service"));
+  });
+
+  it("gives a mapped line its relationship and leaves unmapped and untyped lines as they are", () => {
+    expect(out.rels[0].archimate).toEqual({ relationship: "flow", inverse: false });
+    expect(out.rels[1]).toBe(base.rels[1]);
+    expect(out.rels[2]).toBe(base.rels[2]);
+    expect(out.cards[2]).toBe(base.cards[2]);
+  });
+
+  it("leaves lanes, group boxes and connectors untouched", () => {
+    expect(out.layers).toBe(base.layers);
+    expect(out.groups).toBe(base.groups);
+    expect(out.connectors).toBe(base.connectors);
   });
 });

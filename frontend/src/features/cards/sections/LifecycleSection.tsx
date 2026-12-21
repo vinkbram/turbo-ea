@@ -1,18 +1,20 @@
-import { useState, useEffect, useLayoutEffect, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
 import Accordion from "@mui/material/Accordion";
 import AccordionSummary from "@mui/material/AccordionSummary";
 import AccordionDetails from "@mui/material/AccordionDetails";
+import Alert from "@mui/material/Alert";
 import Button from "@mui/material/Button";
 import IconButton from "@mui/material/IconButton";
 import Tooltip from "@mui/material/Tooltip";
 import { useTheme } from "@mui/material/styles";
 import { useTranslation } from "react-i18next";
-import { DateField } from "@/components/DateField";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import HelpTip from "@/components/HelpTip";
+import { useLifecyclePhaseHelp } from "@/hooks/useLifecyclePhaseHelp";
 import { PHASE_ICONS } from "@/components/LifecycleBadge";
-import { PHASES, getPhaseLabels, lifecycleOrderIssues } from "@/lib/lifecyclePhases";
+import { PHASES, getPhaseLabels } from "@/lib/lifecyclePhases";
 import { useDateFormat } from "@/hooks/useDateFormat";
 import { todayIsoDate } from "@/lib/dates";
 import { useSyncedExpanded } from "@/hooks/useSyncedExpanded";
@@ -24,14 +26,16 @@ import {
 } from "@/features/cards/dataQualityJump";
 import type { Card } from "@/types";
 import { LIFECYCLE_PHASE_COLORS } from "@/theme/tokens";
-
-/** What a caller wants said about one phase, beyond its date. */
-export type PhaseAnnotation = {
-  /** Rendered under the phase, in both the timeline and the edit row. */
-  note?: React.ReactNode;
-  /** Marks the phase as differing from some baseline the caller knows about. */
-  highlighted?: boolean;
-};
+import { useLifecycleOrderWarning } from "@/hooks/useLifecycleOrderWarning";
+import LifecycleDateFields, {
+  MaintainedPhaseChip,
+  type PhaseAnnotation,
+} from "./LifecycleDateFields";
+import {
+  lifecyclePayload,
+  maintainedRefusal,
+  type MaintainedLifecycle,
+} from "./lifecycleMaintained";
 
 // ── Section: Lifecycle ──────────────────────────────────────────
 function LifecycleSection({
@@ -40,15 +44,25 @@ function LifecycleSection({
   canEdit = true,
   initialExpanded = true,
   onDirtyChange,
+  onEditingChange,
   phaseAnnotation,
   expandOn,
   editOn,
+  footer,
+  maintained,
 }: {
   card: Card;
   onSave: (u: Record<string, unknown>) => Promise<void>;
   canEdit?: boolean;
   initialExpanded?: boolean;
   onDirtyChange?: (dirty: boolean) => void;
+  /**
+   * Notified when edit mode opens (`true`) and closes (`false`), whether or
+   * not anything was typed. Card detail holds a live re-read while any
+   * section is editing: replacing the card under an untouched form would make
+   * its draft differ from the card and arm the leave guard.
+   */
+  onEditingChange?: (editing: boolean) => void;
   /**
    * Optional per-phase annotation. A caller that knows something this
    * component cannot — that a date differs from a stored baseline, say —
@@ -60,31 +74,58 @@ function LifecycleSection({
   expandOn?: number;
   /** A data-quality jump: open in edit mode, on the first undated phase. */
   editOn?: SectionEditRequest;
+  /**
+   * Rendered at the end of the section, and only while it is expanded — so a
+   * footer that loads its own data loads it only once the section is open.
+   * Card detail puts the card's relation lifecycles here; the section itself
+   * stays props-driven and fetches nothing.
+   */
+  footer?: ReactNode;
+  /**
+   * Phases an installed extension maintains, and its display name. Those
+   * phases show a chip and are not editable; the save keeps them at their
+   * stored values. Omitted or null, the section behaves exactly as before.
+   */
+  maintained?: MaintainedLifecycle | null;
 }) {
   const { t } = useTranslation(["cards", "common"]);
   const theme = useTheme();
   const { formatDate } = useDateFormat();
   const phaseLabels = getPhaseLabels(t);
+  const { phaseHelp } = useLifecyclePhaseHelp();
   const [expanded, setExpanded] = useSyncedExpanded(initialExpanded, expandOn);
   const [editing, setEditing] = useState(false);
   const [lifecycle, setLifecycle] = useState<Record<string, string>>(
     card.lifecycle || {}
   );
   const rootRef = useRef<HTMLDivElement>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  // Keyed on the phase list's content, so a new card object with the same
+  // lock (every save replaces it) keeps one Set identity.
+  const lockedKey = (maintained?.phases ?? []).join("|");
+  const lockedPhases = useMemo(
+    () =>
+      new Set(
+        lockedKey.split("|").filter((p) => (PHASES as readonly string[]).includes(p)),
+      ),
+    [lockedKey],
+  );
+  const allLocked = PHASES.every((p) => lockedPhases.has(p));
+  const editable = canEdit && !allLocked;
 
   // A data-quality jump opens the edit row, then focuses the first phase still
   // without a date once that row has rendered.
   const [focusPending, setFocusPending] = useState(false);
-  useEditRequest(editOn, canEdit, () => {
+  useEditRequest(editOn, editable, () => {
     setEditing(true);
     setFocusPending(true);
   });
   useLayoutEffect(() => {
     if (!editing || !focusPending) return;
-    const phase = PHASES.find((p) => !lifecycle[p]);
+    const phase = PHASES.find((p) => !lifecycle[p] && !lockedPhases.has(p));
     if (phase) focusFirstControl(rootRef.current?.querySelector(`[data-phase="${phase}"]`));
     setFocusPending(false);
-  }, [editing, focusPending, lifecycle]);
+  }, [editing, focusPending, lifecycle, lockedPhases]);
 
   // Re-sync the draft from the card prop only while NOT editing, so saving
   // another section (which replaces the whole card object in the parent) can't
@@ -102,21 +143,36 @@ function LifecycleSection({
     return () => onDirtyChange?.(false);
   }, [dirty, onDirtyChange]);
 
+  // Report edit mode (not dirtiness) so card detail can hold a live re-read.
+  useEffect(() => {
+    onEditingChange?.(editing);
+    return () => onEditingChange?.(false);
+  }, [editing, onEditingChange]);
+
   // Advisory only: a phase dated after one that should follow it is flagged,
   // never refused — real lifecycles do slip, and the save stays the user's call.
-  const orderIssues = lifecycleOrderIssues(lifecycle);
-  const orderWarning = (phase: (typeof PHASES)[number]) => {
-    const later = orderIssues[phase];
-    if (!later) return null;
-    return t("lifecycle.orderWarning", {
-      phase: phaseLabels[later],
-      date: formatDate(lifecycle[later]),
-    });
-  };
+  const orderWarning = useLifecycleOrderWarning(lifecycle);
 
   const save = async () => {
-    await onSave({ lifecycle });
-    setEditing(false);
+    setSaveError(null);
+    try {
+      await onSave({ lifecycle: lifecyclePayload(lifecycle, lockedPhases) });
+      setEditing(false);
+    } catch (err) {
+      // A refused maintained phase is worded here, in the UI language; any
+      // other error shows the server's own text.
+      const refusal = maintainedRefusal(err);
+      setSaveError(
+        refusal
+          ? t("lifecycle.maintained.refused", {
+              name: refusal.extension,
+              phases: refusal.phases.map((p) => phaseLabels[p] ?? p).join(", "),
+            })
+          : err instanceof Error
+            ? err.message
+            : String(err),
+      );
+    }
   };
 
   return (
@@ -139,7 +195,7 @@ function LifecycleSection({
           <MaterialSymbol icon="timeline" size={20} />
           <Typography fontWeight={600}>{t("lifecycle.title")}</Typography>
         </Box>
-        {!editing && canEdit && (
+        {!editing && editable && (
           <IconButton
             size="small"
             onClick={(e) => {
@@ -301,6 +357,7 @@ function LifecycleSection({
                     }}
                   >
                     {phaseLabels[phase]}
+                    <HelpTip text={phaseHelp(phase)} size={12} />
                   </Typography>
                   <Typography
                     variant="caption"
@@ -324,55 +381,48 @@ function LifecycleSection({
                       </Box>
                     </Tooltip>
                   )}
+                  {lockedPhases.has(phase) && (
+                    <Box>
+                      <MaintainedPhaseChip phase={phase} name={maintained?.name ?? ""} />
+                    </Box>
+                  )}
                   {annotation?.note}
                 </Box>
               );
             })}
           </Box>
         </Box>
+        {allLocked && canEdit && (
+          <Typography
+            variant="caption"
+            color="text.secondary"
+            display="block"
+            data-testid="lifecycle-all-maintained"
+            sx={{ mb: 1 }}
+          >
+            {t("lifecycle.maintained.allLocked", { name: maintained?.name ?? "" })}
+          </Typography>
+        )}
         {editing && (
           <Box>
-            <Box sx={{ display: "flex", gap: 2, flexWrap: "wrap", mb: 2 }}>
-              {PHASES.map((phase) => {
-                const annotation = phaseAnnotation?.(phase);
-                const warning = orderWarning(phase);
-                return (
-                  <Box key={phase} data-phase={phase} sx={{ maxWidth: 170 }}>
-                    <DateField
-                      label={phaseLabels[phase]}
-                      size="small"
-                      value={lifecycle[phase] || ""}
-                      onChange={(v) =>
-                        setLifecycle({ ...lifecycle, [phase]: v })
-                      }
-                      helperText={warning ?? undefined}
-                      slotProps={
-                        warning
-                          ? { formHelperText: { sx: { color: "warning.main", mx: 0 } } }
-                          : undefined
-                      }
-                      sx={{
-                        width: 170,
-                        ...(annotation?.highlighted
-                          ? {
-                              "& .MuiOutlinedInput-notchedOutline": {
-                                borderColor: "primary.main",
-                              },
-                              "& .MuiInputLabel-root": { color: "primary.main" },
-                            }
-                          : null),
-                      }}
-                    />
-                    {annotation?.note}
-                  </Box>
-                );
-              })}
-            </Box>
+            <LifecycleDateFields
+              lifecycle={lifecycle}
+              onChange={setLifecycle}
+              phaseAnnotation={phaseAnnotation}
+              lockedPhases={[...lockedPhases]}
+              lockedBy={maintained?.name ?? ""}
+            />
+            {saveError && (
+              <Alert severity="error" sx={{ mb: 1 }} onClose={() => setSaveError(null)}>
+                {saveError}
+              </Alert>
+            )}
             <Box sx={{ display: "flex", gap: 1, justifyContent: "flex-end" }}>
               <Button
                 size="small"
                 onClick={() => {
                   setLifecycle(card.lifecycle || {});
+                  setSaveError(null);
                   setEditing(false);
                 }}
               >
@@ -384,6 +434,7 @@ function LifecycleSection({
             </Box>
           </Box>
         )}
+        {expanded && footer}
       </AccordionDetails>
     </Accordion>
   );

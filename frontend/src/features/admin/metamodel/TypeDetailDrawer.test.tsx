@@ -14,7 +14,7 @@ import { screen, waitFor, within, fireEvent } from "@testing-library/react";
 import type { CardType, FieldDef, RelationType } from "@/types";
 import i18n, { LOCALE_LABELS } from "@/i18n";
 import { mockApi } from "@/test/apiMock";
-import { renderWithProviders } from "@/test/render";
+import { renderWithProviders, wrapWithProviders } from "@/test/render";
 import {
   APPLICATION_TYPE,
   CARD_TYPES,
@@ -31,6 +31,7 @@ import {
 
 import TypeDetailDrawer from "./TypeDetailDrawer";
 import { invalidateCardTypeCategories } from "@/hooks/useCardTypeCategories";
+import { invalidateEnabledLocalesGlobal } from "@/hooks/useEnabledLocales";
 
 vi.mock("@/api/client", () => import("@/test/apiMock").then((m) => m.apiClientModule()));
 
@@ -96,19 +97,46 @@ vi.mock("./DeleteTypeDialog", () => ({
     ) : null,
 }));
 
-vi.mock("./DataQualityPanel", () => ({
-  default: ({ cardType }: { cardType: CardType }) => (
-    <div data-testid="dq-panel" data-type={cardType.key} />
-  ),
-}));
+// The stub by default; `realDqPanel.on` swaps in the real panel for the test
+// that the approval requirements live on the Data quality tab.
+const realDqPanel = vi.hoisted(() => ({ on: false }));
+vi.mock("./DataQualityPanel", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./DataQualityPanel")>();
+  const Real = actual.default;
+  return {
+    ...actual,
+    default: (props: { cardType: CardType; onRefresh: () => void }) =>
+      realDqPanel.on ? (
+        <Real {...props} />
+      ) : (
+        <div data-testid="dq-panel" data-type={props.cardType.key} />
+      ),
+  };
+});
 
-vi.mock("./StakeholderRolePanel", () => ({
-  default: ({ typeKey, onError }: { typeKey: string; onError: (m: string) => void }) => (
-    <div data-testid="stakeholder-panel" data-type={typeKey}>
-      <button onClick={() => onError("role boom")}>stub-role-error</button>
-    </div>
-  ),
-}));
+// The stub by default; `realRolePanel.on` swaps in the real panel (with the
+// ref the drawer hands it) for the tests of the header Save committing a role
+// being edited, which is wiring between the two components.
+const realRolePanel = vi.hoisted(() => ({ on: false }));
+vi.mock("./StakeholderRolePanel", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./StakeholderRolePanel")>();
+  const Real = actual.default;
+  return {
+    ...actual,
+    default: (props: {
+      typeKey: string;
+      onError: (m: string) => void;
+      ref?: React.Ref<import("./StakeholderRolePanel").StakeholderRolePanelHandle>;
+    }) =>
+      realRolePanel.on ? (
+        <Real {...props} />
+      ) : (
+        <div data-testid="stakeholder-panel" data-type={props.typeKey}>
+          <button onClick={() => props.onError("role boom")}>stub-role-error</button>
+        </div>
+      ),
+  };
+});
 
 vi.mock("./CardTypePermissionsPanel", () => ({
   default: ({ typeKey, onSaved }: { typeKey: string; onSaved: () => void }) => (
@@ -142,6 +170,7 @@ vi.mock("@/features/admin/CardLayoutEditor", () => ({
     openEditField: (si: number, fi: number) => void;
     promptDeleteField: (si: number, fi: number) => void;
     promptDeleteSection?: (si: number) => void;
+    openEditBuiltin?: (attribute: "description" | "lifecycle") => void;
   }) => (
     <div
       data-testid="card-layout-editor"
@@ -152,6 +181,8 @@ vi.mock("@/features/admin/CardLayoutEditor", () => ({
       <button onClick={() => props.openEditField(1, 0)}>stub-edit-field</button>
       <button onClick={() => props.promptDeleteField(1, 0)}>stub-delete-field</button>
       <button onClick={() => props.promptDeleteSection?.(1)}>stub-delete-section</button>
+      <button onClick={() => props.openEditBuiltin?.("description")}>stub-edit-description</button>
+      <button onClick={() => props.openEditBuiltin?.("lifecycle")}>stub-edit-lifecycle</button>
     </div>
   ),
 }));
@@ -260,6 +291,8 @@ function lastPatchBody(): Record<string, unknown> {
 
 beforeEach(() => {
   mockApi.reset();
+  realRolePanel.on = false;
+  realDqPanel.on = false;
   mockApi.on("get", "/calculations/calculated-fields", { Application: ["vendorScore"] });
   mockApi.on("get", /\/metamodel\/types\/[^/]+\/reference-usage$/, { locked: false, missing: 3 });
   mockApi.on("patch", /^\/metamodel\/types\/[^/]+$/, {});
@@ -494,8 +527,100 @@ describe("TypeDetailDrawer — subtypes", () => {
         { key: "saas", label: "SaaS", hidden_fields: [] },
       ],
     });
-    // The inline form closes again.
-    expect(screen.getByRole("button", { name: endsWith(ta("metamodel.typeDrawer.addSubtype")) })).toBeInTheDocument();
+    // The inline form closes again, once the save has answered.
+    expect(await screen.findByRole("button", { name: endsWith(ta("metamodel.typeDrawer.addSubtype")) })).toBeInTheDocument();
+  });
+
+  it("adds a subtype drawn as its own ArchiMate element", async () => {
+    const { user, onRefresh } = renderDrawer();
+    await screen.findByRole("dialog");
+    await user.click(screen.getByRole("button", { name: endsWith(ta("metamodel.typeDrawer.addSubtype")) }));
+    // The inline row's picker: empty means the card type's element.
+    const picker = screen.getByPlaceholderText(ta("metamodel.archimate.sameAsType"));
+    expect(picker).toHaveValue("");
+    await user.type(picker, "application serv");
+    await user.click(await screen.findByRole("option", { name: "Application Service" }));
+    await user.type(screen.getByRole("textbox", { name: ta("metamodel.typeDrawer.key") }), "saas");
+    await user.type(screen.getByRole("textbox", { name: ta("metamodel.typeDrawer.label") }), "SaaS");
+    await user.click(screen.getByRole("button", { name: tc("actions.add") }));
+
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    expect(lastPatchBody()).toEqual({
+      subtypes: [
+        { key: "businessApplication", label: "Business Application" },
+        { key: "microservice", label: "Microservice" },
+        { key: "saas", label: "SaaS", hidden_fields: [], archimate_element: "application-service" },
+      ],
+    });
+    // The next inline add starts on "same as the card type" again.
+    await user.click(await screen.findByRole("button", { name: endsWith(ta("metamodel.typeDrawer.addSubtype")) }));
+    expect(screen.getByPlaceholderText(ta("metamodel.archimate.sameAsType"))).toHaveValue("");
+  });
+
+  it("forgets a picked subtype element when the inline form is cancelled", async () => {
+    const { user, onRefresh } = renderDrawer();
+    await screen.findByRole("dialog");
+    await user.click(screen.getByRole("button", { name: endsWith(ta("metamodel.typeDrawer.addSubtype")) }));
+    await user.type(screen.getByPlaceholderText(ta("metamodel.archimate.sameAsType")), "goal");
+    await user.click(await screen.findByRole("option", { name: "Goal" }));
+    const closes = screen.getAllByRole("button", { name: "close" });
+    await user.click(closes[closes.length - 1]);
+
+    await user.click(screen.getByRole("button", { name: endsWith(ta("metamodel.typeDrawer.addSubtype")) }));
+    expect(screen.getByPlaceholderText(ta("metamodel.archimate.sameAsType"))).toHaveValue("");
+    await user.type(screen.getByRole("textbox", { name: ta("metamodel.typeDrawer.key") }), "saas");
+    await user.type(screen.getByRole("textbox", { name: ta("metamodel.typeDrawer.label") }), "SaaS");
+    await user.click(screen.getByRole("button", { name: tc("actions.add") }));
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    const body = lastPatchBody() as { subtypes: Record<string, unknown>[] };
+    expect(body.subtypes[2]).toEqual({ key: "saas", label: "SaaS", hidden_fields: [] });
+  });
+
+  describe("the inline add row starts empty for the next type or the next opening", () => {
+    const props = { types: CARD_TYPES, relationTypes: RELATION_TYPES, onClose: vi.fn(), onRefresh: vi.fn() };
+    const addSub = () => screen.getByRole("button", { name: endsWith(ta("metamodel.typeDrawer.addSubtype")) });
+    const picker = () => screen.getByPlaceholderText(ta("metamodel.archimate.sameAsType"));
+
+    /** Open the add row on the current type, fill it in and pick Device — then leave it. */
+    async function leaveFilledRow(user: ReturnType<typeof renderWithProviders>["user"]) {
+      await user.click(addSub());
+      await user.type(screen.getByRole("textbox", { name: ta("metamodel.typeDrawer.key") }), "stale");
+      await user.type(screen.getByRole("textbox", { name: ta("metamodel.typeDrawer.label") }), "Stale");
+      await user.type(picker(), "device");
+      await user.click(await screen.findByRole("option", { name: "Device" }));
+    }
+
+    async function addAndReadNewSubtype(user: ReturnType<typeof renderWithProviders>["user"]) {
+      await user.click(await screen.findByRole("button", { name: endsWith(ta("metamodel.typeDrawer.addSubtype")) }));
+      expect(picker()).toHaveValue("");
+      expect(screen.getByRole("textbox", { name: ta("metamodel.typeDrawer.key") })).toHaveValue("");
+      expect(screen.getByRole("textbox", { name: ta("metamodel.typeDrawer.label") })).toHaveValue("");
+      await user.type(screen.getByRole("textbox", { name: ta("metamodel.typeDrawer.key") }), "saas");
+      await user.type(screen.getByRole("textbox", { name: ta("metamodel.typeDrawer.label") }), "SaaS");
+      await user.click(screen.getByRole("button", { name: tc("actions.add") }));
+      await waitFor(() => expect(mockApi.callsOf("patch", /^\/metamodel\/types\//)).toHaveLength(1));
+      const body = lastPatchBody() as { subtypes: Record<string, unknown>[] };
+      return body.subtypes[body.subtypes.length - 1];
+    }
+
+    it("when the drawer switches to another type", async () => {
+      const { user, rerender } = renderWithProviders(<TypeDetailDrawer {...props} open typeKey="ITComponent" />);
+      await screen.findByRole("dialog");
+      await leaveFilledRow(user);
+      rerender(wrapWithProviders(<TypeDetailDrawer {...props} open typeKey="Application" />));
+      expect(await screen.findByText("Microservice (microservice)")).toBeInTheDocument();
+      expect(await addAndReadNewSubtype(user)).toEqual({ key: "saas", label: "SaaS", hidden_fields: [] });
+      expect(mockApi.callsOf("patch", /^\/metamodel\/types\//)[0].path).toBe("/metamodel/types/Application");
+    });
+
+    it("when the drawer is closed and opened again", async () => {
+      const { user, rerender } = renderWithProviders(<TypeDetailDrawer {...props} open typeKey="Application" />);
+      await screen.findByRole("dialog");
+      await leaveFilledRow(user);
+      rerender(wrapWithProviders(<TypeDetailDrawer {...props} open={false} typeKey="Application" />));
+      rerender(wrapWithProviders(<TypeDetailDrawer {...props} open typeKey="Application" />));
+      expect(await addAndReadNewSubtype(user)).toEqual({ key: "saas", label: "SaaS", hidden_fields: [] });
+    });
   });
 
   it("keeps Add disabled on an invalid key and cancels the inline form", async () => {
@@ -523,6 +648,35 @@ describe("TypeDetailDrawer — subtypes", () => {
     await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
     expect(lastPatchBody()).toEqual({
       subtypes: [{ key: "businessApplication", label: "Business Application" }],
+    });
+  });
+
+  it("offers no delete on a subtype an active extension provides, and says why", async () => {
+    const { user, onRefresh } = renderDrawer("Application", [
+      {
+        ...APPLICATION_TYPE,
+        subtypes: [
+          { key: "own", label: "Own" },
+          { key: "contrib", label: "Contributed", ext: "sample-ext", ext_protected: true },
+          // A stamp alone (an uninstalled extension's leftover) does not protect.
+          { key: "leftover", label: "Leftover", ext: "gone-ext" },
+        ],
+      },
+      ...CARD_TYPES.slice(1),
+    ]);
+    await screen.findByRole("dialog");
+    const chipOf = (text: string) => screen.getByText(text).closest(".MuiChip-root")!;
+    expect(chipOf("Contributed (contrib)").querySelector(".MuiChip-deleteIcon")).toBeNull();
+    expect(
+      screen.getAllByRole("img", { name: ta("metamodel.typeDrawer.subtypeExtensionOwned") }),
+    ).toHaveLength(1);
+    await user.click(chipOf("Leftover (leftover)").querySelector(".MuiChip-deleteIcon")!);
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    expect(lastPatchBody()).toEqual({
+      subtypes: [
+        { key: "own", label: "Own" },
+        { key: "contrib", label: "Contributed", ext: "sample-ext", ext_protected: true },
+      ],
     });
   });
 
@@ -1078,6 +1232,109 @@ describe("TypeDetailDrawer — tabs", () => {
   });
 });
 
+describe("TypeDetailDrawer — header Save commits a role being edited", () => {
+  const ROLE = {
+    id: "r1",
+    card_type_key: "Application",
+    key: "responsible",
+    label: "Responsible",
+    description: null,
+    color: "#1976d2",
+    counts_for_quality: true,
+    permissions: {},
+    is_archived: false,
+    sort_order: 0,
+    stakeholder_count: 0,
+  };
+  const ROLE_PATH = "/metamodel/types/Application/stakeholder-roles/responsible";
+
+  beforeEach(() => {
+    realRolePanel.on = true;
+    invalidateEnabledLocalesGlobal(["en"]);
+    mockApi.on("get", /\/stakeholder-roles\?include_archived=true$/, [ROLE]);
+    mockApi.on("get", "/stakeholder-roles/permissions-schema", {});
+    mockApi.on("get", /\/stakeholder-roles\/responsible\/usage$/, {
+      role_key: "responsible",
+      stakeholder_count: 0,
+      card_count: 0,
+      survey_count: 0,
+      is_last_active: false,
+      can_delete: true,
+      can_rekey: true,
+    });
+  });
+
+  async function openRoleEdit() {
+    const utils = renderDrawer("Application", [APP_WITH_EN]);
+    await screen.findByRole("dialog");
+    await utils.user.click(
+      screen.getByRole("tab", { name: ta("metamodel.stakeholderPanel.title") }),
+    );
+    await screen.findByText("Responsible");
+    await utils.user.click(screen.getAllByRole("button", { name: /edit/i })[0]);
+    await screen.findByDisplayValue("Responsible");
+    await utils.user.type(
+      screen.getByLabelText(new RegExp(`^${ta("metamodel.stakeholderPanel.descriptionLabel")}`)),
+      "Keeps it current.",
+    );
+    return utils;
+  }
+
+  /** The header Save is the first "Save" in the drawer; the role form's is below it. */
+  const headerSave = () => screen.getAllByRole("button", { name: tc("actions.save") })[0];
+
+  it("saves the role being edited before the type header", async () => {
+    mockApi.on("patch", ROLE_PATH, {});
+    const { user, onRefresh } = await openRoleEdit();
+
+    await user.click(headerSave());
+
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    const patches = mockApi.callsOf("patch");
+    expect(patches.map((c) => c.path)).toEqual([ROLE_PATH, "/metamodel/types/Application"]);
+    expect(patches[0].body).toMatchObject({ description: "Keeps it current." });
+  });
+
+  it("does not save the type when the role save fails, and shows the role's error", async () => {
+    mockApi.fail("patch", ROLE_PATH, 422, "Role refused");
+    const { user, onRefresh } = await openRoleEdit();
+
+    await user.click(headerSave());
+
+    await waitFor(() => expect(mockApi.callsOf("patch", ROLE_PATH)).toHaveLength(1));
+    // The role form stays open with the error, and the drawer alert shows it too.
+    await waitFor(() => expect(screen.getAllByText(`PATCH ${ROLE_PATH} failed`).length).toBeGreaterThan(0));
+    expect(screen.getByDisplayValue("Keeps it current.")).toBeInTheDocument();
+    expect(mockApi.callsOf("patch", "/metamodel/types/Application")).toHaveLength(0);
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(headerSave()).toBeEnabled();
+  });
+
+  it("refreshes the metamodel when a role's Required is switched and saved (#1527)", async () => {
+    mockApi.on("patch", ROLE_PATH, {});
+    const { user, onRefresh } = await openRoleEdit();
+    await user.click(screen.getByRole("checkbox", { name: ta("metamodel.stakeholderPanel.required") }));
+    // The role form's own Save, below the header's.
+    await user.click(screen.getAllByRole("button", { name: tc("actions.save") })[1]);
+
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    expect(mockApi.callsOf("patch").map((c) => c.path)).toEqual([ROLE_PATH]);
+    expect(mockApi.callsOf("patch")[0].body).toMatchObject({ required: true });
+  });
+
+  it("saves only the type when no role form is open on the tab", async () => {
+    const { user, onRefresh } = renderDrawer("Application", [APP_WITH_EN]);
+    await screen.findByRole("dialog");
+    await user.click(screen.getByRole("tab", { name: ta("metamodel.stakeholderPanel.title") }));
+    await screen.findByText("Responsible");
+
+    await user.click(headerSave());
+
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    expect(mockApi.callsOf("patch").map((c) => c.path)).toEqual(["/metamodel/types/Application"]);
+  });
+});
+
 /* ------------------------------------------------------------------------- */
 /*  Hide / translations                                                       */
 /* ------------------------------------------------------------------------- */
@@ -1517,5 +1774,465 @@ describe("TypeDetailDrawer — confirmations escape user-typed names", () => {
     const confirm = await screen.findByRole("dialog", { name: ta("metamodel.typeDrawer.deleteSection") });
     expect(confirm).toHaveTextContent(evil("section"));
     expect(document.body.querySelector("[data-xss]")).toBeNull();
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/*  ArchiMate element                                                         */
+/* ------------------------------------------------------------------------- */
+
+describe("TypeDetailDrawer — ArchiMate element", () => {
+  const ELEMENT_FIELD = ta("metamodel.archimate.element");
+  const MAPPED: CardType = {
+    ...APPLICATION_TYPE,
+    archimate_element: "application-component",
+    subtypes: [
+      { key: "businessApplication", label: "Business Application" },
+      { key: "microservice", label: "Microservice", archimate_element: "application-service" },
+    ],
+  };
+
+  it("prefills the type's element and sends a newly picked one with the header save", async () => {
+    const { user, onRefresh } = renderDrawer("Application", [APPLICATION_TYPE]);
+    await screen.findByRole("dialog");
+    const field = screen.getByRole("combobox", { name: ELEMENT_FIELD });
+    expect(field).toHaveValue("");
+    expect(field).toHaveAttribute("placeholder", ta("metamodel.archimate.notMapped"));
+
+    await user.click(field);
+    await user.type(field, "Application Comp");
+    await user.click(await screen.findByRole("option", { name: "Application Component" }));
+    await user.click(screen.getByRole("button", { name: tc("actions.save") }));
+
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    expect(lastPatchBody()).toMatchObject({ archimate_element: "application-component" });
+  });
+
+  it("clears the type's element to null", async () => {
+    const { user, onRefresh } = renderDrawer("Application", [MAPPED]);
+    await screen.findByRole("dialog");
+    const field = screen.getByRole("combobox", { name: ELEMENT_FIELD });
+    expect(field).toHaveValue("Application Component");
+
+    // Emptying the input clears the pick (MUI's own "clear" reason).
+    await user.clear(field);
+    await user.click(screen.getByRole("button", { name: tc("actions.save") }));
+
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    expect(lastPatchBody()).toMatchObject({ archimate_element: null });
+  });
+
+  it("sets a subtype's own element in the template dialog", async () => {
+    const { user, onRefresh } = renderDrawer("Application", [MAPPED]);
+    await screen.findByRole("dialog");
+    await user.click(screen.getByText("Business Application (businessApplication)"));
+    const dialog = await screen.findByRole("dialog", {
+      name: endsWith(ta("metamodel.typeDrawer.subtypeTemplate", { name: "Business Application" })),
+    });
+    const field = within(dialog).getByRole("combobox", { name: ELEMENT_FIELD });
+    // Empty reads as inheriting the type's element.
+    expect(field).toHaveAttribute("placeholder", ta("metamodel.archimate.sameAsType"));
+
+    await user.click(field);
+    await user.type(field, "Product");
+    await user.click(await screen.findByRole("option", { name: "Product" }));
+    await user.click(within(dialog).getByRole("button", { name: tc("actions.save") }));
+
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    const subtypes = lastPatchBody().subtypes as Record<string, unknown>[];
+    expect(subtypes[0]).toMatchObject({ key: "businessApplication", archimate_element: "product" });
+    // The other subtype's override is untouched.
+    expect(subtypes[1]).toEqual(MAPPED.subtypes![1]);
+  });
+
+  it("clears a subtype's override to null so it inherits again", async () => {
+    const { user, onRefresh } = renderDrawer("Application", [MAPPED]);
+    await screen.findByRole("dialog");
+    await user.click(screen.getByText("Microservice (microservice)"));
+    const dialog = await screen.findByRole("dialog", {
+      name: endsWith(ta("metamodel.typeDrawer.subtypeTemplate", { name: "Microservice" })),
+    });
+    const field = within(dialog).getByRole("combobox", { name: ELEMENT_FIELD });
+    expect(field).toHaveValue("Application Service");
+    // Emptying the input clears the pick (MUI's own "clear" reason).
+    await user.clear(field);
+    await user.click(within(dialog).getByRole("button", { name: tc("actions.save") }));
+
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    const subtypes = lastPatchBody().subtypes as Record<string, unknown>[];
+    expect(subtypes[1]).toMatchObject({ key: "microservice", archimate_element: null });
+    // A subtype that never had one does not gain the key.
+    expect(subtypes[0]).not.toHaveProperty("archimate_element");
+  });
+});
+
+describe("TypeDetailDrawer — ArchiMate element fields are labelled and explained", () => {
+  const ELEMENT_FIELD = ta("metamodel.archimate.element");
+
+  it("explains the type's element under its picker", async () => {
+    renderDrawer("Application", [APPLICATION_TYPE]);
+    await screen.findByRole("dialog");
+    expect(screen.getByRole("combobox", { name: ELEMENT_FIELD })).toHaveAccessibleDescription(
+      ta("metamodel.archimate.elementHelp"),
+    );
+  });
+
+  it("names the inline add row's element picker", async () => {
+    const { user } = renderDrawer();
+    await screen.findByRole("dialog");
+    await user.click(screen.getByRole("button", { name: endsWith(ta("metamodel.typeDrawer.addSubtype")) }));
+    expect(screen.getByPlaceholderText(ta("metamodel.archimate.sameAsType"))).toHaveAccessibleName(
+      ELEMENT_FIELD,
+    );
+  });
+
+  it("explains the subtype template's element picker", async () => {
+    const { user } = renderDrawer();
+    await screen.findByRole("dialog");
+    await user.click(screen.getByText("Business Application (businessApplication)"));
+    const dialog = await screen.findByRole("dialog", {
+      name: endsWith(ta("metamodel.typeDrawer.subtypeTemplate", { name: "Business Application" })),
+    });
+    expect(within(dialog).getByRole("combobox", { name: ELEMENT_FIELD })).toHaveAccessibleDescription(
+      ta("metamodel.archimate.subtypeElementHelp"),
+    );
+  });
+});
+
+describe("TypeDetailDrawer — the inline add row flags what is missing", () => {
+  it("flags a blank label, and the key only once a real label is typed", async () => {
+    const { user } = renderDrawer();
+    await screen.findByRole("dialog");
+    await user.click(screen.getByRole("button", { name: endsWith(ta("metamodel.typeDrawer.addSubtype")) }));
+    const keyField = screen.getByRole("textbox", { name: ta("metamodel.typeDrawer.key") });
+    const labelField = screen.getByRole("textbox", { name: ta("metamodel.typeDrawer.label") });
+
+    // A pristine row: the label is what is missing, the key is not flagged yet.
+    expect(labelField).toHaveAttribute("aria-invalid", "true");
+    expect(keyField).toHaveAttribute("aria-invalid", "false");
+
+    // Whitespace is still no label.
+    await user.type(labelField, "   ");
+    expect(labelField).toHaveAttribute("aria-invalid", "true");
+    expect(keyField).toHaveAttribute("aria-invalid", "false");
+
+    // A real label: the label is fine, and the empty key is now flagged.
+    await user.type(labelField, "SaaS");
+    expect(labelField).toHaveAttribute("aria-invalid", "false");
+    expect(keyField).toHaveAttribute("aria-invalid", "true");
+
+    await user.type(keyField, "saas");
+    expect(keyField).toHaveAttribute("aria-invalid", "false");
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/*  Approval requirements (#1494)                                             */
+/* ------------------------------------------------------------------------- */
+
+describe("TypeDetailDrawer — approval requirements live on the Data quality tab", () => {
+  const APP_WITH_APPROVAL = makeCardType({
+    ...APPLICATION_TYPE,
+    approval_requires_fields: true,
+    approval_min_data_quality: 55,
+  });
+
+  it("the Main tab no longer holds them; the Data quality tab does", async () => {
+    realDqPanel.on = true;
+    const { user } = renderDrawer("Application", [APP_WITH_APPROVAL]);
+    await screen.findByRole("dialog");
+    expect(screen.getByTestId("card-layout-editor")).toBeInTheDocument();
+    expect(screen.queryByTestId("type-approval-requirements")).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText(ta("metamodel.typeDrawer.approval.requiresFields")),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: ta("metamodel.dataQuality.title") }));
+    const section = await screen.findByTestId("type-approval-requirements");
+    expect(
+      within(section).getByLabelText(ta("metamodel.typeDrawer.approval.requiresFields")),
+    ).toBeChecked();
+  });
+
+  it("the header Save sends neither approval setting", async () => {
+    const { user, onRefresh } = renderDrawer("Application", [APP_WITH_APPROVAL]);
+    await screen.findByRole("dialog");
+    await user.click(screen.getByRole("button", { name: tc("actions.save") }));
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    expect(mockApi.callsOf("patch", "/metamodel/types/Application")).toHaveLength(1);
+    const body = lastPatchBody();
+    expect(body).toHaveProperty("label");
+    expect(body).not.toHaveProperty("approval_requires_fields");
+    expect(body).not.toHaveProperty("approval_min_data_quality");
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/*  Built-in attributes (#1527): the Subtype row and the shared dialog        */
+/* ------------------------------------------------------------------------- */
+
+describe("TypeDetailDrawer — built-in attribute dialog", () => {
+  const TYPE_PATH = "/metamodel/types/Application";
+  const SAVED_CONFIG = {
+    __order: ["description", "lifecycle", "custom:0", "relations"],
+    __dataQuality: { lifecycle: 3 },
+    lifecycle: { defaultExpanded: false },
+    __required: ["description"],
+  };
+  const APP: CardType = {
+    ...APPLICATION_TYPE,
+    section_config: SAVED_CONFIG as unknown as CardType["section_config"],
+  };
+  const subtypeRow = () => screen.getByTestId("builtin-attribute-subtype");
+  const dialog = () => screen.getByRole("dialog", { name: "Edit built-in attribute" });
+  const requiredSwitch = () => within(dialog()).getByRole("checkbox", { name: "Required" });
+  const save = () => within(dialog()).getByRole("button", { name: tc("actions.save") });
+
+  async function openSubtype(types: CardType[] = [APP]) {
+    const utils = renderDrawer("Application", types);
+    await utils.user.click(
+      await screen.findByRole("button", { name: "Edit built-in attribute Subtype" }),
+    );
+    await screen.findByRole("dialog", { name: "Edit built-in attribute" });
+    return utils;
+  }
+
+  beforeEach(() => {
+    mockApi.on("get", TYPE_PATH, APP);
+  });
+
+  it("shows the Subtype row under Subtypes, dotted only when the type requires it", async () => {
+    const { rerender } = renderDrawer("Application", [APP]);
+    const row = await screen.findByTestId("builtin-attribute-subtype");
+    const label = within(row).getByText("Subtype", { selector: "p" });
+    expect(label.previousElementSibling).toBeNull();
+    expect(within(row).getByText("single select")).toBeInTheDocument();
+    const heading = screen.getByText(ta("metamodel.typeDrawer.subtypes"));
+    expect(heading.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    const required = {
+      ...APP,
+      section_config: { ...SAVED_CONFIG, __required: ["subtype"] } as unknown as CardType["section_config"],
+    };
+    rerender(
+      wrapWithProviders(
+        <TypeDetailDrawer
+          open
+          typeKey="Application"
+          types={[required]}
+          relationTypes={RELATION_TYPES}
+          onClose={() => {}}
+          onRefresh={() => {}}
+        />,
+      ),
+    );
+    expect(
+      within(subtypeRow()).getByText("Subtype", { selector: "p" }).previousElementSibling,
+    ).not.toBeNull();
+  });
+
+  it("opens with Key, Label and Type read-only and Required from the stored type", async () => {
+    await openSubtype();
+    expect(within(dialog()).getByLabelText(ta("metamodel.fieldEditor.keyLabel"))).toHaveValue("subtype");
+    expect(within(dialog()).getByLabelText(ta("metamodel.fieldEditor.keyLabel"))).toBeDisabled();
+    expect(within(dialog()).getByLabelText(ta("metamodel.fieldEditor.labelLabel"))).toBeDisabled();
+    expect(within(dialog()).getByLabelText(ta("metamodel.fieldEditor.typeLabel"))).toHaveValue(
+      tc("fieldTypes.singleSelect"),
+    );
+    expect(requiredSwitch()).not.toBeChecked();
+    expect(requiredSwitch()).toBeEnabled();
+  });
+
+  it("saves Required on top of the stored section config, re-read at save time, in canonical order", async () => {
+    // The server holds a newer config than the drawer's copy (a layout save
+    // that has not reached it yet): that one is sent back, never the stale copy.
+    const STORED = { ...SAVED_CONFIG, __order: ["lifecycle", "description"], tags: { hidden: true } };
+    mockApi.on("get", TYPE_PATH, { ...APP, section_config: STORED });
+    const { user, onRefresh } = await openSubtype();
+    expect(save()).toBeDisabled();
+    await user.click(requiredSwitch());
+    await user.click(save());
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    expect(lastPatchBody()).toEqual({
+      section_config: { ...STORED, __required: ["description", "subtype"] },
+    });
+    // The read came before the write.
+    const order = mockApi.calls.map((c) => `${c.method} ${c.path}`);
+    expect(order.indexOf(`get ${TYPE_PATH}`)).toBeLessThan(order.indexOf(`patch ${TYPE_PATH}`));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Edit built-in attribute" })).not.toBeInTheDocument(),
+    );
+  });
+
+  it("cancels without saving, and Save stays disabled until Required changes", async () => {
+    const { user } = await openSubtype();
+    await user.click(requiredSwitch());
+    expect(save()).toBeEnabled();
+    await user.click(requiredSwitch());
+    expect(save()).toBeDisabled();
+    await user.click(within(dialog()).getByRole("button", { name: tc("actions.cancel") }));
+    expect(screen.queryByRole("dialog", { name: "Edit built-in attribute" })).not.toBeInTheDocument();
+    expect(mockApi.callsOf("patch")).toHaveLength(0);
+  });
+
+  it("shows a failed save in the dialog and keeps it open", async () => {
+    mockApi.fail("patch", TYPE_PATH, 400, "rescore failed");
+    const { user, onRefresh } = await openSubtype();
+    await user.click(requiredSwitch());
+    await user.click(save());
+    expect(await within(dialog()).findByRole("alert")).toHaveTextContent(
+      `PATCH ${TYPE_PATH} failed`,
+    );
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(requiredSwitch()).toBeChecked();
+  });
+
+  it("refuses Subtype on a type without subtypes, saying why, but lets a stored one be switched off", async () => {
+    const noSubtypes: CardType = {
+      ...APP,
+      subtypes: [],
+      section_config: { ...SAVED_CONFIG, __required: ["description", "subtype"] } as unknown as CardType["section_config"],
+    };
+    mockApi.on("get", TYPE_PATH, noSubtypes);
+    const { user, onRefresh } = await openSubtype([noSubtypes]);
+    const reason = within(dialog()).getByText(ta("metamodel.builtinAttribute.reason.noSubtypes"));
+    expect(requiredSwitch()).toHaveAttribute("aria-describedby", reason.closest("[id]")?.id);
+    expect(requiredSwitch()).toBeChecked();
+    await user.click(requiredSwitch());
+    expect(requiredSwitch()).not.toBeChecked();
+    // Off once, it cannot be switched back on.
+    expect(requiredSwitch()).toBeDisabled();
+    await user.click(save());
+    await waitFor(() => expect(onRefresh).toHaveBeenCalled());
+    expect((lastPatchBody().section_config as { __required: string[] }).__required).toEqual([
+      "description",
+    ]);
+  });
+
+  it("opens the same dialog from the card layout editor, with a hidden section's reason", async () => {
+    const hidden: CardType = {
+      ...APP,
+      section_config: {
+        ...SAVED_CONFIG,
+        lifecycle: { hidden: true },
+      } as unknown as CardType["section_config"],
+    };
+    const { user } = renderDrawer("Application", [hidden]);
+    await user.click(await screen.findByRole("button", { name: "stub-edit-lifecycle" }));
+    await screen.findByRole("dialog", { name: "Edit built-in attribute" });
+    expect(within(dialog()).getByLabelText(ta("metamodel.fieldEditor.keyLabel"))).toHaveValue("lifecycle");
+    expect(within(dialog()).getByText(ta("metamodel.builtinAttribute.reason.sectionHidden"))).toBeInTheDocument();
+    expect(requiredSwitch()).toBeDisabled();
+    await user.click(within(dialog()).getByRole("button", { name: tc("actions.cancel") }));
+    await user.click(screen.getByRole("button", { name: "stub-edit-description" }));
+    expect(within(dialog()).getByLabelText(ta("metamodel.fieldEditor.keyLabel"))).toHaveValue("description");
+    expect(requiredSwitch()).toBeChecked();
+    expect(
+      within(dialog()).queryByText(ta("metamodel.builtinAttribute.reason.sectionHidden")),
+    ).not.toBeInTheDocument();
+    expect(requiredSwitch()).toBeEnabled();
+  });
+
+  it("says Failed to save when the save fails with something other than an Error", async () => {
+    mockApi.on("patch", TYPE_PATH, () => Promise.reject("not an Error"));
+    const { user, onRefresh } = await openSubtype();
+    await user.click(requiredSwitch());
+    await user.click(save());
+    expect(await within(dialog()).findByRole("alert")).toHaveTextContent(
+      ta("metamodel.typeDrawer.failedToSave"),
+    );
+    expect(onRefresh).not.toHaveBeenCalled();
+  });
+
+  it("clears a failed save's error when the admin saves again", async () => {
+    let attempt = 0;
+    let release: (v: unknown) => void = () => {};
+    mockApi.on("patch", TYPE_PATH, () => {
+      attempt += 1;
+      return attempt === 1
+        ? Promise.reject(new Error("rescore failed"))
+        : new Promise((resolve) => (release = resolve));
+    });
+    const { user, onRefresh } = await openSubtype();
+    await user.click(requiredSwitch());
+    await user.click(save());
+    expect(await within(dialog()).findByRole("alert")).toHaveTextContent("rescore failed");
+    await user.click(save());
+    // The retry is in flight: the old failure is gone while it runs.
+    await within(dialog()).findByRole("button", { name: ta("metamodel.typeDrawer.saving") });
+    expect(within(dialog()).queryByRole("alert")).not.toBeInTheDocument();
+    release({});
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+  });
+
+  it("re-opens without the error of a save that failed before it was closed", async () => {
+    mockApi.fail("patch", TYPE_PATH, 400, "rescore failed");
+    const { user } = await openSubtype();
+    await user.click(requiredSwitch());
+    await user.click(save());
+    expect(await within(dialog()).findByRole("alert")).toHaveTextContent(`PATCH ${TYPE_PATH} failed`);
+    await user.click(within(dialog()).getByRole("button", { name: tc("actions.cancel") }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Edit built-in attribute" })).not.toBeInTheDocument(),
+    );
+    await user.click(screen.getByRole("button", { name: "Edit built-in attribute Subtype" }));
+    await screen.findByRole("dialog", { name: "Edit built-in attribute" });
+    expect(within(dialog()).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("does not close on Escape while its save is in flight", async () => {
+    let release: (v: unknown) => void = () => {};
+    mockApi.on("patch", TYPE_PATH, () => new Promise((resolve) => (release = resolve)));
+    const { user, onRefresh } = await openSubtype();
+    await user.click(requiredSwitch());
+    await user.click(save());
+    await within(dialog()).findByRole("button", { name: ta("metamodel.typeDrawer.saving") });
+    // The disabled Save button gave up focus, so the key goes straight to the dialog.
+    fireEvent.keyDown(dialog(), { key: "Escape" });
+    expect(dialog()).toBeInTheDocument();
+    release({});
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+  });
+
+  it("reads a type whose subtypes are absent as a type without subtypes", async () => {
+    const bare: CardType = { ...APP };
+    delete bare.subtypes;
+    await openSubtype([bare]);
+    expect(within(dialog()).getByText(ta("metamodel.builtinAttribute.reason.noSubtypes"))).toBeInTheDocument();
+    expect(requiredSwitch()).toBeDisabled();
+  });
+
+  it("closes the dialog when the drawer moves to another type", async () => {
+    const types = [APP, ...CARD_TYPES.filter((t) => t.key !== "Application")];
+    const { rerender } = await openSubtype(types);
+    rerender(
+      wrapWithProviders(
+        <TypeDetailDrawer
+          open
+          typeKey="ITComponent"
+          types={types}
+          relationTypes={RELATION_TYPES}
+          onClose={() => {}}
+          onRefresh={() => {}}
+        />,
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Edit built-in attribute" })).not.toBeInTheDocument(),
+    );
+  });
+
+  it("locks the Subtype row's edit button while another type write is in flight", async () => {
+    let release: (v: unknown) => void = () => {};
+    mockApi.on("patch", TYPE_PATH, () => new Promise((resolve) => (release = resolve)));
+    const { user } = renderDrawer("Application", [APP]);
+    const edit = await screen.findByRole("button", { name: "Edit built-in attribute Subtype" });
+    expect(edit).toBeEnabled();
+    // Removing a subtype is a type-level write.
+    const chip = screen.getByText("Microservice (microservice)").closest(".MuiChip-root")!;
+    await user.click(chip.querySelector(".MuiChip-deleteIcon")!);
+    await waitFor(() => expect(edit).toBeDisabled());
+    release({});
+    await waitFor(() => expect(edit).toBeEnabled());
   });
 });

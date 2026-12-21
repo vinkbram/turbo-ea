@@ -44,7 +44,7 @@ import { useAbortableEffect, useLatestRequest } from "@/hooks/useLatestRequest";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { api, ApiError } from "@/api/client";
 import { readableTextColor } from "@/lib/color";
-import { isEolType } from "@/lib/eol";
+import { typeKeyTracksEol } from "@/lib/eol";
 import type {
   FieldDef,
   EolProductMatch,
@@ -91,6 +91,7 @@ export default function CreateCardDialog({
   const theme = useTheme();
   const navigate = useNavigate();
   const { t } = useTranslation(["cards", "common"]);
+  const { i18n } = useTranslation();
   const { types, relationTypes } = useMetamodel();
   const { user } = useAuthContext();
   const typeLabel = useTypeLabel();
@@ -200,7 +201,7 @@ export default function CreateCardDialog({
 
   const hasSubtypes = !!(typeConfig?.subtypes && typeConfig.subtypes.length > 0);
   const hasHierarchy = !!typeConfig?.has_hierarchy;
-  const isEolEligible = isEolType(selectedType);
+  const isEolEligible = typeKeyTracksEol(selectedType, typeConfig ? [typeConfig] : []);
 
   // Determine hidden fields for the selected subtype
   const hiddenFieldKeys = useMemo(() => {
@@ -209,13 +210,15 @@ export default function CreateCardDialog({
     return new Set(st?.hidden_fields ?? []);
   }, [subtype, typeConfig]);
 
-  // Collect all required fields across all sections for the selected type
+  // Collect all required fields across all sections for the selected type.
+  // A field of an inactive or unlicensed extension (`ext_locked`) is never
+  // offered: the backend refuses to fill it in on create.
   const requiredFields = useMemo(() => {
     if (!typeConfig) return [];
     const fields: (FieldDef & { sectionName: string })[] = [];
     for (const section of typeConfig.fields_schema) {
       for (const field of section.fields) {
-        if (field.required && !hiddenFieldKeys.has(field.key)) {
+        if (field.required && !field.ext_locked && !hiddenFieldKeys.has(field.key)) {
           fields.push({ ...field, sectionName: section.section });
         }
       }
@@ -377,6 +380,7 @@ export default function CreateCardDialog({
           type_key: selectedType,
           subtype: subtype || undefined,
           name: name.trim(),
+          locale: i18n.language,
         });
         if (!isCurrent()) return;
         setAiResponse(res);
@@ -890,6 +894,7 @@ export default function CreateCardDialog({
               setAiLoading(false);
             }}
             fieldsSchema={typeConfig?.fields_schema}
+            hiddenFields={hiddenFieldKeys}
           />
         )}
 

@@ -6,7 +6,7 @@
 
 ## Diagramgalleri
 
-Galleriet viser hvert diagram som et kompakt kort med et miniaturebillede, navn, forfatter og antallet af kort, det refererer til. **Opret**, **Åbn**, **Rediger detaljer**, organisér eller **Slet** ethvert diagram.
+Galleriet viser hvert diagram som et kompakt kort med et miniaturebillede, navn, forfatter og antallet af kort, det refererer til. **Opret**, **Åbn**, **Rediger detaljer**, organisér eller **Slet** ethvert diagram. Sletning af et diagram fjerner det også fra alle beslutninger, det var vedhæftet (se [Tilknytning af diagrammer til beslutninger](#linking-diagrams-to-decisions)).
 
 ### Find diagrammer
 
@@ -41,7 +41,7 @@ Brug dialogen **Insert Cards** (åbnes fra værktøjslinjen eller højrekliks-me
 
 Den samme dialog åbnes i enkeltvalgstilstand for **Change Linked Card** og **Link to Existing Card**.
 
-Hvert kort på lærredet viser sit **korttype-ikon** som en lille hvid glyf i øverste venstre hjørne, ved siden af typefarven — så et korts type formidles af både ikon og farve. Det svarer til de ikoner, der bruges i hele appen, og forbedrer læsbarheden for farveblinde brugere. Ikonet vises på kort, der indsættes fra nu af. For at tilføje ikoner til kort, der allerede er på et ældre diagram, skal du klikke på **Anvend korttype-ikoner** på editorens værktøjslinje. Har et kort sit eget **logo**, vises det i stedet, mens korttypeikonet bevares som et lille mærke i hjørnet — så figuren fortæller både hvilket produkt det er, og hvilken slags kort. Logoer dukker op, når diagrammet åbnes, og opdateres, når et logo skiftes; et kort uden logo, og ethvert kort af en type, hvor en administrator har slået logoer fra, tegnes præcis som før. Et flueben **Kortlogoer** i samme menu slår dem fra, hvis du vil have et udsmykningsfrit diagram; det er slået til som standard.
+I standardnotationen viser hvert kort på lærredet sit **korttype-ikon** som en lille hvid glyf i øverste venstre hjørne, ved siden af typefarven — så et korts type formidles af både ikon og farve. Det svarer til de ikoner, der bruges i hele appen, og forbedrer læsbarheden for farveblinde brugere. Ikonet vises på kort, der indsættes fra nu af. For at tilføje ikoner til kort, der allerede er på et ældre diagram, skal du klikke på **Anvend korttype-ikoner** på editorens værktøjslinje. Har et kort sit eget **logo**, vises det i stedet, mens korttypeikonet bevares som et lille mærke i hjørnet — så figuren fortæller både hvilket produkt det er, og hvilken slags kort. Logoer dukker op, når diagrammet åbnes, og opdateres, når et logo skiftes; et kort uden logo, og ethvert kort af en type, hvor en administrator har slået logoer fra, tegnes præcis som før. Et flueben **Kortlogoer** i samme menu slår dem fra, hvis du vil have et udsmykningsfrit diagram; det er slået til som standard.
 
 ### Højrekliks-handlinger
 
@@ -129,6 +129,8 @@ Det svarer til det, [Layered Dependency View](reports.md) allerede tegner, så d
 
 Hver relationskant viser sit udsagnsord — *leverer*, *forbruger*, *understøtter*. På et tæt landskab bliver det hurtigt mere støj end information, så **⋮**-menuen tilbyder **Skjul relationsetiketter** (og **Vis relationsetiketter** for at hente dem tilbage).
 
+I et diagram i [ArchiMate-notation](#archimate-notation) gælder indstillingen for de relationer, der ikke er tegnet som ArchiMate-relationer; de, der er, viser aldrig et verbum.
+
 Det gælder kun visningen: selve relationen røres ikke, så det kan altid fortrydes. Indstillingen gemmes sammen med diagrammet, så den skrivebeskyttede fremviser, ethvert udgivet diagram og PNG-/SVG-eksport svarer til det, du har arrangeret. Kanter, du tegner bagefter, følger den aktuelle indstilling. Annoteringskanter, du selv har mærket, lades i fred — kun Turbo EA's relationskanter berøres.
 
 ### Synkroniseringsskuffe
@@ -151,9 +153,62 @@ Turbo EA **tjekker automatisk for lagerændringer, hver gang du åbner et diagra
 
 Synkroniseringsknappen i værktøjslinjen viser en pulserende "N usynkroniseret"-pille, når der findes afventende arbejde. At forlade fanen med usynkroniserede ændringer udløser en browseradvarsel, og lærredet gemmes automatisk i lokalt lager hvert femte sekund, så en utilsigtet opdatering kan gendannes ved genåbning.
 
+### ArchiMate®-notation {: #archimate-notation }
+
+Et diagram kan tegnes i Turbo EA's **standard**notation — de farvede kort med ikoner og de grå pile, der er beskrevet ovenfor — eller i **ArchiMate-notation**, hvor kort tegnes som ArchiMate 4-former og relationer som ArchiMate-relationslinjer. Notationen hører til hvert enkelt diagram, så et team kan have begge slags side om side.
+
+**Valg af notation.** Dialogen **Nyt diagram** har en liste **Notation** (**Standard** eller **ArchiMate®**). Et nyt diagram starter i standardnotation, medmindre du vælger **ArchiMate®**, og valget gemmes sammen med diagrammet. Den [lagdelte afhængighedsvisning](reports.md#archimate-notation) kan også vises i ArchiMate-notation på skærmen fra sin menu **Visningsindstillinger**.
+
+**Hvad et diagram i ArchiMate-notation tegner:**
+
+- **Kort som ArchiMate-elementer.** Hvert kort tegnes som det element, dets korttype — eller undertype — er tilknyttet i [metamodellen](../admin/metamodel.md#archimate-mapping): en Applikation som en Applikationskomponent, en Organisation som en Forretningsaktør, en Hardware-IT-komponent som en Enhed og så videre. Kortets navn, dets link til inventaret og dets linjer under **Vis på kortet** fungerer som på ethvert andet kort.
+- **Lagfarver.** Hver form udfyldes med farven for sit ArchiMate-lag — de farver, DrawIO's ArchiMate 4-bibliotek bruger, så et kort matcher en form, der er trukket ind fra det bibliotek — uanset hvilken farve korttypen har andre steder i Turbo EA.
+- **Relationer som ArchiMate-relationer.** En relation, hvis type er tilknyttet, tegnes som den relation med sin egen linje og pilespids (Betjening, Realisering, Tildeling, Adgang, Flow, Udløsning, …) og peger i den retning, ArchiMate-relationen går. En relation, hvis type er tilknyttet Flow — som standard Applikation til Grænseflade — peger i den retning, dens flowretning angiver (udbyder eller forbruger), som i standardnotationen.
+- **Intet verbum på ArchiMate-linjer.** En linje tegnet som ArchiMate-relation viser intet verbum: Linjen selv fortæller, hvad relationen er. En linje, der ikke er tegnet som ArchiMate-relation — som regel fordi dens relationstype ikke har nogen ArchiMate-tilknytning — beholder standardpilen og sit verbum, og **Skjul relationsetiketter** skjuler stadig dem.
+- **Halv gennemsigtighed for det, der endnu ikke er synkroniseret.** Flere ArchiMate-former og -linjer er stiplede per definition; et kort eller en relation, der endnu ikke er sendt til inventaret, tegnes derfor med halv uigennemsigtighed i stedet for stiplet.
+- **ArchiMate-biblioteket i DrawIO.** DrawIO's formpanel åbner også sit ArchiMate 4-bibliotek, så du kan trække elementer, der ikke har nogen korttype i Turbo EA — en Junction, et Krav — ind som almindelige former. Det ændrer ikke de biblioteker, du har valgt til dine andre diagrammer.
+
+**Konvertering af et eksisterende diagram.** Åbn menuen **⋮** (**Flere handlinger**) i editoren, og vælg **Anvend ArchiMate-notation** — eller, i et ArchiMate-diagram, **Anvend standardnotation**. En dialog fortæller, hvad der vil ændre sig; intet sker, før du klikker på **Anvend**. Turbo EA indlæser først kortene og relationerne på lærredet fra inventaret; hvis det mislykkes, siger det til og ændrer intet. Derefter, i ét trin:
+
+- **Til ArchiMate-notation** tegnes hvert kort, hvis korttype (eller undertype) har et element, om som det element. En **udfyldningsfarve, du har valgt i hånden på de kort, erstattes** af lagfarven, og **kortlogoer fjernes** fra dem. Relationslinjer, hvis type har en relation, tegnes om som den relation og mister deres verbum.
+- **Til standardnotation** går hvert kort, der er tegnet som ArchiMate-element, tilbage til et standardkort i sin korttypes farve og ikon — igen med erstatning af en udfyldning valgt i hånden — og kortlogoer vender tilbage, hvis diagrammet viser dem. Relationslinjer går tilbage til standardpile, og deres verber vender tilbage, medmindre diagrammet skjuler relationsetiketter.
+- **Efterladt uændret:** containere (de beholder deres udseende; kortene inde i dem konverteres), former, der ikke er knyttet til et kort, kort, du har gjort til en anden form (en ellipse, en sky, …), kortenes positioner og størrelser, tekststørrelse og -stil, linjernes føring og vejpunkter, relationslinjer, hvis type ikke har nogen ArchiMate-relation (herunder pilespidser eller stiplinger, du har sat på dem; kun deres verbum følger diagrammets etiketindstilling), kort, hvis type en administrator har skjult, og — når ArchiMate-notation anvendes eller opdateres — linjer, hvis type er skjult. Disse forbliver præcis, som de er, og meddelelsen fortæller, hvor mange kort og linjer der måtte efterlades.
+
+Omtegningen er **ét fortryd-trin**: Et enkelt Ctrl+Z (Cmd+Z på Mac) sætter hver form og linje tilbage, som den var. For at skifte selve diagrammet tilbage til den anden notation skal du udføre den modsatte handling fra samme menu. En meddelelse fortæller, hvor mange kort og hvor mange relationslinjer der blev tegnet om. Gem diagrammet for at beholde ændringen.
+
+**Opdatering af et ArchiMate-diagram.** I et ArchiMate-diagram tilbyder den samme menu også **Opdater ArchiMate-former og -linjer**. Den tegner kort og relationslinjer om efter den aktuelle tilknytning, i ét fortryd-trin som konverteringen: Kort og linjer, der allerede passer, forbliver præcis, som de er, et kort, hvis type siden har mistet sit element, bliver igen et standardkort, og en linje, hvis relationstype har mistet sin relation, bliver igen en standardpil med sit verbum. Som ved konverteringen erstattes en udfyldning valgt i hånden på et ArchiMate-kort; alt, hvad notationen ikke tegner, bevares.
+
+**Begrænsninger:**
+
+- Kortlogoer og korttype-ikoner vises ikke på ArchiMate-former — formen fortæller, hvilken slags ting det er — så **Anvend korttype-ikoner** er ikke tilgængelig i et ArchiMate-diagram (menuen angiver årsagen under punktet).
+- En korttype (eller relationstype) uden ArchiMate-tilknytning beholder standardformen (eller standardpilen) i et ArchiMate-diagram. En administrator kan tilknytte den i metamodellen.
+- At ændre en tilknytning eller en korttypes farve senere gentegner ikke diagrammer, der allerede er tegnet. Kør **Opdater ArchiMate-former og -linjer** for at bringe et ArchiMate-diagram i overensstemmelse med tilknytningen.
+- [Layered Dependency View](reports.md#dependencies-report) og rapporterne bliver i Turbo EA's egen notation. Et diagram, der oprettes fra visningen med dens knap **Opret diagram**, kan oprettes i begge notationer.
+
+ArchiMate® er et registreret varemærke tilhørende The Open Group.
+
+### Versionshistorik {: #version-history }
+
+Hver gemning, der ændrer lærredet, gemmes som en version af diagrammet — hele filen, alle sider, sammen med dens farvevisning, de felter, der vises på kort, og dens notation. De **seneste 20 versioner** gemmes; når en gemning giver en 21., forsvinder den ældste. Hvis kun navnet, beskrivelsen eller de tilknyttede kort ændres, oprettes der ingen version. Det gør en ændring af kun farvevisningen eller de felter, der vises på kort, heller ikke, men den tilstand går ikke tabt: den næste gemning eller gendannelse gemmer den først som en version for sig, uden navn ved siden af. Gemninger foretaget af en AI-assistent via [MCP-serveren](../admin/mcp.md) er også versioner og vises med en **MCP**-chip.
+
+Åbn den fra **Versionshistorik** i editorens menu **Flere handlinger** (⋮) eller fra knappen **Versionshistorik** i værktøjslinjen i diagrammets visningstilstand. Hver version viser, hvornår og af hvem den er gemt, hvor mange sider den har, og en markering for den **Nuværende** version (ingen, mens diagrammet har en ændring, der endnu ikke er en version, f.eks. en ny farvevisning), en gendannelse (**Gendannet fra version N**) og, for et diagram tegnet før versionshistorikken fandtes, lærredet, som det var dengang (**Før versionshistorik**).
+
+![Versionshistorik for et diagram](../assets/img/en/99c_diagram_version_history.png)
+
+- **Eksempel** åbner versionen skrivebeskyttet i samme viewer som visningstilstanden. Brug sidekontrollerne nederst til at skifte mellem dens sider.
+- **Gendan** sætter versionen tilbage, alle sider inkluderet, efter du har bekræftet. Det lærred, du havde, går ikke tabt: det bliver på listen, og gendannelsen registreres som en ny version, så en gendannelse kan fortrydes ved at gendanne versionen før den. Diagrammets navn, beskrivelse, tilknyttede kort og delingsindstillinger ændres ikke.
+
+Når du gendanner fra editoren, genindlæses editoren med den gendannede fil. Ændringer, du ikke havde gemt i editoren, kasseres; bekræftelsen advarer dig, når der er nogen.
+
+Versionshistorik kræver rettigheden til at redigere diagrammer (`diagrams.manage`). Et slettet diagram tager sine versioner med sig, og versioner er ikke en del af en [overførsel af arbejdsområdet](../admin/workspace-transfer.md).
+
 ### Linke diagrammer til kort
 
 Diagrammer kan linkes til **et hvilket som helst kort** fra kortets fane **Resources** (se [Kortdetaljer](card-details.md#resources-tab)). Når et diagram er linket til et **Initiative**-kort, vises det også i [EA Delivery](delivery.md)-modulet sammen med SoAW-dokumenter.
+
+### Tilknytning af diagrammer til beslutninger {: #linking-diagrams-to-decisions }
+
+Et diagram kan også vedhæftes en arkitekturbeslutning fra sektionen **Diagrammer** i beslutningens editor (se [Diagrammer på en beslutning](grc.md#decision-diagrams)). Beslutningen viser diagrammet, som det er nu, så redigering af diagrammet ændrer, hvad beslutningen viser, også på en underskrevet beslutning; sletning af diagrammet fjerner det fra alle beslutninger, det var vedhæftet.
 
 ## Del et diagram uden for Turbo EA
 

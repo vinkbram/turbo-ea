@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 
 /* ── mocks ─────────────────────────────────────────────────────── */
@@ -8,7 +8,7 @@ import { MemoryRouter, Route, Routes } from "react-router";
 // former from this module, and these tests exercise the error path.
 vi.mock("@/api/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/api/client")>()),
-  api: { get: vi.fn() },
+  api: { get: vi.fn(), post: vi.fn() },
 }));
 vi.mock("@/hooks/useMetamodel", () => ({
   useMetamodel: () => ({
@@ -56,6 +56,7 @@ import type { User } from "@/types";
 import DiagramViewer from "./DiagramViewer";
 import { composeCardLogoImage } from "./cardLogoImage";
 import { DEFAULT_LAYER_COLOR } from "@/theme/tokens";
+import { relationEdgeStyle } from "./drawio-shapes";
 
 const mockGet = vi.mocked(api.get);
 
@@ -86,9 +87,9 @@ function idsOf(path: string): string[] {
   return decodeURIComponent(path.slice("/cards?ids=".length)).split(",");
 }
 
-function renderViewer() {
+function renderViewer(user: User = admin) {
   return render(
-    <AuthProvider user={admin} refreshUser={async () => {}}>
+    <AuthProvider user={user} refreshUser={async () => {}}>
       <MemoryRouter initialEntries={["/diagrams/d1"]}>
         <Routes>
           <Route path="/diagrams/:id" element={<DiagramViewer />} />
@@ -176,6 +177,26 @@ describe("DiagramViewer", () => {
     expect(src).not.toBe(d.data.xml);
   });
 
+  it("hands an ArchiMate-notation diagram to DrawIO untouched, even when its cards have logos", async () => {
+    // A stencil cell takes no logo: the viewer's XML pass must leave it as saved.
+    const stencil =
+      "shape=mxgraph.archimate4.element;appType=comp;archiType=square;archiDomain=application;" +
+      "outlineConnect=0;whiteSpace=wrap;html=1;fillColor=#B0D0D9;fontColor=#000000;strokeColor=#000000;fontSize=12;fontStyle=1";
+    const xml = diagramXml(["card-1"]).replace("rounded=1;fillColor=#0f7eb5", stencil);
+    mockGet.mockImplementation(async (path: string) => {
+      if (path === "/diagrams/d1") return { id: "d1", name: "ArchiMate view", type: "free", data: { xml, notation: "archimate" } };
+      if (path.startsWith("/cards?ids=")) {
+        return { items: [{ id: "card-1", name: "card-1", type: "Application", logo_updated_at: "2026-01-01" }] };
+      }
+      throw new Error(`unexpected path ${path}`);
+    });
+    renderViewer();
+    await waitFor(() => expect(iframe()).not.toBeNull());
+    expect(mockGet.mock.calls.some(([p]) => String(p).startsWith("/cards?ids="))).toBe(true);
+    const src = decodeURIComponent(iframe()!.getAttribute("src")!.split("#R")[1]);
+    expect(src).toBe(xml);
+  });
+
   it("composes each logo on its type's colour, the default layer colour for an unknown type", async () => {
     vi.mocked(composeCardLogoImage).mockClear();
     mockGet.mockImplementation(async (path: string) => {
@@ -238,5 +259,152 @@ describe("DiagramViewer", () => {
       await waitFor(() => expect(iframe()).not.toBeNull());
       expect(screen.queryByText("Highly critical")).toBeNull();
     });
+  });
+});
+
+describe("DiagramViewer — relation verbs on an ArchiMate diagram", () => {
+  // The editor writes the verb's visibility into each relation edge's own
+  // style (`noLabel=1`); the viewer must hand that to DrawIO as saved, logo
+  // pass included, and the label value (the forward verb) stays on the edge.
+  const edgeStyle = relationEdgeStyle({ hideLabel: true, archimate: { relationship: "serving", inverse: true } });
+  const edge =
+    `<object label="uses" relationType="relAppToITC" relationId="r1" id="e1">` +
+    `<mxCell style="${edgeStyle}" edge="1" parent="1" source="c-card-1" target="c-card-2">` +
+    `<mxGeometry relative="1" as="geometry"/></mxCell></object>`;
+  const xml = diagramXml(["card-1", "card-2"]).replace("</root>", `${edge}</root>`);
+
+  it("keeps every relation edge's hidden verb, through the logo pass too", async () => {
+    mockGet.mockImplementation(async (path: string) => {
+      if (path === "/diagrams/d1") return { id: "d1", name: "ArchiMate view", type: "free", data: { xml, notation: "archimate" } };
+      if (path.startsWith("/cards?ids=")) {
+        // A standard card with a logo makes the viewer rewrite the document.
+        return { items: [{ id: "card-1", name: "card-1", type: "Application", logo_updated_at: "2026-01-01" }] };
+      }
+      throw new Error(`unexpected path ${path}`);
+    });
+    renderViewer();
+    await waitFor(() => expect(iframe()).not.toBeNull());
+    await waitFor(() =>
+      expect(decodeURIComponent(iframe()!.getAttribute("src")!.split("#R")[1])).toContain("data:image/png"),
+    );
+    const doc = new DOMParser().parseFromString(
+      decodeURIComponent(iframe()!.getAttribute("src")!.split("#R")[1]),
+      "text/xml",
+    );
+    const obj = doc.querySelector('object[id="e1"]')!;
+    expect(obj.getAttribute("label")).toBe("uses");
+    expect(obj.querySelector("mxCell")!.getAttribute("style")).toBe(edgeStyle);
+    expect(edgeStyle.split(";")).toContain("noLabel=1");
+  });
+});
+
+describe("DiagramViewer — version history", () => {
+  const reader = { ...admin, permissions: { "diagrams.view": true } } as unknown as User;
+  const versions = [
+    { id: "v2", version_no: 2, kind: "save", restored_from: null, created_at: "2026-12-01T10:00:00Z",
+      saved_by: { id: "u1", display_name: "Admin" }, saved_via: "web", page_count: 1, xml_chars: 10, is_current: true },
+    { id: "v1", version_no: 1, kind: "save", restored_from: null, created_at: "2026-11-01T10:00:00Z",
+      saved_by: { id: "u1", display_name: "Admin" }, saved_via: "web", page_count: 1, xml_chars: 10, is_current: false },
+  ];
+
+  beforeEach(() => {
+    mockGet.mockReset();
+    vi.mocked(api.post).mockReset();
+  });
+
+  it("is not offered without diagrams.manage", async () => {
+    mockGet.mockResolvedValue(diagram([]));
+    renderViewer(reader);
+    await screen.findByText("Big Landscape");
+    expect(screen.queryByText("Version history")).toBeNull();
+    expect(screen.queryByRole("button", { name: /earlier versions/ })).toBeNull();
+  });
+
+  it("opens the history from the toolbar, and a restore draws the diagram again", async () => {
+    let current = diagramXml([]).replace("</root>", '<mxCell id="x" value="before"/></root>');
+    mockGet.mockImplementation(async (path: string) => {
+      if (path === "/diagrams/d1") return { id: "d1", name: "Big Landscape", type: "free", data: { xml: current } };
+      if (path === "/diagrams/d1/versions") return versions;
+      throw new Error(`unexpected path ${path}`);
+    });
+    vi.mocked(api.post).mockImplementation(async () => {
+      current = diagramXml([]).replace("</root>", '<mxCell id="x" value="restored"/></root>');
+      return { id: "d1", name: "Big Landscape", card_ids: [], version_no: 3 };
+    });
+    renderViewer();
+    await screen.findByText("Big Landscape");
+    expect(decodeURIComponent(iframe()!.getAttribute("src")!.split("#R")[1])).toContain("before");
+
+    const open = screen.getByRole("button", { name: "See earlier versions of this diagram and restore one" });
+    expect(open).toHaveTextContent("Version history");
+    fireEvent.click(open);
+    const row = await screen.findByTestId("diagram-version-1");
+    fireEvent.click(within(row).getByRole("button", { name: /Restore$/ }));
+    const confirm = await screen.findByRole("dialog", { name: "Restore version 1?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: /Restore$/ }));
+
+    await waitFor(() =>
+      expect(decodeURIComponent(iframe()!.getAttribute("src")!.split("#R")[1])).toContain("restored"),
+    );
+    expect(api.post).toHaveBeenCalledWith("/diagrams/d1/versions/v1/restore");
+    expect(await screen.findByText("Version 1 restored.")).toBeInTheDocument();
+    expect(mockGet.mock.calls.filter(([p]) => p === "/diagrams/d1")).toHaveLength(2);
+  });
+
+  it("closes the history with Close and leaves the diagram as it is", async () => {
+    mockGet.mockImplementation(async (path: string) => {
+      if (path === "/diagrams/d1") return diagram([]);
+      if (path === "/diagrams/d1/versions") return versions;
+      throw new Error(`unexpected path ${path}`);
+    });
+    renderViewer();
+    await screen.findByText("Big Landscape");
+    fireEvent.click(screen.getByRole("button", { name: "See earlier versions of this diagram and restore one" }));
+    const history = await screen.findByRole("dialog", { name: "Version history" });
+    fireEvent.click(within(history).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Version history" })).toBeNull());
+    expect(api.post).not.toHaveBeenCalled();
+    expect(mockGet.mock.calls.filter(([p]) => p === "/diagrams/d1")).toHaveLength(1);
+  });
+
+  it("closes the history on each restore, and every restore draws the diagram again", async () => {
+    let restores = 0;
+    let current = diagramXml([]).replace("</root>", '<mxCell id="x" value="before"/></root>');
+    mockGet.mockImplementation(async (path: string) => {
+      if (path === "/diagrams/d1") return { id: "d1", name: "Big Landscape", type: "free", data: { xml: current } };
+      if (path === "/diagrams/d1/versions") return versions;
+      throw new Error(`unexpected path ${path}`);
+    });
+    vi.mocked(api.post).mockImplementation(async () => {
+      restores += 1;
+      current = diagramXml([]).replace("</root>", `<mxCell id="x" value="restore-${restores}"/></root>`);
+      return { id: "d1", name: "Big Landscape", card_ids: [], version_no: 2 + restores };
+    });
+    renderViewer();
+    await screen.findByText("Big Landscape");
+
+    for (const n of [1, 2]) {
+      fireEvent.click(await screen.findByRole("button", { name: "See earlier versions of this diagram and restore one" }));
+      const row = await screen.findByTestId("diagram-version-1");
+      fireEvent.click(within(row).getByRole("button", { name: /Restore$/ }));
+      const confirm = await screen.findByRole("dialog", { name: "Restore version 1?" });
+      fireEvent.click(within(confirm).getByRole("button", { name: /Restore$/ }));
+      await waitFor(() =>
+        expect(decodeURIComponent(iframe()!.getAttribute("src")!.split("#R")[1])).toContain(`restore-${n}`),
+      );
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Version history" })).toBeNull());
+    }
+    expect(mockGet.mock.calls.filter(([p]) => p === "/diagrams/d1")).toHaveLength(3);
+  });
+
+  it("draws Version history in the toolbar like the Edit button beside it", async () => {
+    mockGet.mockResolvedValue(diagram([]));
+    renderViewer();
+    await screen.findByText("Big Landscape");
+    const history = getComputedStyle(screen.getByRole("button", { name: "See earlier versions of this diagram and restore one" }));
+    const edit = getComputedStyle(screen.getByRole("button", { name: "Open the diagram in the editor" }));
+    expect(history.textTransform).toBe(edit.textTransform);
+    expect(history.fontSize).toBe(edit.fontSize);
+    expect(history.textTransform).toBe("none");
   });
 });

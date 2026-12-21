@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import base64
+import hashlib
 import secrets
 import time
 from unittest.mock import AsyncMock, patch
@@ -15,15 +15,14 @@ from starlette.testclient import TestClient
 
 from turbo_ea_mcp import oauth
 from turbo_ea_mcp.oauth import (
+    AuthCode,
     OAuthStore,
     PendingAuth,
-    AuthCode,
     RegisteredClient,
-    TokenEntry,
+    _estimate_jwt_expiry,
     _handle_code_exchange,
     _redirect_uri_registered,
     _verify_pkce,
-    _estimate_jwt_expiry,
 )
 
 
@@ -78,15 +77,13 @@ class TestPKCE:
 class TestJwtExpiry:
     def test_estimate_valid_jwt(self):
         """Extracts exp from a valid JWT payload."""
-        import json
         import base64
+        import json
 
         header = base64.urlsafe_b64encode(b'{"alg":"HS256"}').rstrip(b"=").decode()
         exp = int(time.time()) + 3600
         payload = (
-            base64.urlsafe_b64encode(
-                json.dumps({"sub": "user-id", "exp": exp}).encode()
-            )
+            base64.urlsafe_b64encode(json.dumps({"sub": "user-id", "exp": exp}).encode())
             .rstrip(b"=")
             .decode()
         )
@@ -134,19 +131,9 @@ class TestOAuthStore:
         store.codes["test-code"] = code
         assert store.codes["test-code"].turbo_jwt == "fake-jwt"
 
-    def test_store_token_entry(self):
-        """Can store and retrieve token entry."""
-        store = OAuthStore()
-        entry = TokenEntry(
-            turbo_jwt="fake-jwt",
-            turbo_jwt_exp=time.time() + 3600,
-            refresh_token="refresh-123",
-            scope="mcp:read",
-        )
-        store.tokens["access-123"] = entry
-        store.refresh_tokens["refresh-123"] = "access-123"
-        assert store.tokens["access-123"].turbo_jwt == "fake-jwt"
-        assert store.refresh_tokens["refresh-123"] == "access-123"
+    def test_the_store_keeps_no_issued_tokens(self):
+        """Issued tokens are sealed, not remembered (#1449)."""
+        assert set(vars(OAuthStore())) == {"clients", "pending", "codes"}
 
     def test_cleanup_expired_pending(self):
         """Cleanup removes expired pending auths."""
@@ -262,22 +249,15 @@ class TestRedirectValidation:
         assert _redirect_uri_registered(client, "") is False
 
     def test_env_allowlist_uri_accepted_without_client(self):
-        with patch.object(
-            oauth, "MCP_OAUTH_ALLOWED_REDIRECT_URIS", ["https://gw.example.com/cb"]
-        ):
+        with patch.object(oauth, "MCP_OAUTH_ALLOWED_REDIRECT_URIS", ["https://gw.example.com/cb"]):
             assert _redirect_uri_registered(None, "https://gw.example.com/cb") is True
 
     def test_prefix_or_substring_not_matched(self):
         """Guards against an accidental startswith/`in` implementation."""
         client = self._client("http://good.example.com/cb")
         assert _redirect_uri_registered(client, "http://good.example.com") is False
-        assert (
-            _redirect_uri_registered(client, "http://good.example.com/cb/extra")
-            is False
-        )
-        assert (
-            _redirect_uri_registered(client, "http://good.example.com.evil/cb") is False
-        )
+        assert _redirect_uri_registered(client, "http://good.example.com/cb/extra") is False
+        assert _redirect_uri_registered(client, "http://good.example.com.evil/cb") is False
 
 
 # ── Token exchange binding ──────────────────────────────────────────────────
@@ -297,7 +277,8 @@ class TestCodeExchange:
         )
 
     @pytest.mark.asyncio
-    async def test_happy_path(self, fresh_store):
+    async def test_happy_path(self, fresh_store, monkeypatch):
+        monkeypatch.setattr(oauth.api_client, "create_mcp_session", AsyncMock(return_value=None))
         verifier, _ = _pkce_pair_from("verifier-happy")
         self._seed_code(fresh_store, verifier, "http://127.0.0.1:5000/cb")
         resp = await _handle_code_exchange(
@@ -313,7 +294,9 @@ class TestCodeExchange:
 
         data = json.loads(resp.body)
         assert data["token_type"] == "Bearer"
-        assert data["access_token"]
+        assert await oauth.resolve_token(data["access_token"]) == (
+            "header.eyJleHAiOjk5OTk5OTk5OTl9.sig"
+        )
 
     @pytest.mark.asyncio
     async def test_rejects_mismatched_redirect_uri(self, fresh_store):
@@ -348,9 +331,7 @@ class TestCodeExchange:
     @pytest.mark.asyncio
     async def test_rejects_client_id_mismatch(self, fresh_store):
         verifier, _ = _pkce_pair_from("verifier-client")
-        self._seed_code(
-            fresh_store, verifier, "http://127.0.0.1:5000/cb", client_id="real"
-        )
+        self._seed_code(fresh_store, verifier, "http://127.0.0.1:5000/cb", client_id="real")
         resp = await _handle_code_exchange(
             {
                 "grant_type": "authorization_code",

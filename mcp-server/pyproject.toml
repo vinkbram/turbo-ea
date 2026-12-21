@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "turbo-ea-mcp"
 version = "0.0.0"
-description = "MCP server for Turbo EA — AI tool access to EA data plus artifact upload (cards, relations, diagrams)"
+description = "MCP server for Turbo EA — AI tool access to EA data, uploaded files and artifact upload (cards, relations, diagrams)"
 license = "FSL-1.1-MIT"
 requires-python = ">=3.11"
 dependencies = [
@@ -14,7 +14,12 @@ dependencies = [
     # unbounded floor let `pip install .` resolve to 2.0.0, breaking both the
     # CI test job and the mcp-server image (the Dockerfile installs unpinned).
     # Lift the cap only together with a port off FastMCP.
-    "mcp>=1.9.0,<2",
+    # Floored at the first release this server runs on whatever pydantic 2.x
+    # pip picks: 1.9.x has no `mcp.server.transport_security` (server.py does
+    # not import), and 1.10-1.21 import pydantic's private
+    # `eval_type_backport`, which pydantic 2.14 removed — so they fail on a
+    # fresh install even though their own pydantic pin allows it.
+    "mcp>=1.22.0,<2",
     "httpx>=0.28.0",
     # Floored for the same reason as the backend: GHSA-6q48-6c7w-9gw2
     # (compromised emSign roots in certifi 2026.10.18).
@@ -23,11 +28,27 @@ dependencies = [
     # depends on it directly for the typed tool schema.
     "pydantic>=2,<3",
     "pyjwt>=2.9.0",
+    # Fernet seals the access token handed to an AI tool (oauth.py), so it
+    # survives a restart without being stored. Same range as the backend.
+    "cryptography>=42.0.0,<51",
     # Same reasoning as the cap above: starlette crossed 0.x -> 1.x, and this
     # image installs unpinned at build time.
     "starlette>=0.45.0,<2",
     "uvicorn>=0.34.0",
     "azure-storage-blob>=12.20.0",
+    # The file-reading tools (file_text.py). All three are pure Python, so the
+    # alpine image needs no compiler. They parse files people uploaded, which
+    # is why they live here and not in the backend: this container holds no
+    # database connection.
+    # 7.3.1 is the first release that limits what one content stream may
+    # cost: 6.0.0 spent 366 s and 935 MB on a 30 KB file that 7.3.1 refuses
+    # in 3 s.
+    "pypdf>=7.3.1",
+    # Every XML part of an uploaded document goes through it (entity
+    # expansion refused), and openpyxl switches to it when it is installed.
+    "defusedxml>=0.7.1",
+    # Same floor as the backend.
+    "openpyxl>=3.1.0",
 ]
 
 [project.optional-dependencies]
@@ -40,11 +61,43 @@ dev = [
     "pytest-cov>=5.0.0",
     # Mutation testing; pinned exactly for the reason given in backend/pyproject.toml.
     "mutmut==3.8.0",
+    # Lint and format ([tool.ruff] below); the same floor as backend/pyproject.toml.
+    "ruff>=0.8.0",
+    # Dead-code scan ([tool.vulture] below). Pinned exactly, and to the same
+    # version as backend/pyproject.toml: MCP Server Tests in
+    # .github/workflows/ci.yml installs it through these extras, so this line is
+    # the only place to bump it on this side.
+    "vulture==2.16",
 ]
+
+# Explicit, because flat-layout auto-discovery refuses a second top-level
+# module (vulture_whitelist.py) and the mcp-server image runs `pip install .`
+# over the whole folder. Only the package ships.
+[tool.setuptools.packages.find]
+include = ["turbo_ea_mcp*"]
 
 [tool.pytest.ini_options]
 # Never collect the copy of the suite mutmut keeps under mutants/.
 testpaths = ["tests"]
+
+# Mirrors backend/pyproject.toml. MCP Server Tests runs `ruff format --check .`
+# and `ruff check .` from mcp-server/.
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W"]
+
+[tool.vulture]
+# Run from mcp-server/ as plain `vulture`. Findings below 80% confidence are the
+# structural false positives of a FastMCP + Pydantic server (tool functions
+# reached through the @mcp.tool decorator, model fields read by the framework)
+# and stay out of the gate. A real false positive at 80%+ goes into
+# vulture_whitelist.py with a reason.
+min_confidence = 80
+exclude = ["tests/"]
+paths = ["turbo_ea_mcp", "vulture_whitelist.py"]
 
 [tool.coverage.run]
 source = ["turbo_ea_mcp"]

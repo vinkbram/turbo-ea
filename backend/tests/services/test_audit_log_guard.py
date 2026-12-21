@@ -62,6 +62,7 @@ PURE_ADMIN_MODULES = (
     "web_portals.py",
     "principles_catalogue.py",
     "dashboards.py",
+    "custom_locales.py",
 )
 
 # Mostly content routes; only these handlers are administrative.
@@ -69,6 +70,9 @@ MIXED_MODULES = {
     "diagrams.py": ("publish_diagram", "unpublish_diagram"),
     "surveys.py": ("send_survey", "close_survey"),
     "ops.py": ("create_rescue_access", "revoke_rescue_access"),
+    # Recording a decision as already decided skips the signatures, so who did
+    # it is on the log (``admin.adr.recorded``).
+    "adr.py": ("record_adr",),
 }
 
 # ``<module>::<handler>`` → why it writes nothing to the audit log.
@@ -103,6 +107,9 @@ NOT_AN_ADMIN_ACTION = {
     ),
     "tags.py::remove_tag": (
         "content write on a card: recorded as a tag.removed card event in its History"
+    ),
+    "tags.py::bulk_set_card_tags": (
+        "content write on cards: each change is a tag.added / tag.removed card event"
     ),
     "extensions.py::open_billing_portal": (
         "mints a store billing-portal link for the browser to open; changes nothing locally"
@@ -253,11 +260,17 @@ KNOWN_BULK_EXPORTS = frozenset(
         # Records ``access.audit_log.exported``: exporting the log is itself
         # on the log.
         "audit_log.py::export_audit_log",
+        # Records ``access.export.language_pack``: a custom language's pack
+        # carries the instance's own database labels (card types, fields).
+        "custom_locales.py::export_custom_locale",
     }
 )
 
 # ``<module>::<handler>`` → why it is a download but not a bulk export.
 NOT_A_BULK_EXPORT = {
+    "adr.py::download_adr_file": (
+        "one file someone attached to a decision, gated on adr.view like the decision itself"
+    ),
     "bpm.py::export_bpmn": (
         "one process diagram the caller is already viewing, gated per card like the viewer"
     ),
@@ -420,7 +433,7 @@ def test_export_records_name_the_access_category():
         module = entry.split("::")[0]
         source = (_V1 / module).read_text(encoding="utf-8")
         assert re.search(
-            r'action="access\.(export\.(cards|workspace|migration)|audit_log\.exported)"',
+            r'action="access\.(export\.(cards|workspace|migration|language_pack)|audit_log\.exported)"',
             source,
         ), module
 

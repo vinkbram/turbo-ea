@@ -10,7 +10,12 @@ import uuid
 import pytest
 
 from app.api.v1.relations import MAX_CARD_IDS_PER_QUERY
-from app.core.permissions import VIEWER_PERMISSIONS
+from app.core.permissions import (
+    OBSERVER_CARD_PERMISSIONS,
+    RESPONSIBLE_CARD_PERMISSIONS,
+    VIEWER_PERMISSIONS,
+)
+from app.models.stakeholder import Stakeholder
 from tests.conftest import (
     auth_headers,
     create_card,
@@ -18,6 +23,7 @@ from tests.conftest import (
     create_relation,
     create_relation_type,
     create_role,
+    create_stakeholder_role_def,
     create_user,
 )
 
@@ -775,6 +781,335 @@ class TestUpdateRelation:
         assert resp.status_code == 403
 
 
+class TestRelationCostsAndStakeholders:
+    """A relation's cost attributes follow the source card: its stakeholder
+    sees and changes them without `costs.view` only when the role they hold
+    grants `card.view_costs` (#1412)."""
+
+    @pytest.fixture
+    async def costed(self, db, rel_env):
+        await create_relation_type(
+            db,
+            key="costed_rel",
+            label="Costed",
+            source_type_key="Application",
+            target_type_key="ITComponent",
+            attributes_schema=[
+                {"key": "costTotalAnnual", "label": "Annual cost", "type": "cost"},
+                {"key": "note", "label": "Note", "type": "text"},
+            ],
+        )
+        rel = await create_relation(
+            db,
+            type_key="costed_rel",
+            source_id=rel_env["source"].id,
+            target_id=rel_env["target"].id,
+            attributes={"costTotalAnnual": 42000, "note": "keep me"},
+        )
+        await create_stakeholder_role_def(
+            db, key="responsible", permissions=RESPONSIBLE_CARD_PERMISSIONS
+        )
+        await create_stakeholder_role_def(
+            db, key="observer", label="Observer", permissions=OBSERVER_CARD_PERMISSIONS
+        )
+        await create_role(
+            db,
+            key="relation_editor",
+            label="Relation editor",
+            permissions={"inventory.view": True, "relations.manage": True, "costs.view": False},
+        )
+        user = await create_user(db, email="owner@test.com", role="relation_editor")
+
+        async def hold(role: str, card=rel_env["source"]) -> None:
+            db.add(Stakeholder(card_id=card.id, user_id=user.id, role=role))
+            await db.flush()
+
+        return {"rel": rel, "user": user, "hold": hold}
+
+    async def _listed(self, client, user):
+        resp = await client.get("/api/v1/relations?type=costed_rel", headers=auth_headers(user))
+        assert resp.status_code == 200
+        [row] = resp.json()
+        return row["attributes"]
+
+    async def test_an_observer_of_the_source_card_does_not_see_the_cost(
+        self, client, db, rel_env, costed
+    ):
+        await costed["hold"]("observer")
+        assert await self._listed(client, costed["user"]) == {"note": "keep me"}
+
+    async def test_an_owner_of_the_source_card_sees_the_cost(self, client, db, rel_env, costed):
+        await costed["hold"]("responsible")
+        assert await self._listed(client, costed["user"]) == {
+            "costTotalAnnual": 42000,
+            "note": "keep me",
+        }
+
+    async def test_owning_the_target_card_does_not_show_the_cost(self, client, db, rel_env, costed):
+        await create_stakeholder_role_def(
+            db,
+            card_type_key="ITComponent",
+            key="responsible",
+            permissions=RESPONSIBLE_CARD_PERMISSIONS,
+        )
+        await costed["hold"]("responsible", rel_env["target"])
+        assert await self._listed(client, costed["user"]) == {"note": "keep me"}
+
+    async def test_an_observer_cannot_overwrite_the_cost(self, client, db, rel_env, costed):
+        await costed["hold"]("observer")
+        resp = await client.patch(
+            f"/api/v1/relations/{costed['rel'].id}",
+            json={"attributes": {"costTotalAnnual": 1, "note": "changed"}},
+            headers=auth_headers(costed["user"]),
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["attributes"] == {"note": "changed"}
+        assert await self._listed(client, rel_env["admin"]) == {
+            "costTotalAnnual": 42000,
+            "note": "changed",
+        }
+
+    async def test_an_owner_can_change_the_cost(self, client, db, rel_env, costed):
+        await costed["hold"]("responsible")
+        resp = await client.patch(
+            f"/api/v1/relations/{costed['rel'].id}",
+            json={"attributes": {"costTotalAnnual": 1, "note": "changed"}},
+            headers=auth_headers(costed["user"]),
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["attributes"] == {"costTotalAnnual": 1, "note": "changed"}
+
+    # POST /relations and POST /relations/bulk land on the existing row and
+    # replace its attributes, so they keep hidden costs exactly as PATCH does.
+
+    async def _post(self, client, rel_env, user, attributes, *, swapped=False):
+        source, target = rel_env["source"], rel_env["target"]
+        if swapped:
+            source, target = target, source
+        return await client.post(
+            "/api/v1/relations",
+            json={
+                "type": "costed_rel",
+                "source_id": str(source.id),
+                "target_id": str(target.id),
+                "attributes": attributes,
+            },
+            headers=auth_headers(user),
+        )
+
+    async def _bulk(self, client, rel_env, user, *attribute_sets, swapped=False):
+        source, target = rel_env["source"], rel_env["target"]
+        if swapped:
+            source, target = target, source
+        return await client.post(
+            "/api/v1/relations/bulk",
+            json={
+                "operations": [
+                    {
+                        "row_index": i,
+                        "action": "upsert",
+                        "type": "costed_rel",
+                        "source": {"id": str(source.id)},
+                        "target": {"id": str(target.id)},
+                        "attributes": attributes,
+                    }
+                    for i, attributes in enumerate(attribute_sets)
+                ]
+            },
+            headers=auth_headers(user),
+        )
+
+    @pytest.mark.parametrize("swapped", [False, True])
+    async def test_an_observer_cannot_overwrite_the_cost_by_posting_the_relation_again(
+        self, client, db, rel_env, costed, swapped
+    ):
+        await costed["hold"]("observer")
+        resp = await self._post(
+            client,
+            rel_env,
+            costed["user"],
+            {"costTotalAnnual": 1, "note": "changed"},
+            swapped=swapped,
+        )
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["id"] == str(costed["rel"].id)
+        assert resp.json()["attributes"] == {"note": "changed"}
+        assert await self._listed(client, rel_env["admin"]) == {
+            "costTotalAnnual": 42000,
+            "note": "changed",
+        }
+
+    async def test_an_observer_cannot_wipe_the_cost_by_posting_without_it(
+        self, client, db, rel_env, costed
+    ):
+        await costed["hold"]("observer")
+        resp = await self._post(client, rel_env, costed["user"], {})
+        assert resp.status_code == 201, resp.text
+        assert await self._listed(client, rel_env["admin"]) == {"costTotalAnnual": 42000}
+
+    async def test_posting_without_attributes_changes_nothing(self, client, db, rel_env, costed):
+        await costed["hold"]("observer")
+        resp = await client.post(
+            "/api/v1/relations",
+            json={
+                "type": "costed_rel",
+                "source_id": str(rel_env["source"].id),
+                "target_id": str(rel_env["target"].id),
+                "description": "why",
+            },
+            headers=auth_headers(costed["user"]),
+        )
+        assert resp.status_code == 201, resp.text
+        assert await self._listed(client, rel_env["admin"]) == {
+            "costTotalAnnual": 42000,
+            "note": "keep me",
+        }
+
+    @pytest.mark.parametrize("swapped", [False, True])
+    async def test_an_owner_changes_the_cost_by_posting_the_relation_again(
+        self, client, db, rel_env, costed, swapped
+    ):
+        await costed["hold"]("responsible")
+        resp = await self._post(
+            client,
+            rel_env,
+            costed["user"],
+            {"costTotalAnnual": 1, "note": "changed"},
+            swapped=swapped,
+        )
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["attributes"] == {"costTotalAnnual": 1, "note": "changed"}
+
+    async def test_owning_the_target_card_does_not_open_the_cost_to_a_post(
+        self, client, db, rel_env, costed
+    ):
+        # Sent the other way round, the pair still belongs to the Application:
+        # the IT Component's owner is not the one who decides.
+        await create_stakeholder_role_def(
+            db,
+            card_type_key="ITComponent",
+            key="responsible",
+            permissions=RESPONSIBLE_CARD_PERMISSIONS,
+        )
+        await costed["hold"]("responsible", rel_env["target"])
+        resp = await self._post(
+            client, rel_env, costed["user"], {"costTotalAnnual": 1, "note": "x"}, swapped=True
+        )
+        assert resp.status_code == 201, resp.text
+        assert await self._listed(client, rel_env["admin"]) == {
+            "costTotalAnnual": 42000,
+            "note": "x",
+        }
+
+    async def test_a_new_relation_takes_the_cost_it_was_created_with(
+        self, client, db, rel_env, costed
+    ):
+        # Nothing stored, so nothing to protect: what the caller creates is
+        # theirs to set (as on a new card); they just do not get it read back.
+        other = await create_card(
+            db, card_type="ITComponent", name="Other ITC", user_id=rel_env["admin"].id
+        )
+        resp = await client.post(
+            "/api/v1/relations",
+            json={
+                "type": "costed_rel",
+                "source_id": str(rel_env["source"].id),
+                "target_id": str(other.id),
+                "attributes": {"costTotalAnnual": 7, "note": "new"},
+            },
+            headers=auth_headers(costed["user"]),
+        )
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["attributes"] == {"note": "new"}
+        as_admin = await client.get(
+            f"/api/v1/relations?type=costed_rel&card_id={other.id}",
+            headers=auth_headers(rel_env["admin"]),
+        )
+        [row] = as_admin.json()
+        assert row["attributes"] == {"costTotalAnnual": 7, "note": "new"}
+
+    @pytest.mark.parametrize("swapped", [False, True])
+    async def test_an_observer_cannot_overwrite_the_cost_through_bulk(
+        self, client, db, rel_env, costed, swapped
+    ):
+        await costed["hold"]("observer")
+        resp = await self._bulk(
+            client,
+            rel_env,
+            costed["user"],
+            {"costTotalAnnual": 1, "note": "first"},
+            {"note": "second"},
+            swapped=swapped,
+        )
+        assert resp.status_code == 200, resp.text
+        assert (resp.json()["upserted"], resp.json()["failed"]) == (2, 0)
+        assert await self._listed(client, rel_env["admin"]) == {
+            "costTotalAnnual": 42000,
+            "note": "second",
+        }
+
+    async def test_an_owner_changes_the_cost_through_bulk(self, client, db, rel_env, costed):
+        await costed["hold"]("responsible")
+        resp = await self._bulk(
+            client, rel_env, costed["user"], {"costTotalAnnual": 1, "note": "changed"}
+        )
+        assert resp.status_code == 200, resp.text
+        assert await self._listed(client, rel_env["admin"]) == {
+            "costTotalAnnual": 1,
+            "note": "changed",
+        }
+
+    async def test_bulk_without_attributes_changes_nothing(self, client, db, rel_env, costed):
+        await costed["hold"]("observer")
+        resp = await client.post(
+            "/api/v1/relations/bulk",
+            json={
+                "operations": [
+                    {
+                        "row_index": 0,
+                        "action": "upsert",
+                        "type": "costed_rel",
+                        "source": {"id": str(rel_env["source"].id)},
+                        "target": {"id": str(rel_env["target"].id)},
+                    }
+                ]
+            },
+            headers=auth_headers(costed["user"]),
+        )
+        assert resp.status_code == 200, resp.text
+        assert await self._listed(client, rel_env["admin"]) == {
+            "costTotalAnnual": 42000,
+            "note": "keep me",
+        }
+
+    async def test_a_relation_type_without_cost_attributes_is_replaced_as_before(
+        self, client, db, rel_env, costed
+    ):
+        # `app_to_itc` has no attribute schema: a key that merely looks like a
+        # cost is an ordinary attribute there, replaced like any other.
+        await costed["hold"]("observer")
+        rel = await create_relation(
+            db,
+            type_key="app_to_itc",
+            source_id=rel_env["source"].id,
+            target_id=rel_env["target"].id,
+            attributes={"costTotalAnnual": 5, "note": "old"},
+        )
+        resp = await client.post(
+            "/api/v1/relations",
+            json={
+                "type": "app_to_itc",
+                "source_id": str(rel_env["source"].id),
+                "target_id": str(rel_env["target"].id),
+                "attributes": {"note": "new"},
+            },
+            headers=auth_headers(costed["user"]),
+        )
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["id"] == str(rel.id)
+        assert resp.json()["attributes"] == {"note": "new"}
+
+
 # ---------------------------------------------------------------
 # DELETE /relations/{id}
 # ---------------------------------------------------------------
@@ -794,6 +1129,38 @@ class TestDeleteRelation:
             headers=auth_headers(admin),
         )
         assert resp.status_code == 204
+
+    async def test_delete_records_a_snapshot_on_both_ends(self, client, db, rel_env):
+        """The deleted row's values ride on both ``relation.deleted`` events,
+        so rolling the request's batch back can recreate it (2.231.0)."""
+        from sqlalchemy import select
+
+        from app.models.event import Event
+
+        admin = rel_env["admin"]
+        rel = await create_relation(
+            db,
+            type_key="app_to_itc",
+            source_id=rel_env["source"].id,
+            target_id=rel_env["target"].id,
+            attributes={"note": "x"},
+            lifecycle={"active": "2024-01-01"},
+        )
+        resp = await client.delete(f"/api/v1/relations/{rel.id}", headers=auth_headers(admin))
+        assert resp.status_code == 204
+        rows = await db.execute(select(Event).where(Event.event_type == "relation.deleted"))
+        events = rows.scalars().all()
+        assert sorted(str(e.card_id) for e in events) == sorted(
+            [str(rel_env["source"].id), str(rel_env["target"].id)]
+        )
+        for e in events:
+            assert e.user_id == admin.id
+            assert "ext" not in e.data
+            assert e.data["relation_snapshot"] == {
+                "attributes": {"note": "x"},
+                "description": None,
+                "lifecycle": {"active": "2024-01-01"},
+            }
 
     async def test_delete_nonexistent_returns_404(self, client, db, rel_env):
         admin = rel_env["admin"]
@@ -816,3 +1183,276 @@ class TestDeleteRelation:
             headers=auth_headers(viewer),
         )
         assert resp.status_code == 403
+
+
+# ---------------------------------------------------------------
+# Relation lifecycle — the relation's own phase dates
+# ---------------------------------------------------------------
+
+
+async def _lifecycle_events(db, rel_id):
+    from sqlalchemy import select
+
+    from app.models.event import Event
+
+    rows = await db.execute(select(Event).where(Event.event_type == "relation.updated"))
+    return [e for e in rows.scalars().all() if e.data.get("id") == str(rel_id)]
+
+
+class TestRelationLifecycle:
+    def _body(self, rel_env, **extra):
+        return {
+            "type": "app_to_itc",
+            "source_id": str(rel_env["source"].id),
+            "target_id": str(rel_env["target"].id),
+            **extra,
+        }
+
+    async def test_create_with_a_lifecycle(self, client, db, rel_env):
+        resp = await client.post(
+            "/api/v1/relations",
+            json=self._body(
+                rel_env, lifecycle={"active": "2027-01-01", "endOfLife": "2030-12-31T00:00:00"}
+            ),
+            headers=auth_headers(rel_env["admin"]),
+        )
+        assert resp.status_code == 201, resp.text
+        # A timestamp is stored as its day.
+        assert resp.json()["lifecycle"] == {"active": "2027-01-01", "endOfLife": "2030-12-31"}
+        listed = await client.get(
+            f"/api/v1/relations?card_id={rel_env['source'].id}",
+            headers=auth_headers(rel_env["admin"]),
+        )
+        assert listed.json()[0]["lifecycle"] == {"active": "2027-01-01", "endOfLife": "2030-12-31"}
+
+    async def test_a_relation_without_dates_answers_an_empty_lifecycle(self, client, db, rel_env):
+        resp = await client.post(
+            "/api/v1/relations", json=self._body(rel_env), headers=auth_headers(rel_env["admin"])
+        )
+        assert resp.status_code == 201
+        assert resp.json()["lifecycle"] == {}
+
+    async def test_get_returns_every_relation_whatever_its_dates(self, client, db, rel_env):
+        """``GET /relations`` is an all-time reader: an ended and a planned
+        relation are listed, each with its lifecycle."""
+        other = await create_card(
+            db, card_type="ITComponent", name="Other ITC", user_id=rel_env["admin"].id
+        )
+        await create_relation(
+            db,
+            source_id=rel_env["source"].id,
+            target_id=rel_env["target"].id,
+            lifecycle={"endOfLife": "2001-01-01"},
+        )
+        await create_relation(
+            db,
+            source_id=rel_env["source"].id,
+            target_id=other.id,
+            lifecycle={"plan": "2099-01-01"},
+        )
+        resp = await client.get(
+            f"/api/v1/relations?card_id={rel_env['source'].id}",
+            headers=auth_headers(rel_env["admin"]),
+        )
+        assert sorted(r["lifecycle"].popitem()[0] for r in resp.json()) == ["endOfLife", "plan"]
+
+    async def test_patch_replaces_the_lifecycle(self, client, db, rel_env):
+        rel = await create_relation(
+            db,
+            source_id=rel_env["source"].id,
+            target_id=rel_env["target"].id,
+            lifecycle={"plan": "2025-01-01", "active": "2025-06-01"},
+        )
+        resp = await client.patch(
+            f"/api/v1/relations/{rel.id}",
+            json={"lifecycle": {"endOfLife": "2031-01-01"}},
+            headers=auth_headers(rel_env["admin"]),
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["lifecycle"] == {"endOfLife": "2031-01-01"}
+        events = await _lifecycle_events(db, rel.id)
+        assert {e.card_id for e in events} == {rel_env["source"].id, rel_env["target"].id}
+        for event in events:
+            assert event.data["fields"] == ["lifecycle"]
+            assert event.data["changes"] == {
+                "lifecycle": {
+                    "old": {"plan": "2025-01-01", "active": "2025-06-01"},
+                    "new": {"endOfLife": "2031-01-01"},
+                }
+            }
+
+    @pytest.mark.parametrize("body", [{"description": "only this"}, {"lifecycle": None}])
+    async def test_patch_without_a_lifecycle_keeps_it(self, client, db, rel_env, body):
+        rel = await create_relation(
+            db,
+            source_id=rel_env["source"].id,
+            target_id=rel_env["target"].id,
+            lifecycle={"active": "2025-06-01"},
+        )
+        resp = await client.patch(
+            f"/api/v1/relations/{rel.id}", json=body, headers=auth_headers(rel_env["admin"])
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["lifecycle"] == {"active": "2025-06-01"}
+        for event in await _lifecycle_events(db, rel.id):
+            assert "lifecycle" not in event.data["fields"]
+            assert "changes" not in event.data
+
+    async def test_patch_with_an_empty_lifecycle_clears_it(self, client, db, rel_env):
+        rel = await create_relation(
+            db,
+            source_id=rel_env["source"].id,
+            target_id=rel_env["target"].id,
+            lifecycle={"active": "2025-06-01"},
+        )
+        resp = await client.patch(
+            f"/api/v1/relations/{rel.id}",
+            json={"lifecycle": {}},
+            headers=auth_headers(rel_env["admin"]),
+        )
+        assert resp.status_code == 200
+        assert resp.json()["lifecycle"] == {}
+        events = await _lifecycle_events(db, rel.id)
+        assert len(events) == 2
+        assert events[0].data["changes"]["lifecycle"] == {
+            "old": {"active": "2025-06-01"},
+            "new": {},
+        }
+
+    async def test_patch_with_the_same_lifecycle_records_nothing(self, client, db, rel_env):
+        rel = await create_relation(
+            db,
+            source_id=rel_env["source"].id,
+            target_id=rel_env["target"].id,
+            lifecycle={"active": "2025-06-01"},
+        )
+        resp = await client.patch(
+            f"/api/v1/relations/{rel.id}",
+            json={"lifecycle": {"active": "2025-06-01"}},
+            headers=auth_headers(rel_env["admin"]),
+        )
+        assert resp.status_code == 200
+        assert await _lifecycle_events(db, rel.id) == []
+
+    async def test_post_on_an_existing_relation_replaces_the_lifecycle(self, client, db, rel_env):
+        rel = await create_relation(
+            db,
+            source_id=rel_env["source"].id,
+            target_id=rel_env["target"].id,
+            lifecycle={"active": "2025-06-01"},
+        )
+        resp = await client.post(
+            "/api/v1/relations",
+            json=self._body(rel_env, lifecycle={"phaseOut": "2029-01-01"}),
+            headers=auth_headers(rel_env["admin"]),
+        )
+        assert resp.status_code == 201
+        assert resp.json()["id"] == str(rel.id)
+        assert resp.json()["lifecycle"] == {"phaseOut": "2029-01-01"}
+        events = await _lifecycle_events(db, rel.id)
+        assert events and all(e.data["fields"] == ["lifecycle"] for e in events)
+
+    async def test_post_on_an_existing_relation_without_a_lifecycle_keeps_it(
+        self, client, db, rel_env
+    ):
+        rel = await create_relation(
+            db,
+            source_id=rel_env["source"].id,
+            target_id=rel_env["target"].id,
+            lifecycle={"active": "2025-06-01"},
+        )
+        resp = await client.post(
+            "/api/v1/relations",
+            json=self._body(rel_env, description="merged"),
+            headers=auth_headers(rel_env["admin"]),
+        )
+        assert resp.status_code == 201
+        assert resp.json()["id"] == str(rel.id)
+        assert resp.json()["lifecycle"] == {"active": "2025-06-01"}
+
+    @pytest.mark.parametrize(
+        ("lifecycle", "fragment"),
+        [
+            ({"retired": "2026-01-01"}, "retired"),
+            ({"active": "next spring"}, "active"),
+            ({"endOfLife": "2026-02-30"}, "endOfLife"),
+            ("2026-01-01", "must be an object"),
+        ],
+    )
+    async def test_a_bad_lifecycle_is_422_on_create_and_patch(
+        self, client, db, rel_env, lifecycle, fragment
+    ):
+        resp = await client.post(
+            "/api/v1/relations",
+            json=self._body(rel_env, lifecycle=lifecycle),
+            headers=auth_headers(rel_env["admin"]),
+        )
+        assert resp.status_code == 422
+        assert fragment in resp.text
+        rel = await create_relation(
+            db, source_id=rel_env["source"].id, target_id=rel_env["target"].id
+        )
+        resp = await client.patch(
+            f"/api/v1/relations/{rel.id}",
+            json={"lifecycle": lifecycle},
+            headers=auth_headers(rel_env["admin"]),
+        )
+        assert resp.status_code == 422
+        await db.refresh(rel)
+        assert rel.lifecycle == {}
+
+    async def test_without_relations_manage_it_is_403(self, client, db, rel_env):
+        resp = await client.post(
+            "/api/v1/relations",
+            json=self._body(rel_env, lifecycle={"active": "2027-01-01"}),
+            headers=auth_headers(rel_env["viewer"]),
+        )
+        assert resp.status_code == 403
+        rel = await create_relation(
+            db, source_id=rel_env["source"].id, target_id=rel_env["target"].id
+        )
+        resp = await client.patch(
+            f"/api/v1/relations/{rel.id}",
+            json={"lifecycle": {"active": "2027-01-01"}},
+            headers=auth_headers(rel_env["viewer"]),
+        )
+        assert resp.status_code == 403
+        await db.refresh(rel)
+        assert rel.lifecycle == {}
+
+    async def test_an_end_hidden_by_the_read_scope_is_404(self, client, db, rel_env):
+        from sqlalchemy import select
+
+        from app.core.permissions import MEMBER_PERMISSIONS
+        from app.models.card_type import CardType
+        from app.services.permission_service import PermissionService
+
+        await create_role(db, key="member", label="Member", permissions=MEMBER_PERMISSIONS)
+        member = await create_user(db, email="member@test.com", role="member")
+        rel = await create_relation(
+            db,
+            source_id=rel_env["source"].id,
+            target_id=rel_env["target"].id,
+            lifecycle={"active": "2025-06-01"},
+        )
+        ct = (await db.execute(select(CardType).where(CardType.key == "ITComponent"))).scalar_one()
+        ct.role_permissions = {"member": {"inventory.view": False}}
+        await db.commit()
+        PermissionService.invalidate_type_permission_cache()
+        try:
+            created = await client.post(
+                "/api/v1/relations",
+                json=self._body(rel_env, lifecycle={"endOfLife": "2026-01-01"}),
+                headers=auth_headers(member),
+            )
+            patched = await client.patch(
+                f"/api/v1/relations/{rel.id}",
+                json={"lifecycle": {"endOfLife": "2026-01-01"}},
+                headers=auth_headers(member),
+            )
+        finally:
+            PermissionService.invalidate_type_permission_cache()
+        assert created.status_code == 404
+        assert patched.status_code == 404
+        await db.refresh(rel)
+        assert rel.lifecycle == {"active": "2025-06-01"}

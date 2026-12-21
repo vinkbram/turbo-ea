@@ -32,6 +32,7 @@ import {
   type ChannelSpacing,
 } from "./ldvChannels";
 import type { Node } from "@xyflow/react";
+import { edgeLabelRouteWidth } from "./ldvEdgeLabel";
 
 export interface XY {
   x: number;
@@ -66,6 +67,9 @@ export interface OrientedEdge {
   flipped: boolean;
   /** flowDirection re-oriented to the relation's metamodel source→target axis */
   flowDirection?: "bidirectional" | "forward" | "reverse";
+  /** Not in effect at the viewed date by its own dates (see `GEdge`). Carried
+   *  through to the edge data; routing ignores it. */
+  relationState?: "planned" | "ended";
 }
 
 export interface LdvRoute {
@@ -902,7 +906,7 @@ export function routeLdvEdges(
     if (!oriented[i].relLabel) continue;
     if (!absPos.has(oriented[i].source) || !absPos.has(oriented[i].target)) continue;
     const { sx, sy, tx, ty } = endpoints[i];
-    const labelW = Math.min(oriented[i].relLabel.length, 24) * 5.8 + 12;
+    const labelW = edgeLabelRouteWidth(oriented[i].relLabel);
 
     // Try current labelT; if it overlaps a node, try shifting toward 0.5
     let t = labelTs[i];

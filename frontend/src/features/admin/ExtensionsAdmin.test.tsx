@@ -86,6 +86,13 @@ const STORE_ITEM = {
   entitlement_state: "unlicensed",
 };
 
+const ONLINE_PAID_CATALOG = {
+  configured: true,
+  reachable: true,
+  store_url: "https://store.test",
+  items: [STORE_ITEM],
+};
+
 function primeInitialLoad({
   extensions = [] as unknown[],
   license = null as unknown,
@@ -154,7 +161,8 @@ describe("ExtensionsAdmin", () => {
   });
 
   it("shows the empty state and the no-license hint on the Installed tab", async () => {
-    primeInitialLoad();
+    // A paid listing in the catalogue is what makes the hint relevant.
+    primeInitialLoad({ catalog: ONLINE_PAID_CATALOG });
     renderPage();
     await openInstalledTab();
     await waitFor(() =>
@@ -383,13 +391,16 @@ describe("ExtensionsAdmin", () => {
   });
 
   it("applies a pasted license through the dialog", async () => {
+    // Nothing on this instance needs a licence: the notice is gone, but the
+    // quiet Enter license… action still reaches the dialog.
     primeInitialLoad();
     mockPut.mockResolvedValue(LICENSE);
     renderPage();
     await openInstalledTab();
     await waitFor(() =>
-      expect(screen.getByText(/No license installed/)).toBeInTheDocument(),
+      expect(screen.getByText("No extensions installed yet.")).toBeInTheDocument(),
     );
+    expect(screen.queryByText(/No license installed/)).not.toBeInTheDocument();
 
     await userEvent.click(
       screen.getByText("Enter license…", { selector: "button" }),
@@ -873,7 +884,8 @@ describe("ExtensionsAdmin", () => {
     );
 
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("slow.teax")).toBeInTheDocument();
+    // The dialog opens before the upload's answer names the run.
+    expect(await within(dialog).findByText("slow.teax")).toBeInTheDocument();
     // Nothing to apply yet, and no "Close" — the run has not finished.
     expect(
       within(dialog).queryByText("Install extension", { selector: "button" }),
@@ -912,7 +924,8 @@ describe("ExtensionsAdmin", () => {
     );
 
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText(/not a zip archive/)).toBeInTheDocument();
+    // The dialog opens before the refused upload's error is shown in it.
+    expect(await within(dialog).findByText(/not a zip archive/)).toBeInTheDocument();
     // No upload exists to discard, so the way out is Close — a dialog with
     // no visible dismissal would be a dead end.
     expect(
@@ -1565,7 +1578,8 @@ describe("ExtensionsAdmin", () => {
     );
     // …and the pipeline is in the dialog, over the tab that started it.
     const dialog = screen.getByRole("dialog");
-    expect(within(dialog).getByText("sample.teax")).toBeInTheDocument();
+    // The chip reports progress before the run's answer names its file here.
+    expect(await within(dialog).findByText("sample.teax")).toBeInTheDocument();
     // hidden: true — the open modal marks the page behind it aria-hidden.
     expect(
       screen.getByRole("tab", { name: "Installed", hidden: true }),

@@ -115,6 +115,38 @@ class TestCallAiTakesNoSession:
             "run_extension_store_check",
             "deliver_digests(",
         ),
+        # The community catalogue: the index download and the revocation
+        # notices' SMTP handshakes run with no session open.
+        pytest.param(
+            "app/services/extension_store_check.py",
+            "check_community_revocations",
+            "refresh_cache(",
+            id="community-revocations-refresh-cache",
+        ),
+        pytest.param(
+            "app/services/extension_store_check.py",
+            "check_community_revocations",
+            "deliver_notification_batch(",
+            id="community-revocations-notify",
+        ),
+        pytest.param(
+            "app/services/extensions/community_catalog.py",
+            "catalogue",
+            "fetch_index(",
+            id="community-catalogue-fetch-index",
+        ),
+        pytest.param(
+            "app/services/extensions/community_catalog.py",
+            "download",
+            "fetch_index(",
+            id="community-download-fetch-index",
+        ),
+        pytest.param(
+            "app/services/extensions/community_catalog.py",
+            "download",
+            "fetch_limited(",
+            id="community-download-fetch-bundle",
+        ),
     ],
 )
 def test_parse_happens_outside_any_session_block(module: str, func: str, slow_call: str):
@@ -178,6 +210,28 @@ def test_manual_store_check_releases_the_request_session_first():
     )
 
 
+@pytest.mark.source_scan
+@pytest.mark.parametrize(
+    ("func", "slow_call"),
+    [
+        ("community_catalog_list", "community_catalog.catalogue("),
+        ("install_from_community", "community_catalog.download("),
+    ],
+    ids=["community-catalogue-list", "install-from-community"],
+)
+def test_community_routes_release_the_request_session_first(func: str, slow_call: str):
+    """Both community routes download (the index, a bundle) through the service,
+    which opens its own short sessions; the request's connection is handed back
+    first, after the permission check."""
+    body = _function_source("app/api/v1/extensions.py", func)
+    fetch_at = body.find(slow_call)
+    assert fetch_at != -1, f"{func} must call {slow_call}"
+    assert body.rfind("await db.commit()", 0, fetch_at) != -1, (
+        f"{func} must `await db.commit()` before {slow_call} — get_db would otherwise "
+        "pin the connection for the whole download."
+    )
+
+
 def test_workspace_upload_releases_the_request_session_before_spooling():
     """``POST /admin/workspace/import`` writes up to 2 GB to disk.
 
@@ -213,6 +267,64 @@ def test_eol_card_status_releases_the_request_session_first():
         "the commit hands the connection back, and get_db is a yield-dependency "
         "that would otherwise pin it for the whole endoflife.date round-trip."
     )
+
+
+@pytest.mark.source_scan
+@pytest.mark.parametrize(
+    ("module", "func"),
+    [("app/api/v1/cards.py", "list_cards"), ("app/api/v1/bookmarks.py", "bookmark_odata_feed")],
+)
+def test_an_eol_card_query_releases_the_request_session_first(module, func):
+    """``GET /cards?query=`` and the OData feed evaluate a card query, and a
+    ``where.eol_status`` condition fetches cycles from endoflife.date while
+    compiling (``PreparedCardQuery.compile``). Every database read it needs
+    happens in ``prepare_card_query``; the route must commit between the two,
+    or the inventory would pin a connection per open view for an upstream
+    round-trip. ``tests/api/test_cards.py::TestQueryParam::test_eol_status``
+    checks the same at runtime."""
+    body = _function_source(module, func)
+    prepare_at = body.find("await prepare_card_query(")
+    compile_at = body.find("await prepared.compile(")
+    assert -1 < prepare_at < compile_at, f"{func} must prepare, then compile the query"
+    commit_at = body.rfind("await db.commit()", 0, compile_at)
+    assert commit_at > prepare_at, (
+        f"{func} must `await db.commit()` between prepare_card_query and "
+        "prepared.compile — the compile fetches from endoflife.date, and get_db "
+        "would otherwise pin the connection for the whole round-trip."
+    )
+
+
+@pytest.mark.source_scan
+def test_the_query_matches_route_releases_the_request_session_before_the_fetch():
+    """``POST /cards/query/matches`` evaluates the same card query, and its
+    EOL pair statuses are fetched from endoflife.date by
+    ``prepared.pair_statuses()`` — the route must commit after preparing and
+    before that fetch, exactly like ``GET /cards?query=``."""
+    body = _function_source("app/api/v1/cards.py", "card_query_matches_route")
+    prepare_at = body.find("await prepare_card_query(")
+    fetch_at = body.find("await prepared.pair_statuses(")
+    assert -1 < prepare_at < fetch_at, "the route must prepare, then fetch the statuses"
+    commit_at = body.rfind("await db.commit()", 0, fetch_at)
+    assert commit_at > prepare_at, (
+        "card_query_matches_route must `await db.commit()` between "
+        "prepare_card_query and prepared.pair_statuses."
+    )
+
+
+@pytest.mark.source_scan
+@pytest.mark.parametrize(
+    "module",
+    [
+        "app/services/card_query.py",
+        "app/services/eol_query.py",
+        "app/services/card_query_matches.py",
+    ],
+)
+def test_the_card_query_helpers_never_commit(module):
+    """``prepare_card_query`` and the EOL helpers are handed the route's
+    session: the route commits, they never do."""
+    assert "commit()" not in _source(module)
+    assert "rollback()" not in _source(module)
 
 
 @pytest.mark.source_scan
@@ -463,3 +575,31 @@ def test_the_catalogue_imports_never_commit(module, func):
     assert "db.commit()" not in _function_source(module, func), (
         f"{func} was handed its session by the route; the route commits."
     )
+
+
+# ---------------------------------------------------------------------------
+# The custom-language AI job never holds a session across an LLM call
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.source_scan
+def test_the_translate_route_commits_before_the_job_starts():
+    body = _function_source("app/api/v1/custom_locales.py", "translate_custom_locale")
+    launch_at = body.find("translate.launch(")
+    assert launch_at != -1, "the route no longer launches the job — update this guard"
+    assert "await db.commit()" in body[:launch_at]
+
+
+@pytest.mark.source_scan
+def test_the_translation_job_calls_the_llm_outside_any_session():
+    module = "app/services/custom_locale_translate.py"
+    for caller in ("run_job", "translate_chunk", "_ask"):
+        body = _function_source(module, caller)
+        assert "_session()" not in body and "async_session" not in body, caller
+    assert "await _call(" in _function_source(module, "_ask"), (
+        "_ask no longer calls the LLM through _call — update this guard"
+    )
+    for helper in ("_update_job", "_references", "_merge"):
+        source = _function_source(module, helper)
+        assert "async with _session() as db:" in source, helper
+        assert "call_llm" not in source and "_call(" not in source, helper

@@ -24,7 +24,7 @@ The **Changes** sub-tab is the mutation-batch ledger. Every mutating write lands
 | **AI tool** | An AI assistant connected through the [MCP server](mcp.md) |
 | **Extension** | An installed [extension](extensions.md), recorded as an `ext:<key>` batch |
 
-Click a batch to open its drawer: the per-event diff shows each field's old and new value, and **Rollback** reverts the card, relation, risk, stakeholder-role, tag and draft-decision writes it made, and deletes a diagram it created (unless the diagram has been published since). Diagram edits and deletions are listed too, but cannot be rolled back: the previous canvas is not kept. A diagram event records which card links changed and how large the canvas is, never the drawing itself.
+Click a batch to open its drawer: the per-event diff shows each field's old and new value, and **Rollback** reverts the card, relation, risk, stakeholder-role, tag and draft-decision writes it made, and deletes a diagram it created (unless the diagram has been published since). A relation the batch deleted is put back with its attributes, description and dates; one deleted before version 2.231.0, or in bulk (a spreadsheet import, an AI assistant) or by a survey, is listed as not reversible. Diagram edits and deletions are listed too, but cannot be rolled back from here. An earlier version of a diagram can be put back from its [version history](../guide/diagrams.md#version-history) instead; a deleted diagram cannot be rebuilt. A diagram event records which card links changed and how large the canvas is, never the drawing itself.
 
 Every call an AI tool makes through the MCP server is a batch here, including its **dry runs**: a preview appears as a *Dry run* batch, so you can see what an agent proposed as well as what it committed.
 
@@ -43,7 +43,7 @@ The **Security & admin** sub-tab lists one entry per security-relevant action, n
 - account lockouts after repeated failures;
 - registrations, and passwords being set, reset or changed;
 - role impersonation — an administrator starting and stopping **View as role…**;
-- administrative actions — changes to users, roles, settings, the metamodel, tags, calculations, extensions, imports, integrations, public portals and published diagrams, surveys and operator access (see [Administrative actions](#administrative-actions));
+- administrative actions — changes to users, roles, settings, the metamodel, tags, calculations, extensions, imports, integrations, public portals and published diagrams, surveys, decisions recorded as decided and operator access (see [Administrative actions](#administrative-actions));
 - data exports — the card CSV and JSON exports, workspace exports and exports for another EA platform (see [Data exports](#data-exports)) — and exports of this log itself.
 
 ### Columns
@@ -61,7 +61,7 @@ The **Security & admin** sub-tab lists one entry per security-relevant action, n
 | **Origin** | Where the request came from: web, API, AI tool, extension, ops or system |
 | **Impersonated role** | When an administrator was viewing the app as another role, that role. The real administrator stays the actor |
 
-Columns can be shown, hidden, reordered and frozen like on every other data table; **When** and **Action** are always shown.
+Columns can be shown, hidden, reordered, frozen and resized like on every other data table; **When** and **Action** are always shown. A column keeps the width you give it, **Reset** → **Reset widths** in the sidebar's **Columns** tab returns every column to its default width, and a cell whose text is cut off shows all of it when you hover it.
 
 ### Filters
 
@@ -106,6 +106,9 @@ The drawer has no actions. Entries cannot be edited or deleted.
 | `auth.password.changed` | A signed-in user changes their own password |
 | `auth.impersonation.started` | An administrator starts **View as role…**. The target is the role chosen |
 | `auth.impersonation.stopped` | The administrator returns to their own role |
+| `auth.mcp.connected` | A person signs in to the MCP server from an AI tool, opening a connection. The target is the AI tool's name |
+| `auth.mcp.revoked` | A connection is ended from the [Active connections](mcp.md#active-connections) table, by its owner or an administrator. The subject is the person whose connection it was |
+| `auth.mcp.replay_detected` | A refresh token that was already replaced is presented again, so the connection is ended. Recorded as a failure: someone may hold a copy of the token |
 
 **Reason codes** on `auth.login.failed`:
 
@@ -148,7 +151,7 @@ A save that changes nothing is not recorded, and neither is a user editing their
 |------|---------|------------------|
 | **Users & roles** | `admin.user.created`, `.updated`, `.deleted`, `.bulk_updated`, `.bulk_deleted`, `.unlocked`; `admin.user.invitation.resent`, `.deleted`; `admin.role.created`, `.updated`, `.archived`, `.restored`; `admin.stakeholder_role.created`, `.updated`, `.deleted`, `.archived`, `.restored` | Accounts created, edited, activated or deactivated, deleted (one by one or in bulk) and unlocked, with the changed fields — role, email, name, active state; invitations re-sent or revoked; application roles and per-type stakeholder roles, with the permissions granted or removed |
 | **Settings** | `admin.settings.updated` | One entry per setting saved — email, authentication and SSO, registration, AI, MCP, languages, module toggles, branding, logo and favicon, retention periods. The target is the setting; the details are its old and new value, with secrets masked |
-| **Metamodel** | `admin.metamodel.type.*` (including `.references_generated`), `admin.metamodel.relation_type.*`, `admin.metamodel.resource_type.*`, `admin.metamodel.category.*` (including `.reordered`), `admin.principle.*` (including `.imported`), `admin.regulation.*` | Card types, relation types and resource types created, changed, deleted or restored, with the changed properties; card references generated for a type; EA principles, including those imported from the catalogue; compliance regulations; card type categories (architecture layers) created, renamed, recolored, reordered or deleted |
+| **Metamodel** | `admin.metamodel.type.*` (including `.references_generated`), `admin.metamodel.relation_type.*`, `admin.metamodel.resource_type.*`, `admin.metamodel.category.*` (including `.reordered`), `admin.principle.*` (including `.imported`), `admin.regulation.*` | Card types, relation types and resource types created, changed, deleted or restored, with the changed properties; card references generated for a type; EA principles, including those imported from the catalogue or from a spreadsheet (one entry per import, with how many were created, updated, skipped and failed); compliance regulations; card type categories (architecture layers) created, renamed, recolored, reordered or deleted |
 | **Tags & calculations** | `admin.tag_group.*`, `admin.tag.*`, `admin.calculation.*` | Tag groups and tags; calculated fields created, changed, deleted, activated or deactivated, with the old and new formula, and a calculation run over all cards (`.recalculated`) |
 | **Extensions** | `admin.extension.install.uploaded`, `.applied`, `.discarded`; `admin.extension.store.claimed`, `.refreshed`, `.installed`; `admin.extension.enabled`, `.disabled`, `.uninstalled`; `admin.extension.license.updated`, `.removed` | Bundles uploaded, installed or discarded; licenses and downloads from the Extension Store; extensions enabled, disabled and uninstalled; the license replaced or removed — with the extension and its version, never the license text |
 | **Workspace transfer & migration** | `admin.workspace.import.uploaded`, `.applied`, `.completed`, `.discarded`; `admin.migration.uploaded`, `.field_mappings.updated`, `.applied`, `.deleted` | A [workspace bundle](workspace-transfer.md) uploaded, its import started, finished or discarded; a [platform migration](migration.md) uploaded, its field mappings edited, applied or deleted |
@@ -156,6 +159,7 @@ A save that changes nothing is not recorded, and neither is a user editing their
 | **Public exposure** | `admin.web_portal.created`, `.updated`, `.deleted`; `admin.diagram.published`, `.unpublished` | [Web portals](web-portals.md) and published diagrams — everything that makes data reachable without an account |
 | **Homepage dashboards** | `admin.dashboard.created`, `.updated`, `.deleted`, `.duplicated`, `.reset` | [Dashboards](../guide/dashboard.md#customizing-dashboards) created, edited, deleted, duplicated or reset to their default, with the changed name, description, icon, visibility, order and access roles; each widget added or removed is listed by name (moving or resizing a widget is not recorded) |
 | **Surveys** | `admin.survey.sent`, `admin.survey.closed` | A survey sent to its recipients, or closed |
+| **Architecture decisions** | `admin.adr.recorded` | A decision taken outside Turbo EA [recorded as decided](../guide/grc.md#recording-a-past-decision) without signatures, with its decided-on and effective-from dates and its decision makers |
 | **Operator access** | `admin.ops.rescue_access.granted`, `.revoked` | Rescue access granted or revoked through the [operations API](ops-api.md), recorded alongside the existing `ops.*` events |
 
 ### Data exports
@@ -171,7 +175,7 @@ Every time data leaves the instance in bulk, an `access` entry records who took 
 
 ## What is not recorded
 
-- **Token refresh.** The web app renews its session on a timer, so every open tab would add an entry and none of them would mean anything.
+- **Token refresh.** The web app renews its session on a timer, so every open tab would add an entry and none of them would mean anything. The same goes for an AI tool renewing its MCP connection every hour; only a reused refresh token is recorded (`auth.mcp.replay_detected`).
 - **Requests rejected for an expired or invalid session token.** These happen every time a session ends naturally.
 - **OData feed reads.** Excel and Power BI poll a saved view's OData feed on a schedule, so every refresh would add an entry.
 - **Spreadsheets and decks built in the browser.** The inventory's and the reports' Excel and PowerPoint downloads are made from data the page has already loaded, so they are reads, not exports from the server.

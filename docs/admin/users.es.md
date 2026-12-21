@@ -14,7 +14,7 @@ La lista de usuarios es un **AG Grid** (el mismo diseño Quartz utilizado en la 
 | **Correo** | Dirección de correo electrónico (utilizada para iniciar sesión) |
 | **Rol** | Rol asignado (seleccionable directamente mediante un desplegable) |
 | **Autenticación** | Método de autenticación: «Local», «SSO», «SSO + Contraseña» o «Configuración pendiente» |
-| **Último acceso** | Fecha y hora del último inicio de sesión del usuario. Muestra «—» si el usuario nunca ha iniciado sesión |
+| **Último acceso** | Fecha y hora del último inicio de sesión del usuario o del último uso de una sesión iniciada (una sesión que queda abierta en el navegador se renueva sola cada pocos minutos). Muestra «—» si el usuario nunca ha iniciado sesión. |
 | **Estado** | Activo o Desactivado |
 | **Acciones** | Editar, activar/desactivar o eliminar el usuario |
 
@@ -29,7 +29,7 @@ Una barra lateral de dos pestañas (**Filtros** y **Columnas**) se sitúa a la i
 - **Solo configuración de contraseña pendiente** — interruptor rápido para encontrar usuarios invitados que aún no han completado el onboarding.
 - Pestaña **Columnas** — mostrar/ocultar columnas individuales.
 
-El estado del filtro, las columnas visibles, el ancho de la barra lateral y su estado plegado se persisten **por usuario** en `localStorage` bajo la clave `turboea_usersAdmin` — sobreviven a cierres de sesión y recargas de página.
+El estado del filtro, las columnas visibles, el ancho de las columnas, el ancho de la barra lateral y su estado plegado se persisten **por usuario** en `localStorage` bajo la clave `turboea_usersAdmin` — sobreviven a cierres de sesión y recargas de página. **Restablecer** → **Restablecer anchos** en la pestaña **Columnas** devuelve todas las columnas a su ancho predeterminado, y una celda cuyo texto está cortado muestra todo al pasar el cursor por encima.
 
 #### Crear un Usuario
 
@@ -38,7 +38,7 @@ El estado del filtro, las columnas visibles, el ancho de la barra lateral y su e
    - **Nombre** (obligatorio): El nombre completo del usuario
    - **Correo electrónico** (obligatorio): La dirección de correo que utilizará para iniciar sesión
    - **Contraseña** (opcional): Déjela en blanco para que el usuario elija su propia contraseña en el primer inicio de sesión. Si SSO está habilitado, un usuario sin contraseña puede iniciar sesión a través de su proveedor SSO en su lugar
-   - **Rol**: Seleccione el rol a asignar (Administrador, Miembro, Visor o cualquier rol personalizado)
+   - **Rol**: Seleccione el rol a asignar (Administrador, Miembro, Visor o cualquier rol personalizado). El rol marcado como **Predeterminado** en la pestaña **Roles** aparece preseleccionado.
    - **Enviar correo de invitación**: Marque esta opción para enviar un correo de notificación al usuario con instrucciones de acceso
 3. Haga clic en **Crear usuario** para crear la cuenta.
 
@@ -78,6 +78,8 @@ Use las casillas de las filas en la tabla de usuarios para seleccionar varios us
 - **Eliminar** — eliminar definitivamente los usuarios seleccionados (solo se eliminan los desactivados; los usuarios activos de la selección se omiten con una explicación)
 
 La salvaguarda del «último administrador» se aplica: los cambios de rol masivos que dejarían sin ningún administrador activo se rechazan. Lo mismo ocurre al desactivar o eliminar al último administrador. Por la misma razón, su propia cuenta se omite en los cambios de rol y las desactivaciones masivas.
+
+Eliminar un usuario, individualmente o de forma masiva, también lo quita de todas las fichas en las que ostenta un rol de parte interesada. Cada retirada queda registrada en la pestaña **Historial** de esa ficha, y la puntuación de calidad de datos de la ficha se recalcula de inmediato: a una ficha cuyo único titular de un [rol de parte interesada obligatorio](metamodel.md#required-stakeholder-roles) se eliminó le falta entonces ese rol.
 
 #### Importar usuarios desde una hoja de cálculo
 
@@ -121,6 +123,10 @@ La pestaña **Roles** permite gestionar los roles a nivel de aplicación. Cada r
 | **Visor** | Acceso de solo lectura en todas las áreas |
 
 Se pueden crear roles personalizados con control granular de permisos sobre inventario, relaciones, partes interesadas, comentarios, documentos, diagramas, BPM, informes y más.
+
+Un rol puede marcarse como rol **predeterminado**. Toda cuenta nueva empieza con él: los usuarios que se registran o inician sesión por primera vez mediante SSO, los usuarios invitados desde la pestaña **Partes interesadas** de una ficha y el rol preseleccionado en el diálogo **Crear usuario**. Un rol con acceso administrativo completo no puede ser el predeterminado.
+
+**Comentar decisiones de arquitectura** (`adr.comment`) y **Comentar documentos SoAW** (`soaw.comment`) permiten a un rol publicar, responder, resolver y reabrir hilos en la discusión de una decisión o de una Declaración de Trabajo de Arquitectura. Ambos están activados para los roles Administrador, BPM Admin y Miembro, y desactivados para Visor; en una instalación actualizada, todos los roles existentes que ya podían editar o firmar esos documentos los recibieron. Los firmantes de un documento siempre pueden comentarlo, sea cual sea su rol. Véase [Discusión](../guide/grc.md#decision-discussion).
 
 El permiso **Gestionar los paneles de la página de inicio** (`admin.dashboards`, concedido por defecto al rol Admin) permite a un rol personalizar la página de inicio: editar los widgets y el diseño de cada panel; crear, duplicar, ocultar, reordenar, restablecer y eliminar paneles, y elegir qué roles ven cada uno. Ver un panel no requiere ningún permiso especial: cada widget que contiene sigue exigiendo el suyo (por ejemplo, `reports.ea_dashboard` para los gráficos de Resumen). Véase [Personalizar paneles](../guide/dashboard.md#customizing-dashboards).
 

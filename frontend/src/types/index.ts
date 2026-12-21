@@ -34,6 +34,9 @@ export interface User {
   locked_until?: string | null;
   /** Admin listing only: consecutive failed sign-ins since the last success. */
   failed_login_attempts?: number;
+  /** Admin payloads only: the role of this SSO account is set by the directory
+   *  role map at every sign-in, so the API refuses a manual role change. */
+  role_managed_externally?: boolean;
 }
 
 export interface AppRole {
@@ -66,6 +69,11 @@ export interface StakeholderRoleDefinitionFull {
   /** Whether holding this role fills the card's data-quality stakeholders slot.
    *  Off for passive roles — the built-in Observer ships with it disabled. */
   counts_for_quality: boolean;
+  /** Whether a card of the type must have someone in this role (#1527): while
+   *  nobody holds it the card's warning names it, its score is held at 0 and
+   *  it is blocked from approval under "Required fields must be filled". Does
+   *  not apply while the role is archived. Absent on an older backend. */
+  required?: boolean;
   sort_order: number;
   stakeholder_count?: number;
   created_at?: string;
@@ -116,6 +124,32 @@ export interface SsoConfig {
   proxy_logout_url?: string;
 }
 
+/** One row of the SSO directory role map: a claim value and the app role it grants. */
+export interface SsoRoleMapEntry {
+  value: string;
+  role: string;
+}
+
+/** Admin SSO settings (`GET` / `PATCH /settings/sso`). */
+export interface SsoSettings {
+  enabled: boolean;
+  provider: string;
+  client_id: string;
+  client_secret: string;
+  tenant_id: string;
+  domain: string;
+  issuer_url: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  jwks_uri: string;
+  /** ID-token claim the role map reads (`roles`, `groups`, `cognito:groups`); "" = off. */
+  role_claim?: string;
+  /** Ordered: the first row whose value the claim carries wins. */
+  role_map?: SsoRoleMapEntry[];
+  /** Space-separated scopes added to `openid email profile` at sign-in. */
+  extra_scopes?: string;
+}
+
 export interface SsoInvitation {
   id: string;
   email: string;
@@ -130,7 +164,16 @@ export interface StakeholderRoleDef {
   allowed_types: string[] | null;
   /** Absent on the JSONB fallback and the hardcoded default roles. */
   color?: string | null;
+  /** What the role means; translated under `translations.description`. */
+  description?: string | null;
   translations?: MetamodelTranslations;
+  /** Whether holding the role fills the data-quality slot. Off for passive
+   *  roles (Observer by default), which a card lists apart from the owners.
+   *  Absent means counting. */
+  counts_for_quality?: boolean;
+  /** Whether a card of the type must have someone in this role (#1527).
+   *  Absent (an older backend) means not required. */
+  required?: boolean;
 }
 
 /**
@@ -141,11 +184,18 @@ export interface StakeholderRoleDef {
 export interface StakeholderRoleOption {
   key: string;
   label: string;
+  description?: string | null;
   translations?: MetamodelTranslations;
 }
 
 /** Locale-keyed translations for a single property (e.g., label). */
 export type TranslationMap = Record<string, string>;
+
+/**
+ * Admin-written help per lifecycle phase: `{phase: {locale: text}}`
+ * (`/settings/lifecycle-phase-help`, carried by `/settings/bootstrap`).
+ */
+export type LifecyclePhaseHelp = Record<string, TranslationMap>;
 
 /** Top-level translations stored in the `translations` JSONB column. */
 export interface MetamodelTranslations {
@@ -221,6 +271,15 @@ export interface FieldDef {
   // manifest on enable/update, so the admin UI shows their config/help
   // read-only ("Managed by <ext>") rather than offering edits that won't stick.
   ext?: string;
+  // Transient, set by `GET /metamodel/types` (never stored): the extension
+  // that contributed this field is not enabled or not licensed, so its values
+  // are shown but cannot be changed — the backend refuses a change with 403
+  // `extension_fields_locked`. Read it through `isWriteLockedField`.
+  ext_locked?: boolean;
+  // Transient, set by `GET /metamodel/types` (never stored): an ACTIVE
+  // (installed, enabled) extension contributed this field, so a card-type save
+  // cannot delete it and the editor offers no delete.
+  ext_protected?: boolean;
   // Set on built-in relation attribute "dimensions" (e.g. usageType,
   // flowDirection): the field definition is locked, but its options can be
   // managed. Custom relation dimensions are fully editable.
@@ -242,6 +301,17 @@ export interface SubtypeDef {
    * side neither blocks approval nor counts against data quality.
    */
   optional_relations?: string[];
+  /**
+   * The ArchiMate element this subtype is drawn as (an id of
+   * `ARCHIMATE_ELEMENTS`, `lib/archimate.ts`). Absent or null = the card
+   * type's `archimate_element`.
+   */
+  archimate_element?: string | null;
+  // Stamped `<extension key>` on a subtype an extension manifest contributed.
+  ext?: string;
+  // Transient, set by `GET /metamodel/types` (never stored): an active
+  // extension contributed this subtype, so it cannot be deleted here.
+  ext_protected?: boolean;
 }
 
 export interface SectionDef {
@@ -251,10 +321,22 @@ export interface SectionDef {
   columns?: 1 | 2;
   groups?: string[];
   translations?: TranslationMap;
+  // "Hidden from filters" (Card Layout editor): the section's fields are not
+  // shown in a filter block by default, but can still be added through "Add
+  // filter" (`lib/fieldFilters.ts`). Absent = shown. Stored on the section
+  // dict, never in `section_config`, which addresses custom sections by position.
+  hideInFilters?: boolean;
   // Localized labels for subsection (group) headers, keyed by the raw group
   // name → { locale → label }. Display-only and ungated; any metamodel section
   // (core or extension) may supply it so group headers aren't English-only.
   groupTranslations?: Record<string, TranslationMap>;
+  // Stamped `<extension key>` on a section an extension manifest contributed
+  // (see backend field_contributions).
+  ext?: string;
+  // Transient, set by `GET /metamodel/types` (never stored): an ACTIVE
+  // extension contributed this section, so the type editor cannot delete it.
+  // A stamp alone (an uninstalled extension's leftover) does not protect.
+  ext_protected?: boolean;
 }
 
 export interface StakeholderRoleDefinition {
@@ -267,6 +349,25 @@ export interface SectionConfig {
   defaultExpanded?: boolean;
   hidden?: boolean;
   __order?: string[];
+}
+
+/** A built-in card attribute a card type can mark as mandatory (#1527),
+ *  listed in `section_config.__required`. */
+export type RequiredBuiltin = "description" | "lifecycle" | "subtype";
+
+/** The reserved, non-section keys of a card type's `section_config`. They sit
+ *  beside the per-section entries, so a reader casts the map to
+ *  `Record<string, unknown> & SectionConfigReserved`, and a writer spreads the
+ *  stored map so every reserved key is kept. */
+export interface SectionConfigReserved {
+  /** The order card detail renders the sections in (`buildSectionOrder`). */
+  __order?: string[];
+  /** The data-quality weights of the built-in factors. */
+  __dataQuality?: DataQualityConfig;
+  /** The built-in attributes a card of the type must have filled (#1527);
+   *  absent = none. Read through `requiredBuiltinsOf`, which drops anything
+   *  else an imported bundle may carry. */
+  __required?: RequiredBuiltin[];
 }
 
 // Admin-tunable weights for the built-in data-quality contributors. Each
@@ -312,6 +413,72 @@ export interface CardType {
   /** Seed default color for built-in types (null for custom types) — powers
    * the admin "reset to default color" affordance (discussion #740). */
   default_color?: string | null;
+  /** The ArchiMate element cards of this type are drawn as (an id of
+   *  `ARCHIMATE_ELEMENTS`, `lib/archimate.ts`); null = unmapped. A subtype may
+   *  override it. Absent on a backend older than the ArchiMate mapping. */
+  archimate_element?: string | null;
+  /** Approval requirement (#1494): approving a card of this type needs every
+   *  required field filled. Absent on a backend older than the setting. */
+  approval_requires_fields?: boolean;
+  /** Approval requirement (#1494): the data quality score, as displayed
+   *  (rounded), a card must reach to be approved; null = no minimum. */
+  approval_min_data_quality?: number | null;
+  /** Read-only (#1527): keys of the type's required, non-archived stakeholder
+   *  roles. Non-empty means a card of the type can be missing a role, so the
+   *  card page asks the server which. Absent on an older backend. */
+  required_stakeholder_roles?: string[];
+}
+
+/** What stands between a card and its approval (#1494): the backend's one
+ *  definition, carried by `GET /cards/{id}/approval-readiness` and by the
+ *  approve endpoint's 400. Every key is always present. */
+export interface ApprovalBlockers {
+  missing_relations: {
+    key: string;
+    label: string;
+    side: "source" | "target";
+    other_type_key: string;
+  }[];
+  missing_tag_groups: { id: string; name: string }[];
+  /** Empty required fields, then (#1527) the type's mandatory built-in
+   *  attributes still empty, then its required stakeholder roles nobody holds,
+   *  told apart by `kind`. */
+  missing_required_fields: MissingRequiredEntry[];
+  /** Only when the displayed score is below the type's minimum. */
+  data_quality: { score: number; minimum: number } | null;
+}
+
+/** One entry of an approval refusal's `missing_required_fields` (#1527).
+ *  `kind` says what is missing: an empty required field (`key` its field key,
+ *  `section` its section), an empty mandatory built-in attribute (`key`
+ *  `description`, `lifecycle` or `subtype`), or a required stakeholder role
+ *  nobody holds (`key` the role key; `label` and `translations` name it, so
+ *  no role list is needed). `label` is the server's English label. Absent
+ *  `kind` (an older backend) reads as a field. */
+export interface MissingRequiredEntry {
+  key: string;
+  label: string;
+  section?: string | null;
+  kind?: "field" | "builtin" | "stakeholder_role";
+  translations?: MetamodelTranslations | null;
+}
+
+/** A required stakeholder role nobody holds on a card (#1527), as the
+ *  data-quality breakdown lists it. */
+export interface DataQualityRequiredRole {
+  key: string;
+  label: string;
+  translations?: MetamodelTranslations;
+}
+
+/** The two refusal codes of an approval (#1494). */
+export type ApprovalBlockCode = "approval_blocked_mandatory_missing" | "approval_blocked_policy";
+
+/** `GET /cards/{id}/approval-readiness`. */
+export interface ApprovalReadiness {
+  can_approve: boolean;
+  code: ApprovalBlockCode | null;
+  blockers: ApprovalBlockers;
 }
 
 /** One row of the card-type permission matrix (`GET /metamodel/types/{key}/permissions`).
@@ -361,7 +528,27 @@ export interface RelationType {
   source_mandatory: boolean;
   target_visible: boolean;
   target_mandatory: boolean;
+  /**
+   * Whether card detail offers the date editor (the clock) on relations of
+   * this type. It governs ONLY the editor: dates a relation of any type
+   * carries — from an import, the API or an integration — are shown and
+   * counted regardless.
+   */
+  lifecycle_enabled?: boolean;
+  /** The ArchiMate relationship relations of this type are drawn as (an id of
+   *  `ARCHIMATE_RELATIONSHIPS`, `lib/archimate.ts`); null = unmapped. */
+  archimate_relationship?: string | null;
+  /** True when the ArchiMate source is this relation's TARGET (the
+   *  relationship runs target → source). Not the diagram edge's `reversed`. */
+  archimate_inverse?: boolean;
 }
+
+/**
+ * How a diagram draws cards and relation lines: the house style, or ArchiMate
+ * shapes and relationship lines. Stored per diagram (`data.notation`, read as
+ * `"standard"` when absent).
+ */
+export type DiagramNotation = "standard" | "archimate";
 
 export interface TagRef {
   id: string;
@@ -379,6 +566,13 @@ export interface StakeholderRef {
   role_label?: string;
 }
 
+/** Who maintains which lifecycle phases of a card (see `Card.lifecycle_maintained`). */
+export interface LifecycleMaintained {
+  ext: string;
+  name: string;
+  phases: string[];
+}
+
 export interface Card {
   id: string;
   type: string;
@@ -391,6 +585,11 @@ export interface Card {
    *  loses its parent. */
   parent_label?: string | null;
   lifecycle?: Record<string, string>;
+  /** Lifecycle phases an installed, licensed extension maintains on this card
+   *  (`ext` its key, `name` its display name). Sent only while the lock is in
+   *  effect; null or absent means every phase is editable by hand. A write that
+   *  changes a listed phase is refused with 403 `lifecycle_maintained`. */
+  lifecycle_maintained?: LifecycleMaintained | null;
   attributes?: Record<string, unknown>;
   status: string;
   approval_status: string;
@@ -439,6 +638,9 @@ export interface Calculation {
   execution_order: number;
   /** Treat an empty numeric field as 0 instead of failing. Opt-in per calculation. */
   blanks_as_zero?: boolean;
+  /** Re-run once a day on every active card of the target type, for a formula
+   *  that reads the date (TODAY()). Opt-in per calculation. */
+  recalculate_daily?: boolean;
   /** Advisory: things the formula will do that are probably not intended, and
    *  that raise no error at runtime (e.g. a PLUCK key missing `attributes.`). */
   warnings?: string[];
@@ -485,6 +687,8 @@ export interface CalculationRunReport {
 
 export interface EAPrinciple {
   id: string;
+  /** Human-readable reference (`P-001`); what a spreadsheet re-import matches on first. */
+  reference_number?: string | null;
   title: string;
   description?: string;
   rationale?: string;
@@ -581,6 +785,12 @@ export interface Relation {
   target?: RelationRef;
   attributes?: Record<string, unknown>;
   description?: string;
+  /**
+   * The relation's own lifecycle — the five card phases (`plan`, `phaseIn`,
+   * `active`, `phaseOut`, `endOfLife`) → `YYYY-MM-DD`. Empty or absent means
+   * always in effect. See `lib/relationLifecycle.ts`.
+   */
+  lifecycle?: Record<string, string>;
   created_at?: string;
 }
 
@@ -641,6 +851,23 @@ export interface DataQualityFactor {
   name?: string | null;
 }
 
+/**
+ * Where the card side panel opens a card (UI SDK 1.37): a field, a built-in
+ * section, or a relation group — the place a data-quality jump would land.
+ * Plain data, so an extension page can pass it to `sdk.CardDetailSidePanel`.
+ * When several are given, `field` wins, then `relation`, then `section`; one
+ * that does not resolve on the card's type opens the card as usual.
+ */
+export interface CardPanelFocus {
+  /** An attribute key of the card's type. */
+  field?: string;
+  section?: "description" | "lifecycle" | "tags" | "relations" | "hierarchy";
+  /** A relation type key, and the end this card is on. Without `side` the
+   * end is the one the card's type is on (`"source"` when it is on both); a
+   * `side` given must be an end the card's type is on. */
+  relation?: { type: string; side?: "source" | "target" };
+}
+
 /** Why a card scores what it scores, factor by factor (#1334). */
 export interface DataQualityBreakdown {
   score: number;
@@ -650,6 +877,15 @@ export interface DataQualityBreakdown {
   filled_weight: number;
   /** Keys of the empty required fields holding the score at 0. */
   blocked_by_required: string[];
+  /** The type's mandatory built-in attributes (#1527) still empty, also
+   *  holding the score at 0; canonical order. Kept apart from
+   *  `blocked_by_required`, since a custom field may be keyed `description`.
+   *  Absent from a backend older than the setting: read it as `[]`. */
+  blocked_by_required_builtins?: string[];
+  /** The type's required stakeholder roles (#1527) nobody holds on the card,
+   *  also holding the score at 0; the type's role order. Absent from an
+   *  older backend: read it as `[]`. */
+  blocked_by_required_roles?: DataQualityRequiredRole[];
   factors: DataQualityFactor[];
 }
 
@@ -665,6 +901,9 @@ export interface Comment {
   created_via?: string | null;
   updated_via?: string | null;
   updated_at?: string;
+  /** What the caller may do with this comment, decided by the server: its
+   *  author, or anyone allowed to manage comments on the card, may delete it. */
+  can?: { delete: boolean };
   replies: Comment[];
 }
 
@@ -761,6 +1000,112 @@ export interface Bookmark {
   shared_with?: BookmarkShareEntry[];
   odata_url?: string | null;
   created_at?: string;
+  /** A query view's stacked query (a plain query, an `all_of` group or an
+   *  `any_of` of groups), evaluated by the backend on every open. Written by
+   *  the inventory's query builder and through the MCP server; its presence
+   *  is what makes a view a query view. */
+  query?: CardQuerySet | null;
+  /** Channel the view was created / last changed through (`web`, `mcp`, …). */
+  created_via?: string | null;
+  updated_via?: string | null;
+}
+
+/** Per-node conditions of a `CardQuery` — metamodel keys, plus tag ids. */
+export interface CardQueryWhere {
+  /** Lifecycle phase keys (`plan` … `endOfLife`), or `none` for no lifecycle. */
+  lifecycle_phase?: string[];
+  subtype?: string[];
+  approval_status?: string[];
+  /** Data-quality bands (`complete` / `partial` / `minimal`, as `DATA_QUALITY_BANDS`). */
+  data_quality_band?: string[];
+  /** End-of-life statuses (`eol` / `approaching` / `supported` / `unknown`, as
+   *  `EOL_STATUSES`), or `"__empty__"` for no EOL data recorded. Needs `eol.view`. */
+  eol_status?: string[];
+  /** Field key → option keys / `"true"` / `"false"` / text / `"__empty__"`. */
+  attributes?: Record<string, string[]>;
+  /** Tag ids: any tag of one tag group (OR), every group named (AND). */
+  tags?: string[];
+  /** Card ids of the node's own type (at most 50): the node is one of these. */
+  cards?: string[];
+  /** A picked card also covers its descendants (`parent_id`); needs `cards`. */
+  include_descendants?: boolean;
+}
+
+/** One hop of a `CardQuery`: an EXISTS (or, with `negate`, NOT EXISTS) over a
+ *  relation type to cards of `type` that satisfy `where`. `relation` is a
+ *  relation type key, or `<key>__out` / `<key>__in` on a self-referencing type. */
+export interface CardQueryHop {
+  relation: string;
+  type: string;
+  where?: CardQueryWhere;
+  negate?: boolean;
+  related?: CardQueryHop[];
+}
+
+/** A server-evaluated multi-hop inventory condition (`GET /cards?query=`). */
+export interface CardQuery {
+  type: string;
+  where?: CardQueryWhere;
+  related?: CardQueryHop[];
+}
+
+/** Lines of one start type a card must ALL match (2+ lines). */
+export interface CardQueryAll {
+  all_of: CardQuery[];
+}
+
+/** Groups whose results are added (2+ groups); a group may be one line. */
+export interface CardQueryAny {
+  any_of: (CardQuery | CardQueryAll)[];
+}
+
+/**
+ * What a query view holds: one query, an AND group of lines of one start
+ * type, or an OR of such groups (possibly over several start types).
+ */
+export type CardQuerySet = CardQuery | CardQueryAll | CardQueryAny;
+
+/** A card named in a matched-cards cell. */
+export interface CardQueryMatchCard {
+  id: string;
+  name: string;
+}
+
+/** The cards at one step of a query that made one row match (at most 100). */
+export interface CardQueryMatchCell {
+  cards: CardQueryMatchCard[];
+  /** More cards matched than the 100 listed. */
+  more: boolean;
+}
+
+/** `POST /cards/query/matches`: the switched-on steps of the sent query, for the loaded rows. */
+export interface CardQueryMatchesRequest {
+  /** Exactly the query the card list was sent. */
+  query: CardQuerySet;
+  /** Node keys (`"<line>:<hop path>"`, see `matchNodes`), at most 12. */
+  nodes: string[];
+  /** Ids of the rows loaded in the grid, at most 10,000. */
+  ids: string[];
+}
+
+/** Row id → node key → its cell; only non-empty cells are present. */
+export interface CardQueryMatchesResponse {
+  rows: Record<string, Record<string, CardQueryMatchCell>>;
+}
+
+/** The query view currently applied in the inventory. */
+export interface ActiveQuery {
+  viewId: string;
+  name: string;
+  query: CardQuerySet;
+  createdVia?: string | null;
+}
+
+/** A query view being built or edited in the inventory's path strip. */
+export interface QueryDraft {
+  query: CardQuerySet;
+  /** The saved view being edited, or null for a new one. */
+  viewId: string | null;
 }
 
 export interface SavedReport {
@@ -845,7 +1190,8 @@ export type WidgetType =
   | "system_activity"
   | "unassigned_todos"
   | "stakeholder_directory"
-  | "quality_leaderboard";
+  | "quality_leaderboard"
+  | "inventory_views";
 
 /** How the Data quality leaderboard ranks people. */
 export type LeaderboardRankBy = "average_quality" | "card_count";
@@ -944,7 +1290,13 @@ export type DashboardChartKind =
   | "heatmap"
   | "treemap"
   | "sankey"
-  | "stacked_column";
+  | "stacked_column"
+  | "radar"
+  | "stacked_bar"
+  | "area"
+  | "bubble"
+  | "calendar"
+  | "map";
 
 export interface DashboardKeyRow {
   key: string;
@@ -963,7 +1315,40 @@ export interface DashboardCellRow {
   value: number;
 }
 
-export type DashboardQueryRow = DashboardKeyRow | DashboardFlowRow | DashboardCellRow;
+/** One card of a bubble chart (`GET /dashboards/points`): its X and Y
+ *  measures, its size measure (null without one) and its colour key (null
+ *  without a colour dimension). `card` is an id, named through `labels`. */
+export interface DashboardPointRow {
+  card: string;
+  x: number;
+  y: number;
+  size: number | null;
+  color: string | null;
+}
+
+/** One dot of a map chart (`GET /dashboards/places`): a place — a city, or a
+ *  country's label point (`precision`) — and the cards whose location text
+ *  lands there. `value` is the card count, or the summed size measure of
+ *  the cards with nothing placed beneath them; `cards` names at most ten of
+ *  the `count` cards. */
+export interface DashboardPlaceRow {
+  place: string;
+  name: string;
+  country: string;
+  lat: number;
+  lng: number;
+  precision: "city" | "country";
+  value: number;
+  count: number;
+  cards: { id: string; name: string }[];
+}
+
+export type DashboardQueryRow =
+  | DashboardKeyRow
+  | DashboardFlowRow
+  | DashboardCellRow
+  | DashboardPointRow
+  | DashboardPlaceRow;
 
 export interface DashboardQueryResult {
   dimension: DashboardDimension | null;
@@ -980,6 +1365,34 @@ export interface DashboardQueryResult {
    *  `cards` is how many more were folded into Other (a count or sum), or
    *  dropped (an average or share, where a merged Other would be wrong). */
   folded?: { top: number; cards: number };
+}
+
+/** `GET /dashboards/points`: one point per card the caller may read. */
+export interface DashboardPointsResult {
+  /** The colour dimension (`group_by_2`), or null. */
+  dimension_2: DashboardDimension | null;
+  points: DashboardPointRow[];
+  /** Card names by id, resolved through the caller's read scope. */
+  labels: Record<string, string>;
+  /** Cards with both measures, before `top` kept the largest. */
+  total: number;
+  /** Present when only the `top` largest cards were kept: `cards` were left out. */
+  folded?: { top: number; cards: number };
+  fiscal_year?: number;
+  fiscal_year_start?: number;
+}
+
+/** `GET /dashboards/places`: the readable cards of a map chart, one row per place. */
+export interface DashboardPlacesResult {
+  places: (Omit<DashboardPlaceRow, "place"> & { key: string })[];
+  /** Cards whose location text names no known place: how many, and up to ten distinct texts. */
+  unplaced: { count: number; samples: string[] };
+  /** Cards with no location text at all. */
+  no_location: number;
+  /** Every card the query kept, placed or not. */
+  total: number;
+  fiscal_year?: number;
+  fiscal_year_start?: number;
 }
 
 export interface DashboardKpiTrend {
@@ -1167,11 +1580,149 @@ export interface SoAW {
   parent_id: string | null;
   signatories: SoAWSignatory[];
   signed_at: string | null;
+  /** Exactly one revision per chain is current (the last signed one, else the first). */
+  is_current?: boolean;
+  /** True on a revision that a later signed revision of the chain supersedes. */
+  is_earlier_revision?: boolean;
+  /** On an earlier revision: the chain's current revision. */
+  superseded_by?: SoAWRef | null;
+  /** On the current revision: the unsigned revision being worked on after it. */
+  open_revision?: (SoAWRef & { status: SoAW["status"] }) | null;
+  /** `GET /soaw/{id}` only: the whole chain in order. */
+  revisions?: SoAWRevision[];
+  /** Detail only: unresolved discussion threads on this revision. */
+  open_thread_count?: number;
+  /** How the last review ended without a signature (null = none). */
+  outcome?: ReviewOutcome | null;
+}
+
+/** A pointer to another revision of a SoAW chain. */
+export interface SoAWRef {
+  id: string;
+  name: string;
+  revision_number: number;
+}
+
+export interface SoAWRevision extends SoAWRef {
+  status: SoAW["status"];
+  signed_at?: string | null;
+  /** The revision's review outcome kind, if any. */
+  outcome?: ReviewOutcomeKind | null;
+}
+
+/**
+ * How a review ended without a signature (fixed vocabulary, never configurable).
+ * `changes_requested` returns an editable draft; `rejected` and `withdrawn`
+ * close the document (locked until reopened). A document with an outcome is
+ * always `status: "draft"`.
+ */
+export type ReviewOutcomeKind = "changes_requested" | "rejected" | "withdrawn";
+
+/** The outcome stored on a decision or SoAW (`outcome` on detail and list rows). */
+export interface ReviewOutcome {
+  kind: ReviewOutcomeKind;
+  at: string | null;
+  /** `null` when the user is gone and no name was kept; `id` null when only the name was kept. */
+  by: { id: string | null; display_name: string } | null;
+  note: string | null;
 }
 
 // ---------------------------------------------------------------------------
 // Architecture Decision Records
 // ---------------------------------------------------------------------------
+
+/**
+ * Where a signed decision stands today, derived by the backend
+ * (`services/decision_standing.py`); `null` on a decision that is not signed.
+ */
+export type DecisionStanding =
+  | "scheduled"
+  | "in_force"
+  | "amended"
+  | "superseded"
+  | "revoked"
+  | "expired";
+
+/** A pointer to one decision revision. */
+export interface DecisionRef {
+  id: string;
+  reference_number: string;
+  revision_number: number;
+  title: string;
+}
+
+export type DecisionLinkKind = "replaces" | "amends" | "revokes" | "relates" | "consolidates";
+
+/** The other decision of a link: the exact revision linked, plus its chain's
+ *  current revision when that is another one. */
+export interface DecisionLinkDecision extends DecisionRef {
+  status: ArchitectureDecision["status"];
+  standing: DecisionStanding | null;
+  current?: { id: string; reference_number: string; revision_number: number };
+}
+
+export interface DecisionLinkEntry {
+  id: string | null;
+  kind: DecisionLinkKind;
+  note: string | null;
+  /** The target of an outgoing link, the source of an incoming one. */
+  decision: DecisionLinkDecision;
+}
+
+export interface DecisionLinks {
+  outgoing: DecisionLinkEntry[];
+  incoming: DecisionLinkEntry[];
+}
+
+/** A link as written on `POST /adr` / `PATCH /adr/{id}` (replace-set). */
+export interface DecisionLinkInput {
+  decision_id: string;
+  kind: DecisionLinkKind;
+  note?: string | null;
+}
+
+/** A decision maker or participant: a Turbo EA user, or a free-text name
+ *  (`user_id` null). `display_name` is the stored name snapshot. */
+export interface DecisionPerson {
+  user_id: string | null;
+  display_name: string;
+}
+
+/** A person as written on `POST /adr` / `PATCH /adr/{id}`. */
+export type DecisionPersonInput = { user_id: string } | { name: string };
+
+/** A signed change to the chain that has not taken effect yet. */
+export interface DecisionUpcoming {
+  kind: "revision" | "replaces" | "revokes";
+  by: DecisionRef;
+  effective_from: string | null;
+}
+
+/** A file attached to a decision (`GET /adr/{id}/files`, `files` on the detail). */
+export interface DecisionFile {
+  id: string;
+  name: string;
+  mime_type: string;
+  size: number;
+  created_at: string | null;
+  created_by: { user_id: string; display_name: string | null } | null;
+}
+
+/** A free-draw diagram linked to a decision (a live link, not a copy). */
+export interface AdrLinkedDiagram {
+  id: string;
+  name: string;
+  /** The stored SVG (data URI or raw markup); `null` when none or too large. */
+  thumbnail: string | null;
+  updated_at: string | null;
+}
+
+export interface DecisionRevision extends DecisionRef {
+  status: ArchitectureDecision["status"];
+  standing: DecisionStanding | null;
+  /** The revision's review outcome kind, if any. */
+  outcome?: ReviewOutcomeKind | null;
+}
 
 export interface ArchitectureDecision {
   id: string;
@@ -1198,6 +1749,202 @@ export interface ArchitectureDecision {
   created_via?: string | null;
   updated_via?: string | null;
   updated_at: string | null;
+  /** `GET /adr?include_content=true` only: `related_decisions` as reference numbers. */
+  related_references?: string[];
+  /** `GET /adr?include_content=true` only: each hard link kind's targets as
+   *  reference numbers (`relates` stays in `related_references`). */
+  link_references?: Partial<Record<"replaces" | "amends" | "revokes" | "consolidates", string[]>>;
+  // --- Decision register (derived by the backend; optional so older fixtures
+  // and payloads still type-check) ---
+  standing?: DecisionStanding | null;
+  is_current?: boolean;
+  is_earlier_revision?: boolean;
+  /** On an earlier revision: the chain's current revision; on a replaced
+   *  decision: the decision that replaced it. */
+  superseded_by?: DecisionRef | null;
+  revoked_by?: DecisionRef | null;
+  amended_by?: DecisionRef[];
+  /** On the current revision: the unsigned revision being drafted after it. */
+  open_revision?: DecisionRef | null;
+  upcoming?: DecisionUpcoming[];
+  /** On an amending decision: the revision that consolidated its amendment. */
+  consolidated_into?: DecisionRef | null;
+  /** ISO dates (`YYYY-MM-DD`). */
+  decided_on?: string | null;
+  effective_from?: string | null;
+  valid_until?: string | null;
+  /** Set on a decision recorded as decided outside Turbo EA (no signatures). */
+  recorded_at?: string | null;
+  decision_makers?: DecisionPerson[];
+  // --- `GET /adr/{id}` only ---
+  links?: DecisionLinks;
+  participants?: DecisionPerson[];
+  revisions?: DecisionRevision[];
+  change_summary?: string | null;
+  recorded_by?: { user_id: string; display_name: string | null } | null;
+  files?: DecisionFile[];
+  /** Detail only: the free-draw diagrams linked to the decision, by name;
+   *  `[]` for a reader without `diagrams.view`. */
+  diagrams?: AdrLinkedDiagram[];
+  /** Detail only: unresolved discussion threads on this revision. */
+  open_thread_count?: number;
+  /** How the last review ended without a signature (null = none). */
+  outcome?: ReviewOutcome | null;
+}
+
+// ---------------------------------------------------------------------------
+// Discussion and history of a decision or SoAW (the side panel and the History view)
+// ---------------------------------------------------------------------------
+
+/** What a discussion or a history belongs to. */
+export type DocumentKind = "adr" | "soaw";
+
+export interface DocumentOwner {
+  kind: DocumentKind;
+  id: string;
+}
+
+/** A person as the collaboration routes name one. */
+export interface DocumentUserRef {
+  id: string;
+  display_name: string;
+}
+
+/** `rejection`: a review was rejected with this reason; `change_request`: a
+ *  signatory asked for changes with this reason; `sign_note`: a signer's note. */
+export type DocumentCommentKind = "comment" | "rejection" | "change_request" | "sign_note";
+
+/** One comment, top-level or a reply (`GET /{adr|soaw}/{id}/comments`). */
+export interface DocumentComment {
+  id: string;
+  kind: DocumentCommentKind;
+  section: string | null;
+  /** The revision the thread was started on: replies and resolves go there. */
+  revision_id: string;
+  revision_number: number;
+  author: DocumentUserRef | null;
+  /** The name kept when the author's account is gone. */
+  author_name: string | null;
+  /** HTML; `""` once deleted. */
+  body: string;
+  created_at: string;
+  edited_at: string | null;
+  deleted: boolean;
+  resolved_at: string | null;
+  resolved_by: DocumentUserRef | null;
+  can: { edit: boolean; delete: boolean; resolve: boolean };
+}
+
+export interface DocumentThread extends DocumentComment {
+  replies: DocumentComment[];
+}
+
+export interface DocumentDiscussion {
+  can: { comment: boolean; moderate: boolean };
+  /** Unresolved, undeleted threads of the path document only. */
+  open_count: number;
+  threads: DocumentThread[];
+}
+
+/** A POST / PATCH reply: the thread, and who a mention could not notify. */
+export interface DocumentThreadWrite extends DocumentThread {
+  unnotified_mentions?: DocumentUserRef[];
+}
+
+export type DocumentHistoryKind =
+  | "created"
+  | "baseline"
+  | "save"
+  | "restored"
+  | "revised"
+  | "sent_for_review"
+  | "signature"
+  | "signed"
+  | "changes_requested"
+  | "rejected"
+  | "withdrawn"
+  | "reopened"
+  | "recalled"
+  | "recorded";
+
+/** One timeline row (`GET /{adr|soaw}/{id}/history`). */
+export interface DocumentHistoryEntry {
+  id: string;
+  kind: DocumentHistoryKind;
+  actor: DocumentUserRef | null;
+  actor_name: string | null;
+  /** A rejection's reason, a signing note, or (on `restored`) the source entry's id. */
+  note: string | null;
+  created_at: string;
+  /** A saved version that can be viewed and compared. */
+  has_content: boolean;
+  /** On a `restored` row: the version it brought back (null once that is gone). */
+  restored_from?: { id: string; kind: DocumentHistoryKind; created_at: string } | null;
+}
+
+export interface DocumentHistoryPage {
+  can_view_versions: boolean;
+  can_restore: boolean;
+  total: number;
+  entries: DocumentHistoryEntry[];
+}
+
+/** A person in a saved decision version. */
+export interface VersionPerson {
+  user_id: string | null;
+  display_name: string;
+}
+
+/** What a saved decision version holds (HTML with mentions resolved for the reader). */
+export interface DecisionVersionContent {
+  title: string;
+  context: string | null;
+  decision: string | null;
+  consequences: string | null;
+  alternatives_considered: string | null;
+  decided_on: string | null;
+  effective_from: string | null;
+  valid_until: string | null;
+  change_summary: string | null;
+  decision_makers: VersionPerson[] | null;
+  participants: VersionPerson[] | null;
+}
+
+/** A SoAW section as a version stores it (custom sections carry their title). */
+export type SoawVersionSection = SoAWSectionData & { title?: string; insertAfter?: string };
+
+/** What a saved SoAW version holds. */
+export interface SoawVersionContent {
+  name: string;
+  document_info: SoAWDocumentInfo | null;
+  version_history: SoAWVersionEntry[] | null;
+  sections: Record<string, SoawVersionSection> | null;
+}
+
+/** `GET /{adr|soaw}/{id}/history/{entry_id}`. */
+export interface DocumentVersion {
+  entry: DocumentHistoryEntry;
+  content: DecisionVersionContent | SoawVersionContent;
+}
+
+/** `GET /mentions/cards/{id}` and `/mentions/decisions/{id}`. */
+export interface MentionedIn {
+  decisions: {
+    id: string;
+    reference_number: string;
+    revision_number: number;
+    title: string;
+    status: ArchitectureDecision["status"];
+    standing: DecisionStanding | null;
+    via: "text" | "comment";
+  }[];
+  soaws: {
+    id: string;
+    name: string;
+    revision_number: number;
+    status: SoAW["status"];
+    via?: "text" | "comment";
+  }[];
 }
 
 export interface FileAttachment {
@@ -1373,6 +2120,15 @@ export interface Survey {
   applied_responses?: number;
 }
 
+/** What `POST /surveys/{id}/apply` reports. `skipped` lists, per applied
+ *  response, the lifecycle answers left out because an installed extension
+ *  sets those dates automatically (the rest of the response was applied). */
+export interface SurveyApplyResult {
+  applied: number;
+  errors: { response_id: string; error: string }[];
+  skipped?: { response_id: string; card_id: string; phases: string[] }[];
+}
+
 export interface SurveyResponseDetail {
   id: string;
   survey_id: string;
@@ -1464,7 +2220,11 @@ export interface BadgeCounts {
 // ---------------------------------------------------------------------------
 
 export interface EolProduct {
+  /** endoflife.date slug, or `custom:<key>` for a custom EOL product. */
   name: string;
+  /** Display name of a custom product (endoflife.date products carry none). */
+  title?: string | null;
+  custom?: boolean;
 }
 
 export interface EolCycle {
@@ -1478,6 +2238,8 @@ export interface EolCycle {
   discontinued?: string | boolean | null;
   codename?: string | null;
   link?: string | null;
+  /** A custom product's title; endoflife.date cycles carry none. */
+  title?: string | null;
 }
 
 /**
@@ -1487,8 +2249,11 @@ export interface EolCycle {
  */
 export interface EolCardStatus {
   status: "eol" | "approaching" | "supported" | "unknown";
-  source: "api" | "manual";
+  /** `custom` — linked to one of the organisation's custom EOL products. */
+  source: "api" | "custom" | "manual";
   eol_product?: string | null;
+  /** A custom product's title; null for endoflife.date links. */
+  eol_product_title?: string | null;
   eol_cycle?: string | null;
   /** ISO date, or null when upstream reports only a boolean. */
   eol_date?: string | null;
@@ -1503,6 +2268,8 @@ export interface EolCardStatusResponse {
 export interface EolProductMatch {
   name: string;
   score: number;
+  title?: string | null;
+  custom?: boolean;
 }
 
 export interface MassEolCandidate {
@@ -1511,6 +2278,66 @@ export interface MassEolCandidate {
   card_type: string;
   eol_product: string;
   score: number;
+  title?: string | null;
+  custom?: boolean;
+}
+
+/** An EOL / end-of-support value: a date, `true` (ended), `false` (no end announced). */
+export type EolMilestone = string | boolean | null;
+
+/** One release cycle of a custom EOL product (`GET /eol/custom-products`). */
+export interface EolCustomCycle {
+  id: string;
+  cycle: string;
+  releaseDate: string | null;
+  support: EolMilestone;
+  eol: EolMilestone;
+  latest: string | null;
+  latestReleaseDate: string | null;
+  sort_order: number;
+  /** Cards the caller can see that link this cycle. */
+  linked_cards: number;
+  updated_at: string | null;
+}
+
+/** endoflife.date's product categories (the file's `category` field). */
+export type EolDateCategory =
+  | "app"
+  | "database"
+  | "device"
+  | "framework"
+  | "lang"
+  | "os"
+  | "server-app"
+  | "service"
+  | "standard";
+
+/** A product the organisation tracks end-of-life dates for itself. */
+export interface EolCustomProduct {
+  id: string;
+  key: string;
+  /** What a card stores in `attributes.eol_product`: `custom:<key>`. */
+  product: string;
+  title: string;
+  description: string | null;
+  link: string | null;
+  /** What the endoflife.date proposal file needs beyond the cycles. */
+  eol_category: EolDateCategory | null;
+  release_policy_note: string | null;
+  linked_cards: number;
+  cycles: EolCustomCycle[];
+  updated_at: string | null;
+}
+
+/** The writable fields of a cycle, as sent on create / patch. */
+export interface EolCustomCycleInput {
+  cycle: string;
+  releaseDate?: string | null;
+  support?: EolMilestone;
+  /** Required on endoflife.date: a date, `false` (none announced) or `true`. */
+  eol: EolMilestone;
+  latest?: string | null;
+  latestReleaseDate?: string | null;
 }
 
 export interface MassEolResult {
@@ -1518,6 +2345,8 @@ export interface MassEolResult {
   card_name: string;
   card_type: string;
   current_eol_product?: string | null;
+  /** The current link's title when it is a custom product. */
+  current_title?: string | null;
   current_eol_cycle?: string | null;
   candidates: MassEolCandidate[];
 }
@@ -1540,6 +2369,43 @@ export interface DiagramSummary {
   updated_at?: string;
 }
 
+/** What made a diagram version: a save, a restore, or the canvas as it was before version history. */
+export type DiagramVersionKind = "save" | "restore" | "baseline";
+
+/** One saved state of a free-draw diagram, as `GET /diagrams/{id}/versions` lists it. */
+export interface DiagramVersionSummary {
+  id: string;
+  version_no: number;
+  kind: DiagramVersionKind;
+  /** The version a restore came from. */
+  restored_from: number | null;
+  created_at: string | null;
+  /** Null for the baseline, and when the saver's account is gone. */
+  saved_by: { id: string; display_name: string | null } | null;
+  /** Channel: web | mcp | api | ext | system. */
+  saved_via: string | null;
+  page_count: number;
+  xml_chars: number;
+  /** True for the newest version: the canvas the diagram holds now. */
+  is_current: boolean;
+}
+
+/** One version with its content, as `GET /diagrams/{id}/versions/{versionId}` returns it. */
+export interface DiagramVersionDetail extends DiagramVersionSummary {
+  data: { xml?: string; [key: string]: unknown };
+}
+
+/** What `POST /diagrams/{id}/versions/{versionId}/restore` answers. */
+export interface DiagramRestoreResult {
+  id: string;
+  name: string;
+  card_ids: string[];
+  created_via?: string | null;
+  updated_via?: string | null;
+  /** The number of the version the restore was recorded as. */
+  version_no: number;
+}
+
 export interface DiagramGroup {
   id: string;
   name: string;
@@ -1559,6 +2425,27 @@ export type PortalAccessMode = "public" | "sso";
 /** Which board a portal publishes: the card grid, the PPM portfolio, or the Process House. */
 export type PortalView = "cards" | "ppm_portfolio" | "process_navigator";
 
+/**
+ * The visitor filter settings of a card-list portal's `card_config` (#1425),
+ * in the toggle-key vocabulary: `subtype`, `tags`, `field:<key>`, `rel:<key>`.
+ * `visitor_filters` absent = the computed default (`defaultVisitorFilters`);
+ * `visitor_can_add_filters` absent = true (stored only when false).
+ */
+export interface PortalVisitorFilterConfig {
+  visitor_filters?: string[];
+  visitor_can_add_filters?: boolean;
+}
+
+/** What a visitor may filter on, as the server resolved it (`GET /web-portals/public/{slug}`). */
+export interface PortalVisitorFilters {
+  /** The filters the bar shows. */
+  shown: string[];
+  /** Every filter the cards route applies: `shown` when adding is off. */
+  allowed: string[];
+  /** Whether the visitor may add fields through "Add filter". */
+  can_add: boolean;
+}
+
 export interface WebPortal {
   id: string;
   name: string;
@@ -1567,11 +2454,17 @@ export interface WebPortal {
   card_type: string;
   filters?: Record<string, unknown>;
   display_fields?: string[];
-  card_config?: Record<string, unknown>;
+  card_config?: Record<string, unknown> & PortalVisitorFilterConfig;
   is_published: boolean;
   view?: PortalView;
   access_mode: PortalAccessMode;
   allowed_email_domains?: string[] | null;
+  /**
+   * How many roles the stored stakeholder preset names (0 without one). The
+   * preset itself (`filters.card_filters.stakeholderFilters`) is returned only
+   * to an admin who may see who is assigned to the portal's card type.
+   */
+  stakeholder_preset_roles?: number;
   created_by?: string;
   created_at?: string;
   updated_at?: string;
@@ -1634,6 +2527,25 @@ export interface PublicPortal {
   type_info: PortalTypeInfo | null;
   relation_types: PortalRelationType[];
   tag_groups: PortalTagGroup[];
+  /** Absent from an older backend (a cached response): the viewer falls back to its old bar. */
+  visitor_filters?: PortalVisitorFilters;
+  /**
+   * The card type's stakeholder roles, present only while the portal shows
+   * stakeholders: the labels its tiles and detail panel name a role by.
+   */
+  stakeholder_roles?: PortalStakeholderRole[];
+  /**
+   * Display names a visitor may pick, per role key — only when the admin
+   * ticked the Stakeholders visitor filter. Names only, never an id.
+   */
+  stakeholder_options?: Record<string, string[]>;
+}
+
+/** A stakeholder role as a public portal publishes it. */
+export interface PortalStakeholderRole {
+  key: string;
+  label: string;
+  translations?: MetamodelTranslations;
 }
 
 /**
@@ -1688,6 +2600,18 @@ export interface PortalProcessStep {
   /** The process a call activity invokes — a name only, like the others. */
   called_process_name?: string | null;
   organizations?: PortalRef[];
+  /** Organizations inherited from the nearest linked pool or lane, with that
+   *  container's name. `show_element_links` only; names behind tokens. */
+  inherited_organizations?: (PortalRef & { from_name?: string | null })[];
+}
+
+/** A pool (`participant`) or lane of a published flow — never in `steps`. */
+export interface PortalProcessLane {
+  bpmn_element_id: string;
+  element_type: string;
+  name?: string | null;
+  /** `show_element_links` only. Names, never ids. */
+  organizations?: PortalRef[];
 }
 
 export interface PortalProcessFlow {
@@ -1696,6 +2620,8 @@ export interface PortalProcessFlow {
   bpmn_xml?: string | null;
   svg_thumbnail?: string | null;
   steps: PortalProcessStep[];
+  /** Pools and lanes (added in 2.229.0; absent from an older backend). */
+  lanes?: PortalProcessLane[];
 }
 
 export interface PortalCard {
@@ -1766,10 +2692,35 @@ export interface ProcessElement {
   /** The Business Process the step links to — every step but a data artefact. */
   business_process_id?: string | null;
   business_process_name?: string | null;
-  /** M:N — a step can be linked to several Organization cards. */
+  /** M:N — a step can be linked to several Organization cards. On a pool or
+   *  lane row these are the organisations its steps inherit. */
   organizations?: { id: string; name: string }[];
+  /** BPMN id of the lane (or pool) that directly contains the element. */
+  lane_element_id?: string | null;
+  /** Organizations of the nearest linked lane → parent lane → pool; `[]` on
+   *  pools, lanes, artefacts and a step with no linked container. */
+  inherited_organizations?: InheritedOrganization[];
   custom_fields?: Record<string, unknown>;
 }
+
+/** An Organization a step inherits from the pool or lane it sits in. */
+export interface InheritedOrganization {
+  id: string;
+  name: string;
+  /** BPMN id of the pool or lane the organisation was inherited from. */
+  from_element_id: string;
+  from_type: "lane" | "participant";
+  from_name: string | null;
+}
+
+/** As much of an {@link InheritedOrganization} as every host carries: the
+ *  in-app payloads carry all of it, a portal publishes names only (no ids, no
+ *  container type). What the shared chips and "inherited from …" text read. */
+export type InheritedOrgLike = Pick<InheritedOrganization, "name"> &
+  Partial<Pick<InheritedOrganization, "id">> & {
+    from_name?: InheritedOrganization["from_name"];
+    from_type?: InheritedOrganization["from_type"] | null;
+  };
 
 /** A message flow between two pools of a process's BPMN diagram. */
 export interface ProcessMessageFlow {
@@ -2047,6 +2998,12 @@ export interface PpmGanttStakeholder {
   role_key: string;
 }
 
+/** A group a PPM board row belongs to: the related card naming it (an opaque token on a portal). */
+export interface PpmGroupRef {
+  id: string;
+  name: string;
+}
+
 export interface PpmGanttItem {
   id: string;
   name: string;
@@ -2061,6 +3018,12 @@ export interface PpmGanttItem {
   capex_actual: number;
   opex_planned: number;
   opex_actual: number;
+  /**
+   * Every group the row belongs to, in board order: one per card of the
+   * grouping type it is related to now (#1452). `group_id` / `group_name`
+   * repeat the first.
+   */
+  groups?: PpmGroupRef[];
   group_id: string | null;
   group_name: string | null;
   /** Under a `subtype:<key>` grouping, the initiative that names its group (header only). */
@@ -2142,6 +3105,10 @@ export interface PpmWbs {
   assignee_name: string | null;
   progress: number;
   task_count: number;
+  /** An optional link to the item in another tool (Jira, Planner, …): http(s) only. */
+  external_url: string | null;
+  /** The link's display name (e.g. `PROJ-123`); only with `external_url`. */
+  external_ref: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -2164,6 +3131,10 @@ export interface PpmTask {
   tags: string[];
   wbs_id: string | null;
   comment_count: number;
+  /** An optional link to the item in another tool (Jira, Planner, …): http(s) only. */
+  external_url: string | null;
+  /** The link's display name (e.g. `PROJ-123`); only with `external_url`. */
+  external_ref: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -2238,7 +3209,13 @@ export interface PpmPortfolioItem {
   parent_id?: string | null;
   start_date: string | null;
   end_date: string | null;
-  /** Opaque on the public board; a card UUID on the authenticated one. */
+  /**
+   * Every group the row belongs to, in board order — an initiative related to
+   * two cards of the grouping type is in both groups. Ids are opaque on the
+   * public board, card UUIDs on the authenticated one.
+   */
+  groups?: PpmGroupRef[];
+  /** The first of `groups`. Opaque on the public board; a card UUID on the authenticated one. */
   group_id: string | null;
   group_name: string | null;
   /**
@@ -2611,6 +3588,58 @@ export interface RiskImportResponse {
   skipped: number;
   failed: number;
   dry_run: boolean;
+}
+
+/** One row's outcome in a spreadsheet import's dry run or apply
+ *  (`/metamodel/principles/bulk-import`, `/adr/bulk-import`). */
+export interface SpreadsheetImportRowResult {
+  row_index: number;
+  status: "created" | "updated" | "skipped" | "failed";
+  id: string | null;
+  reference_number: string | null;
+  /** Principles only: the columns an `updated` row changes. */
+  changed_fields?: string[];
+  error: string | null;
+  warnings: string[];
+}
+
+export interface SpreadsheetImportResponse {
+  results: SpreadsheetImportRowResult[];
+  created: number;
+  /** Absent for create-only importers (ADRs). */
+  updated?: number;
+  skipped: number;
+  failed: number;
+  dry_run: boolean;
+}
+
+/** One parsed principles row. A column the sheet lacks is `undefined`, which
+ *  the server reads as "leave this field as it is"; `""` clears it. */
+export interface PrincipleImportItem {
+  row_index: number;
+  title: string;
+  reference_number?: string;
+  description?: string;
+  rationale?: string;
+  implications?: string;
+  is_active?: string;
+  sort_order?: string;
+}
+
+/** One parsed decision row; the four sections are already HTML. */
+export interface AdrImportItem {
+  row_index: number;
+  title: string;
+  reference_number?: string;
+  context?: string;
+  decision?: string;
+  consequences?: string;
+  alternatives_considered?: string;
+  card_names: string[];
+  related_references: string[];
+  status?: string;
+  /** Picks among several rows of one reference: the highest is imported. */
+  revision_number?: number | string;
 }
 
 export type RecurrenceUnit = "none" | "days" | "weeks" | "months" | "years";
@@ -2990,3 +4019,329 @@ export type PublicDiagramLegend =
       }>;
       types: CardType[];
     };
+
+// ---------------------------------------------------------------------------
+// Custom languages (admin-added UI languages, `/custom-locales`)
+// ---------------------------------------------------------------------------
+
+/** An enabled custom language as `/settings/bootstrap` lists it. */
+export interface CustomLocaleInfo {
+  code: string;
+  /** Native name shown in the language pickers ("Nederlands"). */
+  name: string;
+  rtl: boolean;
+  /** Hash of the served bundle; a change means the strings changed. */
+  hash: string;
+}
+
+export type CustomLocaleJobStatus =
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "interrupted";
+
+export type CustomLocaleTranslateMode = "missing" | "all";
+
+/** The AI translation job of one custom language. */
+export interface CustomLocaleJob {
+  status: CustomLocaleJobStatus;
+  mode: CustomLocaleTranslateMode;
+  total: number;
+  done: number;
+  failed: number;
+  started_at?: string | null;
+  finished_at?: string | null;
+  error?: string | null;
+}
+
+export interface CustomLocaleStats {
+  total: number;
+  translated: number;
+  missing: number;
+  stale: number;
+}
+
+/** One row of `GET /custom-locales`. */
+export interface CustomLocale {
+  code: string;
+  name: string;
+  /** Language name used in AI prompts ("Dutch"). */
+  english_name: string;
+  rtl: boolean;
+  enabled: boolean;
+  updated_at?: string | null;
+  /** `null` when the server has no English catalogue to count against. */
+  stats: CustomLocaleStats | null;
+  job: CustomLocaleJob | null;
+  /** `"community"` when installed from the community library. */
+  source?: string | null;
+}
+
+export interface CustomLocaleNamespaceStats extends CustomLocaleStats {
+  namespace: string;
+}
+
+/** `GET /custom-locales/{code}`. */
+export interface CustomLocaleDetail extends CustomLocale {
+  namespaces: CustomLocaleNamespaceStats[];
+}
+
+export type CustomLocaleStringStatus = "missing" | "stale" | "translated";
+
+/** One row of `GET /custom-locales/{code}/strings`. */
+export interface CustomLocaleString {
+  namespace: string;
+  key: string;
+  /** The current English text. */
+  source: string;
+  value: string | null;
+  status: CustomLocaleStringStatus;
+  origin: string | null;
+}
+
+export interface CustomLocaleStringsPage {
+  total: number;
+  items: CustomLocaleString[];
+}
+
+/** `GET /custom-locales/{code}/bundle`: i18next resources per namespace. */
+export interface CustomLocaleBundle {
+  code: string;
+  name: string;
+  rtl: boolean;
+  hash: string;
+  resources: Record<string, Record<string, unknown>>;
+}
+
+/** `share`: current translations with only the built-in database labels (a community pack). */
+export type LanguagePackMode = "missing" | "all" | "current" | "share";
+
+/** The `turbo-ea-language-pack` file (export and import). */
+export interface LanguagePack {
+  format: "turbo-ea-language-pack";
+  format_version: number;
+  app_version?: string;
+  locale: { code: string; name?: string; english_name?: string; rtl?: boolean };
+  mode?: LanguagePackMode;
+  instructions?: string;
+  strings: Record<string, Record<string, unknown>>;
+  source_hashes?: Record<string, Record<string, string>>;
+}
+
+export interface CustomLocaleRejectedString {
+  namespace: string;
+  key: string;
+  reason: string;
+}
+
+/** `POST /custom-locales/{code}/strings`. */
+export interface CustomLocaleWriteResult {
+  applied: number;
+  unchanged: number;
+  cleared: number;
+  rejected: CustomLocaleRejectedString[];
+  /** How many keys of the request are not strings of this version. */
+  unknown: number;
+  /** The first of those keys (the server caps the list at 200). */
+  unknown_keys?: { namespace: string; key: string }[];
+}
+
+/** One language of the community library (`GET /custom-locales/catalogue`). */
+export interface CommunityLanguage {
+  code: string;
+  /** Native name, as the pack states it. */
+  name: string;
+  english_name: string;
+  rtl: boolean;
+  /** The Turbo EA version the pack was exported from. */
+  app_version: string;
+  sha256: string;
+  size: number;
+  commit: string | null;
+  /** When the pack last changed in the library (UTC, ISO 8601). */
+  updated: string | null;
+  /** Share of the interface translated, 0–100, when the library measured it. */
+  coverage: number | null;
+  strings: number;
+  ui_strings: number;
+  metamodel_strings: number;
+  installed: boolean;
+  installed_from_community: boolean;
+  /** Installed here, and the library has another pack than the one installed. */
+  update_available: boolean;
+}
+
+/** `GET /custom-locales/catalogue`. */
+export interface CommunityCatalogue {
+  /** False when the server has no library configured. */
+  enabled: boolean;
+  url: string | null;
+  fetched_at: string | null;
+  /** Why the last download failed (the list is then the cached one, if any). */
+  error: string | null;
+  languages: CommunityLanguage[];
+}
+
+/** `POST /custom-locales/catalogue/{code}/install`. */
+export interface CommunityInstallResult extends CustomLocaleWriteResult {
+  created: boolean;
+  /** Strings corrected by hand that the update left as they were. */
+  kept_manual: number;
+  locale: CustomLocale;
+}
+
+// ── MCP connections ─────────────────────────────────────────────
+
+/** One AI tool's live connection to the MCP server (`GET /auth/mcp/sessions`). */
+export interface McpConnection {
+  id: string;
+  client_name: string;
+  created_at: string;
+  last_used_at: string;
+  /** When it ends if it is not used again: the earlier of the idle and the absolute end. */
+  expires_at: string;
+  /** Present on `?everyone=true` (admin.mcp): who signed in, never more. */
+  user?: { id: string; display_name: string };
+}
+
+// ---------------------------------------------------------------------------
+// Live card updates (`useEventStream`, `useCardWatch`, `useLiveCardUpdates`)
+// ---------------------------------------------------------------------------
+
+/** What the server said when this tab's event stream (re)connected. */
+export interface StreamHello {
+  /** Opaque id of THIS connection; a reconnect gets a new one. */
+  streamId: string;
+  /** How long a registered watch lives unless it is refreshed. */
+  watchTtlSeconds: number;
+  /** Increases by one per hello this tab ever received — never reset. */
+  seq: number;
+  /** True for every hello after the first one of the current stream. */
+  reconnect: boolean;
+}
+
+/** What `useLiveCardUpdates` hands its card page. */
+export interface LiveCardUpdates {
+  /**
+   * The viewer is about to write the card (or just did): a live re-read in
+   * flight may have read the card before that write landed, so it is dropped
+   * and asked again — the next one reads after the write.
+   */
+  supersede: () => void;
+  /**
+   * Run a write of something of this card from the page (a relation, a tag,
+   * the hierarchy) whose result the card itself does not carry. A live
+   * re-read applied while it is out, or a few seconds after it succeeded,
+   * plays its score change like a save — from `anchor`, when given — instead
+   * of moving the baseline silently. A failed write records nothing.
+   */
+  trackOwnWrite: <T>(run: () => Promise<T>, anchor?: string | null) => Promise<T>;
+  /**
+   * Run a write of the host's own whose result the caller then stores
+   * (a PATCH, or a refetch after one): holds live re-reads while it is out and
+   * supersedes one in flight when it starts. The re-read that brings it back
+   * is reported as the viewer's own (`LiveCardReread.own`), but its score
+   * change still moves silently — the stored result already played it — and
+   * it leaves what `trackOwnWrite` recorded alone.
+   */
+  ownWrite: <T>(write: () => Promise<T>) => Promise<T>;
+  /** A stable per-key callback for a section's `onEditingChange`. */
+  editingCb: (key: string) => (editing: boolean) => void;
+  /** Whether a write of the viewer's own (`trackOwnWrite` or `ownWrite`) is
+   *  out right now, or succeeded within the grace window. */
+  isOwnWriteActive: () => boolean;
+}
+
+/** Why `useCardWatch` called its subscriber: a change ping for this card, or a
+ *  catch-up — the watch was (re)registered and may have missed changes, so
+ *  what it brings can be several writes. */
+export type CardWatchReason = "ping" | "catchUp";
+
+/** What kind of re-read `useLiveCardUpdates` hands its `onCardUpdate`. */
+export interface LiveCardReread {
+  /** `catchUp` when any ping it answers was a catch-up (`CardWatchReason`). */
+  trigger: CardWatchReason;
+  /** It waited: an edit, a pause, an own write or a hidden tab held it, an own
+   *  write dropped it in flight, or an earlier series of retries gave up — so
+   *  it may cover more than the last write. */
+  held: boolean;
+  /** The viewer's own: one of their writes (`trackOwnWrite` or `ownWrite`) is
+   *  out, or succeeded within the grace window. */
+  own: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// The live-update toast of the card page (`liveChangeSummary`, `liveListChange`)
+// ---------------------------------------------------------------------------
+
+/** One area of the card page a live re-read changed. */
+export interface LiveChangeArea {
+  /** Stable: `name`, `subtype`, `description`, `lifecycle`, `hierarchy`,
+   *  `tags`, `relations`, or `custom:<section name>`. */
+  key: string;
+  /** The section's DOM id to scroll to, or `null` for what sits in the card
+   *  header (name, subtype). */
+  anchor: string | null;
+  /** The localized title the page shows for it. */
+  label: string;
+}
+
+/** The localized titles of the built-in areas — the ones the page shows. */
+export interface LiveChangeLabels {
+  name: string;
+  subtype: string;
+  description: string;
+  lifecycle: string;
+  hierarchy: string;
+  tags: string;
+}
+
+/** What is on screen, read from the same sources `CardDetailContent` renders from. */
+export interface LiveChangeView {
+  /** The Card tab's section keys in page order (`buildSectionOrder`). */
+  sectionOrder: string[];
+  /** A section the type's `section_config` hides (`makeSectionConfigReader`). */
+  isSectionHidden: (key: string) => boolean;
+  /** The type's attribute sections (`customSectionsOf`), `custom:N` order. */
+  customSections: SectionDef[];
+  /** The Description section's extra fields (`__description`), already
+   *  without the hidden ones. */
+  descriptionFields: SectionDef["fields"];
+  /** Fields the viewer does not see: the subtype's and every field-visibility
+   *  provider's hidden keys. */
+  hiddenFieldKeys: ReadonlySet<string>;
+  /** Fields whose value is derived, never typed in (calculated and PPM
+   *  auto-computed): a new value there is not somebody's edit. */
+  derivedFieldKeys: ReadonlySet<string>;
+  /** Whether the viewer sees cost fields. */
+  canViewCosts: boolean;
+  /** Whether the card type has a hierarchy (its Hierarchy section exists). */
+  hasHierarchy: boolean;
+  labels: LiveChangeLabels;
+  /** The attribute section's localized title, as its header renders it. */
+  sectionTitle: (section: SectionDef) => string;
+}
+
+/** The subject wording for a change no named person made, by channel. */
+export interface LiveChangeSubjects {
+  /** A direct API call (an integration). */
+  api: string;
+  /** An AI assistant over MCP. */
+  mcp: string;
+  /** An installed extension. */
+  ext: string;
+  /** A background job (an automation). */
+  system: string;
+}
+
+/** Which list a section reports: what hangs off the card but is not in it. */
+export type LiveListKey = "relations" | "hierarchy" | "successors";
+
+/**
+ * Reports the list a section now shows, as a canonical signature. `trigger`
+ * is the `refreshKey` the load was started for — given only by the load the
+ * page's refresh key started, never by a reload after the section's own write
+ * or a local edit of the list.
+ */
+export type ReportLiveList = (key: LiveListKey, signature: string, trigger?: number) => void;

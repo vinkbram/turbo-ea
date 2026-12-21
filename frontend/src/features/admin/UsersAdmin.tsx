@@ -29,6 +29,7 @@ import Drawer from "@mui/material/Drawer";
 import useMediaQuery from "@mui/material/useMediaQuery";
 import { useTheme } from "@mui/material/styles";
 import { gridThemeDark, gridThemeLight } from "@/lib/agGridSetup";
+import { escapeHtml } from "@/lib/escapeHtml";
 import { api } from "@/api/client";
 import { useDateFormat } from "@/hooks/useDateFormat";
 import { useThemeMode } from "@/hooks/useThemeMode";
@@ -37,6 +38,18 @@ import { useAuthContext } from "@/hooks/AuthContext";
 import type { User, SsoInvitation, AppRole } from "@/types";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { useColumnFreeze } from "@/components/grid/useColumnFreeze";
+import { displayColumns } from "@/components/grid/displayColumns";
+import { useColumnWidths } from "@/components/grid/useColumnWidths";
+import { sanitizeWidths } from "@/components/grid/columnWidths";
+import type { ColumnWidths } from "@/components/grid/columnWidths";
+import { titleWhenTruncated } from "@/components/grid/truncatedTitle";
+import {
+  AUTH_METHOD_LABEL_KEYS,
+  USER_STATUS_LABEL_KEYS,
+  authMethodOf,
+  type AuthMethodToken,
+  type UserStatusToken,
+} from "./users/userColumnTokens";
 import { useColumnOrder } from "@/components/grid/useColumnOrder";
 import type { ColumnOrderItem } from "@/components/grid/ColumnOrderSection";
 import { useCellContextMenu } from "@/components/grid/useCellContextMenu";
@@ -62,7 +75,14 @@ import {
   excludeSelfFromBulkDeactivate,
 } from "./users/userSelfGuards";
 import { isLocked } from "./users/userLockout";
+import {
+  isRoleManagedExternally,
+  isRoleLockedInEdit,
+  excludeManagedFromBulkRoleChange,
+} from "./users/userRoleManaged";
+import { defaultRoleKey } from "./users/defaultRole";
 import { WARNING_STRONG_COLOR } from "@/theme/tokens";
+import { useReadableColor } from "@/hooks/useReadableColor";
 
 interface CreateUserFormState {
   email: string;
@@ -99,6 +119,8 @@ interface UsersAdminPrefs {
   frozenColumns?: string[];
   /** colId order, owned by `useColumnOrder` (header drag + Columns tab). */
   columnOrder?: string[];
+  /** colId → px for the columns the user sized, owned by `useColumnWidths`. */
+  columnWidths?: ColumnWidths;
   sidebarWidth?: number;
   sidebarCollapsed?: boolean;
 }
@@ -124,7 +146,8 @@ function savePrefs(prefs: UsersAdminPrefs) {
 }
 
 export default function UsersAdmin() {
-  const { t } = useTranslation(["admin", "common"]);
+  const readable = useReadableColor();
+  const { t, i18n } = useTranslation(["admin", "common"]);
   const { formatDate, formatDateTime } = useDateFormat();
   const { mode } = useThemeMode();
   const isRtl = useIsRtl();
@@ -210,6 +233,17 @@ export default function UsersAdmin() {
     order: columnOrderIds,
     onOrderChange: setColumnOrderIds,
   });
+  // Widths the user set, keyed by the grid's colId (`is_active`, not the
+  // chooser's `status`). Its own pref: AG Grid re-applies a colDef's width on
+  // every column rebuild, and this grid rebuilds on roles, invitations and
+  // every column toggle. The stored value is hand-editable, so it is sanitised.
+  const [columnWidthsMap, setColumnWidthsMap] = useState<ColumnWidths>(
+    () => sanitizeWidths(savedPrefsRef.current?.columnWidths) ?? {},
+  );
+  const columnWidths = useColumnWidths<User>(gridApiRef, {
+    widths: columnWidthsMap,
+    onWidthsChange: setColumnWidthsMap,
+  });
   // One drag can move a column *and* pin it; capture both at drag end.
   const handleDragStopped = useCallback(() => {
     columnOrder.syncFromGrid();
@@ -223,6 +257,7 @@ export default function UsersAdmin() {
       columns: Array.from(selectedColumns),
       frozenColumns,
       columnOrder: columnOrderIds,
+      columnWidths: columnWidthsMap,
       sidebarWidth,
       sidebarCollapsed,
     });
@@ -231,6 +266,7 @@ export default function UsersAdmin() {
     selectedColumns,
     frozenColumns,
     columnOrderIds,
+    columnWidthsMap,
     sidebarWidth,
     sidebarCollapsed,
   ]);
@@ -335,13 +371,15 @@ export default function UsersAdmin() {
       // Selecting yourself alongside fifty others is an ordinary thing to do,
       // so drop your own row rather than refusing the whole batch — the backend
       // rejects it outright, and that 400 would strand the other forty-nine.
-      const { ids, skippedSelf } = excludeSelfFromBulkRoleChange(
-        currentUser?.id,
-        selectedIds,
-        users,
-        roleKey,
-      );
-      if (skippedSelf) setWarning(t("users.bulk.selfSkipped"));
+      const self = excludeSelfFromBulkRoleChange(currentUser?.id, selectedIds, users, roleKey);
+      // An account whose role the directory sets is refused by the API (the
+      // whole batch would fail), so it is left out the same way.
+      const { ids, skippedManaged } = excludeManagedFromBulkRoleChange(self.ids, users, roleKey);
+      const skipped = [
+        self.skippedSelf ? t("users.bulk.selfSkipped") : null,
+        skippedManaged > 0 ? t("users.bulk.managedSkipped", { count: skippedManaged }) : null,
+      ].filter((m): m is string => m !== null);
+      if (skipped.length > 0) setWarning(skipped.join(" "));
       if (ids.length === 0) {
         clearSelection();
         return;
@@ -441,7 +479,8 @@ export default function UsersAdmin() {
 
   // --- Create-user dialog ---
   const openCreateUser = () => {
-    setCreateUserForm(EMPTY_CREATE_USER);
+    // Start on the role the admin flagged as default, not a fixed one (#1388).
+    setCreateUserForm({ ...EMPTY_CREATE_USER, role: defaultRoleKey(roles) });
     setCreateUserError(null);
     setCreateUserOpen(true);
   };
@@ -509,9 +548,14 @@ export default function UsersAdmin() {
     const payload: Record<string, string> = {
       email: editForm.email.trim(),
       display_name: editForm.display_name.trim(),
-      role: editForm.role,
       auth_provider: editForm.auth_provider,
     };
+    // A directory-managed role is not ours to send: the identity provider may
+    // have changed it at a sign-in since this page loaded, and the API refuses
+    // the whole edit for a role it no longer holds.
+    if (!isRoleLockedInEdit(editingUser, editForm.auth_provider)) {
+      payload.role = editForm.role;
+    }
     if (editForm.password) {
       payload.password = editForm.password;
     }
@@ -607,7 +651,7 @@ export default function UsersAdmin() {
             label={role.label}
             sx={{
               bgcolor: role.color + "22",
-              color: role.color,
+              color: readable(role.color),
               fontWeight: 600,
               border: `1px solid ${role.color}44`,
             }}
@@ -616,7 +660,7 @@ export default function UsersAdmin() {
       }
       return <Chip size="small" label={roleKey} variant="outlined" />;
     },
-    [roleMap],
+    [roleMap, readable],
   );
 
   // Map invitations by email so we can flag invited users in the main grid.
@@ -706,7 +750,7 @@ export default function UsersAdmin() {
                 variant="body2"
                 noWrap
                 sx={{ flex: 1, minWidth: 0 }}
-                title={p.value}
+                onMouseEnter={titleWhenTruncated(p.value)}
               >
                 {p.value}
               </Typography>
@@ -815,6 +859,11 @@ export default function UsersAdmin() {
         width: 180,
         hide: !selectedColumns.has("role"),
         sortable: true,
+        // The role's label is the column's text — what the header filter, the
+        // sort and Show matching read (`displayColumns`). The value stays the
+        // role key, which the sidebar's Role filter holds.
+        valueFormatter: (p: { value?: string }) =>
+          p.value ? (roleMap.get(p.value)?.label ?? p.value) : "",
         cellRenderer: (p: { data?: User; value: string }) => {
           const u = p.data;
           if (!u) return null;
@@ -831,7 +880,7 @@ export default function UsersAdmin() {
                   size="small"
                   value={u.role}
                   onChange={(e) => updateRole(u.id, e.target.value)}
-                  disabled={isOwnRoleLocked(currentUser?.id, u)}
+                  disabled={isOwnRoleLocked(currentUser?.id, u) || isRoleManagedExternally(u)}
                   sx={{
                     minWidth: 120,
                     "& .MuiSelect-select": { py: 0.25 },
@@ -844,7 +893,7 @@ export default function UsersAdmin() {
                         label={r.label}
                         sx={{
                           bgcolor: r.color + "22",
-                          color: r.color,
+                          color: readable(r.color),
                           fontWeight: 600,
                           border: `1px solid ${r.color}44`,
                           pointerEvents: "none",
@@ -862,7 +911,7 @@ export default function UsersAdmin() {
                         label={r.label}
                         sx={{
                           bgcolor: r.color + "22",
-                          color: r.color,
+                          color: readable(r.color),
                           fontWeight: 600,
                           border: `1px solid ${r.color}44`,
                           pointerEvents: "none",
@@ -877,7 +926,7 @@ export default function UsersAdmin() {
                         label={roleMap.get(u.role)!.label}
                         sx={{
                           bgcolor: roleMap.get(u.role)!.color + "22",
-                          color: roleMap.get(u.role)!.color,
+                          color: readable(roleMap.get(u.role)!.color),
                           fontWeight: 600,
                           border: `1px solid ${roleMap.get(u.role)!.color}44`,
                           pointerEvents: "none",
@@ -886,7 +935,14 @@ export default function UsersAdmin() {
                     </MenuItem>
                   )}
                 </Select>
-                {isOwnRoleLocked(currentUser?.id, u) && (
+                {isRoleManagedExternally(u) && (
+                  <Tooltip title={t("users.roleManagedExternally")}>
+                    <span style={{ display: "inline-flex", alignItems: "center" }}>
+                      <MaterialSymbol icon="sync_lock" size={18} />
+                    </span>
+                  </Tooltip>
+                )}
+                {isOwnRoleLocked(currentUser?.id, u) && !isRoleManagedExternally(u) && (
                   <Tooltip title={t("users.selfRoleLockedTooltip")}>
                     <span style={{ display: "inline-flex", alignItems: "center" }}>
                       <MaterialSymbol icon="lock" size={18} />
@@ -912,6 +968,12 @@ export default function UsersAdmin() {
         width: 140,
         hide: !selectedColumns.has("auth"),
         sortable: true,
+        // The cell reads one of three things, and one of them (Pending setup)
+        // is not in `auth_provider`; the value is that three-way token and the
+        // formatter its label, so the filter sees what the chip says.
+        valueGetter: (p: { data?: User }) => (p.data ? authMethodOf(p.data) : ""),
+        valueFormatter: (p: { value?: string }) =>
+          p.value ? t(AUTH_METHOD_LABEL_KEYS[p.value as AuthMethodToken]) : "",
         cellRenderer: (p: { data?: User }) => {
           const u = p.data;
           if (!u) return null;
@@ -943,6 +1005,8 @@ export default function UsersAdmin() {
         sortable: true,
         valueGetter: (p: { data?: User }) =>
           p.data ? userStatus(p.data) : "inactive",
+        valueFormatter: (p: { value?: string }) =>
+          p.value ? t(USER_STATUS_LABEL_KEYS[p.value as UserStatusToken]) : "",
         cellRenderer: (p: { data?: User }) => {
           const u = p.data;
           if (!u) return null;
@@ -1035,12 +1099,18 @@ export default function UsersAdmin() {
       handleResendInvitationRow,
       handleDeleteInvitation,
       handleUnlock,
+      readable,
     ],
   );
 
   const columnDefs = useMemo<ColDef<User>[]>(
-    () => columnOrder.applyOrder(columnFreeze.applyFrozen(rawColumnDefs)),
-    [rawColumnDefs, columnFreeze, columnOrder],
+    () =>
+      columnOrder.applyOrder(
+        columnFreeze.applyFrozen(
+          columnWidths.applyWidths(displayColumns(rawColumnDefs, { locale: i18n.language })),
+        ),
+      ),
+    [rawColumnDefs, columnFreeze, columnOrder, columnWidths, i18n.language],
   );
 
   // Feeds the Columns tab's "Column order" section. NOTE the two id spaces:
@@ -1065,6 +1135,13 @@ export default function UsersAdmin() {
   );
 
   // "Show matching" also selects the value in the filter sidebar.
+  //
+  // Status and auth are facet-only (`columnFilter: false`; auth's non-SSO
+  // chips are the exception, see below): their chips render
+  // the *translated* label, so an equals filter on that text would be stranded
+  // by a locale switch, while the facet keys on the raw token and filters the
+  // rows on its own. The role mirrors into both: its label is the role's own
+  // admin-entered name, the same in every language.
   const filtersRef = useRef(filters);
   filtersRef.current = filters;
   const facetBindings = useMemo(
@@ -1078,13 +1155,20 @@ export default function UsersAdmin() {
         // ("active" / "invited" / "inactive").
         get: () => filtersRef.current.statuses,
         set: (v) => setFilters((p) => ({ ...p, statuses: v as UserFilters["statuses"] })),
+        columnFilter: false,
       }),
       auth_provider: arrayFacetBinding<User>({
-        // The facet is a two-way split; every non-SSO provider is "local".
-        toFacetValue: (ctx) =>
-          ctx.filterValue ? (String(ctx.filterValue) === "sso" ? "sso" : "local") : null,
+        // The facet is a two-way split (SSO / local, where local is every
+        // non-SSO account, a pending setup included) and the cell a
+        // three-way token. Only SSO maps onto the facet; a "Pending setup" or
+        // "Local" chip maps to no facet value, so Show matching falls back to
+        // a plain column filter on the label the chip shows — selecting the
+        // facet's "local" would list pending accounts as well. Read from the
+        // raw token: the filter value is that label.
+        toFacetValue: (ctx) => (ctx.rawValue === "sso" ? "sso" : null),
         get: () => filtersRef.current.authMethods,
         set: (v) => setFilters((p) => ({ ...p, authMethods: v as UserFilters["authMethods"] })),
+        columnFilter: false,
       }),
     }),
     [],
@@ -1120,6 +1204,8 @@ export default function UsersAdmin() {
   );
 
   const isEditingSsoUser = editForm.auth_provider === "sso";
+  // The server judges the lock on the account's sign-in method after the edit.
+  const editRoleManaged = isRoleLockedInEdit(editingUser, editForm.auth_provider);
 
   // Sidebar render — extracted so we can reuse it in Drawer + inline
   const renderSidebar = (collapsed: boolean) => (
@@ -1140,6 +1226,8 @@ export default function UsersAdmin() {
       frozenColumns={columnFreeze.frozenColumns}
       onToggleFrozen={columnFreeze.toggleFrozen}
       onResetColumns={handleResetColumns}
+      hasCustomColumnWidths={columnWidths.hasCustomWidths}
+      onResetColumnWidths={columnWidths.resetWidths}
       columnOrderItems={columnOrderItems}
       columnOrder={columnOrder.orderedIds}
       onColumnOrderChange={setColumnOrderIds}
@@ -1283,11 +1371,12 @@ export default function UsersAdmin() {
                   gridApiRef.current = params.api;
                 }}
                 onDragStopped={handleDragStopped}
+                onColumnResized={columnWidths.onColumnResized}
                 onSelectionChanged={(e: { api: GridApi<User> }) => {
                   const rows = e.api.getSelectedRows();
                   setSelectedIds(rows.map((r) => r.id));
                 }}
-                overlayNoRowsTemplate={`<span style="padding: 12px;">${t("users.noUsers")}</span>`}
+                overlayNoRowsTemplate={`<span style="padding: 12px;">${escapeHtml(t("users.noUsers"))}</span>`}
                 {...cellMenu.gridProps}
               />
             </Box>
@@ -1391,7 +1480,7 @@ export default function UsersAdmin() {
                           label={r.label}
                           sx={{
                             bgcolor: r.color + "22",
-                            color: r.color,
+                            color: readable(r.color),
                             fontWeight: 600,
                             border: `1px solid ${r.color}44`,
                             pointerEvents: "none",
@@ -1474,13 +1563,21 @@ export default function UsersAdmin() {
                     <Select
                       label={t("users.edit.authMethod")}
                       value={editForm.auth_provider}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const authProvider = e.target.value as string;
                         setEditForm((p) => ({
                           ...p,
-                          auth_provider: e.target.value as string,
+                          auth_provider: authProvider,
                           password: "",
-                        }))
-                      }
+                          // Back on SSO, a directory-managed role is locked
+                          // again: restore the stored one so the save is not
+                          // refused for a change the picker no longer shows.
+                          role:
+                            editingUser && isRoleLockedInEdit(editingUser, authProvider)
+                              ? editingUser.role
+                              : p.role,
+                        }));
+                      }}
                     >
                       <MenuItem value="local">{t("users.auth.local")}</MenuItem>
                       <MenuItem value="sso">{t("users.auth.sso")}</MenuItem>
@@ -1507,7 +1604,10 @@ export default function UsersAdmin() {
                 <FormControl
                   fullWidth
                   size="small"
-                  disabled={!!editingUser && isOwnRoleLocked(currentUser?.id, editingUser)}
+                  disabled={
+                    (!!editingUser && isOwnRoleLocked(currentUser?.id, editingUser)) ||
+                    editRoleManaged
+                  }
                 >
                   <InputLabel>{t("users.columns.role")}</InputLabel>
                   <Select
@@ -1527,7 +1627,7 @@ export default function UsersAdmin() {
                           label={r.label}
                           sx={{
                             bgcolor: r.color + "22",
-                            color: r.color,
+                            color: readable(r.color),
                             fontWeight: 600,
                             border: `1px solid ${r.color}44`,
                             pointerEvents: "none",
@@ -1542,7 +1642,7 @@ export default function UsersAdmin() {
                           label={roleMap.get(editForm.role)!.label}
                           sx={{
                             bgcolor: roleMap.get(editForm.role)!.color + "22",
-                            color: roleMap.get(editForm.role)!.color,
+                            color: readable(roleMap.get(editForm.role)!.color),
                             fontWeight: 600,
                             border: `1px solid ${roleMap.get(editForm.role)!.color}44`,
                             pointerEvents: "none",
@@ -1551,9 +1651,14 @@ export default function UsersAdmin() {
                       </MenuItem>
                     )}
                   </Select>
-                  {!!editingUser && isOwnRoleLocked(currentUser?.id, editingUser) && (
-                    <FormHelperText>{t("users.selfRoleLockedTooltip")}</FormHelperText>
+                  {editRoleManaged && (
+                    <FormHelperText>{t("users.roleManagedExternally")}</FormHelperText>
                   )}
+                  {!editRoleManaged &&
+                    !!editingUser &&
+                    isOwnRoleLocked(currentUser?.id, editingUser) && (
+                      <FormHelperText>{t("users.selfRoleLockedTooltip")}</FormHelperText>
+                    )}
                 </FormControl>
                 {editForm.role && roleMap.get(editForm.role)?.is_archived && (
                   <Alert severity="warning" variant="outlined">

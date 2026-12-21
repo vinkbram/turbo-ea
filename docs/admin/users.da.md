@@ -14,7 +14,7 @@ Brugerlisten er et **AG Grid** (samme Quartz-layout som bruges på siden [Lager]
 | **E-mail** | E-mailadresse (bruges til login) |
 | **Rolle** | Tildelt rolle (kan vælges inline via dropdown) |
 | **Auth** | Autentificeringsmetode: "Local", "SSO", "SSO + Password" eller "Pending Setup" |
-| **Sidste login** | Dato og tidspunkt for brugerens seneste login. Viser "—", hvis brugeren aldrig har logget ind |
+| **Sidste login** | Dato og tidspunkt for brugerens seneste login eller seneste brug af en logget ind-session (en session, der er åben i browseren, fornyer sig selv hvert par minutter). Viser "—", hvis brugeren aldrig har logget ind. |
 | **Status** | Aktiv eller Deaktiveret |
 | **Handlinger** | Rediger, aktivér/deaktivér eller slet brugeren |
 
@@ -29,7 +29,7 @@ En to-faneblads-sidebar (**Filtre** og **Kolonner**) sidder til venstre for gitt
 - **Kun afventende adgangskodeopsætning** — hurtig omskifter til at finde inviterede brugere, der endnu ikke har gennemført onboarding.
 - Fanebladet **Kolonner** — vis/skjul individuelle kolonner.
 
-Filtertilstand, synlige kolonner, sidebarens bredde og dens sammenklappede tilstand gemmes **pr. bruger** i `localStorage` under nøglen `turboea_usersAdmin` — de overlever logout og sidegenindlæsninger.
+Filtertilstand, synlige kolonner, kolonnebredder, sidebarens bredde og dens sammenklappede tilstand gemmes **pr. bruger** i `localStorage` under nøglen `turboea_usersAdmin` — de overlever logout og sidegenindlæsninger. **Nulstil** → **Nulstil bredder** under fanen **Kolonner** sætter alle kolonner tilbage til standardbredden, og en celle, hvis tekst er afskåret, viser hele teksten, når du holder musen over den.
 
 #### Oprettelse af en bruger
 
@@ -38,7 +38,7 @@ Filtertilstand, synlige kolonner, sidebarens bredde og dens sammenklappede tilst
    - **Visningsnavn** (påkrævet): Brugerens fulde navn
    - **E-mail** (påkrævet): E-mailadressen, de vil bruge til at logge ind
    - **Adgangskode** (valgfrit): Lad feltet være tomt, så brugeren selv vælger sin adgangskode ved første login. Hvis SSO er aktiveret, kan en bruger uden adgangskode i stedet logge ind via deres SSO-udbyder
-   - **Rolle**: Vælg den rolle, der skal tildeles (Admin, Member, Viewer eller en hvilken som helst brugerdefineret rolle)
+   - **Rolle**: Vælg den rolle, der skal tildeles (Admin, Member, Viewer eller en hvilken som helst brugerdefineret rolle). Rollen markeret som **Standard** på fanen **Roller** er forvalgt.
    - **Send invitationsmail**: Sæt flueben her for at sende en e-mailnotifikation til brugeren med login-instruktioner
 3. Klik på **Opret bruger** for at oprette kontoen.
 
@@ -78,6 +78,8 @@ Brug række-checkboksene i brugergittret til at vælge flere brugere på én gan
 - **Slet** — slet permanent de valgte brugere (kun deaktiverede brugere fjernes; aktive brugere i udvælgelsen springes over med en forklaring)
 
 Vagten "sidste admin" gælder: bulk-rolleændringer, der ville efterlade nul aktive admins, afvises, og det samme gælder for deaktivering eller sletning af den sidste admin. Af samme grund springes din egen konto over ved bulk-rolleændringer og bulk-deaktivering.
+
+Sletning af en bruger, enkeltvis eller i bulk, fjerner også brugeren fra alle kort, hvor vedkommende har en interessentrolle. Hver fjernelse registreres på kortets fane **Historik**, og kortets datakvalitetsscore genberegnes straks — et kort, hvis eneste indehaver af en [påkrævet interessentrolle](metamodel.md#required-stakeholder-roles) blev slettet, mangler derefter den rolle.
 
 #### Import af brugere fra et regneark
 
@@ -121,6 +123,10 @@ Fanebladet **Roller** giver mulighed for at administrere applikationsroller. Hve
 | **Viewer** | Skrivebeskyttet adgang på tværs af alle områder |
 
 Brugerdefinerede roller kan oprettes med granulær tilladelseskontrol over lager, relationer, interessenter, kommentarer, dokumenter, diagrammer, BPM, rapporter og mere.
+
+Én rolle kan markeres som **standardrolle**. Alle nye konti starter på den: brugere, der registrerer sig eller logger ind første gang via SSO, brugere inviteret fra et korts fane **Interessenter**, og den forvalgte rolle i dialogen **Opret bruger**. En rolle med fuld administrativ adgang kan ikke være standardrollen.
+
+**Kommentér arkitekturbeslutninger** (`adr.comment`) og **Kommentér SoAW-dokumenter** (`soaw.comment`) lader en rolle oprette, besvare, løse og genåbne tråde i diskussionen om en beslutning eller en Statement of Architecture Work. Begge er slået til for rollerne Admin, BPM Admin og Member og slået fra for Viewer; på en opgraderet installation har hver eksisterende rolle, der allerede kunne redigere eller underskrive disse dokumenter, fået dem. Et dokuments underskrivere kan altid kommentere det, uanset deres rolle. Se [Diskussion](../guide/grc.md#decision-discussion).
 
 Tilladelsen **Administrer dashboards på startsiden** (`admin.dashboards`, som standard givet til Admin-rollen) lader en rolle tilpasse startsiden: redigere widgets og layout for alle dashboards, oprette, duplikere, skjule, omarrangere, nulstille og slette dashboards og vælge, hvilke roller der ser hvert enkelt. At se et dashboard kræver ingen særlig tilladelse — hver widget på det kræver stadig sin egen (for eksempel `reports.ea_dashboard` for diagrammerne i Oversigt). Se [Tilpasning af dashboards](../guide/dashboard.md#customizing-dashboards).
 

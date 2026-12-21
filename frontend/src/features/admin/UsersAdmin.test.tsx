@@ -8,13 +8,14 @@
  * closures, so the tests render one cell at a time through `renderCell` and
  * drive it the way a user would.
  */
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import i18n from "@/i18n";
 import { mockApi } from "@/test/apiMock";
 import { gridStub } from "@/test/agGridStub";
 import { installConfirm } from "@/test/dom";
+import { expectDisplayTextContract } from "@/test/displayTextContract";
 import { USERS, ADMIN_USER, MEMBER_USER, VIEWER_USER, INACTIVE_USER } from "@/test/fixtures/metamodel";
 import { setViewportWidth } from "@/test/matchMedia";
 import { adminUser, renderWithProviders } from "@/test/render";
@@ -67,9 +68,12 @@ vi.mock("./UsersFilterSidebar", async () => {
       <button type="button" data-testid="sb-columns" onClick={() => p.onSelectedColumnsChange(new Set(["name", "email"]))} />
       <button type="button" data-testid="sb-reset-columns" onClick={() => p.onResetColumns?.()} />
       <button type="button" data-testid="sb-width" onClick={() => p.onWidthChange(333)} />
+      <button type="button" data-testid="sb-reset-widths" onClick={() => p.onResetColumnWidths?.()} />
+      <span data-testid="sb-custom-widths">{String(p.hasCustomColumnWidths)}</span>
       <button type="button" data-testid="sb-freeze-email" onClick={() => p.onToggleFrozen("email")} />
       <span data-testid="sb-frozen">{Array.from(p.frozenColumns).join(",")}</span>
       <span data-testid="sb-order">{p.columnOrderItems.map((c) => c.colId).join(",")}</span>
+      <span data-testid="sb-auth-methods">{JSON.stringify(p.filters.authMethods)}</span>
     </div>
   );
   return { ...actual, default: Stub };
@@ -184,6 +188,17 @@ const LEGACY_USER: User = {
 
 const PAGE_USERS: User[] = [...USERS, INVITED_USER, LEGACY_USER];
 
+/** An SSO account whose role the directory role map sets at every sign-in. */
+const MANAGED_USER: User = {
+  id: "00000000-0000-4000-8000-00000000a007",
+  email: "managed@test.local",
+  display_name: "Managed Person",
+  role: "member",
+  is_active: true,
+  auth_provider: "sso",
+  role_managed_externally: true,
+};
+
 const INVITATIONS: SsoInvitation[] = [
   { id: "inv-1", email: "Invited@Test.local", role: "viewer", created_at: "2026-02-01T00:00:00Z" },
 ];
@@ -293,6 +308,20 @@ describe("UsersAdmin — load", () => {
     expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
   });
 
+  it("escapes the empty-grid text it hands the grid as HTML", async () => {
+    const original = i18n.t("admin:users.noUsers");
+    i18n.addResource("en", "admin", "users.noUsers", "<img src=x onerror=alert(1)> & co");
+    try {
+      renderPage();
+      await loaded();
+      expect(gridStub.lastProps().overlayNoRowsTemplate).toBe(
+        '<span style="padding: 12px;">&lt;img src=x onerror=alert(1)&gt; &amp; co</span>',
+      );
+    } finally {
+      i18n.addResource("en", "admin", "users.noUsers", original);
+    }
+  });
+
   it("builds the default column set with the name column frozen", async () => {
     renderPage();
     await loaded();
@@ -369,6 +398,192 @@ describe("UsersAdmin — load", () => {
     expect(gridStub.colDef("is_active").cellRenderer({ data: undefined })).toBeNull();
     expect(gridStub.colDef("role").cellRenderer({ data: undefined })).toBeNull();
     expect(gridStub.colDef("display_name").cellRenderer({ data: undefined })).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Display text: what the header filter, the sort and Show matching read (#1470)
+// ---------------------------------------------------------------------------
+
+describe("UsersAdmin — display text", () => {
+  it("filters every column on the text its cell shows", async () => {
+    renderPage();
+    await loaded();
+    expectDisplayTextContract(gridStub.colDefs(), gridStub.rows(), {
+      skip: {
+        pending_setup:
+          "an icon-only boolean: AG Grid infers a true / false filter for it, there is no text to type",
+      },
+    });
+  });
+
+  it("shows, filters and sorts the role by its label, falling back to the key", async () => {
+    renderPage();
+    await loaded();
+    const role = gridStub.colDef("role");
+    expect(role.valueFormatter({ value: "member" })).toBe("Member");
+    expect(role.valueFormatter({ value: "ghost" })).toBe("ghost");
+    expect(role.valueFormatter({ value: undefined })).toBe("");
+    expect(role.valueFormatter({ value: "" })).toBe("");
+    expect(role.filterValueGetter({ data: MEMBER_USER })).toBe("Member");
+    expect(role.filterValueGetter({ data: VIEWER_USER })).toBe("Viewer");
+  });
+
+  it("reads the auth column as the three-way token and filters on its chip's label", async () => {
+    renderPage();
+    await loaded();
+    const auth = gridStub.colDef("auth_provider");
+    expect(auth.valueGetter({ data: INVITED_USER })).toBe("sso");
+    expect(auth.valueGetter({ data: LEGACY_USER })).toBe("pending");
+    expect(auth.valueGetter({ data: MEMBER_USER })).toBe("local");
+    expect(auth.valueGetter({ data: undefined })).toBe("");
+    expect(auth.valueFormatter({ value: "sso" })).toBe(t("admin:users.auth.sso"));
+    expect(auth.valueFormatter({ value: "pending" })).toBe(t("admin:users.auth.pendingSetup"));
+    expect(auth.valueFormatter({ value: "local" })).toBe(t("admin:users.auth.local"));
+    expect(auth.valueFormatter({ value: "" })).toBe("");
+    expect(auth.valueFormatter({ value: undefined })).toBe("");
+    expect(auth.filterValueGetter({ data: LEGACY_USER })).toBe(t("admin:users.auth.pendingSetup"));
+  });
+
+  it("filters the status column on its chip's label", async () => {
+    renderPage();
+    await loaded();
+    const status = gridStub.colDef("is_active");
+    expect(status.valueFormatter({ value: "active" })).toBe(t("admin:users.status.active"));
+    expect(status.valueFormatter({ value: "invited" })).toBe(t("admin:users.status.invited"));
+    expect(status.valueFormatter({ value: "inactive" })).toBe(t("admin:users.status.disabled"));
+    expect(status.valueFormatter({ value: "" })).toBe("");
+    expect(status.valueFormatter({ value: undefined })).toBe("");
+    expect(status.filterValueGetter({ data: INVITED_USER })).toBe(t("admin:users.status.invited"));
+    expect(status.filterValueGetter({ data: INACTIVE_USER })).toBe(
+      t("admin:users.status.disabled"),
+    );
+  });
+
+  /** Right-click a cell and pick `item`; `rawValue` overrides the cell's raw value. */
+  async function pickFromCellMenu(
+    user: ReturnType<typeof renderPage>["user"],
+    colId: string,
+    row: User,
+    item: string,
+    rawValue?: unknown,
+  ) {
+    const props = gridStub.lastProps();
+    const def = { ...props.defaultColDef, ...gridStub.colDef(colId) };
+    const column = { getColId: () => colId, getColDef: () => def };
+    await act(async () => {
+      // The page keeps the api `onGridReady` hands it.
+      const { api } = gridStub.fire("gridReady");
+      if (rawValue !== undefined) {
+        const real = api.getCellValue;
+        vi.spyOn(api, "getCellValue").mockImplementation((p: { useFormatter?: boolean }) =>
+          p.useFormatter ? real(p) : rawValue,
+        );
+      }
+      props.onCellContextMenu({ column, node: { data: row }, event: { clientX: 10, clientY: 10 } });
+    });
+    const menu = await screen.findByRole("menu");
+    await user.click(within(menu).getByText(item));
+  }
+
+  /** Right-click an auth cell and pick Show matching; `rawValue` overrides the cell's raw value. */
+  const showMatchingOnAuth = (
+    user: ReturnType<typeof renderPage>["user"],
+    row: User,
+    rawValue?: unknown,
+  ) => pickFromCellMenu(user, "auth_provider", row, t("common:grid.showMatching"), rawValue);
+
+  it("Show matching on an SSO auth cell sets the auth facet alone", async () => {
+    const { user } = renderPage();
+    await loaded();
+    expect(screen.getByTestId("sb-auth-methods")).toHaveTextContent("[]");
+    // The SSO chip's label is not the token "sso": only the raw value maps to the facet.
+    await showMatchingOnAuth(user, INVITED_USER);
+    await waitFor(() => expect(screen.getByTestId("sb-auth-methods")).toHaveTextContent('["sso"]'));
+    // Facet-only: the chip's label is translated, so no column filter is written.
+    expect(gridStub.api().getFilterModel()).toEqual({});
+  });
+
+  it.each([
+    // The facet's "local" is every non-SSO account, pending or not: selecting
+    // it would list both, so these chips filter the column on their own label.
+    ["a pending setup", LEGACY_USER, "admin:users.auth.pendingSetup"],
+    ["a local account", MEMBER_USER, "admin:users.auth.local"],
+  ])(
+    "Show matching on the auth cell of %s filters the column on its label, not the facet",
+    async (_label, row, labelKey) => {
+      const { user } = renderPage();
+      await loaded();
+      await showMatchingOnAuth(user, row);
+      await waitFor(() =>
+        expect(gridStub.api().getFilterModel()).toEqual({
+          auth_provider: { filterType: "text", type: "equals", filter: t(labelKey) },
+        }),
+      );
+      expect(screen.getByTestId("sb-auth-methods")).toHaveTextContent("[]");
+    },
+  );
+
+  it("Show matching on a status cell narrows the rows through the facet alone, and Clear undoes it", async () => {
+    const { user } = renderPage();
+    await loaded();
+    await pickFromCellMenu(user, "is_active", INACTIVE_USER, t("common:grid.showMatching"));
+    await loaded(1);
+    expect(rowById(INACTIVE_USER.id)).toBeDefined();
+    expect(gridStub.api().getFilterModel()).toEqual({});
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+    await pickFromCellMenu(user, "is_active", INACTIVE_USER, t("common:grid.clearFilter"));
+    await loaded();
+    expect(gridStub.api().getFilterModel()).toEqual({});
+  });
+
+  it("Show matching on a role mirrors the role's own name into a column filter", async () => {
+    const { user } = renderPage();
+    await loaded();
+    await pickFromCellMenu(user, "role", MEMBER_USER, t("common:grid.showMatching"));
+    await loaded(PAGE_USERS.filter((u) => u.role === "member").length);
+    expect((gridStub.rows() as User[]).every((u) => u.role === "member")).toBe(true);
+    expect(gridStub.api().getFilterModel()).toEqual({
+      role: { filterType: "text", type: "equals", filter: "Member" },
+    });
+  });
+
+  it("sorts labels in the UI language, re-collating when the language changes", async () => {
+    renderPage();
+    await loaded();
+    // Danish sorts "Å" after "Z"; German files it with "A".
+    try {
+      await act(async () => {
+        await i18n.changeLanguage("da");
+      });
+      expect(gridStub.colDef("role").comparator("Åse", "Zed")).toBe(1);
+      await act(async () => {
+        await i18n.changeLanguage("de");
+      });
+      expect(gridStub.colDef("role").comparator("Åse", "Zed")).toBe(-1);
+    } finally {
+      await act(async () => {
+        await i18n.changeLanguage("en");
+      });
+    }
+  });
+
+  it("reads the raw token, not the label the filter holds", async () => {
+    const { user } = renderPage();
+    await loaded();
+    // The local row's filter text is the Local label; its raw value says sso.
+    await showMatchingOnAuth(user, MEMBER_USER, "sso");
+    await waitFor(() =>
+      expect(screen.getByTestId("sb-auth-methods")).toHaveTextContent('["sso"]'),
+    );
+  });
+
+  it("a blank auth value sets no auth facet", async () => {
+    const { user } = renderPage();
+    await loaded();
+    await showMatchingOnAuth(user, MEMBER_USER, "");
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+    expect(screen.getByTestId("sb-auth-methods")).toHaveTextContent("[]");
   });
 });
 
@@ -679,6 +894,44 @@ describe("UsersAdmin — create user", () => {
     expect(mockApi.callsOf("get", "/users/invitations")).toHaveLength(2);
   });
 
+  async function createWithUntouchedRole(roles: AppRole[]) {
+    mockApi.on("get", "/roles", roles);
+    mockApi.on("post", "/users", (_p, body) => ({
+      id: "00000000-0000-4000-8000-00000000a997",
+      ...(body as object),
+      is_active: true,
+    }));
+    const { user } = renderPage();
+    await loaded();
+    const dialog = await openCreate(user);
+    const shown = within(dialog).getByRole("combobox").textContent;
+
+    await user.type(within(dialog).getByLabelText(/Display Name/), "Default Person");
+    await user.type(within(dialog).getByLabelText(/^Email/), "default@test.local");
+    await user.click(within(dialog).getByRole("button", { name: named(t("admin:users.createUser")) }));
+    await waitFor(() => expect(mockApi.callsOf("post", "/users")).toHaveLength(1));
+    return { shown, body: mockApi.callsOf("post", "/users")[0].body as { role: string } };
+  }
+
+  it("pre-selects the role flagged as default and posts it (#1388)", async () => {
+    const { shown, body } = await createWithUntouchedRole([
+      role({ key: "admin", label: "Admin", is_system: true }),
+      role({ key: "member", label: "Member" }),
+      role({ key: "viewer", label: "Viewer", is_default: true }),
+    ]);
+    expect(shown).toBe("Viewer");
+    expect(body.role).toBe("viewer");
+  });
+
+  it("pre-selects member when no role is flagged as default", async () => {
+    const { shown, body } = await createWithUntouchedRole([
+      role({ key: "member", label: "Member" }),
+      role({ key: "viewer", label: "Viewer" }),
+    ]);
+    expect(shown).toBe("Member");
+    expect(body.role).toBe("member");
+  });
+
   it("sends a null password and no email when the boxes are left blank / unticked", async () => {
     mockApi.on("post", "/users", (_p, body) => ({
       id: "00000000-0000-4000-8000-00000000a998",
@@ -857,14 +1110,16 @@ describe("UsersAdmin — bulk actions", () => {
     expect(body.ids).not.toContain(ADMIN_USER.id);
     expect(body.ids).toHaveLength(PAGE_USERS.length - 1);
 
-    const alerts = await screen.findAllByRole("alert");
-    expect(alerts.map((a) => a.textContent)).toEqual(
-      expect.arrayContaining([
-        t("admin:users.bulk.selfSkipped"),
-        t("admin:users.bulk.changeRoleSuccess", { count: PAGE_USERS.length - 1 }),
-      ]),
+    // The self-skip notice can show before the write's answer adds its own.
+    await waitFor(() =>
+      expect(screen.getAllByRole("alert").map((a) => a.textContent)).toEqual(
+        expect.arrayContaining([
+          t("admin:users.bulk.selfSkipped"),
+          t("admin:users.bulk.changeRoleSuccess", { count: PAGE_USERS.length - 1 }),
+        ]),
+      ),
     );
-    expect(rowById(MEMBER_USER.id)?.role).toBe("viewer");
+    await waitFor(() => expect(rowById(MEMBER_USER.id)?.role).toBe("viewer"));
     expect(rowById(ADMIN_USER.id)?.role).toBe("admin");
     // The selection is cleared after the write.
     expect(screen.queryByText(t("admin:users.bulk.selected", { count: PAGE_USERS.length }))).not.toBeInTheDocument();
@@ -1155,5 +1410,418 @@ describe("UsersAdmin — filters, columns and persisted prefs", () => {
 
     await user.click(screen.getByTestId("sb-collapse"));
     await waitFor(() => expect(screen.queryByTestId("users-sidebar")).not.toBeInTheDocument());
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Column widths (#1514) and cut-off name hover
+// ---------------------------------------------------------------------------
+
+/** A finished resize the grid reports, from `source`, of one column to `width`. */
+function resize(colId: string, width: number, source = "uiColumnResized", extra: Record<string, unknown> = {}) {
+  const column = { getColId: () => colId, getActualWidth: () => width };
+  act(() => {
+    gridStub.fire("columnResized", { source, finished: true, columns: [column], ...extra });
+  });
+  return column;
+}
+
+const storedPrefs = () => JSON.parse(localStorage.getItem(LS_KEY)!);
+
+describe("UsersAdmin — column widths", () => {
+  it("stamps a user resize onto the colDef and stores it under the grid's colId", async () => {
+    renderPage();
+    await loaded();
+    expect(screen.getByTestId("sb-custom-widths")).toHaveTextContent("false");
+
+    // The chooser calls this column `status`; the grid, and the width, `is_active`.
+    resize("is_active", 210);
+    await waitFor(() => expect(gridStub.colDef("is_active").width).toBe(210));
+    expect(gridStub.colDef("is_active").flex).toBeNull();
+    expect(storedPrefs().columnWidths).toEqual({ is_active: 210 });
+    expect(screen.getByTestId("sb-custom-widths")).toHaveTextContent("true");
+
+    // A flex column stops flexing at the width the user gave it.
+    resize("email", 260);
+    await waitFor(() => expect(gridStub.colDef("email").width).toBe(260));
+    expect(gridStub.colDef("email").flex).toBeNull();
+    expect(storedPrefs().columnWidths).toEqual({ is_active: 210, email: 260 });
+  });
+
+  it("records a double-click auto-size too", async () => {
+    renderPage();
+    await loaded();
+    resize("locale", 95, "autosizeColumns");
+    await waitFor(() => expect(storedPrefs().columnWidths).toEqual({ locale: 95 }));
+  });
+
+  it.each(["flex", "api", "sizeColumnsToFit"])("records nothing for a %s resize", async (source) => {
+    renderPage();
+    await loaded();
+    resize("email", 260, source);
+    await act(async () => {});
+    expect(gridStub.colDef("email").flex).toBe(1.2);
+    expect(gridStub.colDef("email").width).toBeUndefined();
+    expect(storedPrefs().columnWidths).toEqual({});
+  });
+
+  it("records nothing for a flexing neighbour a keyboard resize reflowed", async () => {
+    renderPage();
+    await loaded();
+    const email = { getColId: () => "email", getActualWidth: () => 300 };
+    const role = { getColId: () => "role", getActualWidth: () => 220 };
+    act(() => {
+      gridStub.fire("columnResized", {
+        source: "uiColumnResized",
+        finished: true,
+        columns: [role, email],
+        flexColumns: [email],
+      });
+    });
+    await waitFor(() => expect(storedPrefs().columnWidths).toEqual({ role: 220 }));
+    // Read the neighbour from the rebuild that stamped `role`, not the colDefs before it.
+    await waitFor(() => {
+      expect(gridStub.colDef("role").width).toBe(220);
+      expect(gridStub.colDef("email").flex).toBe(1.2);
+    });
+  });
+
+  it("applies a stored width on mount, keeps it across a remount, and leaves every other pref as stored", async () => {
+    const prefs = {
+      filters: { search: "", roles: [], statuses: [], authMethods: [], invited: false },
+      columns: ["name", "email", "role", "status", "locale"],
+      frozenColumns: ["display_name", "email"],
+      // The full set, as `useColumnOrder` stores it once reconciled.
+      columnOrder: [
+        "display_name",
+        "role",
+        "auth_provider",
+        "email",
+        "is_active",
+        "last_login",
+        "created_at",
+        "locale",
+        "pending_setup",
+      ],
+      columnWidths: { email: 240, is_active: 175 },
+      sidebarWidth: 310,
+      sidebarCollapsed: true,
+    };
+    localStorage.setItem(LS_KEY, JSON.stringify(prefs));
+    const first = renderPage();
+    await loaded();
+    expect(gridStub.colDef("email").width).toBe(240);
+    expect(gridStub.colDef("email").flex).toBeNull();
+    expect(gridStub.colDef("is_active").width).toBe(175);
+    // An untouched flex column keeps flexing.
+    expect(gridStub.colDef("display_name").flex).toBe(1);
+    expect(screen.getByTestId("sb-custom-widths")).toHaveTextContent("true");
+    await waitFor(() => expect(storedPrefs()).toEqual(prefs));
+
+    first.unmount();
+    gridStub.reset();
+    renderPage();
+    await loaded();
+    expect(gridStub.colDef("email").width).toBe(240);
+    expect(gridStub.colDef("is_active").width).toBe(175);
+    expect(storedPrefs()).toEqual(prefs);
+  });
+
+  it("drops a malformed stored widths value before it reaches the grid", async () => {
+    localStorage.setItem(
+      LS_KEY,
+      JSON.stringify({ columnWidths: { email: "wide", locale: -3, role: 222, "ag-Grid-SelectionColumn": 50 } }),
+    );
+    renderPage();
+    await loaded();
+    expect(gridStub.colDef("role").width).toBe(222);
+    expect(gridStub.colDef("email").width).toBeUndefined();
+    expect(gridStub.colDef("email").flex).toBe(1.2);
+    expect(gridStub.colDef("locale").width).toBe(100);
+    await waitFor(() => expect(storedPrefs().columnWidths).toEqual({ role: 222 }));
+  });
+
+  it("reads a widths value that is not a map as no widths", async () => {
+    localStorage.setItem(LS_KEY, JSON.stringify({ columnWidths: [300, 400] }));
+    renderPage();
+    await loaded();
+    expect(gridStub.colDef("email").flex).toBe(1.2);
+    expect(screen.getByTestId("sb-custom-widths")).toHaveTextContent("false");
+    await waitFor(() => expect(storedPrefs().columnWidths).toEqual({}));
+  });
+
+  it("keeps a width through a column toggle, a roles reload and an invitations reload", async () => {
+    const { user } = renderPage();
+    await loaded();
+    resize("email", 260);
+    await waitFor(() => expect(gridStub.colDef("email").width).toBe(260));
+
+    await user.click(screen.getByTestId("sb-columns"));
+    await waitFor(() => expect(gridStub.colDef("role").hide).toBe(true));
+    expect(gridStub.colDef("email").width).toBe(260);
+    expect(gridStub.colDef("email").flex).toBeNull();
+
+    await user.click(screen.getByTestId("sb-reset-columns"));
+    await waitFor(() => expect(gridStub.colDef("role").hide).toBe(false));
+    expect(gridStub.colDef("email").width).toBe(260);
+
+    // A new users list rebuilds the invitation lookup and every row action.
+    await user.click(screen.getByTestId("sb-role-member"));
+    await loaded(2);
+    expect(gridStub.colDef("email").width).toBe(260);
+    expect(storedPrefs().columnWidths).toEqual({ email: 260 });
+  });
+
+  it("resets every width from the sidebar and puts the columns back to their colDefs", async () => {
+    localStorage.setItem(LS_KEY, JSON.stringify({ columnWidths: { email: 240, role: 222 } }));
+    const { user } = renderPage();
+    await loaded();
+    gridStub.fire("gridReady");
+
+    await user.click(screen.getByTestId("sb-reset-widths"));
+    await waitFor(() => expect(gridStub.colDef("email").flex).toBe(1.2));
+    expect(gridStub.colDef("email").width).toBeUndefined();
+    expect(gridStub.colDef("role").width).toBe(180);
+    expect(storedPrefs().columnWidths).toEqual({});
+    expect(screen.getByTestId("sb-custom-widths")).toHaveTextContent("false");
+    expect(gridStub.api().getColumnState()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ colId: "email", flex: 1.2 }),
+        expect.objectContaining({ colId: "role", width: 180, flex: null }),
+      ]),
+    );
+  });
+});
+
+describe("UsersAdmin — cut-off name hover", () => {
+  function measure(el: HTMLElement, scrollWidth: number, clientWidth: number) {
+    Object.defineProperty(el, "scrollWidth", { configurable: true, value: scrollWidth });
+    Object.defineProperty(el, "clientWidth", { configurable: true, value: clientWidth });
+  }
+
+  it("titles the name only while the column cuts it, and shows the same words", async () => {
+    renderPage();
+    await loaded();
+    renderCell("display_name", MEMBER_USER);
+    const name = screen.getByText(MEMBER_USER.display_name);
+    expect(name).toHaveTextContent(new RegExp(`^${MEMBER_USER.display_name}$`));
+    expect(name).not.toHaveAttribute("title");
+
+    measure(name, 120, 120);
+    fireEvent.mouseEnter(name);
+    expect(name).not.toHaveAttribute("title");
+
+    measure(name, 300, 120);
+    fireEvent.mouseEnter(name);
+    expect(name).toHaveAttribute("title", MEMBER_USER.display_name);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Directory-managed roles (SSO role map)
+// ---------------------------------------------------------------------------
+
+describe("UsersAdmin — directory-managed roles", () => {
+  const WITH_MANAGED = [...PAGE_USERS, MANAGED_USER];
+
+  beforeEach(() => {
+    mockApi.on("get", USERS_PATH, () => [...WITH_MANAGED]);
+  });
+
+  async function openEdit(user: ReturnType<typeof renderPage>["user"], row: User) {
+    renderCell("display_name", row);
+    await user.click(screen.getByRole("button", { name: t("admin:users.editTooltip") }));
+    return screen.getByRole("dialog");
+  }
+
+  it("locks the grid role picker of a managed account, with a hint", async () => {
+    renderPage();
+    await loaded(WITH_MANAGED.length);
+
+    renderCell("role", MANAGED_USER);
+    expect(screen.getByRole("combobox")).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByLabelText(t("admin:users.roleManagedExternally"))).toBeInTheDocument();
+    expect(screen.queryByLabelText(t("admin:users.selfRoleLockedTooltip"))).not.toBeInTheDocument();
+  });
+
+  it("leaves the picker open for a local account and an SSO account without the flag", async () => {
+    renderPage();
+    await loaded(WITH_MANAGED.length);
+
+    renderCell("role", MEMBER_USER);
+    expect(screen.getByRole("combobox")).not.toHaveAttribute("aria-disabled", "true");
+    expect(screen.queryByLabelText(t("admin:users.roleManagedExternally"))).not.toBeInTheDocument();
+
+    renderCell("role", INVITED_USER);
+    expect(screen.getByRole("combobox")).not.toHaveAttribute("aria-disabled", "true");
+    expect(screen.queryByLabelText(t("admin:users.roleManagedExternally"))).not.toBeInTheDocument();
+  });
+
+  it("shows only the directory hint on the signed-in admin's own managed row", async () => {
+    renderPage();
+    await loaded(WITH_MANAGED.length);
+
+    renderCell("role", { ...ADMIN_USER, auth_provider: "sso", role_managed_externally: true });
+    expect(screen.getByRole("combobox")).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByLabelText(t("admin:users.roleManagedExternally"))).toBeInTheDocument();
+    expect(screen.queryByLabelText(t("admin:users.selfRoleLockedTooltip"))).not.toBeInTheDocument();
+  });
+
+  it("locks the edit dialog's role picker of a managed account, with a hint", async () => {
+    const { user } = renderPage();
+    await loaded(WITH_MANAGED.length);
+    const dialog = await openEdit(user, MANAGED_USER);
+
+    expect(within(dialog).getByRole("combobox")).toHaveAttribute("aria-disabled", "true");
+    expect(within(dialog).getByText(t("admin:users.roleManagedExternally"))).toBeInTheDocument();
+    expect(within(dialog).queryByText(t("admin:users.selfRoleLockedTooltip"))).not.toBeInTheDocument();
+  });
+
+  it("shows only the directory hint when the signed-in admin edits their own managed account", async () => {
+    const { user } = renderPage();
+    await loaded(WITH_MANAGED.length);
+    const dialog = await openEdit(user, {
+      ...ADMIN_USER,
+      auth_provider: "sso",
+      role_managed_externally: true,
+    });
+
+    expect(within(dialog).getByRole("combobox")).toHaveAttribute("aria-disabled", "true");
+    expect(within(dialog).getByText(t("admin:users.roleManagedExternally"))).toBeInTheDocument();
+    expect(within(dialog).queryByText(t("admin:users.selfRoleLockedTooltip"))).not.toBeInTheDocument();
+  });
+
+  it("keeps the edit dialog's role picker open for an SSO account without the flag", async () => {
+    const { user } = renderPage();
+    await loaded(WITH_MANAGED.length);
+    const dialog = await openEdit(user, INVITED_USER);
+
+    expect(within(dialog).getByRole("combobox")).not.toHaveAttribute("aria-disabled", "true");
+    expect(within(dialog).queryByText(t("admin:users.roleManagedExternally"))).not.toBeInTheDocument();
+  });
+
+  it("unlocks the role when the account is switched to local sign-in, and restores it on SSO", async () => {
+    mockApi.on("get", "/settings/sso/status", { enabled: true });
+    mockApi.on("patch", `/users/${MANAGED_USER.id}`, (_p, body) => ({
+      ...MANAGED_USER,
+      ...(body as object),
+    }));
+    const { user } = renderPage();
+    await loaded(WITH_MANAGED.length);
+    const dialog = await openEdit(user, MANAGED_USER);
+
+    // First select is the auth method, second the role.
+    const roleCombo = () => within(dialog).getAllByRole("combobox")[1];
+    expect(roleCombo()).toHaveAttribute("aria-disabled", "true");
+
+    await user.click(within(dialog).getAllByRole("combobox")[0]);
+    await user.click(screen.getByRole("option", { name: t("admin:users.auth.local") }));
+    expect(roleCombo()).not.toHaveAttribute("aria-disabled", "true");
+    expect(within(dialog).queryByText(t("admin:users.roleManagedExternally"))).not.toBeInTheDocument();
+    await user.click(roleCombo());
+    await user.click(screen.getByRole("option", { name: "Viewer" }));
+    expect(roleCombo()).toHaveTextContent("Viewer");
+
+    // Back on SSO the directory owns the role again: the stored one returns.
+    await user.click(within(dialog).getAllByRole("combobox")[0]);
+    await user.click(screen.getByRole("option", { name: t("admin:users.auth.sso") }));
+    expect(roleCombo()).toHaveAttribute("aria-disabled", "true");
+    expect(roleCombo()).toHaveTextContent("Member");
+
+    await user.click(within(dialog).getByRole("button", { name: t("admin:users.edit.saveChanges") }));
+    await waitFor(() => expect(mockApi.callsOf("patch", `/users/${MANAGED_USER.id}`)).toHaveLength(1));
+    const body = mockApi.callsOf("patch", `/users/${MANAGED_USER.id}`)[0].body as object;
+    // Locked again, so the role is the directory's and is not sent at all.
+    expect(body).toMatchObject({ auth_provider: "sso" });
+    expect(body).not.toHaveProperty("role");
+  });
+
+  it("renames a managed account without sending its role, so a sign-in's change survives", async () => {
+    mockApi.on("get", "/settings/sso/status", { enabled: true });
+    mockApi.on("patch", `/users/${MANAGED_USER.id}`, (_p, body) => ({
+      ...MANAGED_USER,
+      ...(body as object),
+    }));
+    const { user } = renderPage();
+    await loaded(WITH_MANAGED.length);
+    const dialog = await openEdit(user, MANAGED_USER);
+
+    const name = within(dialog).getByLabelText(/Display Name/);
+    await user.clear(name);
+    await user.type(name, "Renamed Managed");
+    await user.click(within(dialog).getByRole("button", { name: t("admin:users.edit.saveChanges") }));
+
+    await waitFor(() => expect(mockApi.callsOf("patch", `/users/${MANAGED_USER.id}`)).toHaveLength(1));
+    expect(mockApi.callsOf("patch", `/users/${MANAGED_USER.id}`)[0].body).toEqual({
+      email: MANAGED_USER.email,
+      display_name: "Renamed Managed",
+      auth_provider: "sso",
+    });
+  });
+
+  it("saves a role change for a managed account switched to local sign-in", async () => {
+    mockApi.on("get", "/settings/sso/status", { enabled: true });
+    mockApi.on("patch", `/users/${MANAGED_USER.id}`, (_p, body) => ({
+      ...MANAGED_USER,
+      ...(body as object),
+    }));
+    const { user } = renderPage();
+    await loaded(WITH_MANAGED.length);
+    const dialog = await openEdit(user, MANAGED_USER);
+
+    await user.click(within(dialog).getAllByRole("combobox")[0]);
+    await user.click(screen.getByRole("option", { name: t("admin:users.auth.local") }));
+    await user.click(within(dialog).getAllByRole("combobox")[1]);
+    await user.click(screen.getByRole("option", { name: "Viewer" }));
+    await user.click(within(dialog).getByRole("button", { name: t("admin:users.edit.saveChanges") }));
+
+    await waitFor(() => expect(mockApi.callsOf("patch", `/users/${MANAGED_USER.id}`)).toHaveLength(1));
+    expect(mockApi.callsOf("patch", `/users/${MANAGED_USER.id}`)[0].body).toMatchObject({
+      role: "viewer",
+      auth_provider: "local",
+    });
+  });
+
+  it("leaves managed accounts out of a bulk role change and says how many", async () => {
+    const byId = new Map(WITH_MANAGED.map((u) => [u.id, u]));
+    mockApi.on("patch", "/users/bulk", (_p: string, body: unknown) => {
+      const b = body as { ids: string[]; updates: Partial<User> };
+      return b.ids.map((id) => ({ ...byId.get(id)!, ...b.updates }));
+    });
+    const { user } = renderPage();
+    await loaded(WITH_MANAGED.length);
+    gridStub.fire("gridReady");
+    act(() => gridStub.selectRows([MEMBER_USER, MANAGED_USER, VIEWER_USER]));
+
+    await user.click(screen.getByRole("button", { name: named(t("admin:users.bulk.changeRole")) }));
+    await user.click(screen.getByTestId("bulk-role-confirm"));
+
+    await waitFor(() => expect(mockApi.callsOf("patch", "/users/bulk")).toHaveLength(1));
+    const body = mockApi.callsOf("patch", "/users/bulk")[0].body as { ids: string[] };
+    expect(body.ids).toEqual([MEMBER_USER.id, VIEWER_USER.id]);
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts.map((a) => a.textContent)).toEqual(
+      expect.arrayContaining([t("admin:users.bulk.managedSkipped", { count: 1 })]),
+    );
+    // The skip notice can show before the write's answer updates the rows.
+    await waitFor(() => expect(rowById(MEMBER_USER.id)?.role).toBe("viewer"));
+    expect(rowById(MANAGED_USER.id)?.role).toBe("member");
+  });
+
+  it("reports both skips together and sends nothing when only skipped rows were selected", async () => {
+    const { user } = renderPage();
+    await loaded(WITH_MANAGED.length);
+    gridStub.fire("gridReady");
+    act(() => gridStub.selectRows([ADMIN_USER, MANAGED_USER]));
+
+    await user.click(screen.getByRole("button", { name: named(t("admin:users.bulk.changeRole")) }));
+    await user.click(screen.getByTestId("bulk-role-confirm"));
+
+    expect(
+      await screen.findByText(
+        `${t("admin:users.bulk.selfSkipped")} ${t("admin:users.bulk.managedSkipped", { count: 1 })}`,
+      ),
+    ).toBeInTheDocument();
+    expect(mockApi.callsOf("patch", "/users/bulk")).toHaveLength(0);
   });
 });

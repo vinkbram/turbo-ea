@@ -96,6 +96,7 @@ The full, commented list is in the chart's [`values.yaml`](https://github.com/vi
 | `backend.persistence.*` | The `/app/data` volume: `size`, `storageClass`, or `existingClaim` to bring your own. Kept on `helm uninstall`. |
 | `backend.extraEnv` / `extraEnvFrom` | Any backend variable from the Compose setup — `SMTP_*`, `TURBO_EA_PROXY_AUTH_*`, `NVD_API_KEY`, `EXTENSION_*`. |
 | `ai.providerUrl` / `ai.model` | External LLM endpoint for AI suggestions. |
+| `customLanguages.catalogueUrl` | The community language library listed under [Custom Languages](custom-languages.md#installing-a-language-from-the-community-library). `""` switches it off, as on an air-gapped cluster. |
 | `mcp.enabled` | Deploy the MCP server at `<publicUrl>/mcp`. |
 | `ingress.*` | Class, annotations, TLS. Hosts default to the host of `publicUrl`, path `/`. |
 | `frontend.replicaCount` / `nginx.replicaCount`, `autoscaling`, `pdb` | Scale-out for the stateless tiers. |
@@ -141,6 +142,8 @@ Two limits are set on the edge nginx but must **also** be raised on the controll
 
 2 GB is what the edge nginx accepts; a load balancer or WAF in front of the controller may cap a request lower, and the backend needs roughly twice the bundle size in scratch space (the upload is spooled to `/tmp`, then written to `data/workspace_transfers/`). Test an import at your real bundle size before relying on it.
 
+Request headers are a third limit. Turbo EA sends lists of card ids in the URL, so its longest request line is just under 8 KB, and a sign-in proxy adds cookies and token headers on top. The edge nginx accepts both together. ingress-nginx's default is enough until such a proxy is involved; then set `large-client-header-buffers: "4 16k"` in the controller's ConfigMap — it is a controller-wide setting, not an Ingress annotation.
+
 For TLS, either a cert-manager `tls:` block on the Ingress, or the cloud's managed certificate (ACM, GKE ManagedCertificate) with TLS on the load balancer. Inside the cluster, traffic to nginx is plain HTTP; `publicUrl` starting with `https://` is what makes the cookie `secure`.
 
 **Keep the Ingress private.** Turbo EA does not need to be reachable from the internet (see [Network exposure](../getting-started/setup.md#network-exposure)). On **EKS**, set `alb.ingress.kubernetes.io/scheme: internal`, as the AWS example below does; the controller then places the ALB in the subnets tagged `kubernetes.io/role/internal-elb`. On **GKE**, use the `gce-internal` Ingress class, which builds an internal Application Load Balancer and needs a proxy-only subnet in the region. With **AKS application routing**, create an `NginxIngressController` whose `loadBalancerAnnotations` set `service.beta.kubernetes.io/azure-load-balancer-internal: "true"`, and point the Ingress at its class. Users then reach the hostname through your VPN or zero-trust access gateway.
@@ -156,7 +159,7 @@ Migrations run when the new backend pod boots, exactly as in Compose: *Recreate*
 
 ## Hardening
 
-Every container runs as uid 1000 with a read-only root filesystem, no capabilities, no privilege escalation and the `RuntimeDefault` seccomp profile; the ServiceAccount token is not mounted. That satisfies the *restricted* Pod Security Standard out of the box. `networkPolicy.enabled: true` adds default-deny policies between the tiers (set `networkPolicy.ingressController` to your controller's namespace label); egress rules are opt-in because the backend also talks to the extension store, endoflife.date, the NVD, your SMTP server and your LLM endpoint. Admission controllers that verify signatures can pin the images and the chart to the cosign identity above.
+Every container runs as uid 1000 with a read-only root filesystem, no capabilities, no privilege escalation and the `RuntimeDefault` seccomp profile; the ServiceAccount token is not mounted. That satisfies the *restricted* Pod Security Standard out of the box. `networkPolicy.enabled: true` adds default-deny policies between the tiers (set `networkPolicy.ingressController` to your controller's namespace label); egress rules are opt-in because the backend also talks to the extension store, endoflife.date, the NVD, the community language library (raw.githubusercontent.com), your SMTP server and your LLM endpoint. Admission controllers that verify signatures can pin the images and the chart to the cosign identity above.
 
 ## AWS (EKS)
 
@@ -284,3 +287,4 @@ Azure Container Apps, Google Cloud Run and AWS ECS Fargate run the same images w
 | Workspace import fails at a few megabytes | The ingress controller's body limit, not nginx's — see the table under *Ingress and TLS*. |
 | Real-time updates stop after a fixed interval | The load balancer's idle or request timeout closes the event stream; raise it per the same table. The browser reconnects, so nothing is lost, but the reconnect interval shows as a lag. |
 | Extensions vanish after a restart | `backend.persistence.enabled` is `false`, or the PVC was deleted. |
+| An Inventory export fails with *Bad Request* / *HTTP 400*, or the browser's network tab shows `400 Request Header Or Cookie Too Large` or `414` | A proxy refused the request headers: a long list of card ids in the URL plus the cookies and token headers of a sign-in proxy. Upgrade to 2.217.1 or later, whose edge nginx accepts both; if the answer comes from the ingress controller, raise its header buffers — see *Ingress and TLS*. |

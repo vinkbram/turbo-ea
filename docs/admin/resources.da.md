@@ -50,14 +50,15 @@ Sidepanelet til venstre afspejler Lager-gitteret. Al filtrering, sortering og si
 | **Arkiverede kort** | **Alle** (standard), kun **Aktive** eller kun **Arkiverede** |
 | **Tilføjelsesdato** | Et inklusivt fra/til-interval |
 
-Sidepanelets faneblad **Kolonner** viser og skjuler kolonner i gitteret. Dine filtre, kolonnevalg, sidepanelets bredde og sidestørrelsen huskes i din browser.
+Sidepanelets fane **Kolonner** viser og skjuler kolonner i gitteret, og dens **Nulstil** → **Nulstil bredder** sætter alle kolonner, du har ændret bredden på, tilbage til standardbredden. Dine filtre, kolonnevalg, kolonnebredder, sidepanelets bredde og sidestørrelsen huskes i din browser, og en celle, hvis tekst er afskåret, viser hele teksten, når du holder musen over den.
 
 !!! tip "Arkiverede kort er inkluderet som standard"
     Arkivering af et kort sletter ikke dets ressourcer, og deres filer optager fortsat lagerplads i databasen. De vises derfor som standard — ellers ville **Anvendt lagerplads** undervurdere det reelle forbrug. Rækker på et arkiveret kort bærer en **Arkiveret**-chip.
 
 ## Arbejde med ressourcer
 
-- **Download en fil** — klik på dens navn, eller brug download-knappen i Handlinger-kolonnen.
+- **Forhåndsvis en fil** — klik på dens navn eller på øje-knappen i Handlinger-kolonnen. Billeder, PDF-filer, tekstfiler og regneark åbnes i en dialog; se [Forhåndsvisning af filer](../guide/card-details.md#file-preview) for formater og begrænsninger.
+- **Download en fil** — brug download-knappen i Handlinger-kolonnen, eller **Download** i forhåndsvisningen. Et klik på navnet på en fil, der ikke kan forhåndsvises, downloader den.
 - **Åbn et link** — klik på dets navn for at åbne URL'en i et nyt faneblad.
 - **Gå til kortet** — klik på kortets navn for at åbne det på dets Ressourcer-faneblad.
 - **Slet én ressource** — slet-knappen i Handlinger-kolonnen, med en bekræftelse.
@@ -73,14 +74,16 @@ Siden genbruger de samme tilladelser som et korts Ressourcer-faneblad — den bl
 | Handling | Kræver |
 |----------|--------|
 | Nå frem til fanebladet | `admin.settings` (det ligger inde under Admin → Indstillinger) |
-| Se listen og statistikken samt downloade | `documents.view` |
+| Se listen, statistikken og forhåndsvisning samt downloade | `documents.view` |
 | Slette, enkeltvis eller i massevis | `documents.manage`, **eller** kortniveau-tilladelsen `card.manage_documents` på netop det kort |
 
 Massesletning kontrolleres **pr. række**. Hvis din markering omfatter ressourcer på kort, du ikke må administrere, springes disse rækker over i stedet for at få hele handlingen til at fejle, og en advarsel angiver præcis hvilke og hvorfor.
 
-## Når filupload er deaktiveret
+## Når filupload er deaktiveret {: #when-file-uploads-are-disabled }
 
 At slå **Filupload** fra under **Admin → Indstillinger → Generelt** blokerer kun nye uploads. Eksisterende filer vises fortsat her og kan stadig downloades og slettes, så du kan blive ved med at revidere og rydde op. Et informationsbanner vises på siden, mens kontakten er slået fra.
+
+Den samme kontakt skjuler også de kontroller, der indsætter billeder i teksten i [beslutninger](../guide/grc.md#decision-pictures) og [SoAW'er](../guide/delivery.md#soaw-pictures). Billeder, der allerede er i et dokument, forbliver synlige.
 
 ## Se også
 

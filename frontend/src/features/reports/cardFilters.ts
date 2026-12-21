@@ -4,9 +4,25 @@
  * widened before matching. Matching itself stays `matchesStaticFilters`
  * (`portfolioHelpers.ts`), so every report reads a filter the same way.
  */
+import type { TFunction } from "i18next";
 import { EMPTY_FILTER_KEY } from "@/components/FilterSelect";
 import { expandScopeIds } from "@/hooks/useCardScope";
+import {
+  appliedConditions,
+  countActiveConditions,
+  describeCondition,
+  restoreAttrConditions,
+  restoreFilterFields,
+  withActiveFilterFields,
+} from "@/lib/fieldFilters";
+import type { AttrCondition, ConditionDescription, FilterKind } from "@/lib/fieldFilters";
 import { expandSides, parseSideKey, sideKey } from "@/lib/relationSort";
+import {
+  appliedStakeholderFilters,
+  countStakeholderPicks,
+  sanitizeStakeholderFilters,
+} from "@/lib/stakeholderFilters";
+import type { StakeholderFilters } from "@/lib/stakeholderFilters";
 import { extractRelSubtypes, relSubtypeComposite } from "./portfolioHelpers";
 import type { FieldDef, FieldOption, RelSubtype, RelTypeDef, TagGroupDef } from "./portfolioHelpers";
 
@@ -14,6 +30,14 @@ import type { FieldDef, FieldOption, RelSubtype, RelTypeDef, TagGroupDef } from 
 export interface CardFilterValue {
   /** The card's own facet fields, by field key. */
   attrFilters: Record<string, string[]>;
+  /**
+   * Text / number / date conditions on the card's own fields, by field key
+   * (`lib/fieldFilters.ts`). Applied, counted and described only when the
+   * field is in the reader's catalog (`kindByKey`), so a cost condition in a
+   * saved report or link never narrows out of sight for a reader without
+   * cost access.
+   */
+  attrConditions: Record<string, AttrCondition>;
   /** Related card ids, keyed by a card-type key or a relation side key. */
   relationFilters: Record<string, string[]>;
   /** Relation attribute values, keyed `relTypeKey::fieldKey`. */
@@ -23,16 +47,45 @@ export interface CardFilterValue {
   tagFilterIds: string[];
   /** A related-card pick also covers the cards beneath it in its hierarchy. */
   includeDescendants: boolean;
+  /**
+   * The fields the person added through "Add filter" (`lib/fieldFilters.ts`).
+   * Display state: never counted, described or matched, kept by Clear all.
+   */
+  filterFields: string[];
+  /**
+   * "Role X is held by one of these people": user ids by stakeholder role key
+   * (`lib/stakeholderFilters.ts`). Applied, counted and described only for a
+   * role the payload carried (`stakeholder_roles`), so a saved filter never
+   * narrows out of sight for a reader who may not see who is assigned.
+   */
+  stakeholderFilters: StakeholderFilters;
 }
 
 export const EMPTY_CARD_FILTERS: CardFilterValue = {
   attrFilters: {},
+  attrConditions: {},
   relationFilters: {},
   relSubtypeFilters: {},
   subtypeFilters: [],
   tagFilterIds: [],
   includeDescendants: false,
+  filterFields: [],
+  stakeholderFilters: {},
 };
+
+/**
+ * What "Clear all" leaves: every value emptied, while the rows the person
+ * added stay and *Include sub-cards* — a preference, not a filter — stays as
+ * it was. A report Reset or a card-type change starts from
+ * `EMPTY_CARD_FILTERS` instead.
+ */
+export function clearCardFilterValues(prev: CardFilterValue): CardFilterValue {
+  return {
+    ...EMPTY_CARD_FILTERS,
+    includeDescendants: prev.includeDescendants,
+    filterFields: prev.filterFields,
+  };
+}
 
 /** A related card as the payload's `groupable_types` lists it. */
 export interface FilterMember {
@@ -140,21 +193,39 @@ export function expandRelationFilters(
   return out;
 }
 
-/** How many values the section has selected, for its header chip. */
-export function countActiveFilters(v: CardFilterValue): number {
+/**
+ * How many values the section has selected, for its header chip: each pick,
+ * plus one per condition that applies for this reader. `kindByKey` is the
+ * reader's catalog (`catalogKinds`); without it no condition counts, as none
+ * applies. `stakeholderRoles` is the payload's stakeholder role keys
+ * (`stakeholderRoleKeys`); without it no stakeholder pick counts. The print
+ * header (`describeActiveFilters`) reads the same rule.
+ */
+export function countActiveFilters(
+  v: CardFilterValue,
+  kindByKey?: ReadonlyMap<string, FilterKind>,
+  stakeholderRoles?: ReadonlySet<string>,
+): number {
   const flat = (r: Record<string, string[]>) => Object.values(r).flat().length;
   return (
     flat(v.attrFilters) +
+    countActiveConditions(v.attrConditions, kindByKey) +
     flat(v.relationFilters) +
     flat(v.relSubtypeFilters) +
     v.subtypeFilters.length +
-    v.tagFilterIds.length
+    v.tagFilterIds.length +
+    countStakeholderPicks(v.stakeholderFilters, stakeholderRoles)
   );
 }
 
 /** Whether anything narrows the cards, a search included. */
-export function hasActiveFilters(v: CardFilterValue, search: string): boolean {
-  return countActiveFilters(v) > 0 || search.length > 0;
+export function hasActiveFilters(
+  v: CardFilterValue,
+  search: string,
+  kindByKey?: ReadonlyMap<string, FilterKind>,
+  stakeholderRoles?: ReadonlySet<string>,
+): boolean {
+  return countActiveFilters(v, kindByKey, stakeholderRoles) > 0 || search.length > 0;
 }
 
 /**
@@ -205,8 +276,13 @@ function stringArrayRecord(v: unknown): Record<string, string[]> {
   return out;
 }
 
-/** Read the filter keys back out of a saved report config, dropping anything malformed. */
-export function restoreCardFilters(cfg: Record<string, unknown>): CardFilterValue {
+/**
+ * Read the filter keys back out of a saved report config, dropping anything
+ * malformed — exactly as stored: `filterFields` is not widened to the fields
+ * holding a value. What the PPM board's link decoder uses, so a link that is
+ * opened is not rewritten; every other caller wants `restoreCardFilters`.
+ */
+export function readCardFilters(cfg: Record<string, unknown>): CardFilterValue {
   return {
     attrFilters: stringArrayRecord(cfg.attrFilters),
     relationFilters: stringArrayRecord(cfg.relationFilters),
@@ -214,8 +290,60 @@ export function restoreCardFilters(cfg: Record<string, unknown>): CardFilterValu
     subtypeFilters: stringArray(cfg.subtypeFilters),
     tagFilterIds: stringArray(cfg.tagFilterIds),
     includeDescendants: cfg.includeDescendants === true,
+    filterFields: restoreFilterFields(cfg.filterFields),
+    attrConditions: restoreAttrConditions(cfg.attrConditions),
+    stakeholderFilters: sanitizeStakeholderFilters(cfg.stakeholderFilters),
   };
 }
+
+/**
+ * Read the filter keys back out of a saved report config, dropping anything
+ * malformed. Every field that holds a value joins `filterFields`
+ * (`withActiveFilterFields`), so a value restored without its added rows
+ * keeps its row while it is being cleared.
+ */
+export function restoreCardFilters(cfg: Record<string, unknown>): CardFilterValue {
+  return withActiveFilterFields(readCardFilters(cfg));
+}
+
+/** The words a condition reads as in a print header, by its parts (`describeCondition`). */
+export interface ConditionLabels {
+  contains: (value: string) => string;
+  between: (from: string, to: string) => string;
+  atLeast: (value: string) => string;
+  atMost: (value: string) => string;
+}
+
+/** What `describeActiveFilters` needs to describe the conditions that apply. */
+export interface DescribeConditions {
+  /** The reader's catalog fields, labels resolved. */
+  fields: { key: string; label: string }[];
+  /** Their kinds (`catalogKinds`), the same map the count reads. */
+  kindByKey: ReadonlyMap<string, FilterKind>;
+  labels: ConditionLabels;
+  /** How a number bound is shown (the caller's locale); `String` when absent. */
+  formatNumber?: (n: number) => string;
+}
+
+/** The condition words, from the `reports` namespace. */
+export function conditionLabelsFor(t: TFunction): ConditionLabels {
+  return {
+    contains: (value) => t("reports:cardFilters.conditionContains", { value }),
+    between: (from, to) => t("reports:cardFilters.conditionBetween", { from, to }),
+    atLeast: (value) => t("reports:cardFilters.conditionAtLeast", { value }),
+    atMost: (value) => t("reports:cardFilters.conditionAtMost", { value }),
+  };
+}
+
+/** One condition as its header line's value. */
+export function conditionText(d: ConditionDescription, labels: ConditionLabels): string {
+  if (d.op === "contains") return labels.contains(d.value);
+  if (d.op === "between") return labels.between(d.from, d.to);
+  return d.op === "atLeast" ? labels.atLeast(d.value) : labels.atMost(d.value);
+}
+
+/** A Stakeholders facet as `describeActiveFilters` names its picks. */
+type StakeholderDescribeFacet = { roleKey: string; label: string; options: { key: string; label: string }[] };
 
 /**
  * One `{label, value}` line per active filter, values named by their labels,
@@ -230,6 +358,18 @@ export function describeActiveFilters(input: {
   fields: FieldDef[];
   relSubtypes: RelSubtype[];
   labels: { subtype: string; tags: string; empty: string; subCards: string };
+  /**
+   * The reader's catalog (`conditionsFrom`): a condition is described only
+   * when it applies, exactly as `countActiveFilters` counts it given the same
+   * `kindByKey`. Absent, no condition applies and none is described.
+   */
+  conditions?: DescribeConditions;
+  /**
+   * The Stakeholders facets, role labels resolved (`useStakeholderFilterFacets`):
+   * one per role the payload carried. A pick is described only for a role
+   * listed here, exactly as `countActiveFilters` counts it. Absent, none is.
+   */
+  stakeholderFacets?: StakeholderDescribeFacet[];
 }): { label: string; value: string }[] {
   const { value, relationOptions, tagGroups, subtypeOptions, fields, relSubtypes, labels } = input;
   const named = (keys: string[], options: { key: string; label: string }[]) =>
@@ -254,9 +394,23 @@ export function describeActiveFilters(input: {
     const picked = value.attrFilters[f.key] ?? [];
     if (picked.length > 0) out.push({ label: f.label, value: named(picked, f.options ?? []) });
   }
+  const cond = input.conditions;
+  if (cond) {
+    for (const { key, condition } of appliedConditions(value.attrConditions, cond.kindByKey)) {
+      const label = cond.fields.find((f) => f.key === key)?.label ?? key;
+      out.push({ label, value: conditionText(describeCondition(condition, cond.formatNumber), cond.labels) });
+    }
+  }
   for (const sub of relSubtypes) {
     const picked = value.relSubtypeFilters[sub.composite] ?? [];
     if (picked.length > 0) out.push({ label: sub.comboLabel, value: named(picked, sub.options) });
+  }
+  if (!input.stakeholderFacets) return out;
+  // Every applied role is one of these facets' keys, so the lookup always finds one.
+  const facets = new Map(input.stakeholderFacets.map((f) => [f.roleKey, f]));
+  for (const [role, picked] of appliedStakeholderFilters(value.stakeholderFilters, new Set(facets.keys()))) {
+    const facet = facets.get(role) as StakeholderDescribeFacet;
+    out.push({ label: facet.label, value: named(picked, facet.options) });
   }
   return out;
 }

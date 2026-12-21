@@ -404,3 +404,207 @@ describe("AttributeSection — the header is not a button inside a button", () =
     expect(summary).toHaveAttribute("aria-expanded", "false");
   });
 });
+
+describe("AttributeSection read-mode help", () => {
+  const helpSection: SectionDef & { columns?: 1 | 2 } = {
+    section: "Help",
+    columns: 1,
+    fields: [
+      {
+        key: "a",
+        label: "Alpha",
+        type: "text",
+        help: "What Alpha means",
+        helpTranslations: { de: "Was Alpha bedeutet" },
+      },
+      { key: "b", label: "Bravo", type: "text" },
+      { key: "calc", label: "Calc", type: "number", readonly: true, help: "Computed nightly" },
+    ],
+  };
+  const helpCard = {
+    id: "card-1",
+    type: "Application",
+    name: "Test",
+    attributes: { a: "x", b: "y", calc: 3 },
+  } as unknown as Card;
+
+  it("shows an info icon beside a field with help, and none otherwise", () => {
+    render(
+      <AttributeSection section={helpSection} card={helpCard} onSave={async () => {}} canEdit={false} />,
+    );
+    expect(screen.getByRole("button", { name: "What Alpha means" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Computed nightly" })).toBeInTheDocument();
+    expect(screen.getAllByTestId("help-tip")).toHaveLength(2);
+  });
+
+  it("prefers the localized help text", async () => {
+    await i18n.changeLanguage("de");
+    render(
+      <AttributeSection section={helpSection} card={helpCard} onSave={async () => {}} canEdit={false} />,
+    );
+    expect(screen.getByRole("button", { name: "Was Alpha bedeutet" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "What Alpha means" })).not.toBeInTheDocument();
+  });
+
+  it("keeps the icon on a readonly field while the section is edited", () => {
+    render(
+      <AttributeSection section={helpSection} card={helpCard} onSave={async () => {}} canEdit />,
+    );
+    fireEvent.click(screen.getByText("edit"));
+    expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Computed nightly" })).toBeInTheDocument();
+  });
+});
+
+describe("AttributeSection — a field of an inactive or unlicensed extension", () => {
+  const lockedSection: SectionDef & { columns?: 1 | 2 } = {
+    section: "Contributed",
+    columns: 1,
+    fields: [
+      { key: "score", label: "Score", type: "text", ext: "sample-ext", ext_locked: true },
+      { key: "note", label: "Note", type: "text" },
+    ],
+  };
+  const lockedCard = {
+    id: "card-2",
+    type: "Application",
+    name: "Locked",
+    attributes: { score: "7", note: "n" },
+  } as unknown as Card;
+
+  it("shows the value with a lock chip that explains why", async () => {
+    render(
+      <AttributeSection section={lockedSection} card={lockedCard} onSave={async () => {}} canEdit={false} />,
+    );
+    expect(screen.getByText("7")).toBeInTheDocument();
+    const chips = screen.getAllByTestId("ext-locked-chip");
+    expect(chips).toHaveLength(1);
+    expect(chips[0]).toHaveTextContent("read-only");
+    fireEvent.mouseOver(chips[0]);
+    expect(
+      await screen.findByText(
+        "Read-only: the extension that provides this field is not active or licensed",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("offers no editor for it in edit mode, and saves its stored value unchanged", async () => {
+    const onSave = vi.fn(async () => {});
+    const { container } = render(
+      <AttributeSection section={lockedSection} card={lockedCard} onSave={onSave} canEdit />,
+    );
+    // jsdom has no scrollIntoView; the post-save snap calls it.
+    const root = container.firstElementChild as HTMLElement & { scrollIntoView: () => void };
+    root.scrollIntoView = vi.fn();
+    fireEvent.click(screen.getByText("edit"));
+    expect(container.querySelector('[data-field-key="score"]')).toBeNull();
+    expect(container.querySelector('[data-field-key="note"] input')).not.toBeNull();
+    expect(screen.getByText("7")).toBeInTheDocument();
+    expect(screen.getAllByTestId("ext-locked-chip")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    expect(onSave.mock.calls[0][0]).toEqual({ attributes: { score: "7", note: "n" } });
+  });
+
+  it("does not hold a required but empty locked field against Save", async () => {
+    const requiredLocked: SectionDef & { columns?: 1 | 2 } = {
+      ...lockedSection,
+      fields: [{ ...lockedSection.fields[0], required: true }, lockedSection.fields[1]],
+    };
+    const emptyCard = { ...lockedCard, attributes: { note: "n" } } as unknown as Card;
+    const onSave = vi.fn(async () => {});
+    const { container } = render(
+      <AttributeSection section={requiredLocked} card={emptyCard} onSave={onSave} canEdit />,
+    );
+    const root = container.firstElementChild as HTMLElement & { scrollIntoView: () => void };
+    root.scrollIntoView = vi.fn();
+    fireEvent.click(screen.getByText("edit"));
+    expect(screen.queryByText(i18n.t("validation:requiredCleared"))).toBeNull();
+    expect(screen.queryByText(i18n.t("validation:requiredStillEmpty"))).toBeNull();
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    expect(onSave.mock.calls[0][0]).toEqual({ attributes: { note: "n" } });
+  });
+});
+
+describe("AttributeSection — required fields (#1451)", () => {
+  const requiredSection: SectionDef & { columns?: 1 | 2 } = {
+    section: "Ownership",
+    columns: 1,
+    fields: [
+      { key: "owner", label: "Owner", type: "text", required: true },
+      { key: "contact", label: "Contact", type: "text", required: true },
+      { key: "notes", label: "Notes", type: "text" },
+    ],
+  };
+
+  function renderEditing(attributes: Record<string, unknown>) {
+    const onSave = vi.fn(async (_u: Record<string, unknown>) => {});
+    const utils = render(
+      <AttributeSection
+        section={requiredSection}
+        card={{ ...card, attributes } as unknown as Card}
+        onSave={onSave}
+        canEdit
+      />,
+    );
+    // jsdom has no scrollIntoView; the post-save snap calls it.
+    const root = utils.container.firstElementChild as HTMLElement & { scrollIntoView: () => void };
+    root.scrollIntoView = vi.fn();
+    fireEvent.click(screen.getByText("edit"));
+    const input = (key: string) =>
+      utils.container.querySelector(`[data-field-key="${key}"] input`) as HTMLInputElement;
+    return { ...utils, onSave, input };
+  }
+
+  it("saves one filled required field while another stays empty", async () => {
+    const { onSave, input } = renderEditing({});
+    fireEvent.change(input("owner"), { target: { value: "Jane" } });
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(onSave.mock.calls[0][0]).toEqual({ attributes: { owner: "Jane" } });
+  });
+
+  it("lets an optional field be saved while a required one is still empty", async () => {
+    const { onSave, input } = renderEditing({ owner: "Jane" });
+    fireEvent.change(input("notes"), { target: { value: "n" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(onSave.mock.calls[0][0]).toEqual({ attributes: { owner: "Jane", notes: "n" } });
+  });
+
+  it("marks a still-empty required field with a hint, not an error", () => {
+    renderEditing({ owner: "Jane" });
+    expect(screen.getByTestId("field-hint-contact")).toHaveTextContent(
+      i18n.t("validation:requiredStillEmpty"),
+    );
+    expect(screen.queryByTestId("field-hint-owner")).toBeNull();
+    expect(screen.queryByText(i18n.t("validation:requiredCleared"))).toBeNull();
+  });
+
+  it("blocks Save when a required field that had a value is emptied", async () => {
+    const { onSave, input } = renderEditing({ owner: "Jane" });
+    fireEvent.change(input("owner"), { target: { value: "" } });
+    expect(screen.getByText(i18n.t("validation:requiredCleared"))).toBeInTheDocument();
+    expect(screen.queryByTestId("field-hint-owner")).toBeNull();
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+    fireEvent.click(save);
+    expect(onSave).not.toHaveBeenCalled();
+    // Typing a value back clears the block.
+    fireEvent.change(input("owner"), { target: { value: "Joe" } });
+    expect(screen.queryByText(i18n.t("validation:requiredCleared"))).toBeNull();
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+  });
+
+  it("neither flags nor blocks a required field that is filled", () => {
+    renderEditing({ owner: "Jane", contact: "jane@example.com" });
+    expect(screen.queryByTestId("field-hint-owner")).toBeNull();
+    expect(screen.queryByTestId("field-hint-contact")).toBeNull();
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+  });
+});

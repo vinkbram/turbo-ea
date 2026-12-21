@@ -51,6 +51,33 @@ class TestListStakeholderRoles:
         assert "responsible" in keys
         assert "observer" in keys
 
+    async def test_each_role_carries_its_required_flag(self, client, db):
+        """``required`` (#1527) on the admin list, the single read and the
+        card page's picker list (``GET /stakeholder-roles?type_key=``)."""
+        await create_role(db, key="admin", label="Admin", permissions={"*": True})
+        admin = await create_user(db, email="admin@test.com", role="admin")
+        await create_card_type(db, key="Application", label="Application")
+        await create_stakeholder_role_def(
+            db, card_type_key="Application", key="responsible", label="Responsible", required=True
+        )
+        await create_stakeholder_role_def(
+            db, card_type_key="Application", key="observer", label="Observer", sort_order=1
+        )
+        h = auth_headers(admin)
+        base = "/api/v1/metamodel/types/Application/stakeholder-roles"
+        listed = (await client.get(base, headers=h)).json()
+        assert {r["key"]: r["required"] for r in listed} == {
+            "responsible": True,
+            "observer": False,
+        }
+        assert (await client.get(f"{base}/responsible", headers=h)).json()["required"] is True
+        assert (await client.get(f"{base}/observer", headers=h)).json()["required"] is False
+        picker = await client.get("/api/v1/stakeholder-roles?type_key=Application", headers=h)
+        assert {r["key"]: r["required"] for r in picker.json()} == {
+            "responsible": True,
+            "observer": False,
+        }
+
     async def test_excludes_archived_by_default(self, client, db):
         await create_role(db, key="admin", label="Admin", permissions={"*": True})
         admin = await create_user(db, email="admin@test.com", role="admin")
@@ -234,6 +261,155 @@ class TestUpdateStakeholderRole:
             )
         )
         assert stored.scalar_one() == {}
+
+    async def test_description_translations_round_trip(self, client, db):
+        """A role's description is translated under ``translations.description``
+        beside ``translations.label``, and every end-user read carries both."""
+        await create_role(db, key="admin", label="Admin", permissions={"*": True})
+        admin = await create_user(db, email="admin@test.com", role="admin")
+        await create_card_type(db, key="Application", label="Application")
+        await create_stakeholder_role_def(
+            db, card_type_key="Application", key="responsible", label="Responsible"
+        )
+        translations = {
+            "label": {"de": "Verantwortlich"},
+            "description": {"de": "Pflegt die Karte.", "fr": "Tient la fiche à jour."},
+        }
+
+        response = await client.patch(
+            "/api/v1/metamodel/types/Application/stakeholder-roles/responsible",
+            json={"description": "Keeps the card current.", "translations": translations},
+            headers=auth_headers(admin),
+        )
+        assert response.status_code == 200
+        assert response.json()["translations"] == translations
+
+        for params in ({"type_key": "Application"}, {}):
+            listed = await client.get(
+                "/api/v1/stakeholder-roles", params=params, headers=auth_headers(admin)
+            )
+            assert listed.status_code == 200
+            [role] = [r for r in listed.json() if r["key"] == "responsible"]
+            assert role["description"] == "Keeps the card current.", params
+            assert role["translations"] == translations, params
+
+    async def test_null_description_clears_it_and_omitting_it_keeps_it(self, client, db):
+        """The role form sends an emptied description as ``null``; that must clear
+        the stored text, while a PATCH that leaves the field out keeps it."""
+        await create_role(db, key="admin", label="Admin", permissions={"*": True})
+        admin = await create_user(db, email="admin@test.com", role="admin")
+        await create_card_type(db, key="Application", label="Application")
+        await create_stakeholder_role_def(
+            db,
+            card_type_key="Application",
+            key="responsible",
+            label="Responsible",
+            description="Keeps the card current.",
+        )
+        path = "/api/v1/metamodel/types/Application/stakeholder-roles/responsible"
+
+        kept = await client.patch(path, json={"label": "Owner"}, headers=auth_headers(admin))
+        assert kept.status_code == 200
+        assert kept.json()["description"] == "Keeps the card current."
+
+        cleared = await client.patch(path, json={"description": None}, headers=auth_headers(admin))
+        assert cleared.status_code == 200
+        assert cleared.json()["description"] is None
+        assert cleared.json()["label"] == "Owner"
+
+        listed = await client.get(
+            "/api/v1/stakeholder-roles",
+            params={"type_key": "Application"},
+            headers=auth_headers(admin),
+        )
+        [role] = [r for r in listed.json() if r["key"] == "responsible"]
+        assert role["description"] is None
+
+    async def test_explicit_null_on_a_not_null_field_is_422_and_changes_nothing(self, client, db):
+        """``required: null`` (and the same on every other NOT NULL column) used
+        to reach ``setattr`` and 500 on the flush; the schema refuses it."""
+        from app.models.stakeholder_role_definition import StakeholderRoleDefinition
+
+        await create_role(db, key="admin", label="Admin", permissions={"*": True})
+        admin = await create_user(db, email="admin@test.com", role="admin")
+        await create_card_type(db, key="Application", label="Application")
+        srd = await create_stakeholder_role_def(
+            db,
+            card_type_key="Application",
+            key="responsible",
+            label="Responsible",
+            permissions={"card.view": True},
+            required=True,
+            counts_for_quality=True,
+            color="#123456",
+            sort_order=3,
+            description="Keeps the card current.",
+        )
+        path = "/api/v1/metamodel/types/Application/stakeholder-roles/responsible"
+
+        for field in (
+            "required",
+            "counts_for_quality",
+            "label",
+            "color",
+            "permissions",
+            "sort_order",
+        ):
+            response = await client.patch(
+                path,
+                # Paired with a valid edit, so a 422 proves the whole body was refused.
+                json={field: None, "description": "Should not land."},
+                headers=auth_headers(admin),
+            )
+            assert response.status_code == 422, (field, response.text)
+            [error] = response.json()["detail"]
+            assert error["loc"][-1] == field
+
+        stored = await db.get(StakeholderRoleDefinition, srd.id)
+        await db.refresh(stored)
+        assert stored.required is True
+        assert stored.counts_for_quality is True
+        assert stored.label == "Responsible"
+        assert stored.color == "#123456"
+        assert stored.sort_order == 3
+        assert stored.permissions == {"card.view": True}
+        assert stored.description == "Keeps the card current."
+
+    async def test_a_normal_patch_of_the_same_fields_still_works(self, client, db):
+        await create_role(db, key="admin", label="Admin", permissions={"*": True})
+        admin = await create_user(db, email="admin@test.com", role="admin")
+        await create_card_type(db, key="Application", label="Application")
+        await create_stakeholder_role_def(
+            db, card_type_key="Application", key="responsible", label="Responsible"
+        )
+
+        response = await client.patch(
+            "/api/v1/metamodel/types/Application/stakeholder-roles/responsible",
+            json={"required": True, "counts_for_quality": False, "color": "#abcdef"},
+            headers=auth_headers(admin),
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["required"] is True
+        assert body["counts_for_quality"] is False
+        assert body["color"] == "#abcdef"
+
+    async def test_viewer_cannot_update_description(self, client, db):
+        from app.core.permissions import VIEWER_PERMISSIONS
+
+        await create_role(db, key="viewer", label="Viewer", permissions=VIEWER_PERMISSIONS)
+        viewer = await create_user(db, email="viewer@test.com", role="viewer")
+        await create_card_type(db, key="Application", label="Application")
+        await create_stakeholder_role_def(
+            db, card_type_key="Application", key="responsible", label="Responsible"
+        )
+
+        response = await client.patch(
+            "/api/v1/metamodel/types/Application/stakeholder-roles/responsible",
+            json={"description": "Nope", "translations": {"description": {"de": "Nein"}}},
+            headers=auth_headers(viewer),
+        )
+        assert response.status_code == 403
 
     async def test_cannot_update_archived(self, client, db):
         await create_role(db, key="admin", label="Admin", permissions={"*": True})
@@ -1017,3 +1193,193 @@ class TestLegacyPermissionKeys:
         messages = " ".join(d.get("msg", "") for d in response.json()["detail"])
         assert "fake.permission" in messages
         assert "card.quality_seal" not in messages
+
+
+# ---------------------------------------------------------------------------
+# PUT /metamodel/types/{type_key}/stakeholder-roles/order (#1439)
+# ---------------------------------------------------------------------------
+
+
+class TestReorderStakeholderRoles:
+    URL = "/api/v1/metamodel/types/Application/stakeholder-roles/order"
+
+    async def _env(self, db):
+        await create_role(db, key="admin", label="Admin", permissions={"*": True})
+        admin = await create_user(db, email="admin@test.com", role="admin")
+        await create_card_type(db, key="Application", label="Application")
+        for i, (key, label) in enumerate(
+            [("responsible", "Responsible"), ("observer", "Observer"), ("dataSteward", "Steward")]
+        ):
+            await create_stakeholder_role_def(
+                db, card_type_key="Application", key=key, label=label, sort_order=i
+            )
+        await create_stakeholder_role_def(
+            db,
+            card_type_key="Application",
+            key="formerOwner",
+            label="Former",
+            sort_order=3,
+            is_archived=True,
+        )
+        return admin
+
+    async def _audit(self, db):
+        from sqlalchemy import select
+
+        from app.models.audit_log import AuditLogEntry
+
+        await db.rollback()
+        rows = await db.execute(
+            select(AuditLogEntry).where(AuditLogEntry.action == "admin.stakeholder_role.reordered")
+        )
+        return list(rows.scalars().all())
+
+    async def test_reorder_persists_and_is_audited(self, client, db):
+        admin = await self._env(db)
+        order = ["dataSteward", "responsible", "formerOwner", "observer"]
+        r = await client.put(self.URL, json={"keys": order}, headers=auth_headers(admin))
+        assert r.status_code == 200, r.text
+        assert [x["key"] for x in r.json()] == order
+        assert [x["sort_order"] for x in r.json()] == [0, 1, 2, 3]
+        # The archived role comes back too: the panel lists it under its toggle.
+        assert r.json()[2]["is_archived"] is True
+
+        picker = await client.get(
+            "/api/v1/stakeholder-roles?type_key=Application", headers=auth_headers(admin)
+        )
+        assert [x["key"] for x in picker.json()] == ["dataSteward", "responsible", "observer"]
+
+        (row,) = await self._audit(db)
+        assert (row.target_type, row.target_id, row.target_label) == (
+            "card_type",
+            "Application",
+            "Application",
+        )
+        assert row.details == {
+            "context": {
+                "card_type": "Application",
+                "order": ["Steward", "Responsible", "Former", "Observer"],
+            }
+        }
+
+    async def test_an_unchanged_order_writes_no_audit_row(self, client, db):
+        admin = await self._env(db)
+        order = ["responsible", "observer", "dataSteward", "formerOwner"]
+        r = await client.put(self.URL, json={"keys": order}, headers=auth_headers(admin))
+        assert r.status_code == 200, r.text
+        assert await self._audit(db) == []
+
+    async def test_every_role_must_be_listed_once(self, client, db):
+        admin = await self._env(db)
+        for keys in (
+            ["responsible", "observer", "dataSteward"],  # archived role left out
+            ["responsible", "observer", "dataSteward", "formerOwner", "ghost"],
+            ["responsible", "observer", "dataSteward", "formerOwner", "observer"],
+        ):
+            r = await client.put(self.URL, json={"keys": keys}, headers=auth_headers(admin))
+            assert r.status_code == 400, keys
+
+    async def test_unknown_type_is_404(self, client, db):
+        admin = await self._env(db)
+        r = await client.put(
+            "/api/v1/metamodel/types/Nope/stakeholder-roles/order",
+            json={"keys": []},
+            headers=auth_headers(admin),
+        )
+        assert r.status_code == 404
+
+    async def test_requires_admin_metamodel(self, client, db):
+        await self._env(db)
+        await create_role(db, key="viewer", label="Viewer", permissions={"inventory.view": True})
+        viewer = await create_user(db, email="viewer@test.com", role="viewer")
+        r = await client.put(
+            self.URL,
+            json={"keys": ["observer", "responsible", "dataSteward", "formerOwner"]},
+            headers=auth_headers(viewer),
+        )
+        assert r.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# GET /metamodel/stakeholder-roles — every visible type's roles in one call
+# ---------------------------------------------------------------------------
+
+
+class TestStakeholderRolesByType:
+    async def test_shape_for_a_plain_member(self, client, db):
+        await create_role(db, key="member", label="Member", permissions={"inventory.view": True})
+        member = await create_user(db, email="member@test.com", role="member")
+        await create_card_type(db, key="Application", label="Application")
+        await create_stakeholder_role_def(
+            db,
+            card_type_key="Application",
+            key="responsible",
+            label="Responsible",
+            description="Owns it",
+            translations={"de": {"label": "Verantwortlich"}},
+            required=True,
+        )
+        await create_card_type(
+            db, key="Legacy", label="Legacy", stakeholder_roles=[{"key": "owner", "label": "Own"}]
+        )
+
+        response = await client.get(
+            "/api/v1/metamodel/stakeholder-roles", headers=auth_headers(member)
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["Application"] == [
+            {
+                "key": "responsible",
+                "label": "Responsible",
+                "color": "#757575",
+                "description": "Owns it",
+                "translations": {"de": {"label": "Verantwortlich"}},
+                "counts_for_quality": True,
+                "required": True,
+            }
+        ]
+        # A legacy entry is completed to the same shape (never required).
+        assert body["Legacy"] == [
+            {
+                "key": "owner",
+                "label": "Own",
+                "color": None,
+                "description": None,
+                "translations": {},
+                "counts_for_quality": True,
+                "required": False,
+            }
+        ]
+
+    async def test_hidden_type_is_absent(self, client, db):
+        await create_role(db, key="admin", label="Admin", permissions={"*": True})
+        admin = await create_user(db, email="admin@test.com", role="admin")
+        await create_card_type(db, key="Shown", label="Shown")
+        await create_card_type(db, key="Gone", label="Gone", is_hidden=True)
+
+        response = await client.get(
+            "/api/v1/metamodel/stakeholder-roles", headers=auth_headers(admin)
+        )
+        assert response.status_code == 200
+        assert "Shown" in response.json()
+        assert "Gone" not in response.json()
+
+    async def test_requires_authentication(self, client, db):
+        response = await client.get("/api/v1/metamodel/stakeholder-roles")
+        assert response.status_code == 401
+
+    async def test_not_captured_by_the_per_type_route(self, client, db):
+        """A card type keyed ``stakeholder-roles`` cannot exist, but the
+        per-type list route must not swallow the path either: the answer is the
+        by-type mapping, not a 404 for a type named ``stakeholder-roles``."""
+        await create_role(db, key="admin", label="Admin", permissions={"*": True})
+        admin = await create_user(db, email="admin@test.com", role="admin")
+        await create_card_type(db, key="Application", label="Application")
+
+        response = await client.get(
+            "/api/v1/metamodel/stakeholder-roles", headers=auth_headers(admin)
+        )
+        assert response.status_code == 200
+        assert isinstance(response.json(), dict)
+        assert [r["key"] for r in response.json()["Application"]] == ["responsible", "observer"]

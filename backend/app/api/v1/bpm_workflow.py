@@ -26,7 +26,12 @@ from app.schemas.bpm import (
     ProcessFlowVersionWithdraw,
 )
 from app.services import notification_service
-from app.services.bpmn_parser import ARTEFACT_TYPES, parse_bpmn
+from app.services.bpmn_parser import (
+    ARTEFACT_TYPES,
+    BPMN_PARSE_ERRORS,
+    is_lane_type,
+    parse_bpmn,
+)
 from app.services.card_read_scope import CardReadScope, is_card_readable
 from app.services.element_relation_sync import (
     ELEMENT_LINK_KEYS,
@@ -37,15 +42,35 @@ from app.services.event_bus import event_bus
 from app.services.permission_service import PermissionService
 from app.services.process_element_sync import (
     as_card_uuid,
+    normalise_draft_link_body,
+    stored_link_ids,
     sync_process_elements,
     sync_process_message_flows,
+    validate_link_cards,
     validate_process_link,
 )
+from app.services.process_lane_orgs import inherited_organizations
 
 router = APIRouter(prefix="/bpm", tags=["bpm-workflow"])
 
 
 # ── Helpers ─────────────────────────────────────────────────────────────
+
+
+# The Process Flow tab's sub-tabs, by the index the card page reads from
+# ``?subtab=`` (``ProcessFlowTab``: 0 Published, 1 Drafts, 2 Archived).
+_PUBLISHED_SUBTAB = 0
+_DRAFTS_SUBTAB = 1
+
+
+def _flow_tab_link(process_id: str, subtab: int) -> str:
+    """The in-app link to a process's Process Flow tab, on one sub-tab.
+
+    The card page addresses a tab by its key and a sub-tab by its index; the
+    ``?tab=process-flow&subtab=drafts`` these links used to carry matched
+    neither, so a notification or to-do opened the Card tab instead.
+    """
+    return f"/cards/{process_id}?tab=processFlow&subtab={subtab}"
 
 
 async def _get_process_or_404(db: AsyncSession, process_id: uuid.UUID, user: User) -> Card:
@@ -234,8 +259,11 @@ def _apply_draft_link(elem: ProcessElement, link: dict, valid_card_ids: set[str]
     distinction a clear silently reverted at publish.
 
     The M:N ``organization_ids`` list is applied separately after flush (the
-    junction rows need the element's PK) — see the publish path.
+    junction rows need the element's PK) — see the publish path. That is also
+    the only link a pool or lane takes, so for one nothing here applies.
     """
+    if is_lane_type(elem.element_type):
+        return
     for attr, key in (
         ("application_id", "application_id"),
         ("data_object_id", "data_object_id"),
@@ -578,7 +606,7 @@ async def submit_for_approval(
             notif_type="process_flow_approval_requested",
             title=f"Process flow approval requested for {process.name}",
             message=f"{user.display_name} submitted revision {version.revision} for approval.",
-            link=f"/cards/{process_id}?tab=process-flow&subtab=drafts",
+            link=_flow_tab_link(process_id, _DRAFTS_SUBTAB),
             card_id=pid,
             actor_id=user.id,
         )
@@ -589,7 +617,7 @@ async def submit_for_approval(
                 f"Review and approve process flow revision {version.revision} for {process.name}"
             ),
             status="open",
-            link=f"/cards/{process_id}?tab=process-flow&subtab=drafts",
+            link=_flow_tab_link(process_id, _DRAFTS_SUBTAB),
             is_system=True,
             assigned_to=sub.user_id,
             created_by=user.id,
@@ -798,7 +826,7 @@ async def approve_version(
             notif_type="process_flow_approved",
             title=f"Process flow approved for {process.name}",
             message=msg,
-            link=f"/cards/{process_id}?tab=process-flow&subtab=published",
+            link=_flow_tab_link(process_id, _PUBLISHED_SUBTAB),
             card_id=pid,
             actor_id=user.id,
         )
@@ -881,7 +909,7 @@ async def reject_version(
             notif_type="process_flow_rejected",
             title=f"Process flow rejected for {process.name}",
             message=f"{user.display_name} rejected revision {version.revision}. Please revise.",
-            link=f"/cards/{process_id}?tab=process-flow&subtab=drafts",
+            link=_flow_tab_link(process_id, _DRAFTS_SUBTAB),
             card_id=pid,
             actor_id=user.id,
         )
@@ -1024,7 +1052,7 @@ async def withdraw_version(
                 f"Reason: {reason} — revision {new_draft_revision} has been opened "
                 f"as a draft so {process.name} can be corrected and re-published."
             ),
-            link=f"/cards/{process_id}?tab=process-flow&subtab=drafts",
+            link=_flow_tab_link(process_id, _DRAFTS_SUBTAB),
             card_id=pid,
             actor_id=user.id,
         )
@@ -1101,6 +1129,9 @@ async def list_archived(
 
 # ── Draft element pre-linking ─────────────────────────────────────────
 
+#: The four single card links of a step (the fifth, Organizations, is M:N).
+_SINGLE_LINK_KEYS = ("application_id", "data_object_id", "it_component_id", "business_process_id")
+
 
 @router.get("/processes/{process_id}/flow/versions/{version_id}/draft-elements")
 async def get_draft_elements(
@@ -1130,7 +1161,10 @@ async def get_draft_elements(
     if not version.bpmn_xml:
         return []
 
-    extracted = parse_bpmn(version.bpmn_xml).elements
+    parsed = parse_bpmn(version.bpmn_xml)
+    # Pools and lanes are listed after the steps: they carry the draft's
+    # Organization links, which the steps inside them inherit.
+    extracted = [*parsed.elements, *parsed.lanes]
     links = version.draft_element_links or {}
 
     # Collect all linked card IDs to resolve names in one query
@@ -1170,6 +1204,38 @@ async def get_draft_elements(
     def _vis(cid: str | None) -> str | None:
         return None if cid in hidden else cid
 
+    # Inheritance from the DRAFT's own links: the nearest pool or lane holding
+    # an organisation that still exists is chosen on the stored ids — hidden
+    # ones included, so a restricted reader is not shown the pool's
+    # organisations for a lane holding a hidden one — and only then are the
+    # hidden ids dropped.
+    existing_ids = set(name_map) | hidden
+    inherited = inherited_organizations(
+        ((e.bpmn_element_id, e.element_type, e.lane_element_id) for e in extracted),
+        {
+            bid: [oid for oid in (link.get("organization_ids") or []) if oid in existing_ids]
+            for bid, link in links.items()
+        },
+    )
+    by_bpmn_id = {e.bpmn_element_id: e for e in extracted}
+
+    def _inherited(bpmn_element_id: str) -> list[dict]:
+        found = inherited.get(bpmn_element_id)
+        if found is None:
+            return []
+        source = by_bpmn_id[found.from_element_id]
+        return [
+            {
+                "id": oid,
+                "name": name_map.get(oid, ""),
+                "from_element_id": source.bpmn_element_id,
+                "from_type": source.element_type,
+                "from_name": source.name,
+            }
+            for oid in found.organizations
+            if oid not in hidden
+        ]
+
     elements = []
     for ext in extracted:
         link = links.get(ext.bpmn_element_id, {})
@@ -1181,7 +1247,10 @@ async def get_draft_elements(
         # here (a card, or an explicit clear), and the XML's own reference is
         # the fallback for a step the draft says nothing about.
         bp_id: str | None = None
-        if ext.element_type not in ARTEFACT_TYPES:
+        if is_lane_type(ext.element_type):
+            # A pool or lane carries the Organization link alone.
+            app_id = do_id = itc_id = None
+        elif ext.element_type not in ARTEFACT_TYPES:
             if "business_process_id" in link:
                 bp_id = _vis(link.get("business_process_id"))
             else:
@@ -1196,6 +1265,7 @@ async def get_draft_elements(
                 "name": ext.name,
                 "documentation": ext.documentation,
                 "lane_name": ext.lane_name,
+                "lane_element_id": ext.lane_element_id,
                 "is_automated": ext.is_automated,
                 "sequence_order": ext.sequence_order,
                 "event_definition_type": ext.event_definition_type,
@@ -1212,10 +1282,26 @@ async def get_draft_elements(
                 "business_process_id": bp_id,
                 "business_process_name": name_map.get(bp_id, "") if bp_id else None,
                 "organizations": [{"id": oid, "name": name_map.get(oid, "")} for oid in org_ids],
+                "inherited_organizations": _inherited(ext.bpmn_element_id),
                 "custom_fields": link.get("custom_fields"),
             }
         )
     return elements
+
+
+def _saved_element_type(bpmn_xml: str | None, bpmn_element_id: str) -> str | None:
+    """The element's type in a draft's saved XML; ``None`` when the XML is
+    empty, does not parse, or does not carry the element."""
+    if not bpmn_xml:
+        return None
+    try:
+        parsed = parse_bpmn(bpmn_xml)
+    except BPMN_PARSE_ERRORS:
+        return None
+    for element in [*parsed.elements, *parsed.lanes]:
+        if element.bpmn_element_id == bpmn_element_id:
+            return element.element_type
+    return None
 
 
 @router.put("/processes/{process_id}/flow/versions/{version_id}/draft-elements/{bpmn_element_id}")
@@ -1248,6 +1334,22 @@ async def update_draft_element_link(
 
     links = dict(version.draft_element_links or {})
     existing = links.get(bpmn_element_id, {})
+
+    # A value that is not a card id is a 400 before anything is looked up; the
+    # body now carries canonical id strings.
+    named = normalise_draft_link_body(body)
+
+    # The element's type, from the saved XML, whenever a single link or custom
+    # fields are being set: a pool or lane takes the Organization link alone,
+    # and a data artefact never links a process (below). An element the saved
+    # XML does not carry yet is accepted — the modeler links a shape the
+    # moment it is placed, before its autosave lands — and so is any element
+    # of a draft whose saved XML does not parse: its type is just as unknown.
+    element_type: str | None = None
+    if any(body.get(key) for key in _SINGLE_LINK_KEYS) or body.get("custom_fields"):
+        element_type = _saved_element_type(version.bpmn_xml, bpmn_element_id)
+        if is_lane_type(element_type):
+            raise HTTPException(400, "A pool or lane can only be linked to Organizations")
 
     # Read scope: linking a card hidden from the caller is a 404 (it does not
     # exist for them); clearing or replacing links they were never shown
@@ -1283,15 +1385,21 @@ async def update_draft_element_link(
         before = {o for o in (existing.get("organization_ids") or []) if o}
         body["organization_ids"] = sorted(wanted | await _hidden(before))
 
+    # Every NEW link is checked at write time: an ACTIVE card of the type its
+    # slot takes. A value the step already holds is not re-checked — a draft
+    # whose linked card was archived since stays editable, and publishing
+    # drops such a link with a warning, as it always has — and neither is a
+    # hidden link kept for the caller above (it is a stored value too).
+    new_links = {key: ids - stored_link_ids(existing, key) for key, ids in named.items()}
+    process_link = new_links.pop("business_process_id", set())
+    await validate_link_cards(db, new_links)
+
     # The process link is validated at write time — the picker is the only
     # sanctioned source, so a bad id here is a client bug, not stale data.
     # An element the *saved* XML does not carry is accepted: the modeler links
     # a shape the moment it is placed, before its 5s autosave lands.
-    if body.get("business_process_id"):
-        types = {
-            e.bpmn_element_id: e.element_type for e in parse_bpmn(version.bpmn_xml or "").elements
-        }
-        if types.get(bpmn_element_id) in ARTEFACT_TYPES:
+    if process_link:
+        if element_type in ARTEFACT_TYPES:
             raise HTTPException(400, "A data artefact cannot link a process")
         await validate_process_link(db, pid, body["business_process_id"])
 

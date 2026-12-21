@@ -361,8 +361,13 @@ const DEFAULT_CONFIG = {
   subtypeFilters: [],
   tagFilterIds: [],
   includeDescendants: false,
+  filterFields: [],
+  attrConditions: {},
+  stakeholderFilters: {},
   search: "",
   filtersCollapsed: false,
+  relExpandAll: false,
+  relToggledIds: [],
 };
 
 beforeEach(() => {

@@ -38,6 +38,8 @@ const TYPES = [
     ],
   },
   { key: "Organization", label: "Organization", fields_schema: [] },
+  { key: "Gated", label: "Gated", fields_schema: [], approval_min_data_quality: 70 },
+  { key: "Strict", label: "Strict", fields_schema: [], approval_min_data_quality: 100 },
 ] as unknown as CardType[];
 
 const RELATION_TYPES = [
@@ -79,12 +81,16 @@ function state(over: Partial<DataQualityBreakdown> = {}, rest: Partial<DataQuali
     ...over,
   };
   const blocked = data.blocked_by_required;
+  const blockedBuiltins = data.blocked_by_required_builtins ?? [];
+  const blockedRoles = data.blocked_by_required_roles ?? [];
   return {
     data,
     loading: false,
     error: null,
     blocked,
-    unmet: rankUnmet(data.factors, blocked),
+    blockedBuiltins,
+    blockedRoles,
+    unmet: rankUnmet(data.factors, blocked, blockedBuiltins, blockedRoles),
     met: data.factors.filter((f) => f.filled),
     ...rest,
   } satisfies DataQualityBreakdownState;
@@ -221,7 +227,7 @@ describe("DataQualityBreakdownContent", () => {
   });
 
   it("spins while the breakdown loads", () => {
-    const empty = { data: undefined, blocked: [], unmet: [], met: [] };
+    const empty = { data: undefined, blocked: [], blockedBuiltins: [], unmet: [], met: [] };
     const { host } = renderContent({
       breakdown: { ...empty, loading: true, error: null },
     });
@@ -232,7 +238,15 @@ describe("DataQualityBreakdownContent", () => {
 
   it("reports a breakdown that failed to load", () => {
     const { host } = renderContent({
-      breakdown: { data: undefined, blocked: [], unmet: [], met: [], loading: false, error: new Error("x") },
+      breakdown: {
+        data: undefined,
+        blocked: [],
+        blockedBuiltins: [],
+        unmet: [],
+        met: [],
+        loading: false,
+        error: new Error("x"),
+      },
     });
     expect(within(host).getByRole("alert")).toHaveTextContent(
       /^The breakdown could not be loaded\.$/,
@@ -428,5 +442,134 @@ describe("DataQualityBreakdownContent", () => {
         relation: { type: "relOrgToApp", side: "target" },
       });
     });
+  });
+});
+
+describe("DataQualityBreakdownContent — the approval minimum (#1494)", () => {
+  const line = () => screen.queryByTestId("data-quality-approval-minimum");
+
+  it("says how far off approval is one point below the minimum", () => {
+    renderContent({ cardType: "Gated", value: 69 });
+    expect(line()).toHaveTextContent("Approval needs 70% (1 point to go)");
+  });
+
+  it("counts the points to go", () => {
+    renderContent({ cardType: "Gated", value: 33 });
+    expect(line()).toHaveTextContent("Approval needs 70% (37 points to go)");
+  });
+
+  it("shows it before the breakdown has loaded", () => {
+    renderContent({
+      cardType: "Strict",
+      value: 99,
+      breakdown: state({}, { data: undefined, loading: true }),
+    });
+    expect(line()).toHaveTextContent("Approval needs 100% (1 point to go)");
+  });
+
+  it("says nothing at or above the minimum", () => {
+    const { rerender } = render(
+      <DataQualityBreakdownContent value={70} cardType="Gated" breakdown={state()} />,
+    );
+    expect(line()).toBeNull();
+    rerender(<DataQualityBreakdownContent value={71} cardType="Gated" breakdown={state()} />);
+    expect(line()).toBeNull();
+  });
+
+  it("says nothing when the type sets no minimum, or no type is known", () => {
+    const { rerender } = render(
+      <DataQualityBreakdownContent value={10} cardType="Application" breakdown={state()} />,
+    );
+    expect(line()).toBeNull();
+    rerender(<DataQualityBreakdownContent value={10} breakdown={state()} />);
+    expect(line()).toBeNull();
+    // A type the metamodel does not describe (e.g. just deleted) reads as no minimum.
+    rerender(<DataQualityBreakdownContent value={10} cardType="Gone" breakdown={state()} />);
+    expect(line()).toBeNull();
+    expect(screen.getByText("10% data quality")).toBeInTheDocument();
+  });
+});
+
+describe("DataQualityBreakdownContent — mandatory built-in attributes (#1527)", () => {
+  it("names the blocked built-ins after the fields, and treats their slots as gating", () => {
+    const { host } = renderContent({
+      value: 0,
+      breakdown: state({
+        score: 0,
+        ungated_score: 40,
+        blocked_by_required: ["code"],
+        blocked_by_required_builtins: ["lifecycle", "subtype"],
+        blocked_by_required_roles: [
+          { key: "sponsor", label: "Sponsor", translations: { label: { de: "Auftraggeber" } } },
+        ],
+      }),
+    });
+    expect(within(host).getByRole("alert")).toHaveTextContent(
+      /^The score stays at 0% until these required fields are filled: Business Code, Lifecycle, Subtype, Stakeholder: Sponsor Without them it would be 40%\.$/,
+    );
+    // Lifecycle and (a required role missing) Stakeholders lead, each
+    // "required", ahead of the bigger gain.
+    const rows = within(host)
+      .getAllByRole("listitem")
+      .map((li) => li.textContent);
+    expect(rows).toEqual([
+      "Set lifecycle dates→ required",
+      "Assign a stakeholder→ required",
+      "Fill Annual Cost+25%",
+    ]);
+    const chip = within(host).getAllByText("→ required")[0].closest(".MuiChip-root");
+    expect(chip).toHaveClass("MuiChip-colorDefault");
+  });
+
+  it("names a missing required role alone, and gates the Stakeholders slot only then", () => {
+    const { host } = renderContent({
+      value: 0,
+      breakdown: state({
+        score: 0,
+        ungated_score: 40,
+        blocked_by_required_roles: [{ key: "sponsor", label: "Sponsor" }],
+      }),
+    });
+    expect(within(host).getByRole("alert")).toHaveTextContent(
+      /^The score stays at 0% until these required fields are filled: Stakeholder: Sponsor Without/,
+    );
+    expect(within(host).getAllByRole("listitem")[0]).toHaveTextContent(
+      "Assign a stakeholder→ required",
+    );
+  });
+
+  it("leaves the Stakeholders slot a plain gain while no required role is missing", () => {
+    const { host } = renderContent();
+    expect(within(host).queryByRole("alert")).toBeNull();
+    expect(within(host).getByText("Assign a stakeholder").closest("li")).toHaveTextContent("+10%");
+  });
+
+  it("names a blocked built-in that has no slot to jump from (Ignore weight)", () => {
+    const { host } = renderContent({
+      value: 0,
+      breakdown: state({
+        score: 0,
+        ungated_score: 40,
+        blocked_by_required_builtins: ["description"],
+        // No description factor at all: its weight is 0.
+        factors: FACTORS.filter((f) => f.kind !== "description"),
+      }),
+    });
+    expect(within(host).getByRole("alert")).toHaveTextContent(
+      /^The score stays at 0% until these required fields are filled: Description Without them it would be 40%\.$/,
+    );
+  });
+
+  it("does not take a field keyed like a built-in for the built-in", () => {
+    const { host } = renderContent({
+      breakdown: state({
+        blocked_by_required_builtins: ["description"],
+        factors: [factor("field", "description", false, 30), factor("lifecycle", "lifecycle", false, 5)],
+      }),
+    });
+    const rows = within(host)
+      .getAllByRole("listitem")
+      .map((li) => li.textContent);
+    expect(rows).toEqual(["Fill a field+30%", "Set lifecycle dates+5%"]);
   });
 });

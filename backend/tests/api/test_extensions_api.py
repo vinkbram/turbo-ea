@@ -21,7 +21,7 @@ from app.services.extensions import installer as ext_installer
 from app.services.extensions.license import LICENSE_UNDECRYPTABLE_MESSAGE
 from app.services.extensions.registry import extension_registry
 from tests.conftest import auth_headers, create_role, create_user
-from tests.teax_helpers import build_teax, make_keypair, trust_test_key
+from tests.teax_helpers import build_teax, make_keypair, trust_local_key, trust_test_key
 
 EXPIRES = (datetime.now(timezone.utc) + timedelta(days=365)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -575,6 +575,31 @@ class TestEnableDisableUninstall:
         # And the list no longer shows the extension
         res = await client.get("/api/v1/admin/extensions", headers=auth_headers(admin))
         assert res.json() == []
+
+    async def test_uninstall_releases_its_lifecycle_claims(self, client, db, vendor):
+        from tests.conftest import create_card
+
+        admin = await make_admin(db)
+        await self._install(client, db, admin, vendor)
+        card = await create_card(
+            db,
+            name="Claimed",
+            lifecycle={"active": "2020-01-01"},
+            lifecycle_maintained={"ext": "sample-ext", "phases": ["active"]},
+        )
+        other = await create_card(
+            db, name="Other", lifecycle_maintained={"ext": "other-ext", "phases": ["active"]}
+        )
+        await db.commit()
+        res = await client.delete(
+            "/api/v1/admin/extensions/sample-ext", headers=auth_headers(admin)
+        )
+        assert res.status_code == 200
+        await db.refresh(card)
+        await db.refresh(other)
+        assert card.lifecycle_maintained is None
+        assert card.lifecycle == {"active": "2020-01-01"}
+        assert other.lifecycle_maintained == {"ext": "other-ext", "phases": ["active"]}
 
     async def test_disable_hides_pack_types_and_enable_restores_them(self, client, db, vendor):
         admin = await make_admin(db)
@@ -1509,6 +1534,208 @@ class TestStoreInstall:
         assert res.status_code == 403
 
 
+class TestInstalledStateAcrossTabs:
+    """Both Extensions tabs must agree on what is installed (#1515).
+
+    The report: an installed free extension offered **Install** on the Store
+    tab and was missing from the Installed tab. The Installed tab lists
+    ``GET /admin/extensions`` and the Store tile reads ``installed_version`` /
+    ``update_available`` from ``GET /admin/extensions/store/catalog``; both
+    count every row whose status is not ``removed``. These pin that contract
+    so a change to either filter, or to what an update writes, cannot make a
+    live install read as "not installed" on one tab only.
+
+    ``test_catalog_annotated_with_license_and_install_state`` already pins the
+    catalogue half for a plainly installed row; the list half for an
+    uninstalled one is pinned by ``test_uninstall_keeps_data_but_hides_pack_types``.
+    """
+
+    async def _install(self, client, db, admin, vendor, version: str) -> Extension:
+        await client.put(
+            "/api/v1/admin/extensions/license",
+            json={"text": make_license_text(vendor)},
+            headers=auth_headers(admin),
+        )
+        install = await upload_and_preview(client, db, admin, vendor, version=version)
+        await ext_api.run_apply(db, install, admin)
+        row = (
+            await db.execute(select(Extension).where(Extension.key == "sample-ext"))
+        ).scalar_one()
+        await db.refresh(row)
+        assert row.version == version
+        return row
+
+    async def _both_tabs(self, client, admin) -> tuple[list[dict], dict]:
+        listed = await client.get("/api/v1/admin/extensions", headers=auth_headers(admin))
+        assert listed.status_code == 200, listed.text
+        catalog = await client.get(
+            "/api/v1/admin/extensions/store/catalog", headers=auth_headers(admin)
+        )
+        assert catalog.status_code == 200, catalog.text
+        (item,) = catalog.json()["items"]
+        return listed.json(), item
+
+    @pytest.mark.parametrize("status", ["installed", "disabled", "needs_restart", "failed"])
+    async def test_every_live_status_is_installed_on_both_tabs(
+        self, client, db, vendor, monkeypatch, status
+    ):
+        admin = await make_admin(db)
+        row = await self._install(client, db, admin, vendor, "1.0.0")
+        row.status = status
+        row.enabled = status != "disabled"
+        await db.flush()
+        mock_store(monkeypatch, catalog=catalog_payload(version="2.0.0"))
+
+        listed, item = await self._both_tabs(client, admin)
+
+        assert [(e["key"], e["version"], e["status"]) for e in listed] == [
+            ("sample-ext", "1.0.0", status)
+        ]
+        assert item["installed_version"] == "1.0.0"
+        assert item["update_available"] is True
+
+    async def test_removed_row_is_not_installed_on_either_tab(
+        self, client, db, vendor, monkeypatch
+    ):
+        admin = await make_admin(db)
+        await self._install(client, db, admin, vendor, "1.0.0")
+        res = await client.delete(
+            "/api/v1/admin/extensions/sample-ext", headers=auth_headers(admin)
+        )
+        assert res.status_code == 200
+        assert res.json()["status"] == "removed"
+        mock_store(monkeypatch, catalog=catalog_payload(version="2.0.0"))
+
+        listed, item = await self._both_tabs(client, admin)
+
+        assert listed == []
+        # A newer catalogue version is an Install for a removed extension,
+        # never an Update of a version the instance no longer has.
+        assert item["installed_version"] is None
+        assert item["update_available"] is False
+
+    async def test_update_from_store_keeps_it_installed_on_both_tabs(
+        self, client, db, vendor, monkeypatch
+    ):
+        admin = await make_admin(db)
+        await self._install(client, db, admin, vendor, "1.0.0")
+        raw = build_teax(
+            vendor,
+            version="2.0.0",
+            files={"content/pack.json": json.dumps(CONTENT_PACK).encode()},
+        )
+        mock_store(
+            monkeypatch,
+            catalog=catalog_payload(version="2.0.0", bundle_url="/bundles/sample-ext-2.0.0.teax"),
+            bundles={"/bundles/sample-ext-2.0.0.teax": raw},
+        )
+        _, before = await self._both_tabs(client, admin)
+        assert before["installed_version"] == "1.0.0"
+        assert before["update_available"] is True
+
+        # The Store tile's "Update to 2.0.0" runs the store install endpoint,
+        # which lands in the same verify → preview → apply pipeline.
+        res = await client.post(
+            "/api/v1/admin/extensions/store/install",
+            json={"key": "sample-ext"},
+            headers=auth_headers(admin),
+        )
+        assert res.status_code == 202, res.text
+        install = (
+            await db.execute(
+                select(ExtensionInstall).where(ExtensionInstall.id == res.json()["id"])
+            )
+        ).scalar_one()
+        await ext_api.run_verify_and_preview(db, install, admin)
+        assert install.status == "previewed"
+        await ext_api.run_apply(db, install, admin)
+        assert install.status == "installed"
+
+        listed, item = await self._both_tabs(client, admin)
+
+        assert [(e["key"], e["version"], e["status"]) for e in listed] == [
+            ("sample-ext", "2.0.0", "installed")
+        ]
+        assert item["installed_version"] == "2.0.0"
+        assert item["update_available"] is False
+
+    async def test_a_manual_upload_counts_as_installed_only_once_applied(
+        self, client, db, vendor, monkeypatch
+    ):
+        """The reporter of #1515 installed by hand (``.teax`` upload), not from
+        the Store. Upload → verify/preview → apply, through the real endpoints,
+        for a FREE extension (no licence) that ships content and contributes a
+        field section to an existing card type: until the apply, nothing of it
+        is installed anywhere — no row, no listing, no catalogue
+        ``installed_version``, no pack card type, no contributed section; after
+        it, both tabs agree. (The licensed, already-applied cases above use the
+        same upload endpoint through ``upload_and_preview``.)"""
+        from tests.conftest import create_card_type
+
+        await create_card_type(db, key="Application", label="Application")
+        admin = await make_admin(db)
+        install = await upload_and_preview(
+            client,
+            db,
+            admin,
+            vendor,
+            free=True,
+            capabilities=["content", "metamodel"],
+            metamodel={
+                "field_sections": [
+                    {
+                        "card_type": "Application",
+                        "section": "Sovereignty",
+                        "fields": [{"key": "sov_level", "label": "Level", "type": "text"}],
+                    }
+                ]
+            },
+        )
+        assert install.status == "previewed"
+        mock_store(monkeypatch, catalog=catalog_payload(version="2.0.0", free=True))
+
+        async def application_sections() -> list:
+            ct = (
+                await db.execute(select(CardType).where(CardType.key == "Application"))
+            ).scalar_one()
+            await db.refresh(ct)
+            return [(s.get("section"), s.get("ext")) for s in ct.fields_schema or []]
+
+        async def pack_type_exists() -> bool:
+            row = (
+                await db.execute(select(CardType).where(CardType.key == "EsgMetric"))
+            ).scalar_one_or_none()
+            return row is not None
+
+        # Verified and previewed, never applied: installed nowhere, no effect.
+        listed, item = await self._both_tabs(client, admin)
+        assert listed == []
+        assert item["installed_version"] is None
+        assert item["update_available"] is False
+        assert (await db.execute(select(Extension))).scalars().all() == []
+        assert extension_registry.get("sample-ext") is None
+        assert await application_sections() == []
+        assert await pack_type_exists() is False
+
+        res = await client.post(
+            f"/api/v1/admin/extensions/install/{install.id}/apply",
+            headers=auth_headers(admin),
+        )
+        assert res.status_code == 202, res.text
+        await ext_api.run_apply(db, install, admin)
+        assert install.status == "installed"
+
+        listed, item = await self._both_tabs(client, admin)
+        assert [(e["key"], e["version"], e["status"]) for e in listed] == [
+            ("sample-ext", "1.0.0", "installed")
+        ]
+        assert listed[0]["entitlement"]["state"] == "free"
+        assert item["installed_version"] == "1.0.0"
+        assert item["update_available"] is True
+        assert await application_sections() == [("Sovereignty", "sample-ext")]
+        assert await pack_type_exists() is True
+
+
 class TestUploadDirNotWritable:
     async def test_unwritable_upload_dir_returns_actionable_500(
         self, client, db, vendor, tmp_path, monkeypatch
@@ -1574,6 +1801,112 @@ class TestStoreClaimAndRefresh:
             headers=auth_headers(admin),
         )
         assert res.status_code == 400
+
+    async def test_claim_needs_the_extensions_permission(self, client, db, vendor, monkeypatch):
+        await create_role(db, key="member", permissions={"inventory.view": True})
+        member = await create_user(db, role="member", email="member@claim.test")
+        text = make_license_text(vendor, renewal_key="rk_abcdefabcdefabcd")
+        mock_store(
+            monkeypatch,
+            catalog=catalog_payload(),
+            claim={"status": "applied", "license": text},
+        )
+        res = await client.post(
+            "/api/v1/admin/extensions/store/claim",
+            json={"token": "tok_1234567890abcdef", "confirm": True},
+            headers=auth_headers(member),
+        )
+        assert res.status_code == 403
+
+    async def test_claim_that_drops_an_entitlement_waits_for_confirm(
+        self, client, db, vendor, monkeypatch
+    ):
+        """A purchase must not silently lapse what the current license covers.
+
+        The instance holds a license for two extensions and buys a
+        subscription to one of them: the store's license carries that one
+        only. Applying it replaces the current license, so the claim answers
+        409 with the entitlement it would drop — and applies once confirmed.
+        """
+        admin = await make_admin(db)
+        held = make_license_text(
+            vendor,
+            entitlements=[
+                {"extension_key": "sample-ext", "expires_at": EXPIRES},
+                {"extension_key": "other-ext", "expires_at": EXPIRES},
+            ],
+        )
+        res = await client.put(
+            "/api/v1/admin/extensions/license",
+            json={"text": held},
+            headers=auth_headers(admin),
+        )
+        assert res.status_code == 200, res.text
+
+        bought = make_license_text(
+            vendor, extension_key="sample-ext", renewal_key="rk_abcdefabcdefabcd"
+        )
+        mock_store(
+            monkeypatch,
+            catalog=catalog_payload(),
+            claim={"status": "applied", "license": bought},
+        )
+        res = await client.post(
+            "/api/v1/admin/extensions/store/claim",
+            json={"token": "tok_1234567890abcdef"},
+            headers=auth_headers(admin),
+        )
+        assert res.status_code == 409, res.text
+        detail = res.json()["detail"]
+        assert detail["code"] == "entitlement_downgrade"
+        assert detail["dropped"] == ["other-ext"]
+        # Refused means unchanged: both entitlements are still there.
+        res = await client.get("/api/v1/admin/extensions/license", headers=auth_headers(admin))
+        assert sorted(e["extension_key"] for e in res.json()["entitlements"]) == [
+            "other-ext",
+            "sample-ext",
+        ]
+        assert res.json()["store_managed"] is False
+
+        res = await client.post(
+            "/api/v1/admin/extensions/store/claim",
+            json={"token": "tok_1234567890abcdef", "confirm": True},
+            headers=auth_headers(admin),
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["status"] == "applied"
+        res = await client.get("/api/v1/admin/extensions/license", headers=auth_headers(admin))
+        assert [e["extension_key"] for e in res.json()["entitlements"]] == ["sample-ext"]
+        assert res.json()["store_managed"] is True
+
+    async def test_claim_replacing_the_same_entitlement_needs_no_confirm(
+        self, client, db, vendor, monkeypatch
+    ):
+        """Buying the one extension a hand-issued license covers just applies."""
+        admin = await make_admin(db)
+        res = await client.put(
+            "/api/v1/admin/extensions/license",
+            json={"text": make_license_text(vendor, extension_key="sample-ext")},
+            headers=auth_headers(admin),
+        )
+        assert res.status_code == 200, res.text
+        bought = make_license_text(
+            vendor, extension_key="sample-ext", renewal_key="rk_abcdefabcdefabcd", auto_renew=True
+        )
+        mock_store(
+            monkeypatch,
+            catalog=catalog_payload(),
+            claim={"status": "applied", "license": bought},
+        )
+        res = await client.post(
+            "/api/v1/admin/extensions/store/claim",
+            json={"token": "tok_1234567890abcdef"},
+            headers=auth_headers(admin),
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["status"] == "applied"
+        res = await client.get("/api/v1/admin/extensions/license", headers=auth_headers(admin))
+        assert res.json()["store_managed"] is True
 
     async def test_claim_never_applies_a_foreign_signed_license(
         self, client, db, vendor, monkeypatch
@@ -2302,4 +2635,142 @@ class TestLicenseTextAtRest:
     async def test_member_cannot_read_the_license(self, client, db, vendor):
         member = await make_member(db)
         res = await client.get("/api/v1/admin/extensions/license", headers=auth_headers(member))
+        assert res.status_code == 403
+
+
+class TestSelfBuiltExtensions:
+    """``local-*`` bundles signed with a key from EXTENSION_LOCAL_PUBLIC_KEYS."""
+
+    @pytest.fixture
+    def local(self, monkeypatch, vendor):
+        private, public_b64 = make_keypair()
+        trust_local_key(monkeypatch, public_b64)
+        return private
+
+    async def test_local_bundle_installs_without_a_license(self, client, db, vendor, local):
+        admin = await make_admin(db)
+        install = await upload_and_preview(client, db, admin, local, key="local-pack")
+        assert install.status == "previewed", install.error_message
+        assert install.extension_key == "local-pack"
+
+        res = await client.post(
+            f"/api/v1/admin/extensions/install/{install.id}/apply",
+            headers=auth_headers(admin),
+        )
+        assert res.status_code == 202, res.text
+        await ext_api.run_apply(db, install, admin)
+        assert install.status == "installed"
+
+        res = await client.get("/api/v1/admin/extensions", headers=auth_headers(admin))
+        (row,) = res.json()
+        assert row["key"] == "local-pack"
+        assert row["origin"] == "local"
+        assert row["entitlement"]["state"] == "free"
+
+    async def test_vendor_bundle_reports_vendor_origin(self, client, db, vendor, local):
+        admin = await make_admin(db)
+        install = await upload_and_preview(client, db, admin, vendor, free=True)
+        await client.post(
+            f"/api/v1/admin/extensions/install/{install.id}/apply",
+            headers=auth_headers(admin),
+        )
+        await ext_api.run_apply(db, install, admin)
+        res = await client.get("/api/v1/admin/extensions", headers=auth_headers(admin))
+        (row,) = res.json()
+        assert row["key"] == "sample-ext"
+        assert row["origin"] == "vendor"
+
+    async def test_local_key_cannot_sign_a_store_extension(self, client, db, vendor, local):
+        admin = await make_admin(db)
+        install = await upload_and_preview(client, db, admin, local)  # key sample-ext
+        assert install.status == "failed"
+        assert "must start with 'local-'" in install.error_message
+
+    async def test_vendor_key_cannot_sign_a_local_extension(self, client, db, vendor, local):
+        admin = await make_admin(db)
+        install = await upload_and_preview(client, db, admin, vendor, key="local-pack")
+        assert install.status == "failed"
+        assert "reserved for self-built" in install.error_message
+
+    async def test_unregistered_key_fails_preview_naming_the_setting(
+        self, client, db, vendor, monkeypatch
+    ):
+        admin = await make_admin(db)
+        stranger, _ = make_keypair()
+        trust_local_key(monkeypatch)
+        install = await upload_and_preview(client, db, admin, stranger, key="local-pack")
+        assert install.status == "failed"
+        assert "EXTENSION_LOCAL_PUBLIC_KEYS" in install.error_message
+
+    async def test_member_cannot_upload_a_local_bundle(self, client, db, vendor, local):
+        member = await make_member(db)
+        raw = build_teax(
+            local,
+            files={"content/pack.json": json.dumps(CONTENT_PACK).encode()},
+            key="local-pack",
+        )
+        res = await client.post(
+            "/api/v1/admin/extensions/install",
+            files={"file": ("local.teax", raw, "application/zip")},
+            headers=auth_headers(member),
+        )
+        assert res.status_code == 403
+
+    async def test_catalog_drops_local_rows(self, client, db, vendor, monkeypatch):
+        admin = await make_admin(db)
+        catalog = catalog_payload()
+        catalog["extensions"].append({"key": "local-sneaky", "name": "Sneaky", "version": "1"})
+        mock_store(monkeypatch, catalog=catalog)
+        res = await client.get(
+            "/api/v1/admin/extensions/store/catalog", headers=auth_headers(admin)
+        )
+        assert [i["key"] for i in res.json()["items"]] == ["sample-ext"]
+
+    async def test_store_install_refuses_a_local_key(self, client, db, vendor, monkeypatch):
+        admin = await make_admin(db)
+        mock_store(monkeypatch, catalog=catalog_payload(key="local-sneaky"))
+        res = await client.post(
+            "/api/v1/admin/extensions/store/install",
+            json={"key": "local-sneaky"},
+            headers=auth_headers(admin),
+        )
+        assert res.status_code == 400
+        assert "self-built" in res.json()["detail"]
+        installs = (await db.execute(select(ExtensionInstall))).scalars().all()
+        assert installs == []
+
+    async def test_store_install_refuses_a_bundle_for_another_key(
+        self, client, db, vendor, monkeypatch
+    ):
+        admin = await make_admin(db)
+        raw = build_teax(
+            vendor,
+            files={"content/pack.json": json.dumps(CONTENT_PACK).encode()},
+            key="other-ext",
+        )
+        mock_store(
+            monkeypatch,
+            catalog=catalog_payload(),
+            bundles={"/bundles/sample-ext-1.0.0.teax": raw},
+        )
+        res = await client.post(
+            "/api/v1/admin/extensions/store/install",
+            json={"key": "sample-ext"},
+            headers=auth_headers(admin),
+        )
+        assert res.status_code == 400
+        assert "'other-ext'" in res.json()["detail"]
+        installs = (await db.execute(select(ExtensionInstall))).scalars().all()
+        assert installs == []
+
+    async def test_member_cannot_install_a_local_key_from_store(
+        self, client, db, vendor, monkeypatch
+    ):
+        member = await make_member(db)
+        mock_store(monkeypatch, catalog=catalog_payload())
+        res = await client.post(
+            "/api/v1/admin/extensions/store/install",
+            json={"key": "local-sneaky"},
+            headers=auth_headers(member),
+        )
         assert res.status_code == 403

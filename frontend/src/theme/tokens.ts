@@ -90,10 +90,21 @@ export const FIELD_TYPE_COLORS = {
   single_select: "#00838f", // cyan 800
   multiple_select: "#4527a0", // deep purple 800
   percentage: "#00695c", // teal 800
-  other: "#666666", // grey
+  other: "#616161", // grey 700
 } as const;
 
 export type FieldTypeColorKey = keyof typeof FIELD_TYPE_COLORS;
+
+/** Icon accents in the reports area that take a field-type hue: the Data
+ *  Quality report's tile, the Cost report's top-cost-driver KPI and a private
+ *  saved report's lock. A role alias, so those screens say what they mean
+ *  rather than borrowing the card-layout editor's chip palette; the values are
+ *  `FIELD_TYPE_COLORS`' teal 800, orange 900 and grey. */
+export const REPORT_ICON_COLORS = {
+  dataQuality: FIELD_TYPE_COLORS.percentage,
+  costDriver: FIELD_TYPE_COLORS.cost,
+  privateReport: FIELD_TYPE_COLORS.other,
+} as const;
 
 // ── Status (matches MUI default success/warning/error/info hues) ─────────
 
@@ -234,23 +245,45 @@ export type LifecyclePhaseColorKey = keyof typeof LIFECYCLE_PHASE_COLORS;
 export const PRINT_COLORS = {
   text: "#333333",
   muted: "#888888",
-  rule: "#dddddd",
+  rule: "#e0e0e0", // grey 300, MUI's divider on white — the same rule as `ruleLight`
   panel: "#f5f5f5",
   control: "#cccccc", // border of the secondary (Close) button, table rules
   paper: "#ffffff", // also the text on a filled (fully-signed) badge
   // The document print (`DOCUMENT_PRINT_CSS`): headings, body ink, the
   // signature block's rule, cards and badges.
   heading: "#1a1a2e", // h1 title
-  ink: "#222222", // body text
+  ink: "#212121", // body text — grey 900, the charcoal navbar preset
   subheading: "#444444", // h3
-  inkSecondary: "#666666", // a signature's detail line
+  inkSecondary: "#616161", // a signature's detail line — grey 700
   ruleLight: "#e0e0e0", // the rule above the signatures
-  panelLight: "#fafafa", // a pending signature card
+  panelLight: "#fafbfc", // a pending signature card — the light page background
   success: "#2e7d32", // signed: badge text, fully-signed fill, approved status
   successLight: "#66bb6a", // an approved signature card's border
-  successPale: "#f1f8e9", // an approved signature card's fill
+  successPale: "#e8f5e9", // an approved signature card's fill — green 50, as `successTint`
   successTint: "#e8f5e9", // the "signed" badge's fill
   warning: "#ed6c02", // a pending signature's status
+} as const;
+
+/** Fixed inks drawn ON SCREEN whose colour is decided by what they sit on (a
+ *  light card-type fill, a heat step, a diagram line), not by the theme's text
+ *  colours. They share the print inks' values; this alias names the on-screen
+ *  role so the report screens do not borrow the print palette.
+ *  - `onLightFill`: dark text on a light fill in either mode (capability map,
+ *    portfolio, process map, the matrix's low counts in light mode).
+ *  - `onDark`: light text on a dark cell (the matrix's low counts in dark mode).
+ *  - `secondary`: a quiet line or label (the matrix diagonal's count, the
+ *    Layered Dependency View's resting line and label in light mode).
+ *  - `muted`: the Layered Dependency View's arrowhead.
+ *  - `rule` / `ruleDark`: a Layered Dependency View label's border, light / dark.
+ *  - `paper`: a Layered Dependency View label's background in light mode. */
+export const SCREEN_INK = {
+  onLightFill: PRINT_COLORS.text,
+  onDark: PRINT_COLORS.control,
+  secondary: PRINT_COLORS.inkSecondary,
+  muted: PRINT_COLORS.muted,
+  rule: PRINT_COLORS.control,
+  ruleDark: PRINT_COLORS.subheading,
+  paper: PRINT_COLORS.paper,
 } as const;
 
 // ── Notification-type accents (NotificationBell) ─────────────────────────
@@ -271,7 +304,7 @@ export const NOTIFICATION_TYPE_COLORS = {
   app_update_available: "#00796b", // teal 700
   app_updated: "#5e35b1", // deep purple 600
   extension_available: "#00838f", // cyan 800
-  extension_update_available: "#ef6c00", // orange 800
+  extension_update_available: "#ed6c02", // orange 800 (MUI's default warning)
   extension_updated: "#2e7d32", // green 800 — it landed, unlike the amber "available"
   extension_notice: "#00695c", // teal 800 — a message an installed extension sent
   // Documents and approvals reuse their family's hue so a glance at the bell
@@ -283,6 +316,13 @@ export const NOTIFICATION_TYPE_COLORS = {
   adr_signed: RAG_COLORS.green, // #2e7d32
   adr_sign_recalled: "#795548", // brown 500
   adr_rejected: RAG_COLORS.red, // #d32f2f
+  // A decision's standing moved (replaced, amended, revoked): informational,
+  // the decision family's amber rather than an alarm.
+  adr_standing_changed: RAG_COLORS.amber, // #f57c00
+  // Discussion on a decision or SoAW: the card-comment green for a comment,
+  // the primary blue for being named in one.
+  document_comment: RAG_COLORS.green, // #2e7d32
+  document_mention: brand.primary, // #1976d2
   process_flow_approval_requested: RAG_COLORS.amber, // #f57c00
   process_flow_approved: RAG_COLORS.green, // #2e7d32
   process_flow_rejected: RAG_COLORS.red, // #d32f2f
@@ -364,6 +404,62 @@ export const LAYER_COLORS = {
   "Technical Architecture": "#d29270",
 } as const;
 
+// ── ArchiMate® 4 layers (`lib/archimate.ts`) ─────────────────────────────
+// Keyed by the layer id of `ArchimateLayer` (the `archiDomain` value the
+// DrawIO ArchiMate 4 stencils take).
+
+/**
+ * The ArchiMate 4 library's own fill per layer, copied from DrawIO v32.7.10
+ * `js/diagramly/sidebar/Sidebar-ArchiMate4.js` (the `fillColor=` of each
+ * palette's `am` prefix), so that a card drawn in ArchiMate notation matches a
+ * shape dragged from DrawIO's ArchiMate 4 library onto the same diagram. Pale
+ * by design and used only inside diagrams drawn in ArchiMate notation: too
+ * light for icons and text drawn on a white page, which is why a card type's
+ * own colour is the separate `ARCHIMATE_LAYER_ACCENT`.
+ */
+export const ARCHIMATE_LAYER_FILL = {
+  common: "#E5DFD3",
+  motivation: "#D1BADC",
+  strategy: "#EFBD5D",
+  business: "#EDD779",
+  application: "#B0D0D9",
+  technology: "#BCD9AE",
+  implementation: "#F1BBB7",
+} as const;
+
+/**
+ * A readable mid-tone of the same hue as the layer's fill: what "Apply
+ * ArchiMate colours" writes to `card_types.color`. Each has relative luminance
+ * ≤ 0.6 and clears the colour picker's low-contrast warning on both white and
+ * the dark theme's `#121212` (pinned by `archimateTokens.test.ts`).
+ */
+export const ARCHIMATE_LAYER_ACCENT = {
+  common: "#857660",
+  motivation: "#8f5aa8",
+  strategy: "#c27c12",
+  business: "#a99a1b",
+  application: "#2f8aa6",
+  technology: "#4f9132",
+  implementation: "#c4463e",
+} as const;
+
+/**
+ * The stroke of a card cell drawn in ArchiMate notation. Neutral and dark on
+ * purpose: the ArchiMate 4 stencil draws its corner icon in the stroke colour,
+ * so it must read on every layer fill. DrawIO's own default for the library.
+ */
+export const ARCHIMATE_STENCIL_STROKE = "#000000";
+
+/**
+ * The two backgrounds a card-type colour must stay visible on: white paper and
+ * the dark theme's page. The colour picker warns below 1.6:1 against either;
+ * the ArchiMate palette preset keeps every colour it writes above that.
+ */
+export const TYPE_COLOR_CONTRAST_BACKGROUNDS = {
+  light: "#ffffff",
+  dark: "#121212",
+} as const;
+
 /**
  * The colour of a layer that has none of its own: a custom category created
  * without one (the backend's default too, `card_type_categories.DEFAULT_COLOR`)
@@ -383,7 +479,7 @@ export const VENDOR_ACCENT = {
 export const TIMELINE_COLORS = {
   past: "#e68a00",
   future: "#7c4dff",
-  reset: "#ef6c00",
+  reset: "#ed6c02",
   /** Go-live accent — a card becoming active on the timeline. Deliberately
    *  more saturated than `brand.primary`: transition marks are 3px wide, and
    *  at that size the darker brand blue reads as grey next to the red
@@ -413,7 +509,7 @@ export const CATEGORICAL_COLORS = [
   "#1976d2",
   "#7b1fa2",
   "#00897b",
-  "#ef6c00",
+  "#ed6c02",
   "#c2185b",
   "#3949ab",
   "#00838f",
@@ -471,6 +567,15 @@ export const CHART_SEQUENTIAL = {
   dark: ["#1e3a5f", brand.primaryLight],
 } as const;
 
+/** A map chart's ground, per mode: the land fill and the country borders,
+ *  both recessive so the dots carry the reading. Light: a pale grey land
+ *  (`#eef1f4`) with white-ish borders (`#cfd6dd`) on white paper. Dark: a
+ *  slate land (`#2b3440`) with darker borders (`#46515e`) on the dark paper. */
+export const CHART_MAP = {
+  light: { land: "#eef1f4", border: "#cfd6dd" },
+  dark: { land: "#2b3440", border: "#46515e" },
+} as const;
+
 /** A discrete ten-step heat scale (low → high count) per mode, for a grid of
  *  counts read cell by cell — the Matrix report. Not `CHART_SEQUENTIAL`: that
  *  is a two-stop continuous ramp ending at the brand blue, while this one has
@@ -505,6 +610,14 @@ export const HEATMAP_RAMP = {
   ],
 } as const;
 
+/** The hue of the Matrix report's hovered diagonal (a card type against itself,
+ *  where a row and a column are the same card), drawn as a wash: 10 % alpha on
+ *  the light paper, 18 % on the dark one. Deep purple 800, the value of
+ *  `FIELD_TYPE_COLORS.multiple_select`, named here for this role: no other
+ *  token is a "self cell" highlight, and it must stay apart from the blue of a
+ *  related, hovered cell (`HEATMAP_RAMP`). */
+export const MATRIX_DIAGONAL_COLOR = FIELD_TYPE_COLORS.multiple_select;
+
 /** Accent colours of the homepage KPI tiles — the values the Overview,
  *  My Workspace and Admin tiles have always used, named once here. */
 export const DASHBOARD_KPI_COLORS = {
@@ -514,19 +627,24 @@ export const DASHBOARD_KPI_COLORS = {
   broken: RAG_COLORS.amber,
   favorites: "#f5a623",
   stakeholders: brand.primary,
-  todos: "#43a047",
+  todos: STATUS_COLORS.success,
   surveys: "#7b1fa2",
-  activeUsers: "#43a047",
-  noStakeholders: "#ef6c00",
+  activeUsers: STATUS_COLORS.success,
+  noStakeholders: "#ed6c02",
   overdue: RAG_COLORS.red,
   stuck: "#7b1fa2",
   // Activity feeds (system activity, recent activity on my cards).
   activity: "#5e35b1",
   /** Overall data quality: ≥ 75 %, ≥ 50 %, below. */
-  qualityGood: "#43a047",
+  qualityGood: STATUS_COLORS.success,
   qualityFair: "#f5a623",
   qualityPoor: RAG_COLORS.red,
 } as const;
+
+/** A favourite: the star on a card, an initiative or a diagram, the
+ *  favourites-only filter and the My Favourites section. The amber of the
+ *  homepage's Favourites KPI tile, named for every screen that marks one. */
+export const FAVORITE_COLOR = DASHBOARD_KPI_COLORS.favorites;
 
 /** The BPM process-assessment trend: one categorical hue per scored
  *  dimension, keyed by the assessment field it plots — not a status scale. */
@@ -539,6 +657,17 @@ export const BPM_ASSESSMENT_COLORS = {
 } as const;
 
 // ── PPM ─────────────────────────────────────────────────────────────────
+
+/** The two cost categories on the PPM Budget & Costs spend charts — the
+ *  cumulative lines and their dashed budget lines, on screen and in the
+ *  initiative PDF. CapEx is the brand blue; OpEx is the purple the charts
+ *  have always drawn, MUI's default `secondary.main` per mode (purple 500 in
+ *  light, purple 200 in dark: the app theme sets only `primary`). The PDF is
+ *  paper, so it always takes `light`. */
+export const PPM_COST_COLORS = {
+  light: { capex: brand.primary, opex: "#9c27b0" },
+  dark: { capex: brand.primary, opex: "#ce93d8" },
+} as const;
 
 /** The PPM Gantt's task bars, one set per task status (`PpmTaskStatus`). Each
  *  status has four shades: `bar` is the bar's remaining (not yet done) part,
@@ -579,11 +708,18 @@ export const BPMN_ELEMENT_COLORS = {
   start: "#2e7d32", // start event — green 800
   end: "#c62828", // end event — red 800
   data: CARD_TYPE_COLORS.DataObject, // data object / data store references — #774fcc
+  container: "#546e7a", // pool (participant) and lane — blue grey 600
   unknown: "#999999", // an element type the app does not know yet
 } as const;
 
 /** A Process Navigator card with no value for the chosen colour overlay, or a value no option knows. */
 export const BPM_UNSET_COLOR = "#bdbdbd";
+
+/** A value the data does not carry, on any screen that colours by a value: a
+ *  diagram card with no value for its colour-by field, a PPM project with no
+ *  status-report RAG yet, a Lifecycle report bar in no bucket. The Process
+ *  Navigator's grey (`BPM_UNSET_COLOR`), named for everywhere else. */
+export const UNSET_VALUE_COLOR = BPM_UNSET_COLOR;
 
 /** The BusinessProcess type colour as seeded (`seed.py`, pinned by `tokens.test.ts`): the
  *  called-process badge, its link dot and the navigator header fallback, which also render
@@ -622,7 +758,7 @@ export const BPM_PROCESS_TYPE_COLORS = {
 export const BPMN_DARK_THEME = {
   "--bio-surface": surface.dark.paper, // #1e1e1e
   "--bio-surface-overlay": surface.dark.paper, // #1e1e1e
-  "--bio-surface-subtle": "#232323",
+  "--bio-surface-subtle": "#212121", // grey 900, between the paper and the medium step
   "--bio-surface-medium": "#2a2a2a",
   "--bio-surface-strong": "#333333",
   "--bio-surface-inverted": "#e0e0e0",

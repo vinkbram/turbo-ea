@@ -15,7 +15,7 @@ revisión presupuestaria es un informe y no una búsqueda entre hojas de cálcul
 
 | | |
 |---|---|
-| **Licencia** | Comercial — se requiere un derecho firmado |
+| **Licencia** | No se necesita licencia desde la versión 1.12.0. Una versión anterior necesita su licencia hasta que la actualice |
 | **Versión mínima de Turbo EA** | 2.14.0 |
 | **Permisos** | `ext.value-savings.record`, `ext.value-savings.approve` |
 | **Permisos de acceso a datos** | ninguno |
@@ -171,7 +171,7 @@ funcionan — y pueden ocultarse o fijarse desde el selector de columnas.
 | Permiso | Permite |
 |---|---|
 | `adr.view` (núcleo) | Ver los paneles, las columnas y el panel de valor |
-| `adr.manage` (núcleo) | Añadir, editar y eliminar declaraciones en una decisión sin firmar |
+| `adr.manage` (núcleo) | Añadir, editar y eliminar declaraciones en una decisión en borrador |
 | `ext.value-savings.record` | Registrar una realización frente a una declaración aprobada |
 | `ext.value-savings.approve` | Aprobar o rechazar una realización — **y** ser la persona designada como aprobadora |
 

@@ -41,7 +41,7 @@ from app.models.tag import CardTag, Tag, TagGroup
 from app.models.user import User
 from app.services.workspace_io import bundle as bundle_io
 from app.services.workspace_io import entities, schema
-from app.services.workspace_io.secrets import strip_secrets
+from app.services.workspace_io.secrets import portable_general_settings
 from app.services.workspace_io.sections import (
     ENTITY_SECTIONS,
     SHEET_BOOKMARK_SHARES,
@@ -60,6 +60,9 @@ CARD_TYPE_COLUMNS = (
     "has_hierarchy",
     "has_successors",
     "allow_card_logo",
+    "archimate_element",
+    "approval_requires_fields",
+    "approval_min_data_quality",
     "subtypes",
     "hierarchy_labels",
     "fields_schema",
@@ -102,6 +105,9 @@ RELATION_TYPE_COLUMNS = (
     "source_mandatory",
     "target_visible",
     "target_mandatory",
+    "lifecycle_enabled",
+    "archimate_relationship",
+    "archimate_inverse",
 )
 RELATION_TYPE_JSON = frozenset({"attributes_schema", "translations"})
 
@@ -139,8 +145,9 @@ RELATION_COLUMNS = (
     "target_ref",
     "description",
     "attributes",
+    "lifecycle",
 )
-RELATION_JSON = frozenset({"attributes"})
+RELATION_JSON = frozenset({"attributes", "lifecycle"})
 
 # ``card_id`` is the card's id on the source (see the sheet columns below).
 CARD_TAG_COLUMNS = ("card_type", "card_ref", "group_name", "tag_name", "card_id")
@@ -160,6 +167,10 @@ RELATION_SHEET_COLUMNS = (
     "target_card_id",
 )
 TAG_SHEET_COLUMNS = (*TAG_COLUMNS, schema.SOURCE_ID_COLUMN)
+# Users are matched by e-mail on import, never by id; the id is carried so the
+# user ids held inside rich text (mentions) and signatory lists can follow
+# their user (2.200.0).
+USER_SHEET_COLUMNS = (*USER_COLUMNS, schema.SOURCE_ID_COLUMN)
 
 _MIME_EXT = {
     "image/png": "png",
@@ -265,12 +276,16 @@ async def build_bundle(db: AsyncSession, *, include_archived: bool = False) -> b
     users = (await db.execute(select(User))).scalars().all()
     _emit(
         schema.SHEET_USERS,
-        USER_COLUMNS,
+        USER_SHEET_COLUMNS,
         frozenset(),
-        [{c: getattr(u, c) for c in USER_COLUMNS} for u in users],
+        [
+            {**{c: getattr(u, c) for c in USER_COLUMNS}, schema.SOURCE_ID_COLUMN: str(u.id)}
+            for u in users
+        ],
     )
 
-    # --- Settings (secrets stripped) ------------------------------------
+    # --- Settings (what travels: see workspace_io/secrets.py) -----------
+    # No ``email_settings`` row: none of that blob leaves the instance (#1507).
     # The branding blobs are deferred on the model (they are up to 5 MB each and
     # every settings read would otherwise carry them); the bundle ships them as
     # assets, so this is one of the few places that genuinely wants the bytes.
@@ -281,13 +296,9 @@ async def build_bundle(db: AsyncSession, *, include_archived: bool = False) -> b
             .options(undefer(AppSettings.custom_logo), undefer(AppSettings.custom_favicon))
         )
     ).scalar_one_or_none()
-    general_clean, email_clean = strip_secrets(
-        settings_row.general_settings if settings_row else {},
-        settings_row.email_settings if settings_row else {},
-    )
+    general_clean = portable_general_settings(settings_row.general_settings if settings_row else {})
     settings_records: list[dict] = [
         {"key": "general_settings", "value": general_clean},
-        {"key": "email_settings", "value": email_clean},
         {
             "key": "custom_logo_mime",
             "value": settings_row.custom_logo_mime if settings_row else None,
@@ -346,6 +357,7 @@ async def build_bundle(db: AsyncSession, *, include_archived: bool = False) -> b
                 "target_ref": entities.build_card_ref(tgt, by_id),
                 "description": rel.description,
                 "attributes": rel.attributes or {},
+                "lifecycle": rel.lifecycle or {},
                 schema.SOURCE_ID_COLUMN: str(rel.id),
                 "source_card_id": str(src.id),
                 "target_card_id": str(tgt.id),

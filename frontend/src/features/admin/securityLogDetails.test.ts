@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import i18n from "@/i18n";
 import {
+  changeKindContext,
   changeKindKey,
   classifyValue,
   describeDetails,
@@ -10,6 +11,7 @@ import {
   formatBytes,
   formatTarget,
   hasPermissionValue,
+  codeLabelKey,
   hasValueLabel,
   humanise,
   isChangePair,
@@ -191,10 +193,32 @@ describe("label keys", () => {
   it("names a field generically, and scoped to a target type first", () => {
     expect(fieldLabelKey("smtp_host")).toEqual(["securityLog.fields.smtp_host"]);
     expect(fieldLabelKey("smtpHost", null)).toEqual(["securityLog.fields.smtp_host"]);
+    // A section's "Hidden from filters" switch, as `section.changed` names it.
+    expect(fieldLabelKey("hideInFilters")).toEqual(["securityLog.fields.hide_in_filters"]);
+    expect(i18n.t("admin:securityLog.fields.hide_in_filters")).toBe("Hidden from filters");
     expect(fieldLabelKey("label", "role")).toEqual([
       "securityLog.fields.role.label",
       "securityLog.fields.label",
     ]);
+  });
+
+  it.each([
+    ["role_claim", "Role claim"],
+    ["role_map", "Role mapping"],
+    ["extra_scopes", "Additional scopes"],
+    ["last_admin_kept", "Last administrator kept"],
+  ])("labels the SSO role-mapping field %s", (field, label) => {
+    const [key] = fieldLabelKey(field);
+    expect(i18n.t(`admin:${key}`)).toBe(label);
+  });
+
+  it("files a role map's flat rows as a list and the kept-admin fact as a boolean", () => {
+    const d = describeDetails({
+      changes: { role_map: { old: [], new: ["ea-admins → Admin"] } },
+      context: { last_admin_kept: true },
+    });
+    expect(classifyValue(d.changes.role_map.new, "role_map")).toBe("list");
+    expect(classifyValue(d.context.last_admin_kept, "last_admin_kept")).toBe("bool");
   });
 
   it("sanitises a code into its value key", () => {
@@ -266,6 +290,27 @@ describe("classifyValue", () => {
     // The default lookup is this build's catalogue.
     expect(classifyValue("single_select", "type")).toBe("code");
     expect(classifyValue("no_such_code", "type")).toBe("text");
+  });
+
+  it("reads an ArchiMate id as a code through the ArchiMate names, only under its own field", () => {
+    expect(codeLabelKey("serving", "archimate_relationship")).toBe("common:archimate.relationships.serving");
+    expect(codeLabelKey("goal", "archimate_element")).toBe("common:archimate.elements.goal");
+    expect(codeLabelKey("1:n", "cardinality")).toBe("admin:securityLog.values.1_n");
+    // A field named like an Object.prototype member is just a field.
+    expect(codeLabelKey("single", "constructor")).toBe("admin:securityLog.values.single");
+    expect(codeLabelKey("single", "__proto__")).toBe("admin:securityLog.values.single");
+    expect(classifyValue("single", "constructor")).toBe("code");
+    expect(classifyValue("application-component", "archimate_element")).toBe("code");
+    expect(classifyValue("serving", "archimate_relationship")).toBe("code");
+    expect(classifyValue("not-an-element", "archimate_element")).toBe("text");
+    expect(classifyValue("application-component", "other")).toBe("text");
+  });
+
+  it("labels a portal's visitor filter items: the filter surface, the subtype filter", () => {
+    expect(classifyValue("filter", "surface")).toBe("code");
+    expect(classifyValue("subtype", "item")).toBe("code");
+    expect(hasValueLabel("filter")).toBe(true);
+    expect(hasValueLabel("subtype")).toBe(true);
   });
 
   it("never reads a label, slug or email as a code — except the description section", () => {
@@ -423,5 +468,27 @@ describe("formatTarget / rawTarget", () => {
   ])("%j → %s", (entry, formatted, raw) => {
     expect(formatTarget(entry, t)).toBe(formatted);
     expect(rawTarget(entry)).toBe(raw);
+  });
+});
+
+describe("codeLabelKey / hasValueLabel without a field", () => {
+  it("reads the code as a plain enumeration value", () => {
+    expect(codeLabelKey("1:n")).toBe("admin:securityLog.values.1_n");
+    expect(hasValueLabel("1:n")).toBe(true);
+  });
+});
+
+describe("mandatory built-in attributes (#1527)", () => {
+  it("names the attribute, and only on its own kind", () => {
+    expect(isNameArg("builtin_required.changed", "attribute")).toBe(true);
+    expect(isNameArg("field.changed", "attribute")).toBe(false);
+  });
+
+  it("reads the sentence in the context of the new value", () => {
+    expect(changeKindContext({ kind: "builtin_required.changed", attribute: "subtype", old: false, new: true })).toBe("true");
+    expect(changeKindContext({ kind: "builtin_required.changed", attribute: "subtype", old: true, new: false })).toBe("false");
+    // A value of another type, or another kind, has no context.
+    expect(changeKindContext({ kind: "builtin_required.changed", attribute: "subtype", new: "yes" })).toBeUndefined();
+    expect(changeKindContext({ kind: "field.changed", property: "required", old: false, new: true })).toBeUndefined();
   });
 });

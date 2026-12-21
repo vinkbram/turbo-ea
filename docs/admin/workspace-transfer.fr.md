@@ -10,27 +10,35 @@ L'export capture le workspace complet dans un bundle `.zip` contenant un classeu
 
 - **Métamodèle** — types de fiches et types de relations, y compris tous les champs personnalisés, sous-types, sections et traductions.
 - **Configuration** — rôles, rôles de parties prenantes par type, groupes de tags et tags, champs calculés, principes EA et réglementations de conformité.
-- **Paramètres** — devise, format de date, indicateurs de fonctionnalité, image de marque de connexion, langues activées, et le reste des paramètres généraux de l'application.
+- **Paramètres** — devise, format de date, indicateurs de fonctionnalité, image de marque de connexion, langues activées, durées de conservation, types de fiches proposant des suggestions d'IA, et les autres préférences de l'espace de travail. Pas les paramètres qui relient une instance à l'extérieur : voir [Ce qui n'est jamais inclus](#ce-qui-nest-jamais-inclus).
 - **Utilisateurs** — e-mail, nom affiché, rôle et indicateur d'activité (utilisés pour re-lier la propriété et les affectations sur la cible). Aucun mot de passe ni identité SSO.
 - **Inventaire** — chaque fiche (avec sa hiérarchie, son cycle de vie et ses attributs), les tags de fiches et les relations.
 - **Contexte de fiche** — parties prenantes, liens vers documents, commentaires, tâches et pièces jointes.
-- **Données des modules** — BPM (diagrammes de processus, éléments, versions de flux, évaluations), PPM (rapports de statut, coûts, budgets, risques, tâches, WBS, dépendances), le registre des risques GRC (risques, tâches d'atténuation et occurrences, liaisons de fiches), les constats de conformité GRC (avec les exécutions d'analyse qu'ils référencent), décisions d'architecture et Statements of Architecture Work, diagrammes en dessin libre, rapports enregistrés, favoris (vues enregistrées de l'inventaire, y compris leurs partages), portails web et enquêtes.
-- **Assets** — les pièces jointes binaires, le XML des diagrammes et BPMN, ainsi que le logo/favicon voyagent sous forme de fichiers séparés dans le dossier `assets/` du bundle.
+- **Données des modules** — BPM (diagrammes de processus, éléments, versions de flux, évaluations), PPM (rapports de statut, coûts, budgets, risques, tâches, WBS, dépendances), le registre des risques GRC (risques, tâches d'atténuation et occurrences, liaisons de fiches), les constats de conformité GRC (avec les exécutions d'analyse qu'ils référencent), décisions d'architecture (avec leurs liens vers des diagrammes en dessin libre) et Statements of Architecture Work (avec les images de leur texte), diagrammes en dessin libre, rapports enregistrés, favoris (vues enregistrées de l'inventaire, y compris leurs partages), portails web et enquêtes.
+- **Assets** — les pièces jointes binaires, les images du texte des décisions et des SoAW, le XML des diagrammes et BPMN, ainsi que le logo/favicon voyagent sous forme de fichiers séparés dans le dossier `assets/` du bundle.
 
 ## Ce qui n'est jamais inclus
 
-Pour des raisons de sécurité, **les secrets ne sont jamais exportés** :
+**La manière dont une instance authentifie ses utilisateurs, joint son fournisseur d'IA et envoie des e-mails appartient à cette instance.** Rien de tout cela n'est écrit dans un bundle, et un import ne le modifie jamais sur la cible :
 
-- Mot de passe SMTP
-- Secret client SSO
-- Clé API du fournisseur d'IA
-- Identifiants ServiceNow
+- **Authentification unique (SSO)** — toute la configuration : fournisseur, ID client, tenant ou domaine, points de terminaison OIDC, activation ou non du SSO, et correspondance des rôles avec l'annuaire.
+- **Fournisseur d'IA** — activation de l'IA, fournisseur, URL, modèle et version d'API. (Les types de fiches proposant des suggestions et l'interrupteur des analyses de portefeuille sont des préférences de l'espace de travail et sont bien transférés.)
+- **E-mail** — toute la configuration : mode d'envoi, hôte SMTP, port, utilisateur et expéditeur, tenant et client OAuth, ainsi que l'**URL de base publique** utilisée dans les liens envoyés par Turbo EA.
+- **Interrupteurs d'accès** — l'auto-inscription et l'interrupteur de l'intégration MCP.
+- **Tous les mots de passe et clés** — le mot de passe SMTP, le secret client SSO, la clé API du fournisseur d'IA, les secrets OAuth de messagerie et les secrets des extensions.
+- **ServiceNow** — connexions, identifiants et correspondances.
 
-Vous devez les ressaisir sur l'instance cible après l'import. C'est inévitable par conception : les valeurs chiffrées sont liées au `SECRET_KEY` de l'instance source et ne peuvent être déchiffrées nulle part ailleurs.
+Ainsi, une instance de production continue de s'authentifier auprès de son propre fournisseur d'identité et d'envoyer ses e-mails via son propre serveur après l'import d'un bundle issu d'une instance de test, et un bundle ne dit rien de l'endroit où la source s'authentifie. Une nouvelle cible se configure à la main sous **Admin → Paramètres** ; les mots de passe et les clés ne pourraient de toute façon pas être transférés, car les valeurs chiffrées sont liées au `SECRET_KEY` de l'instance source.
+
+!!! note "Bundles de la version 2.239.0 ou antérieure"
+    Un bundle exporté avant la version 2.239.1 contient encore les paramètres SSO, IA et e-mail de la source (sans mots de passe ni clés). Un import en 2.239.1 ou ultérieure les ignore. Pour les exclure aussi du fichier lui-même, exportez de nouveau depuis une source mise à niveau.
 
 Quelques autres éléments restent volontairement sur place :
 
+- **État des avis** — ce que l'instance a vérifié et annoncé en dernier pour les mises à jour et les nouvelles extensions.
 - **Les résultats d'analyse TurboLens** (analyse des fournisseurs, clusters de doublons, évaluations de modernisation, évaluations d'architecture enregistrées) et l'historique des KPI du tableau de bord sont locaux à l'instance — relancez les analyses sur la cible. Les constats de conformité font exception et sont bien transférés.
+- **L'historique des versions des diagrammes.** Chaque diagramme est transféré tel qu'il est actuellement ; ses versions antérieures restent sur la source, car elles multiplieraient jusqu'à vingt fois la taille du lot pour chaque diagramme. Sur la cible, l'historique démarre à la prochaine sauvegarde du diagramme.
+- **Les extensions installées et la licence d'extension.** Ce qu'une extension a ajouté à votre espace de travail voyage bel et bien — ses champs et sections sur les types de fiches, les valeurs sur les fiches et ses calculs —, mais l'extension installée elle-même ne voyage pas. Réinstallez-la sur la cible depuis **Admin → Extensions** et, pour une extension payante, collez de nouveau la licence ; l'ID d'instance voyage avec le bundle, la licence reste donc valide. L'aperçu de l'import et son résultat listent chaque extension utilisée par l'espace de travail qui n'est pas installée sur la cible, avec un lien vers **Admin → Extensions**.
 - **L'état local au navigateur** n'est jamais transféré : l'ordre ad hoc des colonnes de la grille d'inventaire vit dans le stockage local de votre navigateur, pas dans la base de données. La disposition des colonnes que vous avez enregistrée **dans une vue enregistrée** est, elle, transférée avec la vue.
 
 ## Exporter
@@ -58,8 +66,8 @@ L'import est **idempotent** : le métamodèle et la configuration sont appariés
 
 ## Après l'import
 
-- Ressaisissez tous les identifiants SMTP, SSO et IA dans leurs onglets de paramètres respectifs.
-- Les utilisateurs synthétiques référencés par le bundle sont créés **désactivés** ; activez-les sous **Administration → Utilisateurs** selon vos besoins.
+- Sur une **nouvelle** cible, configurez l'authentification unique, le fournisseur d'IA et l'e-mail dans leurs onglets de paramètres, et décidez si l'auto-inscription et MCP sont activés. Une cible qui les avait déjà les conserve ; il n'y a rien à ressaisir.
+- Les utilisateurs que la cible ne possède pas encore sont créés **désactivés**, car les mots de passe ne sont jamais transférés. L'aperçu et le résultat de l'import indiquent leur nombre ; activez-les sous **Administration → Utilisateurs** selon vos besoins.
 - **Les données appartenant aux utilisateurs suivent l'utilisateur, apparié par e-mail.** Les tâches, vues enregistrées, fiches favorites et autres données personnelles appartiennent au compte dont l'e-mail correspond à celui du bundle. Si vous vous connectez à la cible avec un e-mail différent de celui utilisé sur la source, vos éléments personnels sembleront manquants — ils sont rattachés au compte correspondant (éventuellement désactivé). Connectez-vous avec le même e-mail, ou activez le compte correspondant sous **Administration → Utilisateurs**.
 - Les vues enregistrées privées ne sont visibles que par leur propriétaire ; les vues partagées et publiques suivent leurs paramètres de visibilité.
 

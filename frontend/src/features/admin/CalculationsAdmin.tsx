@@ -38,6 +38,7 @@ import Popper from "@mui/material/Popper";
 import Autocomplete from "@mui/material/Autocomplete";
 import CodeEditor from "react-simple-code-editor";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import { PHASES } from "@/lib/lifecyclePhases";
 import { api } from "@/api/client";
 import { invalidateCalculatedFields } from "@/hooks/useCalculatedFields";
 import { useAbortableEffect } from "@/hooks/useLatestRequest";
@@ -47,7 +48,7 @@ import { useCardSubtypeLabel } from "@/hooks/useCardSubtypeLabel";
 import { useTypeLabel, useRelationLabel, useFieldLabel } from "@/hooks/useResolveLabel";
 import { useDateFormat } from "@/hooks/useDateFormat";
 import { STATUS_COLORS } from "@/theme";
-import { formatRunReport } from "./calculationRunReport";
+import { formatRunReport, runOutcome, type RunOutcome } from "./calculationRunReport";
 import type {
   Calculation,
   CalculationRunReport,
@@ -57,6 +58,16 @@ import type {
   RelationType,
 } from "@/types";
 import { useTheme } from "@mui/material/styles";
+
+// ── Manual-run banner ─────────────────────────────────────────────
+
+/** A run that ran nothing is never green: see `runOutcome`. */
+const RUN_SEVERITY: Record<RunOutcome, "success" | "warning" | "info"> = {
+  clean: "success",
+  failed: "warning",
+  nothingActive: "warning",
+  noCards: "info",
+};
 
 // ── Suggestion types ───────────────────────────────────────────────
 
@@ -72,7 +83,8 @@ interface Suggestion {
 const FORMULA_FUNCTIONS = new Set([
   "IF", "SUM", "AVG", "MIN", "MAX", "COUNT", "ROUND", "ABS", "LN",
   "COALESCE", "LOWER", "UPPER", "CONCAT", "CONTAINS", "PLUCK",
-  "FILTER", "MAP_SCORE",
+  "FILTER", "MAP_SCORE", "TODAY", "DAYS_BETWEEN", "YEAR", "MONTH", "DAY",
+  "EARLIEST", "LATEST",
 ]);
 const FORMULA_BUILTINS = new Set([
   "len", "str", "int", "float", "bool", "abs", "round", "min", "max", "sum",
@@ -230,6 +242,13 @@ function FormulaEditor({ value, onChange, cardType, relationTypes }: FormulaEdit
       ["PLUCK", "PLUCK(list, key)", "Extract field"],
       ["FILTER", "FILTER(list, key, val)", "Filter list"],
       ["MAP_SCORE", 'MAP_SCORE(val, {"a":1,...})', "Map to score"],
+      ["TODAY", "TODAY()", t("calculations.fnToday")],
+      ["DAYS_BETWEEN", "DAYS_BETWEEN(start, end)", t("calculations.fnDaysBetween")],
+      ["YEAR", "YEAR(date)", t("calculations.fnYear")],
+      ["MONTH", "MONTH(date)", t("calculations.fnMonth")],
+      ["DAY", "DAY(date)", t("calculations.fnDay")],
+      ["EARLIEST", "EARLIEST(list)", t("calculations.fnEarliest")],
+      ["LATEST", "LATEST(list)", t("calculations.fnLatest")],
     ];
     for (const [name, sig, desc] of fns) {
       items.push({ insert: name + "(", label: name, detail: `${sig} — ${desc}`, category: "Functions" });
@@ -342,6 +361,14 @@ function FormulaEditor({ value, onChange, cardType, relationTypes }: FormulaEdit
     let pool: Suggestion[];
     if (prefix === "data") {
       pool = dataFieldSuggestions;
+    } else if (prefix === "data.lifecycle") {
+      // The five lifecycle dates, labelled as a card labels them.
+      pool = PHASES.map((phase) => ({
+        insert: phase,
+        label: phase,
+        detail: `${t(`common:lifecycle.${phase}`)} (date)`,
+        category: "Lifecycle",
+      }));
     } else if (prefix === "relations" || prefix === "relation_count") {
       pool = relationKeySuggestions;
     } else if (prefix === "ppm") {
@@ -355,7 +382,14 @@ function FormulaEditor({ value, onChange, cardType, relationTypes }: FormulaEdit
 
     if (!lower) return prefix ? pool.slice(0, 20) : []; // Show all after dot, nothing without typing
     return pool.filter((s) => s.label.toLowerCase().includes(lower)).slice(0, 12);
-  }, [cursorToken, allSuggestions, dataFieldSuggestions, relationKeySuggestions, ppmFieldSuggestions]);
+  }, [
+    cursorToken,
+    allSuggestions,
+    dataFieldSuggestions,
+    relationKeySuggestions,
+    ppmFieldSuggestions,
+    t,
+  ]);
 
   // Handle value change from the code editor
   const handleValueChange = useCallback(
@@ -608,6 +642,15 @@ IF(parent, parent.attributes.businessCriticality, data.businessCriticality)
 # Score by depth in the hierarchy (1 = root)
 hierarchy_level * 10
 
+# Days left until a date field (turn on "Recalculate every night")
+DAYS_BETWEEN(TODAY(), data.endDate)
+
+# Does a date fall in the current year? (also needs the nightly switch)
+YEAR(data.endDate) == YEAR(TODAY())
+
+# First end of life among the related IT components
+EARLIEST(PLUCK(relations.relAppToITC, "lifecycle.endOfLife"))
+
 # Weighted score
 scores = {"perfect": 4, "good": 3, "adequate": 2, "poor": 1}
 MAP_SCORE(data.stability, scores) * 0.5 + MAP_SCORE(data.security, scores) * 0.5
@@ -705,11 +748,18 @@ function FormulaReference({ cardType, relationTypes }: FormulaReferenceProps) {
     { name: "PLUCK(list, key)", desc: "Extract field from each dict" },
     { name: "FILTER(list, key, val)", desc: "Filter list by field value" },
     { name: 'MAP_SCORE(val, {"a":1,...})', desc: "Map key to score" },
+    { name: "TODAY()", desc: t("calculations.fnToday") },
+    { name: "DAYS_BETWEEN(start, end)", desc: t("calculations.fnDaysBetween") },
+    { name: "YEAR(date) / MONTH(date) / DAY(date)", desc: t("calculations.fnDateParts") },
+    { name: "EARLIEST(list) / LATEST(list)", desc: t("calculations.fnEarliestLatest") },
   ];
 
   const contextVars = [
     { name: "parent", desc: t("calculations.ctxParent") },
     { name: "parent.attributes.<key>", desc: t("calculations.ctxParentAttributes") },
+    { name: "parent.lifecycle.<phase>", desc: t("calculations.ctxParentLifecycle") },
+    { name: 'PLUCK(relations.<key>, "lifecycle.<phase>")', desc: t("calculations.ctxRelatedLifecycle") },
+    { name: 'PLUCK(relations.<key>, "rel_lifecycle.<phase>")', desc: t("calculations.ctxRelationLifecycle") },
     { name: "hierarchy_level", desc: t("calculations.ctxHierarchyLevel") },
     { name: "children", desc: t("calculations.ctxChildren") },
     { name: "children_count", desc: t("calculations.ctxChildrenCount") },
@@ -738,6 +788,15 @@ function FormulaReference({ cardType, relationTypes }: FormulaReferenceProps) {
                 <Chip size="small" label="data.description" variant="outlined" />
                 <Chip size="small" label="data.status" variant="outlined" />
                 <Chip size="small" label="data.subtype" variant="outlined" />
+                {PHASES.map((phase) => (
+                  <Chip
+                    key={phase}
+                    size="small"
+                    label={`data.lifecycle.${phase}`}
+                    variant="outlined"
+                    title={`${t(`common:lifecycle.${phase}`)} (date)`}
+                  />
+                ))}
                 {cardType.fields_schema?.flatMap((s) =>
                   s.fields.map((f) => (
                     <Chip
@@ -875,7 +934,11 @@ function EditDialog({ open, calculation, cardTypes, relationTypes, onClose, onSa
     try {
       const res = await api.post<{ valid: boolean; error?: string; preview_result?: unknown; warnings?: string[] }>(
         "/calculations/validate",
-        { formula: form.formula, target_type_key: form.target_type_key }
+        {
+          formula: form.formula,
+          target_type_key: form.target_type_key,
+          recalculate_daily: form.recalculate_daily ?? false,
+        }
       );
       setValidationResult(res);
     } catch (e: unknown) {
@@ -978,6 +1041,25 @@ function EditDialog({ open, calculation, cardTypes, relationTypes, onClose, onSa
             />
             <Typography variant="caption" color="text.secondary" display="block">
               {t("calculations.blanksAsZeroHelp")}
+            </Typography>
+          </Box>
+
+          <Box>
+            <FormControlLabel
+              control={
+                <Switch
+                  checked={form.recalculate_daily ?? false}
+                  onChange={(e) => {
+                    setForm({ ...form, recalculate_daily: e.target.checked });
+                    // The warnings shown depend on this switch.
+                    setValidationResult(null);
+                  }}
+                />
+              }
+              label={t("calculations.recalculateDaily")}
+            />
+            <Typography variant="caption" color="text.secondary" display="block">
+              {t("calculations.recalculateDailyHelp")}
             </Typography>
           </Box>
 
@@ -1378,6 +1460,7 @@ export default function CalculationsAdmin() {
       formula: data.formula,
       execution_order: data.execution_order,
       blanks_as_zero: data.blanks_as_zero ?? false,
+      recalculate_daily: data.recalculate_daily ?? false,
     };
     if (data.id) {
       await api.patch(`/calculations/${data.id}`, payload);
@@ -1435,6 +1518,8 @@ export default function CalculationsAdmin() {
     }
   };
 
+  const recalcOutcome = recalcResult?.report ? runOutcome(recalcResult.report) : null;
+
   const filteredCalcs = filterType
     ? calculations.filter((c) => c.target_type_key === filterType)
     : calculations;
@@ -1443,6 +1528,11 @@ export default function CalculationsAdmin() {
     const ct = types.find((ct) => ct.key === key);
     return ct ? typeLabel(ct) : key;
   };
+
+  const recalculateLabel = (calc: Calculation) =>
+    calc.is_active
+      ? t("calculations.recalculateTooltip")
+      : t("calculations.recalculateInactiveTooltip");
 
   const getFieldLabel = (typeKey: string, fieldKey: string) => {
     const cardType = types.find((ct) => ct.key === typeKey);
@@ -1498,13 +1588,7 @@ export default function CalculationsAdmin() {
 
       {recalcResult && (
         <Alert
-          severity={
-            !recalcResult.report
-              ? "error"
-              : recalcResult.report.calculations_failed > 0
-                ? "warning"
-                : "success"
-          }
+          severity={recalcOutcome ? RUN_SEVERITY[recalcOutcome] : "error"}
           sx={{ mb: 2 }}
           onClose={() => setRecalcResult(null)}
           action={
@@ -1520,13 +1604,17 @@ export default function CalculationsAdmin() {
           }
         >
           <strong>{getTypeLabel(recalcResult.type)}:</strong>{" "}
-          {recalcResult.report
-            ? t("calculations.recalcResult", {
-                cards: recalcResult.report.cards_processed,
-                succeeded: recalcResult.report.calculations_succeeded,
-                failed: recalcResult.report.calculations_failed,
-              })
-            : recalcResult.message}
+          {!recalcResult.report
+            ? recalcResult.message
+            : recalcOutcome === "nothingActive"
+              ? t("calculations.recalcNoActive")
+              : recalcOutcome === "noCards"
+                ? t("calculations.recalcNoCards")
+                : t("calculations.recalcResult", {
+                    cards: recalcResult.report.cards_processed,
+                    succeeded: recalcResult.report.calculations_succeeded,
+                    failed: recalcResult.report.calculations_failed,
+                  })}
         </Alert>
       )}
 
@@ -1565,9 +1653,21 @@ export default function CalculationsAdmin() {
               {filteredCalcs.map((calc) => (
                 <TableRow key={calc.id} hover>
                   <TableCell>
-                    <Typography variant="body2" fontWeight={500}>
-                      {calc.name}
-                    </Typography>
+                    <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+                      <Typography variant="body2" fontWeight={500}>
+                        {calc.name}
+                      </Typography>
+                      {calc.recalculate_daily && (
+                        <Tooltip title={t("calculations.nightlyTooltip")}>
+                          <Chip
+                            size="small"
+                            variant="outlined"
+                            icon={<MaterialSymbol icon="schedule" size={16} />}
+                            label={t("calculations.nightly")}
+                          />
+                        </Tooltip>
+                      )}
+                    </Box>
                     {calc.description && (
                       <Typography variant="caption" color="text.secondary">
                         <LinkifiedText text={calc.description} />
@@ -1637,18 +1737,25 @@ export default function CalculationsAdmin() {
                         <MaterialSymbol icon="science" size={18} />
                       </IconButton>
                     </Tooltip>
-                    <Tooltip title={t("calculations.recalculateTooltip")}>
-                      <IconButton
-                        size="small"
-                        onClick={() => handleRecalculate(calc.target_type_key)}
-                        disabled={recalculating === calc.target_type_key}
-                      >
-                        {recalculating === calc.target_type_key ? (
-                          <CircularProgress size={18} />
-                        ) : (
-                          <MaterialSymbol icon="refresh" size={18} />
-                        )}
-                      </IconButton>
+                    {/* An inactive calculation is skipped by a run, so offering
+                        Recalculate on its row promised something that could not
+                        happen (#1487). The span keeps the tooltip working on a
+                        disabled button, so the button carries its own name. */}
+                    <Tooltip title={recalculateLabel(calc)}>
+                      <span>
+                        <IconButton
+                          size="small"
+                          aria-label={recalculateLabel(calc)}
+                          onClick={() => handleRecalculate(calc.target_type_key)}
+                          disabled={!calc.is_active || recalculating === calc.target_type_key}
+                        >
+                          {recalculating === calc.target_type_key ? (
+                            <CircularProgress size={18} />
+                          ) : (
+                            <MaterialSymbol icon="refresh" size={18} />
+                          )}
+                        </IconButton>
+                      </span>
                     </Tooltip>
                     <Tooltip title={t("calculations.deleteTooltip")}>
                       <IconButton

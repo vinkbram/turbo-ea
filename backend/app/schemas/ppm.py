@@ -1,8 +1,15 @@
+import uuid
 from datetime import date as date_type
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from app.services.ppm_external_ref import (
+    check_reference_pair,
+    normalise_external_ref,
+    normalise_external_url,
+)
 
 # --- Status Reports ---
 
@@ -168,10 +175,42 @@ class PpmRiskOut(BaseModel):
     updated_at: datetime
 
 
+# --- External reference (work packages and tasks) ---
+
+
+class _ExternalReferenceFields(BaseModel):
+    """``external_url`` + ``external_ref`` on a work package or task.
+
+    Both normalised by ``app.services.ppm_external_ref``; a create also checks
+    the pair (a display name needs a URL). An update checks the pair in the
+    route, against the row's resulting state.
+    """
+
+    external_url: str | None = None
+    external_ref: str | None = None
+
+    @field_validator("external_url")
+    @classmethod
+    def _normalise_external_url(cls, value: str | None) -> str | None:
+        return normalise_external_url(value)
+
+    @field_validator("external_ref")
+    @classmethod
+    def _normalise_external_ref(cls, value: str | None) -> str | None:
+        return normalise_external_ref(value)
+
+
+class _ExternalReferenceCreate(_ExternalReferenceFields):
+    @model_validator(mode="after")
+    def _check_reference_pair(self):
+        check_reference_pair(self.external_url, self.external_ref)
+        return self
+
+
 # --- Tasks ---
 
 
-class PpmTaskCreate(BaseModel):
+class PpmTaskCreate(_ExternalReferenceCreate):
     title: str
     description: str | None = None
     status: Literal["todo", "in_progress", "done", "blocked"] = "todo"
@@ -184,7 +223,7 @@ class PpmTaskCreate(BaseModel):
     wbs_id: str | None = None
 
 
-class PpmTaskUpdate(BaseModel):
+class PpmTaskUpdate(_ExternalReferenceFields):
     title: str | None = None
     description: str | None = None
     status: Literal["todo", "in_progress", "done", "blocked"] | None = None
@@ -211,6 +250,8 @@ class PpmTaskOut(BaseModel):
     sort_order: int
     tags: list[str]
     wbs_id: str | None = None
+    external_url: str | None = None
+    external_ref: str | None = None
     comment_count: int = 0
     created_at: datetime
     updated_at: datetime
@@ -240,7 +281,7 @@ class PpmTaskCommentOut(BaseModel):
 # --- WBS (Work Breakdown Structure) ---
 
 
-class PpmWbsCreate(BaseModel):
+class PpmWbsCreate(_ExternalReferenceCreate):
     title: str
     description: str | None = None
     parent_id: str | None = None
@@ -252,7 +293,7 @@ class PpmWbsCreate(BaseModel):
     assignee_id: str | None = None
 
 
-class PpmWbsUpdate(BaseModel):
+class PpmWbsUpdate(_ExternalReferenceFields):
     title: str | None = None
     description: str | None = None
     parent_id: str | None = None
@@ -279,8 +320,27 @@ class PpmWbsOut(BaseModel):
     assignee_name: str | None = None
     progress: float = 0
     task_count: int = 0
+    external_url: str | None = None
+    external_ref: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+# --- Gantt row move (drag a row in the task list) ---
+
+
+class PpmGanttMove(BaseModel):
+    """Move one Gantt row: re-parent it and place it among its siblings.
+
+    ``position`` is the index among the same-kind siblings under the new
+    parent (work packages and tasks keep separate orders), counted with the
+    moved row left out; a value past the end appends.
+    """
+
+    kind: Literal["task", "wbs"]
+    id: uuid.UUID
+    parent_wbs_id: uuid.UUID | None = None
+    position: int = Field(..., ge=0)
 
 
 # --- Gantt Dependencies (FS only for now) ---
@@ -374,6 +434,13 @@ class PpmRollupOut(BaseModel):
     by_year: list[PpmRollupYear] = []
 
 
+class PpmGroupRef(BaseModel):
+    """A group a board row belongs to: the related card that names it."""
+
+    id: str
+    name: str
+
+
 class PpmGanttItem(BaseModel):
     id: str
     name: str
@@ -388,6 +455,11 @@ class PpmGanttItem(BaseModel):
     capex_actual: float = 0
     opex_planned: float = 0
     opex_actual: float = 0
+    # Every group the row belongs to, in board order: under a related-card-type
+    # grouping one per visible card of that type it is related to now, so an
+    # initiative related to two Applications is listed under both. ``group_id`` /
+    # ``group_name`` repeat the first entry for clients that read one group.
+    groups: list[PpmGroupRef] = []
     group_id: str | None = None
     group_name: str | None = None
     # Under a ``subtype:<key>`` grouping, True on the initiative that names its

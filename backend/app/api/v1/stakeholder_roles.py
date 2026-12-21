@@ -23,7 +23,7 @@ from app.models.stakeholder import Stakeholder
 from app.models.stakeholder_role_definition import StakeholderRoleDefinition
 from app.models.survey import Survey
 from app.models.user import User
-from app.services import audit_changes, audit_labels, audit_log
+from app.services import audit_changes, audit_labels, audit_log, stakeholder_service
 from app.services.card_read_scope import CardReadScope
 from app.services.data_quality import rescore_card_type
 from app.services.permission_service import PermissionService
@@ -33,7 +33,14 @@ router = APIRouter(tags=["stakeholder-roles"])
 # Fields whose old/new an ``admin.stakeholder_role.updated`` row carries as
 # ``changes``; ``permissions`` become ``permission.granted`` / ``.revoked``
 # items (``audit_changes.permission_items``).
-SRD_AUDIT_FIELDS = ("label", "color", "sort_order", "counts_for_quality")
+SRD_AUDIT_FIELDS = (
+    "label",
+    "description",
+    "color",
+    "sort_order",
+    "counts_for_quality",
+    "required",
+)
 
 
 def _srd_target(
@@ -100,6 +107,8 @@ class StakeholderRoleCreate(BaseModel):
     # slot. Passive roles (observer and friends) should be created with
     # this off so watching a card never stands in for owning it.
     counts_for_quality: bool = True
+    # Whether every card of the type must have somebody in this role (#1527).
+    required: bool = False
     translations: dict = {}
 
     @field_validator("key")
@@ -131,6 +140,7 @@ class StakeholderRoleUpdate(BaseModel):
     permissions: dict[str, bool] | None = None
     sort_order: int | None = None
     counts_for_quality: bool | None = None
+    required: bool | None = None
     translations: dict | None = None
 
     @field_validator("key")
@@ -152,6 +162,25 @@ class StakeholderRoleUpdate(BaseModel):
                 raise ValueError(f"Unknown permission keys: {', '.join(sorted(unknown))}")
         return v
 
+    @field_validator(
+        "label", "color", "permissions", "sort_order", "counts_for_quality", "required"
+    )
+    @classmethod
+    def reject_explicit_null(cls, v: object) -> object:
+        # Every field here is optional to *send*, but its column is NOT NULL:
+        # an explicit ``null`` would reach ``setattr`` and fail the flush as a
+        # 500. Validators do not run on an omitted field's default, so this only
+        # refuses a null the client actually sent. ``description`` is nullable
+        # and ``translations`` is coerced to ``{}``, so neither is listed.
+        if v is None:
+            raise ValueError("may be omitted but cannot be null")
+        return v
+
+
+class StakeholderRoleOrder(BaseModel):
+    # Every role key of the type, archived ones included, in the new order.
+    keys: list[str] = Field(..., max_length=500)
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -169,6 +198,7 @@ def _srd_response(srd: StakeholderRoleDefinition, stakeholder_count: int | None 
         "permissions": srd.permissions,
         "is_archived": srd.is_archived,
         "counts_for_quality": srd.counts_for_quality,
+        "required": bool(srd.required),
         "sort_order": srd.sort_order,
         "created_at": srd.created_at.isoformat() if srd.created_at else None,
         "updated_at": srd.updated_at.isoformat() if srd.updated_at else None,
@@ -470,6 +500,7 @@ async def create_stakeholder_role(
         permissions=body.permissions,
         sort_order=next_order,
         counts_for_quality=body.counts_for_quality,
+        required=body.required,
         translations=body.translations,
     )
     db.add(srd)
@@ -479,12 +510,17 @@ async def create_stakeholder_role(
         "created",
         type_key,
         srd,
-        context={"color": body.color, "counts_for_quality": body.counts_for_quality},
+        context={
+            "color": body.color,
+            "counts_for_quality": body.counts_for_quality,
+            "required": body.required,
+        },
         items=audit_changes.permission_items({}, body.permissions),
     )
     # A counting role is a data-quality slot for every card of this type, so
-    # adding one moves the denominator instance-wide. See `rescore_card_type`.
-    if body.counts_for_quality:
+    # adding one moves the denominator instance-wide, and a required role gates
+    # every card of the type until somebody holds it. See `rescore_card_type`.
+    if body.counts_for_quality or body.required:
         await db.flush()
         await rescore_card_type(db, type_key)
     await db.commit()
@@ -549,6 +585,7 @@ async def update_stakeholder_role(
         new_key = None
 
     quality_before = srd.counts_for_quality
+    required_before = srd.required
 
     for field, value in data.items():
         if field == "translations":
@@ -559,8 +596,9 @@ async def update_stakeholder_role(
 
     # Toggling "counts toward data quality" changes the stakeholders slot for
     # every card of this type — both whether the slot exists at all (when this
-    # is the type's only counting role) and which assignments fill it.
-    if srd.counts_for_quality != quality_before:
+    # is the type's only counting role) and which assignments fill it. Toggling
+    # "required" gates (or frees) every card of the type nobody holds it on.
+    if srd.counts_for_quality != quality_before or srd.required != required_before:
         await db.flush()
         await rescore_card_type(db, type_key)
 
@@ -609,7 +647,9 @@ async def delete_stakeholder_role(
     if blocker:
         raise HTTPException(409, blocker)
 
-    counted = srd.counts_for_quality
+    # A counting role was a slot, and a required active role a gate, for every
+    # card of the type; deleting it moves both.
+    counted = srd.counts_for_quality or (srd.required and not srd.is_archived)
     await _audit_srd(db, user, "deleted", type_key, srd)
     await db.delete(srd)
     await _rewrite_jsonb_role(db, type_key, role_key, None)
@@ -663,8 +703,9 @@ async def archive_stakeholder_role(
         db, user, "archived", type_key, srd, context={"affected_stakeholders": affected_count}
     )
     # Archiving a counting role drops it out of the data-quality slot, which
-    # can leave cards whose only assignment was under that role incomplete.
-    if srd.counts_for_quality:
+    # can leave cards whose only assignment was under that role incomplete; an
+    # archived required role no longer gates anything.
+    if srd.counts_for_quality or srd.required:
         await db.flush()
         await rescore_card_type(db, type_key)
     await db.commit()
@@ -702,7 +743,8 @@ async def restore_stakeholder_role(
     srd.archived_at = None
     srd.archived_by = None
     await _audit_srd(db, user, "restored", type_key, srd)
-    if srd.counts_for_quality:
+    # A restored required role gates the type's cards again.
+    if srd.counts_for_quality or srd.required:
         await db.flush()
         await rescore_card_type(db, type_key)
     await db.commit()
@@ -712,7 +754,92 @@ async def restore_stakeholder_role(
     return _srd_response(srd)
 
 
+@router.put("/metamodel/types/{type_key}/stakeholder-roles/order")
+async def reorder_stakeholder_roles(
+    type_key: str,
+    body: StakeholderRoleOrder,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Rewrite the order of a type's stakeholder roles (#1439).
+
+    ``keys`` must list every role of the type exactly once, archived roles
+    included, so a reorder can never drop or double one — the rule
+    ``PUT /metamodel/categories/order`` follows. Cards, the role picker and the
+    inventory's stakeholder columns all read this order.
+    """
+    await PermissionService.require_permission(db, user, "admin.metamodel")
+    await _ensure_type_exists(db, type_key)
+
+    rows = (
+        (
+            await db.execute(
+                select(StakeholderRoleDefinition)
+                .where(StakeholderRoleDefinition.card_type_key == type_key)
+                .order_by(StakeholderRoleDefinition.sort_order, StakeholderRoleDefinition.key)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    try:
+        order = stakeholder_service.validate_role_order([r.key for r in rows], body.keys)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    by_key = {r.key: r for r in rows}
+    before = [r.key for r in rows]
+    for index, key in enumerate(order):
+        by_key[key].sort_order = index
+    if order != before:
+        type_label = await audit_labels.card_type_label(db, type_key)
+        await audit_log.record(
+            db,
+            action="admin.stakeholder_role.reordered",
+            category="admin",
+            actor=user,
+            target=("card_type", type_key, type_label),
+            context={
+                "card_type": type_label,
+                "order": [by_key[k].label or k for k in order],
+            },
+        )
+    await db.commit()
+    return await list_stakeholder_roles(type_key, include_archived=True, db=db, user=user)
+
+
 @router.get("/stakeholder-roles/permissions-schema")
 async def card_permissions_schema(user: User = Depends(get_current_user)):
     """Return the full card-level permission key catalog."""
     return CARD_PERMISSIONS
+
+
+def _role_summary(role: dict) -> dict:
+    """One role in a fixed shape: a legacy JSONB entry may lack every field
+    but ``key`` and ``label`` — and ``counts_for_quality`` / ``required``,
+    which ``roles_by_type`` always fills in (``_fallback_roles``)."""
+    return {
+        "key": role.get("key"),
+        "label": role.get("label"),
+        "color": role.get("color"),
+        "description": role.get("description"),
+        "translations": role.get("translations") or {},
+        "counts_for_quality": bool(role["counts_for_quality"]),
+        "required": bool(role["required"]),
+    }
+
+
+@router.get("/metamodel/stakeholder-roles")
+async def stakeholder_roles_by_type(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """The active stakeholder roles of every visible card type,
+    ``{type_key: [role, ...]}`` — what ``GET /stakeholder-roles?type_key=``
+    gives per type, in one call, for the inventory's columns and filter across
+    card types. Metamodel data only: it names no card."""
+    by_type = await stakeholder_service.roles_by_type(db)
+    return {
+        type_key: [_role_summary(r) for r in roles if isinstance(r, dict) and r.get("key")]
+        for type_key, roles in by_type.items()
+    }

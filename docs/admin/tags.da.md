@@ -55,6 +55,8 @@ Et kort kan ikke flytte til **Godkendt**, mens en gældende obligatorisk tag-gru
 
 Når du tilføjer de nødvendige tags, kan kortet godkendes normalt.
 
+Det samme fejlsvar viser alt andet, der blokerer godkendelsen: ud over de manglende relationer og tag-grupper `missing_required_fields` (påkrævede felter, der stadig er tomme, efterfulgt af enhver tom [påkrævet indbygget attribut](metamodel.md#required-built-in-attributes), markeret med `kind: "builtin"`, og derefter af enhver [påkrævet interessentrolle](metamodel.md#required-stakeholder-roles), som ingen har, markeret med `kind: "stakeholder_role"` sammen med rollens `translations`; et felt er markeret med `kind: "field"`) og `data_quality` (kortets score og minimum, når scoren ligger under det) — begge kommer fra korttypens [godkendelseskrav](metamodel.md#approval-requirements). Når kun disse krav blokerer godkendelsen, og ingen obligatorisk relation eller tag-gruppe mangler, er fejlkoden i stedet `approval_blocked_policy`.
+
 ### Datakvalitetsbidrag
 
 Gældende obligatoriske tag-grupper indgår også i kortets datakvalitetsscore. Hver opfyldt gruppe hæver scoren sammen med de andre obligatoriske elementer (påkrævede felter, obligatoriske relationssider), der udgør fuldførelsesberegningen.

@@ -39,8 +39,8 @@ import logging
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -67,10 +67,13 @@ from app.services import (
     stakeholder_service,
     tag_service,
 )
+from app.services.card_flags import eol_type_keys
 from app.services.card_search import card_search_filter, card_search_rank
 from app.services.card_write_service import WriteActor
+from app.services.eol_custom_service import load_custom_cycles
 from app.services.eol_service import resolve_eol_statuses
 from app.services.event_bus import request_batch_id, request_origin
+from app.services.extensions import lifecycle_gate
 from app.services.extensions.registry import extension_registry
 from app.services.extensions.sdk import (
     ExtBatch,
@@ -81,6 +84,11 @@ from app.services.extensions.sdk import (
     ExtEolStatus,
     ExtRelation,
     ExtStakeholder,
+)
+from app.services.lifecycle import (
+    lifecycle_in_effect_sql,
+    normalize_relation_lifecycle,
+    parse_lifecycle_date,
 )
 
 READ_GRANTS = frozenset({"core.cards.read", "core.cards.write"})
@@ -151,6 +159,81 @@ def active_batch_id() -> uuid.UUID | None:
     return active.id if active is not None else None
 
 
+@dataclass(frozen=True)
+class ActingPerson:
+    """The signed-in person an ``on_behalf_of`` scope names (SDK 1.19).
+
+    A snapshot of two columns, not the ORM row: the bridges write in sessions
+    of their own, and a row from the request's session must never be
+    lazy-loaded from one of them.
+    """
+
+    id: uuid.UUID
+    display_name: str
+
+
+# Task-local like the batch scope: a route serving one person and a job
+# running for nobody may share the one memoized context concurrently.
+_acting_person: ContextVar[ActingPerson | None] = ContextVar("ext_acting_person", default=None)
+
+
+def acting_person() -> ActingPerson | None:
+    """The person the current task's bridge writes are made for, if any."""
+    return _acting_person.get()
+
+
+def acting_person_id() -> uuid.UUID | None:
+    """:func:`acting_person`'s id — what a bridge passes where it passed
+    ``actor_id=None`` / ``created_by=None`` before SDK 1.19."""
+    person = _acting_person.get()
+    return person.id if person is not None else None
+
+
+@contextmanager
+def on_behalf_of(user: Any) -> Iterator[None]:
+    """``ctx.on_behalf_of(user)`` (SDK 1.19): record the bridge writes made
+    inside as made for this signed-in person.
+
+    ``user`` is the object an extension route's ``get_current_user``
+    dependency returned — an active core user. Anything else (an id string, a
+    dict, a deactivated user, ``None``) is refused with
+    :class:`ExtensionDataError` before anything is set.
+
+    Inside the scope a card, relation, tag or stakeholder write, a risk, a
+    decision draft and a survey name the person as their author: the card's
+    History tab shows their name, ``updated_by`` / ``created_by`` is theirs.
+    The extension stays on the record too — events keep ``data["ext"]``,
+    origin ``"ext"`` and the ``ext:{key}`` mutation batch — so the
+    extension's own event handlers still filter its writes out. Not covered:
+    todos (a person-created todo would count as theirs to edit and lose its
+    extension origin), notifications (no actor by design) and the audit
+    batch itself (it keeps no actor; the events inside it name the person).
+
+    Synchronous on purpose — ``with ctx.on_behalf_of(user): await ...`` —
+    and backed by a ``ContextVar``: an inner scope replaces the outer one
+    until it exits, the outer person is back afterwards, and the value is
+    reset on exit even when the body raises. A task spawned inside the scope
+    inherits it (``asyncio`` copies the context at task creation). Needs no
+    manifest grant: it opens no data domain, it only names who asked.
+    """
+    token = _acting_person.set(_validated_person(user))
+    try:
+        yield
+    finally:
+        _acting_person.reset(token)
+
+
+def _validated_person(user: Any) -> ActingPerson:
+    if not isinstance(user, User):
+        raise ExtensionDataError(
+            "on_behalf_of() takes the signed-in user an extension route received from "
+            f"get_current_user, not {type(user).__name__}"
+        )
+    if not user.is_active:
+        raise ExtensionDataError(f"User {user.id} is deactivated; no write can be made for them")
+    return ActingPerson(id=user.id, display_name=user.display_name)
+
+
 def count_write_in_active_batch() -> None:
     """Charge one write against the open batch's per-batch cap."""
     active = _active_batch.get()
@@ -162,6 +245,19 @@ def count_write_in_active_batch() -> None:
             f"Batch {active.label!r} exceeded the per-batch write cap "
             f"({settings.EXTENSION_MAX_WRITES_PER_BATCH})"
         )
+
+
+def http_detail_text(detail: object) -> str:
+    """The human sentence of an ``HTTPException`` detail.
+
+    Core's structured refusals (``{"error", "message", ...}`` — a locked
+    extension field, a required field emptied, a sibling-name clash) carry
+    their text in ``message``; ``str()`` of the dict would hand the extension a
+    Python repr instead.
+    """
+    if isinstance(detail, dict) and detail.get("message"):
+        return str(detail["message"])
+    return str(detail)
 
 
 def _parse_uuid(value: str, what: str) -> uuid.UUID:
@@ -221,7 +317,69 @@ def _to_ext_card(card: Card) -> ExtCard:
         data_quality=card.data_quality,
         created_at=card.created_at.isoformat() if card.created_at else None,
         updated_at=card.updated_at.isoformat() if card.updated_at else None,
+        lifecycle_maintained=(
+            dict(card.lifecycle_maintained) if card.lifecycle_maintained else None
+        ),
     )
+
+
+def normalise_maintained_values(values: object) -> dict[str, str | None]:
+    """Validate ``maintain_lifecycle``'s ``values`` (SDK 1.22).
+
+    A non-empty dict whose keys are lifecycle phases; each value ``None`` or
+    ``""`` (remove the phase) or a string ``parse_lifecycle_date`` reads,
+    returned as zero-padded ``YYYY-MM-DD`` — the relation-lifecycle date rule.
+    Raises ``ExtensionDataError`` naming the offending key.
+    """
+    if not isinstance(values, dict) or not values:
+        raise ExtensionDataError(
+            "values must be a non-empty object of phase → date (or None to remove it)"
+        )
+    out: dict[str, str | None] = {}
+    for phase, raw in values.items():
+        if phase not in lifecycle_gate.PHASES:
+            raise ExtensionDataError(
+                f"lifecycle: unknown phase {phase!r} "
+                f"(expected one of {', '.join(lifecycle_gate.PHASES)})"
+            )
+        if raw is None or raw == "":
+            out[phase] = None
+            continue
+        parsed = parse_lifecycle_date(raw) if isinstance(raw, str) else None
+        if parsed is None:
+            raise ExtensionDataError(f"lifecycle: {phase!r} is not a date (expected YYYY-MM-DD)")
+        out[phase] = parsed.isoformat()
+    return out
+
+
+def maintain_updates(card: Card, key: str, values: dict[str, str | None]) -> dict[str, Any]:
+    """The ``update_card`` payload ``maintain_lifecycle`` writes: the merged
+    lifecycle and the claim, each only when it changes. Refuses when another
+    extension holds an EFFECTIVE claim; an ineffective one is taken over."""
+    lock = lifecycle_gate.effective_lock(card.lifecycle_maintained)
+    if lock is not None and lock.ext != key:
+        raise ExtensionDataError(
+            f"The lifecycle of card {card.id} is maintained by the extension {lock.name}"
+        )
+    phases = lifecycle_gate.ordered_phases(values)
+    stored = dict(card.lifecycle or {})
+    merged = lifecycle_gate.merge_maintained(stored, values, phases)
+    marker = {"ext": key, "phases": list(phases)}
+    updates: dict[str, Any] = {}
+    if merged != stored:
+        updates["lifecycle"] = merged
+    if card.lifecycle_maintained != marker:
+        updates["lifecycle_maintained"] = marker
+    return updates
+
+
+def release_updates(card: Card, key: str) -> dict[str, Any]:
+    """The ``update_card`` payload ``release_lifecycle`` writes: the claim
+    cleared when it is ``key``'s own, else nothing."""
+    marker = card.lifecycle_maintained
+    if isinstance(marker, dict) and marker.get("ext") == key:
+        return {"lifecycle_maintained": None}
+    return {}
 
 
 def _to_ext_relation(rel: Relation) -> ExtRelation:
@@ -233,6 +391,7 @@ def _to_ext_relation(rel: Relation) -> ExtRelation:
         attributes=dict(rel.attributes or {}),
         description=rel.description,
         created_at=rel.created_at.isoformat() if rel.created_at else None,
+        lifecycle=dict(rel.lifecycle or {}),
     )
 
 
@@ -266,6 +425,7 @@ def _relation_type_to_dict(rt: RelationType) -> dict:
         "attributes_schema": list(rt.attributes_schema or []),
         "built_in": rt.built_in,
         "is_hidden": rt.is_hidden,
+        "lifecycle_enabled": bool(rt.lifecycle_enabled),
     }
 
 
@@ -327,7 +487,9 @@ async def open_batch(key: str, label: str) -> AsyncIterator[ExtBatch]:
     if _active_batch.get() is not None:
         raise ExtensionDataError("Extension write batches cannot nest")
     _count_batch_against_rate(key)
+    inbound_batch_id = request_batch_id.get()
     async with async_session() as db:
+        via_batch_id = await _existing_batch_id(db, inbound_batch_id)
         batch = await mutation_batch_service.create_batch(
             db,
             tool_name=f"ext:{key}"[:100],
@@ -348,7 +510,7 @@ async def open_batch(key: str, label: str) -> AsyncIterator[ExtBatch]:
                 row = await db.get(MutationBatch, batch_id)
                 if row is not None:
                     await mutation_batch_service.commit_batch(
-                        db, row, summary={"label": label, "writes": state.writes}
+                        db, row, summary=batch_summary(label, state.writes, via_batch_id)
                     )
                     await db.commit()
     finally:
@@ -357,6 +519,51 @@ async def open_batch(key: str, label: str) -> AsyncIterator[ExtBatch]:
         _active_batch.reset(active_token)
         if state.writes == 0:
             await _drop_empty_batch(key, batch_id)
+
+
+async def _existing_batch_id(db: AsyncSession, batch_id: uuid.UUID | None) -> str | None:
+    """``batch_id`` as a string when it names a stored mutation batch, else None.
+
+    The inbound id comes from the ``X-Turbo-EA-Batch`` header (an MCP call
+    opened that batch and is calling an extension route inside it); it is
+    only a parsed UUID, so it is recorded only once it is known to exist.
+    """
+    if batch_id is None:
+        return None
+    row = await db.get(MutationBatch, batch_id)
+    return str(batch_id) if row is not None else None
+
+
+def batch_summary(label: str, writes: int, via_batch_id: str | None) -> dict[str, Any]:
+    """The committed ``ext:{key}`` batch's summary.
+
+    ``via_batch_id`` names the batch of the request the extension was serving
+    when it wrote — an MCP tool call into one of its routes (SDK 1.18) — so
+    the extension's bridge writes stay traceable to that call in the Audit
+    Log. Absent when the writes came from a job or an event handler.
+    """
+    summary: dict[str, Any] = {"label": label, "writes": writes}
+    if via_batch_id is not None:
+        summary["via_batch_id"] = via_batch_id
+    return summary
+
+
+async def single_op_summary(
+    db: AsyncSession, inbound_batch_id: uuid.UUID | None, summary: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """The summary an implicit single-op ``ext:{key}`` batch commits with.
+
+    Every write bridge opens one when no ``batch()`` scope is open. Like
+    :func:`open_batch`, it names the batch of the request the extension was
+    serving as ``via_batch_id`` — but only when ``inbound_batch_id`` (read
+    before the bridge set its own batch on the contextvar) names a stored
+    batch. Otherwise ``summary`` is returned untouched (``None`` keeps the
+    batch's own summary).
+    """
+    via_batch_id = await _existing_batch_id(db, inbound_batch_id)
+    if via_batch_id is None:
+        return summary
+    return {**(summary or {}), "via_batch_id": via_batch_id}
 
 
 async def _drop_empty_batch(key: str, batch_id: uuid.UUID) -> None:
@@ -487,10 +694,16 @@ class ExtensionData:
                 page_size=page_size,
             )
 
-    async def get_relations(self, card_id: str) -> list[ExtRelation]:
+    async def get_relations(
+        self, card_id: str, *, include_inactive: bool = False
+    ) -> list[ExtRelation]:
         """Every relation touching ``card_id`` in either direction, excluding
         relations whose other endpoint is archived (matching ``GET
-        /relations`` — those rows reappear on restore)."""
+        /relations`` — those rows reappear on restore).
+
+        Only relations in effect today unless ``include_inactive`` (SDK 1.20):
+        a relation whose dates say it has not started or has ended is left
+        out, by the one definition in ``services/lifecycle.py``."""
         self._require(write=False)
         try:
             cid = uuid.UUID(card_id)
@@ -506,6 +719,8 @@ class ExtensionData:
             .where(src.status != "ARCHIVED", tgt.status != "ARCHIVED")
             .order_by(Relation.type.asc(), Relation.id.asc())
         )
+        if not include_inactive:
+            q = q.where(lifecycle_in_effect_sql(Relation))
         async with async_session() as db:
             rels = (await db.execute(q)).scalars().all()
             return [_to_ext_relation(r) for r in rels]
@@ -534,8 +749,12 @@ class ExtensionData:
             cards = (await db.execute(q)).scalars().all()
             return [_to_ext_card(c) for c in cards]
 
-    async def get_relations_for(self, card_ids: Sequence[str]) -> list[ExtRelation]:
-        """Every relation touching ANY of ``card_ids`` (SDK 1.8), each once.
+    async def get_relations_for(
+        self, card_ids: Sequence[str], *, include_inactive: bool = False
+    ) -> list[ExtRelation]:
+        """Every relation touching ANY of ``card_ids`` (SDK 1.8), each once —
+        only those in effect today unless ``include_inactive`` (SDK 1.20), as
+        ``get_relations``.
 
         Exactly the shape of ``GET /relations?card_ids=``: both endpoints
         joined, hidden-type and archived endpoints excluded on either side.
@@ -559,6 +778,8 @@ class ExtensionData:
             .where(src.status != "ARCHIVED", tgt.status != "ARCHIVED")
             .order_by(Relation.type.asc(), Relation.id.asc())
         )
+        if not include_inactive:
+            q = q.where(lifecycle_in_effect_sql(Relation))
         async with async_session() as db:
             rels = (await db.execute(q)).scalars().all()
             return [_to_ext_relation(r) for r in rels]
@@ -588,8 +809,9 @@ class ExtensionData:
         """Resolved end-of-life status per card (SDK 1.10), keyed by card id.
 
         Exactly what ``GET /eol/card-status`` computes for the EOL report:
-        the endoflife.date cycle when the card links a product, else the
-        manual ``lifecycle.endOfLife`` date. A card with neither is absent
+        the endoflife.date cycle when the card links a product (or the
+        organisation's own cycle for a ``custom:`` product, ``source``
+        ``"custom"``), else the manual ``lifecycle.endOfLife`` date. A card with neither is absent
         from the map. Hidden-type and archived cards are excluded like
         ``get_cards``; malformed ids and over-long lists are refused.
 
@@ -608,9 +830,17 @@ class ExtensionData:
             .where(Card.status == "ACTIVE")
         )
         async with async_session() as db:
+            # Only types whose End of Life section is on take part, like
+            # every other EOL surface (`card_flags.type_tracks_eol`).
+            q = q.where(Card.type.in_(await eol_type_keys(db)))
             rows = (await db.execute(q)).all()
+            # Custom EOL products are database rows: read them in this same
+            # short session, before the outbound endoflife.date fetch.
+            custom_cycles = await load_custom_cycles(
+                db, {(r.attributes or {}).get("eol_product") for r in rows}
+            )
         snapshots = [_EolCardSnapshot(r.id, r.attributes or {}, r.lifecycle or {}) for r in rows]
-        resolved = await resolve_eol_statuses(snapshots)
+        resolved = await resolve_eol_statuses(snapshots, custom_cycles)
         return {
             cid: ExtEolStatus(
                 card_id=cid,
@@ -716,6 +946,13 @@ class ExtensionData:
     def _actor(self) -> WriteActor:
         info = extension_registry.get(self._key)
         display = (info.name if info else None) or self._key
+        person = _acting_person.get()
+        if person is not None:
+            # SDK 1.19 — made for a signed-in person: they are the author,
+            # and ext_key keeps the extension on the event (data["ext"]).
+            return WriteActor(
+                user_id=person.id, display_name=person.display_name, ext_key=self._key
+            )
         return WriteActor(user_id=None, display_name=display, ext_key=self._key)
 
     def _require_writes_enabled(self) -> None:
@@ -780,7 +1017,7 @@ class ExtensionData:
                 try:
                     result = await op(db)
                 except HTTPException as e:
-                    raise ExtensionDataError(str(e.detail)) from e
+                    raise ExtensionDataError(http_detail_text(e.detail)) from e
                 finally:
                     if sp.is_active:
                         await sp.rollback()
@@ -794,12 +1031,13 @@ class ExtensionData:
                 try:
                     result = await op(db)
                 except HTTPException as e:
-                    raise ExtensionDataError(str(e.detail)) from e
+                    raise ExtensionDataError(http_detail_text(e.detail)) from e
                 await db.commit()
                 return result
 
         # Implicit single-op batch (todos-bridge shape).
         self._count_batch_against_rate()
+        inbound_batch_id = request_batch_id.get()
         origin_token = request_origin.set("ext")
         batch_token = None
         try:
@@ -815,8 +1053,10 @@ class ExtensionData:
                 try:
                     result = await op(db)
                 except HTTPException as e:
-                    raise ExtensionDataError(str(e.detail)) from e
-                await mutation_batch_service.commit_batch(db, batch)
+                    raise ExtensionDataError(http_detail_text(e.detail)) from e
+                await mutation_batch_service.commit_batch(
+                    db, batch, summary=await single_op_summary(db, inbound_batch_id, None)
+                )
                 await db.commit()
                 return result
         finally:
@@ -913,9 +1153,10 @@ class ExtensionData:
         return await self._write(op, dry_run=dry_run)
 
     async def archive_card(self, card_id: str, *, cascade_children: bool = False) -> None:
-        """Archive (soft-delete) a card — the bridge's only removal; there is
-        no hard delete. A card with children requires ``cascade_children=True``
-        (peer relations are never cascaded from the bridge)."""
+        """Archive (soft-delete) a card; there is no hard delete
+        (:meth:`restore_card` brings it back). A card with active children
+        requires ``cascade_children=True`` (peer relations are never cascaded
+        from the bridge)."""
         cid = _parse_uuid(card_id, "card id")
 
         async def op(db: AsyncSession) -> None:
@@ -925,9 +1166,10 @@ class ExtensionData:
             if card.status == "ARCHIVED":
                 raise ExtensionDataError(f"Card {card_id} is already archived")
             direct_children = await card_lifecycle.direct_children(db, card.id)
-            if direct_children and not cascade_children:
+            active_children = card_lifecycle.active_children(direct_children)
+            if active_children and not cascade_children:
                 raise ExtensionDataError(
-                    f"Card {card_id} has {len(direct_children)} child card(s); "
+                    f"Card {card_id} has {len(active_children)} child card(s); "
                     "pass cascade_children=True to archive the subtree"
                 )
             strategy: card_lifecycle.ChildStrategy | None = (
@@ -954,6 +1196,43 @@ class ExtensionData:
 
         return await self._write(op)
 
+    async def restore_card(self, card_id: str) -> None:
+        """Restore an archived card to ACTIVE (SDK 1.23) — the reverse of
+        :meth:`archive_card`, sharing the ``POST /cards/{id}/restore`` logic.
+        Only the card itself comes back: children archived with it stay
+        archived until each is restored in turn (the bridge never cascades).
+        A card that does not exist or is not archived is refused."""
+        cid = _parse_uuid(card_id, "card id")
+
+        async def op(db: AsyncSession) -> None:
+            card = (await db.execute(select(Card).where(Card.id == cid))).scalar_one_or_none()
+            if card is None:
+                raise ExtensionDataError(f"Card {card_id} not found")
+            if card.status != "ARCHIVED":
+                raise ExtensionDataError(f"Card {card_id} is not archived")
+            await card_write_service.restore_card_set(db, self._actor(), card)
+            return None
+
+        return await self._write(op)
+
+    async def delete_relation(self, relation_id: str) -> None:
+        """Delete one relation by id (SDK 1.23), sharing the
+        ``DELETE /relations/{id}`` logic: an event on both ends, both ends
+        recalculated and rescored. The event keeps a snapshot of the row, so
+        rolling the batch back recreates it. An unknown id is refused."""
+        rid = _parse_uuid(relation_id, "relation id")
+
+        async def op(db: AsyncSession) -> None:
+            rel = (
+                await db.execute(select(Relation).where(Relation.id == rid))
+            ).scalar_one_or_none()
+            if rel is None:
+                raise ExtensionDataError(f"Relation {relation_id} not found")
+            await card_write_service.delete_relation(db, self._actor(), rel)
+            return None
+
+        return await self._write(op)
+
     async def upsert_relation(
         self,
         *,
@@ -963,12 +1242,23 @@ class ExtensionData:
         attributes: dict[str, Any] | None = None,
         description: str | None = None,
         dry_run: bool = False,
+        lifecycle: dict[str, str] | None = None,
     ) -> ExtRelation:
         """Idempotent upsert on ``(type, source, target)`` — POST /relations
         semantics: an existing relation is reused and supplied attributes /
-        description merge onto it. There is no relation delete on the bridge."""
+        description merge onto it. :meth:`delete_relation` (SDK 1.23) removes one.
+
+        ``lifecycle`` (SDK 1.20) replaces the relation's dates when provided —
+        ``{}`` clears them — and leaves them alone when ``None``. An unknown
+        phase or an unreadable date is refused before anything is written."""
         src = _parse_uuid(source_id, "source_id")
         tgt = _parse_uuid(target_id, "target_id")
+        try:
+            checked_lifecycle = (
+                None if lifecycle is None else normalize_relation_lifecycle(lifecycle)
+            )
+        except ValueError as e:
+            raise ExtensionDataError(str(e)) from e
 
         async def op(db: AsyncSession) -> ExtRelation:
             source = (await db.execute(select(Card).where(Card.id == src))).scalar_one_or_none()
@@ -984,12 +1274,90 @@ class ExtensionData:
                 target_id=tgt,
                 attributes=attributes,
                 description=description,
+                lifecycle=checked_lifecycle,
                 dry_run=dry_run,
             )
             await db.refresh(rel)
             return _to_ext_relation(rel)
 
         return await self._write(op, dry_run=dry_run)
+
+    # -- maintained lifecycle phases (SDK 1.22) -----------------------------
+
+    async def _lifecycle_claim_write(
+        self,
+        card_id: str,
+        plan: Callable[[Card], dict[str, Any]],
+        *,
+        dry_run: bool,
+    ) -> ExtCard:
+        """Shared body of ``maintain_lifecycle`` / ``release_lifecycle``.
+
+        ``plan(card)`` returns the ``update_card`` payload. A call whose plan is
+        empty is answered from one read session and writes nothing — no
+        audit batch, no event. Otherwise the write runs through ``_write``
+        (batch, caps, kill switch, dry run) and ``update_card`` with
+        ``lifecycle_maintainer`` set — the only write allowed to move the claim.
+        """
+        cid = _parse_uuid(card_id, "card id")
+        self._require(write=True)
+        self._require_grant(lifecycle_gate.MAINTAIN_GRANT)
+        self._require_writes_enabled()
+
+        async with async_session() as db:
+            card = (await db.execute(select(Card).where(Card.id == cid))).scalar_one_or_none()
+            if card is None:
+                raise ExtensionDataError(f"Card {card_id} not found")
+            if not plan(card):
+                return _to_ext_card(card)
+
+        async def op(db: AsyncSession) -> ExtCard:
+            card = (await db.execute(select(Card).where(Card.id == cid))).scalar_one_or_none()
+            if card is None:
+                raise ExtensionDataError(f"Card {card_id} not found")
+            updates = plan(card)
+            if updates:
+                await card_write_service.update_card(
+                    db,
+                    self._actor(),
+                    card,
+                    updates,
+                    dry_run=dry_run,
+                    lifecycle_maintainer=self._key,
+                )
+                await db.flush()
+                await db.refresh(card)
+            return _to_ext_card(card)
+
+        # Both grants were checked above; ``_write`` re-checks the write grant.
+        return await self._write(op, dry_run=dry_run)
+
+    async def maintain_lifecycle(
+        self,
+        card_id: str,
+        values: dict[str, str | None],
+        *,
+        dry_run: bool = False,
+    ) -> ExtCard:
+        """Set and claim lifecycle phases of a card (SDK 1.22).
+
+        Needs ``core.cards.maintain_lifecycle`` and ``core.cards.write``.
+        ``values`` maps phases to a date or ``None`` (remove); those phases
+        become the claim ``{"ext": key, "phases": [...]}`` (chronological
+        order) and are written with ``lifecycle_gate.merge_maintained`` — the
+        other phases stay, a hand-typed one breaking the order is clamped.
+        Refused when another extension's claim on the card is in force."""
+        checked = normalise_maintained_values(values)
+        return await self._lifecycle_claim_write(
+            card_id, lambda card: maintain_updates(card, self._key, checked), dry_run=dry_run
+        )
+
+    async def release_lifecycle(self, card_id: str, *, dry_run: bool = False) -> ExtCard:
+        """Drop this extension's own lifecycle claim on a card (SDK 1.22). The
+        dates stay; a card without a claim of its own is left untouched."""
+        return await self._lifecycle_claim_write(
+            card_id, lambda card: release_updates(card, self._key), dry_run=dry_run
+        )
 
     # -- tags + stakeholders (SDK 1.9) --------------------------------------
 
@@ -1023,8 +1391,9 @@ class ExtensionData:
                     card,
                     wanted,
                     mode=mode,  # type: ignore[arg-type]
-                    actor_id=None,
+                    actor_id=acting_person_id(),
                     event_extra={"ext": self._key},
+                    dry_run=dry_run,
                 )
             except tag_service.TagWriteError as e:
                 raise ExtensionDataError(str(e)) from e
@@ -1074,7 +1443,7 @@ class ExtensionData:
                 row,
                 role_label=labels[role_key],
                 user_display_name=user.display_name,
-                actor_id=None,
+                actor_id=acting_person_id(),
                 extra={"ext": self._key},
             )
             await stakeholder_service.rescore_after_stakeholder_change(db, cid)
@@ -1101,7 +1470,7 @@ class ExtensionData:
                 row,
                 role_label=labels.get(role_key, role_key),
                 user_display_name=user.display_name if user else None,
-                actor_id=None,
+                actor_id=acting_person_id(),
                 extra={"ext": self._key},
             )
             await db.delete(row)

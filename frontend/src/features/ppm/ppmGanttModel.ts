@@ -2,7 +2,9 @@
  * The PPM Gantt's model, as plain functions: how WBS items, tasks and
  * finish-to-start dependencies become the library's rows, the timeline range
  * and date arithmetic the bars and the "Align start" action use, the zoom
- * scale and its pixel geometry, and which way round a dragged dependency runs.
+ * scale and its pixel geometry, which way round a dragged dependency runs, and
+ * the order a header click sorts the task list in, and where a row dragged in
+ * the task list lands.
  *
  * `PpmGanttTab.tsx` renders and measures the DOM; this decides. Nothing here
  * touches React or the API, so each rule is unit-tested on its own
@@ -14,6 +16,7 @@ import type { PpmDependency, PpmTask, PpmTaskStatus, PpmWbs } from "@/types";
 import { startOfLocalDay, toIsoDate, toLocalDate } from "@/lib/dates";
 import { PPM_GANTT_COLORS } from "@/theme/tokens";
 import { percentFromStatus } from "./taskProgress";
+import { externalRefText } from "./externalRef";
 
 const DAY_MS = 86_400_000;
 
@@ -413,11 +416,18 @@ export function buildGanttRows({
   return rows;
 }
 
-/** Extra per-row data for the custom columns (completion, assignee, whether it rolls up). */
+/** Extra per-row data for the custom columns (completion, assignee, whether it
+ *  rolls up) and for sorting: whether the item carries its own dates, since an
+ *  undated bar is drawn on the range's ends and must not sort as if it started there. */
 export interface GanttRowMeta {
   completion: number;
   assigneeName: string | null;
   hasChildren: boolean;
+  hasStart: boolean;
+  hasEnd: boolean;
+  /** The external reference (discussion 1525): a link to the item in another tool. */
+  externalUrl: string | null;
+  externalRef: string | null;
 }
 
 /** The custom columns' data for every row, keyed by Gantt row id. */
@@ -432,6 +442,11 @@ export function buildRowMeta(
       completion: w.completion,
       assigneeName: w.assignee_name,
       hasChildren: parentIds.has(w.id),
+      hasStart: !!w.start_date,
+      // A milestone ends on the day it starts.
+      hasEnd: !!(w.is_milestone ? w.start_date : w.end_date),
+      externalUrl: w.external_url ?? null,
+      externalRef: w.external_ref ?? null,
     });
   }
   for (const tk of tasks) {
@@ -439,7 +454,246 @@ export function buildRowMeta(
       completion: percentFromStatus(tk.status),
       assigneeName: tk.assignee_name,
       hasChildren: false,
+      hasStart: !!tk.start_date,
+      hasEnd: !!tk.due_date,
+      externalUrl: tk.external_url ?? null,
+      externalRef: tk.external_ref ?? null,
     });
   }
   return map;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Sorting                                                            */
+/* ------------------------------------------------------------------ */
+
+/** The task-list columns a header click sorts by. */
+export type GanttSortKey = "title" | "completion" | "assignee" | "start" | "end" | "reference";
+
+export interface GanttSort {
+  key: GanttSortKey;
+  dir: "asc" | "desc";
+}
+
+export const GANTT_SORT_KEYS: readonly GanttSortKey[] = [
+  "title",
+  "completion",
+  "assignee",
+  "start",
+  "end",
+  "reference",
+];
+
+/** The columns the phone-width layout keeps, so the only ones it can sort by. */
+export const NARROW_SORT_KEYS: readonly GanttSortKey[] = ["title", "completion"];
+
+/** Where the chosen sort is remembered, as `"<key>:<dir>"`, for every initiative. */
+export const SORT_KEY = "ppm.gantt.sort";
+
+/** A header click: a new column starts ascending, then descending, then back to the planned order. */
+export function nextGanttSort(current: GanttSort | null, key: GanttSortKey): GanttSort | null {
+  if (current?.key !== key) return { key, dir: "asc" };
+  return current.dir === "asc" ? { key, dir: "desc" } : null;
+}
+
+/** The remembered sort, or none when nothing usable is stored or storage is blocked. */
+export function loadGanttSort(
+  storage: () => Pick<Storage, "getItem"> = () => localStorage,
+): GanttSort | null {
+  try {
+    const parts = String(storage().getItem(SORT_KEY)).split(":");
+    const [key, dir] = parts;
+    if (
+      parts.length === 2 &&
+      GANTT_SORT_KEYS.includes(key as GanttSortKey) &&
+      (dir === "asc" || dir === "desc")
+    ) {
+      return { key: key as GanttSortKey, dir };
+    }
+  } catch {
+    /* localStorage unavailable */
+  }
+  return null;
+}
+
+/** Remember a sort, or forget it when the list is back in its planned order. */
+export function saveGanttSort(
+  sort: GanttSort | null,
+  storage: () => Pick<Storage, "setItem" | "removeItem"> = () => localStorage,
+): void {
+  try {
+    if (sort) storage().setItem(SORT_KEY, `${sort.key}:${sort.dir}`);
+    else storage().removeItem(SORT_KEY);
+  } catch {
+    /* localStorage unavailable */
+  }
+}
+
+/** The value a row sorts on. `null` (no responsible, no date of its own) sorts last. */
+function sortValue(
+  row: Exclude<TaskOrEmpty, { type: "empty" }>,
+  key: GanttSortKey,
+  meta: Map<string, GanttRowMeta>,
+): string | number | null {
+  switch (key) {
+    case "title":
+      return row.name;
+    case "completion":
+      // The chip shows a whole percentage, so two rows that read the same are a tie.
+      return meta.has(row.id) ? Math.round(meta.get(row.id)!.completion) : null;
+    case "assignee":
+      return meta.get(row.id)?.assigneeName || null;
+    case "start":
+      return meta.get(row.id)?.hasStart ? row.start.getTime() : null;
+    case "end":
+      return meta.get(row.id)?.hasEnd ? row.end.getTime() : null;
+    case "reference": {
+      // What the Reference cell shows: the display name, else the URL.
+      const m = meta.get(row.id);
+      return externalRefText(m?.externalUrl, m?.externalRef);
+    }
+  }
+}
+
+/**
+ * The rows in the chosen order, or as given without one. The chart library
+ * orders rows by `displayOrder` and then keeps that order among the children
+ * of each parent, so one sort over the whole list, numbered in its result,
+ * orders every sibling group and nothing leaves its parent. Ties keep their
+ * planned order, rows with no value come last either way, and the empty row
+ * to create from stays at the bottom.
+ */
+export function sortGanttRows(
+  rows: TaskOrEmpty[],
+  meta: Map<string, GanttRowMeta>,
+  sort: GanttSort | null,
+  locale: string,
+): TaskOrEmpty[] {
+  if (!sort) return rows;
+  const collator = new Intl.Collator(locale, { numeric: true, sensitivity: "base" });
+  const keyed = rows.flatMap((row) =>
+    row.type === "empty" ? [] : [{ row, value: sortValue(row, sort.key, meta) }],
+  );
+  // Rows with nothing to sort on are set aside rather than ranked, so they
+  // follow the sorted ones in their planned order whichever way the sort runs.
+  const valued = keyed.filter(
+    (k): k is { row: (typeof keyed)[number]["row"]; value: string | number } => k.value !== null,
+  );
+  valued.sort((a, b) => {
+    const cmp =
+      typeof a.value === "string"
+        ? collator.compare(a.value, String(b.value))
+        : a.value - Number(b.value);
+    return sort.dir === "asc" ? cmp : -cmp;
+  });
+  return [
+    ...valued.map((k) => k.row),
+    ...keyed.filter((k) => k.value === null).map((k) => k.row),
+    ...rows.filter((row) => row.type === "empty"),
+  ].map((row, i) => ({ ...row, displayOrder: i + 1 }));
+}
+
+/* ------------------------------------------------------------------ */
+/*  Moving a row in the task list                                      */
+/* ------------------------------------------------------------------ */
+
+/** Where a dragged row was dropped relative to the row under it. */
+export type GanttDropKind = "before" | "after" | "inside";
+
+/** The body of `POST /ppm/initiatives/{id}/gantt/move`. `position` counts
+ *  among the same-kind siblings under the new parent, with the moved row left
+ *  out: work packages and tasks keep separate orders. */
+export interface GanttMove {
+  kind: "task" | "wbs";
+  id: string;
+  parent_wbs_id: string | null;
+  position: number;
+}
+
+/**
+ * What a drop in the task list saves, or null when it saves nothing: an
+ * unknown row, a milestone as the container, a work package into itself or
+ * its own subtree, or a drop that leaves the row where it is.
+ *
+ * Under any parent the work packages are drawn above the tasks, so a task
+ * dropped next to a work package goes first among the tasks, and a work
+ * package dropped next to a task goes last among the work packages. Inside a
+ * work package a row goes last; on the empty "+" row it goes last at the top
+ * level. A task holds nothing, and most of its row is the library's "inside"
+ * zone, so a drop onto a task places the row after it. The "after" strip of an
+ * open work package that has children is drawn above its first child, so a
+ * drop there makes the row the first of its kind inside it. `wbsList` and
+ * `tasks` are in the order the API sends them, which is the stored order;
+ * `collapsed` holds the ids of folded work packages.
+ */
+export function resolveGanttMove(
+  dropKind: GanttDropKind,
+  targetId: string,
+  movedId: string,
+  wbsList: PpmWbs[],
+  tasks: PpmTask[],
+  collapsed: ReadonlySet<string> = new Set(),
+): GanttMove | null {
+  const moved = parseGanttId(movedId);
+  if (!moved) return null;
+  const wbsById = new Map(wbsList.map((w) => [w.id, w]));
+  const parentOf = (ref: { kind: "task" | "wbs"; id: string }): string | null | undefined =>
+    ref.kind === "task"
+      ? tasks.find((tk) => tk.id === ref.id)?.wbs_id
+      : wbsById.get(ref.id)?.parent_id;
+  const currentParent = parentOf(moved);
+  if (currentParent === undefined) return null;
+
+  const rowsOfKind =
+    moved.kind === "task"
+      ? tasks.map((tk) => ({ id: tk.id, parent: tk.wbs_id }))
+      : wbsList.map((w) => ({ id: w.id, parent: w.parent_id }));
+  const siblingsUnder = (parent: string | null) =>
+    rowsOfKind.filter((r) => r.parent === parent).map((r) => r.id);
+  const othersUnder = (parent: string | null) =>
+    siblingsUnder(parent).filter((id) => id !== moved.id);
+
+  let parent: string | null;
+  let position: number;
+  const target = parseGanttId(targetId);
+  const targetWbs = target?.kind === "wbs" ? wbsById.get(target.id) : undefined;
+  const hasChildren = (wbsId: string) =>
+    wbsList.some((w) => w.parent_id === wbsId) || tasks.some((tk) => tk.wbs_id === wbsId);
+  let drop = dropKind;
+  if (target?.kind === "task" && drop === "inside") drop = "after";
+  if (drop === "after" && targetWbs && !collapsed.has(targetWbs.id) && hasChildren(targetWbs.id)) {
+    if (targetWbs.is_milestone) return null;
+    parent = targetWbs.id;
+    position = 0;
+  } else if (!target) {
+    if (targetId !== EMPTY_ROW_ID) return null;
+    parent = null;
+    position = othersUnder(null).length;
+  } else if (drop === "inside") {
+    if (!targetWbs || targetWbs.is_milestone) return null;
+    parent = targetWbs.id;
+    position = othersUnder(parent).length;
+  } else {
+    const targetParent = parentOf(target);
+    if (targetParent === undefined) return null;
+    parent = targetParent;
+    const others = othersUnder(parent);
+    if (target.kind !== moved.kind) {
+      position = moved.kind === "task" ? 0 : others.length;
+    } else {
+      const index = others.indexOf(target.id);
+      if (index < 0) return null;
+      position = drop === "after" ? index + 1 : index;
+    }
+  }
+
+  // A work package cannot go into itself or its own subtree. (A task id is
+  // never a work package id, so the walk finds nothing for a task.)
+  for (let cursor = parent; cursor !== null; cursor = wbsById.get(cursor)?.parent_id ?? null) {
+    if (cursor === moved.id) return null;
+  }
+  // Under a new parent the row is not among the siblings yet (index -1), so
+  // only a drop back onto its own place matches here.
+  if (siblingsUnder(parent).indexOf(moved.id) === position) return null;
+  return { kind: moved.kind, id: moved.id, parent_wbs_id: parent, position };
 }

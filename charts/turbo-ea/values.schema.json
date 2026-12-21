@@ -73,6 +73,12 @@
         "autoConfigure": { "type": "boolean" }
       }
     },
+    "customLanguages": {
+      "type": "object",
+      "properties": {
+        "catalogueUrl": { "type": "string" }
+      }
+    },
     "backend": {
       "type": "object",
       "properties": {
@@ -133,11 +139,20 @@
         "image": { "$ref": "#/definitions/componentImage" },
         "replicaCount": { "type": "integer", "minimum": 0 },
         "writesEnabled": { "type": "boolean" },
+        "allowExtensionDestructive": { "type": "boolean" },
         "logoFetch": {
           "type": "object",
           "properties": {
             "enabled": { "type": "boolean" },
             "hosts": { "type": "string" }
+          }
+        },
+        "fileContent": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "maxCharsPerCall": { "type": "integer", "minimum": 1 },
+            "maxImageBytes": { "type": "integer", "minimum": 0 }
           }
         },
         "oauthAllowedRedirectUris": { "type": "string" },

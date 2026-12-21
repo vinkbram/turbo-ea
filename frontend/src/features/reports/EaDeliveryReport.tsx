@@ -14,6 +14,7 @@ import { api } from "@/api/client";
 import CreateSoAWDialog from "@/features/ea-delivery/CreateSoAWDialog";
 import CreateAdrDialog from "@/features/ea-delivery/CreateAdrDialog";
 import LinkDiagramsDialog from "@/features/ea-delivery/LinkDiagramsDialog";
+import { useDeliveryAccess } from "@/features/ea-delivery/deliveryAccess";
 import { InitiativesTab } from "@/features/ea-delivery/initiatives";
 import NewArtefactSplitButton, {
   type ArtefactKind,
@@ -21,6 +22,7 @@ import NewArtefactSplitButton, {
 import { UNLINKED_KEY } from "@/features/ea-delivery/initiatives/InitiativeTreeSidebar";
 import CreateDiagramDialog from "@/features/diagrams/CreateDiagramDialog";
 import type { Card, DiagramSummary, SoAW } from "@/types";
+import { isClosed } from "@/features/ea-delivery/reviewOutcome";
 import type { useInitiativeData } from "@/features/ea-delivery/initiatives";
 
 /**
@@ -33,6 +35,10 @@ export default function EaDeliveryReport() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedInitiativeId = searchParams.get("initiative");
+  // What this role may start here; a SoAW it may create it may also edit and
+  // delete (`soaw.manage` covers all three on the API).
+  const { creatable } = useDeliveryAccess();
+  const canManageSoaw = creatable.includes("soaw");
 
   const setSelectedInitiativeId = useCallback(
     (id: string | null) => {
@@ -182,6 +188,19 @@ export default function EaDeliveryReport() {
     setCtxMenu(null);
   };
 
+  // An independent draft copy (e.g. one SoAW per domain from common objectives),
+  // opened in the editor so it can be renamed straight away.
+  const handleDuplicateSoaw = async (soaw: SoAW) => {
+    setCtxMenu(null);
+    try {
+      const copy = await api.post<SoAW>(`/soaw/${soaw.id}/duplicate`);
+      dataRef.current?.refetch();
+      navigate(`/ea-delivery/soaw/${copy.id}`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t("error.duplicateSoaw"));
+    }
+  };
+
   const handleSoawContextMenu = useCallback((anchor: HTMLElement, soaw: SoAW) => {
     setCtxMenu({ anchor, soaw });
   }, []);
@@ -248,15 +267,18 @@ export default function EaDeliveryReport() {
             justifyContent: { xs: "flex-start", sm: "flex-end" },
           }}
         >
-          <NewArtefactSplitButton
-            initiativeId={
-              selectedInitiativeId && selectedInitiativeId !== UNLINKED_KEY
-                ? selectedInitiativeId
-                : undefined
-            }
-            onSelect={(kind, id) => handleCreateArtefact(kind, id)}
-            variant="contained"
-          />
+          {creatable.length > 0 && (
+            <NewArtefactSplitButton
+              initiativeId={
+                selectedInitiativeId && selectedInitiativeId !== UNLINKED_KEY
+                  ? selectedInitiativeId
+                  : undefined
+              }
+              onSelect={(kind, id) => handleCreateArtefact(kind, id)}
+              variant="contained"
+              kinds={creatable}
+            />
+          )}
         </Box>
       </Box>
 
@@ -291,26 +313,40 @@ export default function EaDeliveryReport() {
           </ListItemIcon>
           <ListItemText>{t("menu.preview")}</ListItemText>
         </MenuItem>
-        <MenuItem
-          onClick={() => {
-            if (ctxMenu) navigate(`/ea-delivery/soaw/${ctxMenu.soaw.id}`);
-            setCtxMenu(null);
-          }}
-        >
-          <ListItemIcon>
-            <MaterialSymbol icon="edit" size={18} />
-          </ListItemIcon>
-          <ListItemText>{t("menu.edit")}</ListItemText>
-        </MenuItem>
-        <MenuItem
-          onClick={() => ctxMenu && handleDeleteSoaw(ctxMenu.soaw.id)}
-          sx={{ color: "error.main" }}
-        >
-          <ListItemIcon>
-            <MaterialSymbol icon="delete" size={18} color={RAG_COLORS.red} />
-          </ListItemIcon>
-          <ListItemText>{t("menu.delete")}</ListItemText>
-        </MenuItem>
+        {canManageSoaw && (
+          <MenuItem
+            onClick={() => {
+              if (ctxMenu) navigate(`/ea-delivery/soaw/${ctxMenu.soaw.id}`);
+              setCtxMenu(null);
+            }}
+          >
+            <ListItemIcon>
+              <MaterialSymbol icon="edit" size={18} />
+            </ListItemIcon>
+            <ListItemText>{t("menu.edit")}</ListItemText>
+          </MenuItem>
+        )}
+        {canManageSoaw && (
+          <MenuItem onClick={() => ctxMenu && handleDuplicateSoaw(ctxMenu.soaw)}>
+            <ListItemIcon>
+              <MaterialSymbol icon="content_copy" size={18} />
+            </ListItemIcon>
+            <ListItemText>{t("menu.duplicate")}</ListItemText>
+          </MenuItem>
+        )}
+        {/* Only a draft can be deleted (the API refuses anything else); a
+            closed one (rejected or withdrawn) is reopened first. */}
+        {canManageSoaw && ctxMenu?.soaw.status === "draft" && !isClosed(ctxMenu.soaw) && (
+          <MenuItem
+            onClick={() => ctxMenu && handleDeleteSoaw(ctxMenu.soaw.id)}
+            sx={{ color: "error.main" }}
+          >
+            <ListItemIcon>
+              <MaterialSymbol icon="delete" size={18} color={RAG_COLORS.red} />
+            </ListItemIcon>
+            <ListItemText>{t("menu.delete")}</ListItemText>
+          </MenuItem>
+        )}
       </Menu>
 
       {/* SoAW create dialog (lifted to features/ea-delivery/CreateSoAWDialog) */}

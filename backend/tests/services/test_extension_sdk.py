@@ -10,13 +10,15 @@ extensions.
 
 from __future__ import annotations
 
+import pytest
+
 from app.api import deps as core_deps
 from app.database import get_db as core_get_db
 from app.services.extensions import sdk
 
 
 def test_sdk_version_is_current():
-    assert sdk.SDK_VERSION == "1.16"
+    assert sdk.SDK_VERSION == "1.23"
 
 
 def test_sdk_reexports_route_dependencies_verbatim():
@@ -208,13 +210,27 @@ def test_sdk_compatibility_is_major_only():
     assert sdk.sdk_compatible("1.14")
     assert sdk.sdk_compatible("1.15")
     assert sdk.sdk_compatible("1.16")
+    assert sdk.sdk_compatible("1.17")
+    assert sdk.sdk_compatible("1.18")
+    assert sdk.sdk_compatible("1.19")
+    assert sdk.sdk_compatible("1.20")
+    assert sdk.sdk_compatible("1.21")
+    assert sdk.sdk_compatible("1.22")
+    assert sdk.sdk_compatible("1.23")
     assert not sdk.sdk_compatible("2.0")
 
 
 def test_sdk_minor_newer_truth_table():
     # Newer minor on the same major → warn (still loads).
-    assert sdk.sdk_minor_newer("1.17")
+    assert sdk.sdk_minor_newer("1.24")
     # Same or older minor → no warning.
+    assert not sdk.sdk_minor_newer("1.23")
+    assert not sdk.sdk_minor_newer("1.22")
+    assert not sdk.sdk_minor_newer("1.21")
+    assert not sdk.sdk_minor_newer("1.20")
+    assert not sdk.sdk_minor_newer("1.19")
+    assert not sdk.sdk_minor_newer("1.18")
+    assert not sdk.sdk_minor_newer("1.17")
     assert not sdk.sdk_minor_newer("1.16")
     assert not sdk.sdk_minor_newer("1.15")
     assert not sdk.sdk_minor_newer("1.14")
@@ -314,6 +330,15 @@ def test_ext_decision_is_frozen_and_wire_shaped():
         created_at=None,
     )
     assert decision.linked_card_ids == ("c1",)
+    # SDK 1.17 trailing fields default so the eight-argument call above holds.
+    assert (
+        decision.standing,
+        decision.is_current,
+        decision.decided_on,
+        decision.effective_from,
+        decision.valid_until,
+        decision.recorded,
+    ) == (None, True, None, None, None, False)
     try:
         decision.status = "signed"  # type: ignore[misc]
         raise AssertionError("ExtDecision must be frozen")
@@ -494,3 +519,174 @@ def test_sdk_1_14_surface_exists():
 
     assert {"core.surveys.read", "core.surveys.write"} <= bundle.VALID_GRANTS
     assert "core.surveys.write" in data_service.CONTEXT_BATCH_GRANTS
+
+
+def test_sdk_1_18_surface_exists():
+    # SDK 1.18 — agent tools: routes an extension offers to AI assistants
+    # through the MCP server. The hook is duck-typed like get_event_handlers,
+    # so the Protocol is a typing helper only and must NOT be on TurboExtension.
+    import dataclasses
+
+    assert sdk.SupportsAgentTools is not None
+    assert not hasattr(sdk.TurboExtension, "get_agent_tools")
+    assert sdk.AGENT_TOOL_KINDS == ("read", "write", "destructive")
+    fields = {f.name: f for f in dataclasses.fields(sdk.AgentTool)}
+    assert list(fields) == [
+        "name",
+        "title",
+        "description",
+        "method",
+        "path",
+        "permission",
+        "kind",
+        "input_schema",
+        "path_params",
+        "query_params",
+        "supports_dry_run",
+    ]
+    tool = sdk.AgentTool(
+        name="list_items",
+        title="List items",
+        description="Lists the items.",
+        method="GET",
+        path="/items",
+        permission="ext.sample-ext.view",
+        kind="read",
+    )
+    # The optional fields default so a seven-argument construction works.
+    assert tool.input_schema is None
+    assert tool.path_params == ()
+    assert tool.query_params == ()
+    assert tool.supports_dry_run is False
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        tool.name = "other"  # type: ignore[misc]
+
+    from app.services.extensions import bundle
+
+    assert "core.agent.tools" in bundle.VALID_GRANTS
+
+
+def test_sdk_1_19_surface_exists():
+    # SDK 1.19 — ``ctx.on_behalf_of(user)``: writes made for a signed-in
+    # person name that person. Defaulted on the context so older direct
+    # constructions keep working, wired by build_context, and ungated.
+    import dataclasses
+
+    fields = {f.name: f for f in dataclasses.fields(sdk.ExtensionContext)}
+    assert "on_behalf_of" in fields
+    assert fields["on_behalf_of"].default is None
+
+    from app.services.extensions import bundle, data_service
+    from app.services.extensions.jobs import build_context, reset_contexts
+
+    try:
+        assert build_context("sample-ext").on_behalf_of is data_service.on_behalf_of
+    finally:
+        reset_contexts()
+    assert not any("behalf" in grant for grant in bundle.VALID_GRANTS)
+
+
+def test_sdk_1_20_surface_exists():
+    # SDK 1.20 — relation lifecycle. ``ExtRelation.lifecycle`` is trailing and
+    # defaulted, so the seven-argument construction older extensions use
+    # still works; the relation reads take ``include_inactive`` and the
+    # relation upsert takes ``lifecycle``, all keyword-only with defaults.
+    import dataclasses
+    import inspect
+
+    rel = sdk.ExtRelation("r", "t", "s", "g", {}, None, None)
+    assert rel.lifecycle == {}
+    names = [f.name for f in dataclasses.fields(sdk.ExtRelation)]
+    assert names[-1] == "lifecycle"
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        rel.lifecycle = {"active": "2026-01-01"}  # type: ignore[misc]
+
+    from app.services.extensions.data_service import ExtensionData
+
+    for method in ("get_relations", "get_relations_for"):
+        for impl in (getattr(sdk.DataBridge, method), getattr(ExtensionData, method)):
+            param = inspect.signature(impl).parameters["include_inactive"]
+            assert param.kind is inspect.Parameter.KEYWORD_ONLY
+            assert param.default is False
+    for impl in (sdk.DataBridge.upsert_relation, ExtensionData.upsert_relation):
+        param = inspect.signature(impl).parameters["lifecycle"]
+        assert param.kind is inspect.Parameter.KEYWORD_ONLY
+        assert param.default is None
+
+    from app.services.extensions import bundle
+
+    # Relation lifecycle came with no grant; the only lifecycle grant is the
+    # SDK 1.22 one for maintained CARD lifecycle phases.
+    assert {g for g in bundle.VALID_GRANTS if "lifecycle" in g} == {"core.cards.maintain_lifecycle"}
+
+
+def test_sdk_1_21_surface_exists():
+    # SDK 1.21 — review outcomes. ``ExtDecision.outcome`` is trailing and
+    # defaulted, so the construction older extensions use still works; the
+    # status vocabulary is unchanged and no grant came with it.
+    import dataclasses
+
+    decision = sdk.ExtDecision("d", "ADR-001", "T", "draft", 1, (), {}, None)
+    assert decision.outcome is None
+    names = [f.name for f in dataclasses.fields(sdk.ExtDecision)]
+    assert names[-1] == "outcome"
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        decision.outcome = "rejected"  # type: ignore[misc]
+
+    from app.services.extensions import bundle
+
+    assert not any("outcome" in grant for grant in bundle.VALID_GRANTS)
+
+
+def test_sdk_1_22_surface_exists():
+    # SDK 1.22 — maintained lifecycle phases. ``ExtCard.lifecycle_maintained``
+    # is trailing and defaulted, so the sixteen-argument construction older
+    # extensions use still works; the two bridge calls take ``dry_run`` as a
+    # keyword-only flag, and the grant is valid in manifests.
+    import dataclasses
+    import inspect
+
+    card = sdk.ExtCard(
+        "c", "Application", None, "N", None, None, None, "ACTIVE", "DRAFT", None, None,
+        {}, {}, 0.0, None, None,
+    )  # fmt: skip
+    assert card.lifecycle_maintained is None
+    names = [f.name for f in dataclasses.fields(sdk.ExtCard)]
+    assert names[-1] == "lifecycle_maintained"
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        card.lifecycle_maintained = {"ext": "x", "phases": ["active"]}  # type: ignore[misc]
+
+    from app.services.extensions.data_service import ExtensionData
+
+    for impl in (sdk.DataBridge.maintain_lifecycle, ExtensionData.maintain_lifecycle):
+        params = inspect.signature(impl).parameters
+        assert list(params)[:3] == ["self", "card_id", "values"]
+        assert params["dry_run"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert params["dry_run"].default is False
+    for impl in (sdk.DataBridge.release_lifecycle, ExtensionData.release_lifecycle):
+        params = inspect.signature(impl).parameters
+        assert list(params)[:2] == ["self", "card_id"]
+        assert params["dry_run"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert params["dry_run"].default is False
+
+    from app.services.extensions import bundle, lifecycle_gate
+
+    assert lifecycle_gate.MAINTAIN_GRANT == "core.cards.maintain_lifecycle"
+    assert lifecycle_gate.MAINTAIN_GRANT in bundle.VALID_GRANTS
+
+
+def test_sdk_1_23_surface_exists():
+    # SDK 1.23 — restore an archived card and delete one relation on the data
+    # bridge. Both take one positional id and nothing else, and need no new
+    # grant: they run under the inventory write grant.
+    import inspect
+
+    from app.services.extensions import bundle
+    from app.services.extensions.data_service import WRITE_GRANT, ExtensionData
+
+    for name, arg in (("restore_card", "card_id"), ("delete_relation", "relation_id")):
+        for impl in (getattr(sdk.DataBridge, name), getattr(ExtensionData, name)):
+            assert list(inspect.signature(impl).parameters) == ["self", arg]
+            assert inspect.iscoroutinefunction(impl)
+    assert WRITE_GRANT == "core.cards.write"
+    assert not any("restore" in g or "relations.delete" in g for g in bundle.VALID_GRANTS)

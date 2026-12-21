@@ -24,7 +24,7 @@ La sotto-scheda **Modifiche** è il registro dei batch di modifiche. Ogni scritt
 | **Strumento IA** | Un assistente IA collegato tramite il [server MCP](mcp.md) |
 | **Estensione** | Un'[estensione](extensions.md) installata, registrata come batch `ext:<key>` |
 
-Fate clic su un batch per aprirne il pannello: le differenze per evento mostrano il valore precedente e quello nuovo di ogni campo, e **Rollback** annulla le scritture su schede, relazioni, rischi, ruoli di stakeholder, tag e bozze di decisione che ha effettuato, ed elimina un diagramma che ha creato (a meno che il diagramma non sia stato nel frattempo pubblicato). Anche le modifiche e le eliminazioni dei diagrammi sono elencate, ma non possono essere annullate: il canvas precedente non viene conservato. Un evento di diagramma registra quali collegamenti alle schede sono cambiati e le dimensioni del canvas, mai il disegno in sé.
+Fate clic su un batch per aprirne il pannello: le differenze per evento mostrano il valore precedente e quello nuovo di ogni campo, e **Rollback** annulla le scritture su schede, relazioni, rischi, ruoli di stakeholder, tag e bozze di decisione che ha effettuato, ed elimina un diagramma che ha creato (a meno che il diagramma non sia stato nel frattempo pubblicato). Una relazione eliminata dal batch viene ripristinata con i suoi attributi, la descrizione e le date; una eliminata prima della versione 2.231.0, in blocco (importazione da foglio di calcolo, assistente IA) o da un sondaggio viene elencata come non reversibile. Anche le modifiche e le eliminazioni dei diagrammi sono elencate, ma non possono essere annullate da qui. Una versione precedente di un diagramma può invece essere ripristinata dalla sua [cronologia delle versioni](../guide/diagrams.md#version-history); un diagramma eliminato non può essere ricostruito. Un evento di diagramma registra quali collegamenti alle schede sono cambiati e le dimensioni del canvas, mai il disegno in sé.
 
 Ogni chiamata che uno strumento IA effettua tramite il server MCP è qui un batch, comprese le sue **esecuzioni di prova**: un'anteprima appare come batch *Esecuzione di prova*, così potete vedere sia ciò che un agente ha proposto sia ciò che ha confermato.
 
@@ -43,7 +43,7 @@ La sotto-scheda **Sicurezza e amministrazione** elenca una voce per ogni azione 
 - blocchi dell'account dopo errori ripetuti;
 - registrazioni, e password impostate, reimpostate o cambiate;
 - assunzione di ruolo — un amministratore che avvia e interrompe **Visualizza come ruolo…**;
-- le azioni amministrative — modifiche a utenti, ruoli, impostazioni, metamodello, tag, calcoli, estensioni, importazioni, integrazioni, portali pubblici e diagrammi pubblicati, sondaggi e accesso dell'operatore (vedi [Azioni amministrative](#administrative-actions));
+- le azioni amministrative — modifiche a utenti, ruoli, impostazioni, metamodello, tag, calcoli, estensioni, importazioni, integrazioni, portali pubblici e diagrammi pubblicati, sondaggi, decisioni registrate come prese e accesso dell'operatore (vedi [Azioni amministrative](#administrative-actions));
 - le esportazioni di dati — le esportazioni CSV e JSON delle card, le esportazioni del workspace e quelle per un'altra piattaforma EA (vedi [Esportazioni di dati](#data-exports)) — e le esportazioni di questo stesso registro.
 
 ### Colonne
@@ -61,7 +61,7 @@ La sotto-scheda **Sicurezza e amministrazione** elenca una voce per ogni azione 
 | **Origine** | Da dove proveniva la richiesta: web, API, strumento IA, estensione, ops o sistema |
 | **Ruolo assunto** | Quando un amministratore stava visualizzando l'app come un altro ruolo, quel ruolo. L'attore resta l'amministratore reale |
 
-Le colonne si possono mostrare, nascondere, riordinare e bloccare come in qualsiasi altra tabella di dati; **Quando** e **Azione** sono sempre visibili.
+Le colonne si possono mostrare, nascondere, riordinare, bloccare e ridimensionare come in qualsiasi altra tabella di dati; **Quando** e **Azione** sono sempre visibili. Una colonna mantiene la larghezza che le viene data, **Ripristina** → **Reimposta larghezze** nella scheda **Colonne** della barra laterale riporta ogni colonna alla larghezza predefinita, e una cella il cui testo è troncato lo mostra per intero al passaggio del mouse.
 
 ### Filtri
 
@@ -106,6 +106,9 @@ Il pannello non offre azioni. Le voci non possono essere modificate né eliminat
 | `auth.password.changed` | un utente connesso cambia la propria password |
 | `auth.impersonation.started` | un amministratore avvia **Visualizza come ruolo…**. La destinazione è il ruolo scelto |
 | `auth.impersonation.stopped` | l'amministratore torna al proprio ruolo |
+| `auth.mcp.connected` | una persona accede al server MCP da uno strumento di IA, aprendo una connessione. La destinazione è il nome dello strumento di IA |
+| `auth.mcp.revoked` | una connessione viene terminata dalla tabella [Connessioni attive](mcp.md#active-connections), dal suo proprietario o da un amministratore. Il soggetto è la persona a cui apparteneva la connessione |
+| `auth.mcp.replay_detected` | un token di aggiornamento già sostituito viene presentato di nuovo, quindi la connessione termina. Registrato come errore: qualcuno potrebbe avere una copia del token |
 
 **Codici di motivo** di `auth.login.failed`:
 
@@ -148,7 +151,7 @@ Un salvataggio che non cambia nulla non viene registrato, né lo è un utente ch
 |------|---------|------------------|
 | **Utenti e ruoli** | `admin.user.created`, `.updated`, `.deleted`, `.bulk_updated`, `.bulk_deleted`, `.unlocked`; `admin.user.invitation.resent`, `.deleted`; `admin.role.created`, `.updated`, `.archived`, `.restored`; `admin.stakeholder_role.created`, `.updated`, `.deleted`, `.archived`, `.restored` | Account creati, modificati, attivati o disattivati, eliminati (singolarmente o in blocco) e sbloccati, con i campi modificati — ruolo, e-mail, nome, stato attivo; inviti inviati di nuovo o revocati; ruoli applicativi e ruoli stakeholder per tipo, con i permessi concessi o revocati |
 | **Impostazioni** | `admin.settings.updated` | Una voce per ogni impostazione salvata — e-mail, autenticazione e SSO, registrazione, IA, MCP, lingue, attivazione dei moduli, branding, logo e favicon, periodi di conservazione. Il destinatario è l'impostazione; i dettagli sono il suo valore vecchio e nuovo, con i segreti mascherati |
-| **Metamodello** | `admin.metamodel.type.*` (including `.references_generated`), `admin.metamodel.relation_type.*`, `admin.metamodel.resource_type.*`, `admin.metamodel.category.*` (including `.reordered`), `admin.principle.*` (including `.imported`), `admin.regulation.*` | Tipi di scheda, tipi di relazione e tipi di risorsa creati, modificati, eliminati o ripristinati, con le proprietà modificate; riferimenti delle schede generati per un tipo; principi EA, compresi quelli importati dal catalogo; normative di conformità; categorie dei tipi di scheda (livelli architetturali) create, rinominate, ricolorate, riordinate o eliminate |
+| **Metamodello** | `admin.metamodel.type.*` (including `.references_generated`), `admin.metamodel.relation_type.*`, `admin.metamodel.resource_type.*`, `admin.metamodel.category.*` (including `.reordered`), `admin.principle.*` (including `.imported`), `admin.regulation.*` | Tipi di scheda, tipi di relazione e tipi di risorsa creati, modificati, eliminati o ripristinati, con le proprietà modificate; riferimenti delle schede generati per un tipo; principi EA, compresi quelli importati dal catalogo o da un foglio di calcolo (una voce per importazione, con il numero di principi creati, aggiornati, saltati e non riusciti); normative di conformità; categorie dei tipi di scheda (livelli architetturali) create, rinominate, ricolorate, riordinate o eliminate |
 | **Tag e calcoli** | `admin.tag_group.*`, `admin.tag.*`, `admin.calculation.*` | Gruppi di tag e tag; campi calcolati creati, modificati, eliminati, attivati o disattivati, con la formula vecchia e quella nuova, e l'esecuzione di un calcolo su tutte le schede (`.recalculated`) |
 | **Estensioni** | `admin.extension.install.uploaded`, `.applied`, `.discarded`; `admin.extension.store.claimed`, `.refreshed`, `.installed`; `admin.extension.enabled`, `.disabled`, `.uninstalled`; `admin.extension.license.updated`, `.removed` | Pacchetti caricati, installati o scartati; licenze e download dallo store delle estensioni; estensioni abilitate, disabilitate e disinstallate; la licenza sostituita o rimossa — con l'estensione e la sua versione, mai il testo della licenza |
 | **Trasferimento workspace e migrazione** | `admin.workspace.import.uploaded`, `.applied`, `.completed`, `.discarded`; `admin.migration.uploaded`, `.field_mappings.updated`, `.applied`, `.deleted` | Un [pacchetto workspace](workspace-transfer.md) caricato, la sua importazione avviata, completata o scartata; una [migrazione di piattaforma](migration.md) caricata, le sue mappature dei campi modificate, applicata o eliminata |
@@ -156,6 +159,7 @@ Un salvataggio che non cambia nulla non viene registrato, né lo è un utente ch
 | **Esposizione pubblica** | `admin.web_portal.created`, `.updated`, `.deleted`; `admin.diagram.published`, `.unpublished` | [Portali web](web-portals.md) e diagrammi pubblicati — tutto ciò che rende i dati raggiungibili senza un account |
 | **Dashboard della home page** | `admin.dashboard.created`, `.updated`, `.deleted`, `.duplicated`, `.reset` | [Dashboard](../guide/dashboard.md#customizing-dashboards) create, modificate, eliminate, duplicate o ripristinate ai valori predefiniti, con il nome, la descrizione, l'icona, la visibilità, l'ordine e i ruoli di accesso modificati; ogni widget aggiunto o rimosso è elencato per nome (lo spostamento o il ridimensionamento di un widget non viene registrato) |
 | **Sondaggi** | `admin.survey.sent`, `admin.survey.closed` | Un sondaggio inviato ai destinatari, o chiuso |
+| **Decisioni di architettura** | `admin.adr.recorded` | Una decisione presa al di fuori di Turbo EA e [registrata come presa](../guide/grc.md#recording-a-past-decision) senza firme, con le date «Decisa il» e «In vigore dal» e i suoi decisori |
 | **Accesso dell'operatore** | `admin.ops.rescue_access.granted`, `.revoked` | Accesso di emergenza concesso o revocato tramite l'[API operativa](ops-api.md), registrato accanto agli eventi `ops.*` esistenti |
 
 ### Esportazioni di dati { #data-exports }
@@ -171,7 +175,7 @@ Ogni volta che i dati lasciano l'istanza in blocco, una voce `access` registra c
 
 ## Che cosa non viene registrato
 
-- **Il rinnovo del token.** L'app web rinnova la sessione a intervalli regolari, quindi ogni scheda aperta aggiungerebbe voci e nessuna avrebbe significato.
+- **Il rinnovo del token.** L'app web rinnova la sessione a intervalli regolari, quindi ogni scheda aperta aggiungerebbe voci e nessuna avrebbe significato. Lo stesso vale per uno strumento di IA che rinnova ogni ora la propria connessione MCP; viene registrato solo un token di aggiornamento riutilizzato (`auth.mcp.replay_detected`).
 - **Le richieste rifiutate per un token di sessione scaduto o non valido.** Si verificano ogni volta che una sessione termina normalmente.
 - **Le letture dei feed OData.** Excel e Power BI interrogano il feed OData di una vista salvata secondo una pianificazione, quindi ogni aggiornamento aggiungerebbe una voce.
 - **Fogli di calcolo e presentazioni generati nel browser.** I download Excel e PowerPoint dell'inventario e dei report sono costruiti con dati che la pagina ha già caricato, quindi sono letture, non esportazioni dal server.

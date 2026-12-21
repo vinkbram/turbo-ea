@@ -5,29 +5,41 @@ Das **PPM**-Modul bietet eine vollständige Lösung für das Projektportfolioman
 !!! note
     Das PPM-Modul kann von einem Administrator in den [Einstellungen](../admin/settings.md) aktiviert oder deaktiviert werden. Wenn deaktiviert, sind PPM-Navigation und -Funktionen ausgeblendet.
 
+!!! tip
+    Der Plan eines Projekts (Arbeitspakete, Meilensteine, Aufgaben und Abhängigkeiten, mit ihren externen Referenzen), Statusberichte, Risiken und Aufgabenkommentare lassen sich auch über den [MCP-Server](../admin/mcp.md#available-capabilities) von einem KI-Assistenten lesen und pflegen, mit denselben Berechtigungen `ppm.view` / `ppm.manage`. Jede Änderung wird zuerst als Vorschau gezeigt; Arbeitspakete, Aufgaben, Berichte und Risiken werden nur hier gelöscht.
+
 ## Portfolio-Dashboard
 
 ![PPM Portfolio-Dashboard](../assets/img/de/40_ppm_portfolio.png)
 
 Das **Portfolio-Dashboard** ist der Haupteinstiegspunkt für PPM. Es bietet:
 
-- **KPI-Karten** — Gesamtzahl der Initiativen, Gesamtbudget, tatsächliche Gesamtkosten und Zusammenfassungen des Gesundheitsstatus
-- **Gesundheits-Kreisdiagramme** — Verteilung von Zeitplan-, Kosten- und Umfangsgesundheit (Auf Kurs / Gefährdet / Abweichend)
-- **Statusverteilung** — Aufschlüsselung nach Initiativ-Subtyp und Status
+- **KPI-Leiste** — Die Anzahl der Initiativen, ihr Gesamtbudget (sofern Ihnen Kosten angezeigt werden) und wie viele beim Zeitplan Im Plan, Gefährdet oder Nicht im Plan sind. Die Werte folgen dem Portfolio: Die Suche, die Subtyp-Auswahl und der Abschnitt **Filter** grenzen sie auf die Initiativen ein, die Sie gerade betrachten
 - **Gantt-Übersicht** — Zeitbalken mit Start- und Enddaten jeder Initiative und RAG-Gesundheitsindikatoren
 
 ### Gruppierung und Filterung
 
 Verwenden Sie die Symbolleiste, um:
 
-- **Gruppieren nach** jedem verknüpften Kartentyp (z. B. Organisation, Plattform)
+- **Gruppieren nach** jedem verknüpften Kartentyp (z. B. Organisation, Plattform). Eine Initiative, die mit mehreren Karten dieses Typs verknüpft ist – etwa zwei Anwendungen –, wird in jeder ihrer Gruppen aufgeführt und zählt in den Summen jeder Gruppe mit; die KPI-Leiste zählt sie weiterhin nur einmal
 - **Gruppieren nach** einem Untertyp der Initiative (z. B. Programm), aufgeführt in einem zweiten Abschnitt desselben Menüs, um jedes Programm mit allen Initiativen darunter zu sehen (siehe unten)
 - **Filtern nach Subtyp** (Idee, Programm, Projekt, Epic)
 - **Suchen** nach Initiativname
 - **Hierarchie anzeigen** – die Initiativen jeder Gruppe unter ihrer übergeordneten Initiative einrücken (siehe unten)
 - **Nach Untertyp untergliedern** – jede Gruppe nach Untertyp aufteilen (siehe unten)
 
-Diese Filter bleiben in der URL erhalten, sodass eine Seitenaktualisierung Ihre aktuelle Ansicht beibehält. Auch die Hierarchie, ihre Anzeigetiefe und die Untergliederung bleiben in der URL erhalten.
+Diese Einstellungen bleiben in der URL erhalten, sodass eine Seitenaktualisierung Ihre aktuelle Ansicht beibehält und ein geteilter Link dasselbe Portfolio öffnet. Das Portfolio merkt sich außerdem seine Suche, Gruppierung, den Subtyp, die Hierarchie-Einstellungen und die Filter in Ihrem Browser und stellt sie wieder her, wenn Sie zurückkehren – über das PPM-Menü oder mit dem Zurück-Pfeil, nachdem Sie eine Initiative geöffnet haben. Ein Link mit eigenen Einstellungen öffnet sich mit diesen, und sie werden zu den gemerkten Einstellungen. Das Symbol **Auf Standard zurücksetzen** in der Titelleiste setzt das Portfolio auf seine Standardwerte zurück.
+
+#### Der Abschnitt Filter
+
+Unter der Symbolleiste befindet sich der Abschnitt **Filter**, beim ersten Öffnen des Portfolios eingeklappt, damit das Portfolio im Blick bleibt, und danach so, wie Sie ihn zuletzt verlassen haben; solange er eingeklappt ist, zeigt ein Chip in seiner Kopfzeile, wie viele Filter aktiv sind. Klappen Sie ihn auf, um das Portfolio mit denselben Filtern wie in den Berichten einzugrenzen:
+
+- **Verknüpfte Karten** — behält die Initiativen, die mit den ausgewählten Karten verknüpft sind, zum Beispiel mit einer Organisation oder einer Anwendung. **Unterkarten einbeziehen** behält auch die Initiativen, die mit den Karten unterhalb einer ausgewählten Karte in deren Hierarchie verknüpft sind
+- **Tags** — behält die Initiativen, die die ausgewählten Tags tragen
+- **Felder** — behält die Initiativen, deren eigene Felder (die Attribute des Kartentyps Initiative) den ausgewählten Werten entsprechen Felder eines Abschnitts, den ein Administrator als **Aus Filtern ausgeblendet** markiert hat, werden nicht angezeigt, doch der Chip **Filter hinzufügen** am Ende der Zeile listet sie auf, durchsuchbar nach Feld- oder Abschnittsname; ein ergänztes Feld hat eine Schaltfläche **×**, die es samt seinen Werten entfernt. **Filter hinzufügen** bietet auch Text-, Zahlen- und Datumsfelder – ein Code, der einen Text enthält, ein Budget zwischen zwei Beträgen, einen Datumsbereich – sowie Kostenfelder für Personen, die Kosten sehen dürfen (siehe [Felder zum Filtern hinzufügen](reports.md#add-filter))
+- **Stakeholder** — behält die Initiativen, bei denen eine Stakeholder-Rolle von einer der ausgewählten Personen besetzt ist (ein Auswahlfeld pro Rolle; **(leer)** behält die Initiativen, bei denen niemand die Rolle innehat). Der Filter wird nur Personen angezeigt, die sehen dürfen, wer einer Karte zugewiesen ist, und liest die heutigen Zuweisungen (siehe [Nach Stakeholdern filtern](reports.md#stakeholder-filter)). Ein Portfolio-Link mit einem Stakeholder-Filter zeigt Lesern ohne diese Berechtigung alle Initiativen: Der Filter wird für sie ignoriert
+
+Aktive Filter bleiben in der URL erhalten und werden mit dem Rest des Portfolios gemerkt, sodass ein geteilter Link dasselbe Portfolio öffnet, und sie werden in der Parameterzeile eines Ausdrucks oder Exports aufgeführt. Die ergänzten Felder reisen im Link mit und werden ebenfalls gemerkt. **Alle löschen** leert die Werte im Abschnitt Filter, behält die ergänzten Felder und lässt den Rest der Symbolleiste unverändert; **Auf Standard zurücksetzen** entfernt auch die ergänzten Felder.
 
 #### Die Initiativhierarchie anzeigen
 
@@ -57,7 +69,7 @@ Die abgeleiteten Werte gibt es nur auf dem PPM-Board und auf den Reitern **Über
 
 Das Portfolio bietet dieselben Aktionen in der Titelleiste wie die Berichte:
 
-- **Drucken / Als PDF speichern** — Das Druckersymbol druckt das Portfolio so, wie es auf dem Bildschirm aussieht. Die Registerkartenleiste, die Filterleiste und Hover-Popovers werden ausgeblendet, die aktive Gruppierung, der Subtyp und die Suche erscheinen als kompakte Parameterzeile, und das Zeitplanraster wird nicht mehr beschnitten, sodass alle Spalten auf die Seite passen. Sind die Hierarchie oder die Untergliederung eingeschaltet, nennt die Parameterzeile auch diese, mit der Anzeigetiefe.
+- **Drucken / Als PDF speichern** — Das Druckersymbol druckt das Portfolio so, wie es auf dem Bildschirm aussieht. Die Registerkartenleiste, die Filterleiste und Hover-Popovers werden ausgeblendet, die aktive Gruppierung, der Subtyp, die Suche und die Filter des Abschnitts Filter erscheinen als kompakte Parameterzeile, und das Zeitplanraster wird nicht mehr beschnitten, sodass alle Spalten auf die Seite passen. Sind die Hierarchie oder die Untergliederung eingeschaltet, nennt die Parameterzeile auch diese, mit der Anzeigetiefe.
 - **Export nach PowerPoint (.pptx)** — über das **⋮**-Menü. Die erste Folie enthält Titel, Erstellungszeitstempel und die aktiven Filter zusammen mit dem Portfolio in Präsentationsqualität; lange Portfolios werden auf weiteren Folien fortgesetzt und nur zwischen Initiativen getrennt — nie mitten in einer Zeile, einer Gruppenüberschrift oder einer Summenzeile.
 - **Export nach Excel (.xlsx)** — ebenfalls über das **⋮**-Menü. Eine Zeile je Initiative mit Gruppe, Subtyp, Projektleitung, Start- und Enddatum, den drei Gesundheitsbewertungen, CapEx/OpEx geplant und tatsächlich sowie dem Datum des letzten Statusberichts. Die Zeilen folgen der Reihenfolge auf dem Bildschirm; solange die Hierarchie angezeigt wird, nennt eine Spalte **Übergeordnet** die übergeordnete Initiative jeder Initiative. Drei Spalten, **Budget aus**, **Kosten aus** und **Termine aus**, geben an, ob Budget, Ist-Kosten und Termine einer Zeile ihre eigenen sind oder die Summe der Initiativen darunter. Ist das Board nach einem Untertyp der Initiative gruppiert, ist die gruppierende Initiative die **erste Zeile ihrer Gruppe**, mit den Werten, die ihre Schlusszeile zeigt.
 
@@ -106,7 +118,7 @@ Beide Tabellen sind nach Geschäftsjahr gruppiert. Jedes Jahr hat eine Kopfzeile
 
 Hat die Initiative **keine eigenen Budgetzeilen**, zeigt die Budgettabelle anstelle ihres leeren Zustands das Budget der Initiativen darunter: Eine Beschriftung nennt, aus wie vielen Initiativen es stammt, je Geschäftsjahr gibt eine schreibgeschützte Zeile CapEx, OpEx und Gesamt kursiv an, und die Zeile **Gesamt, alle Geschäftsjahre** addiert sie. Die Kostentabelle tut dasselbe mit deren Ist-Kosten, wenn die Initiative **keine eigenen Kostenzeilen** hat, mit einer Zeile **Ohne Datum** für deren Kostenzeilen ohne Datum. Die Übersichtsleiste kennzeichnet diese Werte kursiv, mit einem Tooltip. Jede Tabelle entscheidet für sich, nichts wird gespeichert oder zu den eigenen Werten der Initiative addiert, und es zählen nur die Initiativen, die Sie sehen dürfen. Die erste eigene Zeile über **Budgetzeile hinzufügen** oder **Kostenposition hinzufügen** schaltet diese Tabelle auf die eigenen Zeilen der Initiative zurück; die Ausgabendiagramme zeigen stets die eigenen Zeilen der Initiative.
 
-Budget- und Kostensummen werden automatisch in die `costBudget`- und `costActual`-Attribute der Initiativ-Karte hochgerechnet.
+Budget- und Kostensummen werden automatisch in die `costBudget`- und `costActual`-Attribute der Initiativ-Karte hochgerechnet. Diese Kartenfelder sind **Summen über alle Geschäftsjahre**. Der [Kostenbericht](reports.md) und die Kosten-Kacheln des Dashboards, die das aktuelle Geschäftsjahr zeigen, zählen nur die Budgetpositionen des laufenden Jahres und die darin datierten Kostenpositionen; Kostenpositionen ohne Datum zählen in keinem Jahr.
 
 #### Ausgaben im Zeitverlauf
 
@@ -127,17 +139,93 @@ Zwei Hinweise zum Lesen der Diagramme:
 
 ![PPM Risikomanagement](../assets/img/de/44_ppm_risikomanagement.png)
 
-Das Risikoregister verfolgt Projektrisiken mit:
+Das Risikoregister verfolgt die Risiken der Initiative. Jedes Risiko hat:
 
 | Feld | Beschreibung |
 |------|--------------|
 | **Titel** | Kurze Beschreibung des Risikos |
+| **Beschreibung** | Das Risiko in vollem Umfang |
 | **Wahrscheinlichkeit** | Wahrscheinlichkeitswert (1–5) |
 | **Auswirkung** | Auswirkungswert (1–5) |
-| **Risikobewertung** | Automatisch berechnet als Wahrscheinlichkeit x Auswirkung |
-| **Status** | Offen, Mindernd, Gemindert, Geschlossen oder Akzeptiert |
-| **Minderung** | Geplante Minderungsmaßnahmen |
+| **Risikobewertung** | Automatisch berechnet als Wahrscheinlichkeit × Auswirkung |
+| **Status** | Offen, In Behandlung, Behandelt, Geschlossen oder Akzeptiert |
+| **Gegenmaßnahme** | Geplante Gegenmaßnahmen |
 | **Verantwortlicher** | Benutzer, der für die Risikoverwaltung verantwortlich ist |
+
+Eine Übersichtsleiste über dem Raster zeigt **Risiken gesamt**, die Anzahl der Risiken mit dem Status **Offen** und **Hohe Risiken**.
+
+#### Das Risikoraster
+
+Die Risiken werden in einem Raster aufgelistet, das wie das [Inventar](inventory.md) und das [Risikoregister](risks.md#register-grid) aufgebaut ist. Text wird nie abgeschnitten: Jede Zeile zeigt den Titel des Risikos fett mit der **vollständigen Beschreibung** darunter sowie die **vollständige Gegenmaßnahme**, jeweils umbrochen auf so viele Zeilen wie nötig. Webadressen in der Beschreibung und der Gegenmaßnahme sind anklickbar.
+
+| Spalte | Zeigt |
+|--------|-------|
+| **Risiko** | Den Titel, mit der Beschreibung darunter |
+| **Risikobewertung** | Die Bewertung als farbiger Chip, daneben *Wahrscheinlichkeit × Auswirkung* (zum Beispiel **20** *4 × 5*) |
+| **Status** | Den Status-Chip |
+| **Verantwortlicher** | Den Verantwortlichen des Risikos oder einen Strich |
+| **Gegenmaßnahme** | Die geplante Gegenmaßnahme oder einen Strich |
+| *(Schaltflächen)* | **Bearbeiten** und **Löschen** |
+
+**Wahrscheinlichkeit** und **Auswirkung** gibt es auch als eigene Spalten; sie sind standardmäßig ausgeblendet — blenden Sie sie im Tab **Spalten** des Filterbereichs ein.
+
+- **Sortieren** — klicken Sie auf eine Spaltenüberschrift. Solange Sie keine eigene Sortierung wählen, steht die höchste Bewertung oben.
+- **Spalte filtern** — verwenden Sie die Filter in den Spaltenüberschriften, wie in den anderen Rastern.
+- **Spalte fixieren** — klicken Sie auf den Pin in der Überschrift, um die Spalte beim seitlichen Scrollen am linken Rand zu halten; ein erneuter Klick löst sie wieder.
+- **Spalten neu anordnen** — ziehen Sie eine Spaltenüberschrift.
+- **Spaltenbreite ändern** — ziehen Sie den rechten Rand einer Überschrift oder doppelklicken Sie darauf, um sie an den Inhalt anzupassen; **Zurücksetzen** → **Breiten zurücksetzen** auf dem Tab **Spalten** setzt jede Spalte auf ihre Standardbreite zurück. Eine Zelle mit abgeschnittenem Text zeigt beim Darüberfahren den vollständigen Text; die Spalten **Risiko**, **Verantwortlicher** und **Gegenmaßnahme** umbrechen stattdessen.
+- **Zellenmenü** — klicken Sie mit der rechten Maustaste auf eine Zelle (langes Drücken auf Touch-Geräten), um dasselbe Zellenmenü wie in den anderen Rastern zu öffnen.
+
+#### Filterbereich
+
+Der Bereich auf der linken Seite hat zwei Tabs:
+
+- **Filter**
+    - **Suche** — durchsucht Titel, Beschreibung, Gegenmaßnahme und Verantwortlichen.
+    - **Status** — wählen Sie einen oder mehrere Status-Chips aus.
+    - **Risikobewertung** — die Bewertungsstufen **Hoch** (15 oder mehr), **Mittel** (6 bis 14) und **Niedrig** (unter 6).
+    - **Verantwortlicher** — die in der Liste vorkommenden Verantwortlichen sowie **Kein Verantwortlicher**.
+    - **Alle Filter zurücksetzen** setzt alle Filter auf einmal zurück.
+- **Spalten** — die Liste **Spaltenreihenfolge** (ziehen Sie eine Zeile, um eine Spalte zu verschieben, fixieren Sie sie mit ihrem Pin, **Reihenfolge zurücksetzen** stellt die Standardreihenfolge wieder her) und die Liste **Sichtbare Spalten** zum Ein- und Ausblenden von Spalten, mit **Alle auswählen**, um jede Spalte anzuzeigen. Die Spalte Risiko und die Schaltflächen werden immer angezeigt. Sobald die sichtbaren Spalten vom Standard abweichen, kehrt **Zurücksetzen** zu ihm zurück: alle Spalten außer Wahrscheinlichkeit und Auswirkung.
+
+Der Bereich lässt sich zu einer schmalen Leiste einklappen, die anzeigt, wie viele Filter aktiv sind, und seine Kante lässt sich ziehen, um die Breite anzupassen. Auf dem Smartphone ist der Bereich eine Schublade, die über die Filter-Schaltfläche in der Werkzeugleiste geöffnet wird.
+
+#### Werkzeugleiste
+
+Die Werkzeugleiste zeigt, wie viele Risiken aufgelistet sind, und bietet:
+
+- **Gruppieren nach** — gruppiert die Zeilen nach **Status**, **Verantwortlicher** oder **Bewertungsstufe**.
+- **Exportieren** — lädt die aktuell angezeigten Risiken als `.xlsx` herunter (siehe unten).
+- **Importieren** — lädt Risiken aus einer `.xlsx` (siehe unten).
+- **Risiko hinzufügen** — öffnet den Dialog, um ein neues Risiko zu erfassen.
+
+Sortierung, fixierte Spalten, Spaltenreihenfolge, Spaltenbreiten, sichtbare Spalten, Breite des Bereichs und Gruppierung werden in Ihrem Browser gespeichert.
+
+#### Risiken nach Excel exportieren
+
+**Exportieren** lädt die Risiken herunter, die das Raster gerade anzeigt — nach den Filtern des Bereichs, in der Reihenfolge des Rasters — als `.xlsx` mit einer Zeile pro Risiko und den Spalten **Risiko-ID**, **Risikotitel**, **Beschreibung**, **Wahrscheinlichkeit**, **Auswirkung**, **Risikobewertung**, **Status**, **Verantwortlicher** und **Gegenmaßnahme**. Die Datei ist zugleich eine gültige Importdatei: exportieren, in Excel bearbeiten und wieder importieren.
+
+#### Risiken aus Excel importieren {: #importing-risks }
+
+**Importieren** lädt eine `.xlsx`, um Risiken der Initiative hinzuzufügen oder zu aktualisieren. **Vorlage herunterladen** im Dialog liefert eine Arbeitsmappe mit den richtigen Überschriften und einer Beispielzeile.
+
+- Eine Zeile mit einer **Risiko-ID** aus einem Export **aktualisiert** dieses Risiko, und zwar nur die geänderten Felder.
+- Eine Zeile **ohne Risiko-ID** **legt** ein neues Risiko **an**.
+- Eine Risiko-ID, die die Initiative nicht hat, oder eine, die in der Datei doppelt vorkommt, führt zur **Ablehnung** der Zeile.
+- Risiken, die in der Datei fehlen, bleiben unberührt: **Der Import löscht nie**.
+
+Bevor etwas geschrieben wird, listet eine Vorschau jede Zeile als **Neu**, **Aktualisierung** (mit den Feldern, die sich ändern), **Unverändert** oder **Abgelehnt** (mit dem Grund) auf und zählt die Warnungen. Abgelehnte Zeilen werden übersprungen; die Schaltfläche importiert die übrigen Änderungen. Anschließend zeigt ein Ergebnis, wie viele Risiken angelegt, aktualisiert und fehlgeschlagen sind.
+
+| Spalte | Regel |
+|--------|-------|
+| **Risikotitel** | Erforderlich |
+| **Wahrscheinlichkeit**, **Auswirkung** | Eine ganze Zahl von 1 bis 5. Leer bedeutet 3 bei einer neuen Zeile und lässt den Wert bei einer Aktualisierung unverändert |
+| **Status** | Offen, In Behandlung, Behandelt, Geschlossen oder Akzeptiert. Leer bedeutet Offen bei einer neuen Zeile und lässt den Status bei einer Aktualisierung unverändert |
+| **Verantwortlicher** | Zuordnung per E-Mail, dann per Name. Ein Verantwortlicher, der zu niemandem oder zu mehreren Personen passt, ergibt eine Warnung: Die Zeile wird trotzdem importiert und der Verantwortliche bleibt unverändert |
+| **Beschreibung**, **Gegenmaßnahme**, **Verantwortlicher** | Eine leere Zelle leert das Feld bei einer Aktualisierung |
+| **Risikobewertung**, jede andere Spalte | Ignoriert — die Bewertung wird immer berechnet |
+
+Spalten werden anhand ihrer Überschrift in Ihrer Sprache oder auf Englisch erkannt. Eine Spalte, die in der Datei fehlt, bleibt bei jedem aktualisierten Risiko unverändert.
 
 ### Aufgaben-Tab
 
@@ -150,11 +238,27 @@ Der Aufgabenmanager unterstützt **Kanban-Board** und **Listen**-Ansichten mit v
 - **Erledigt** — Abgeschlossene Aufgaben
 - **Blockiert** — Aufgaben, die nicht fortgesetzt werden können
 
-Aufgaben können nach Projektstrukturplan (PSP)-Element gefiltert und gruppiert werden. Bei Gruppierung erscheint jedes Arbeitspaket als Gruppe — auch eines, das noch keine Aufgaben enthält; es zeigt einen Hinweis und eine Schaltfläche **Aufgabe hinzufügen**, die den Aufgabendialog mit diesem Paket vorausgewählt öffnet. Meilensteine erscheinen erst, sobald sie eine Aufgabe enthalten. Ziehen Sie Karten zwischen Spalten, um den Status zu aktualisieren.
+Aufgaben können nach Projektstrukturplan (PSP)-Element gefiltert und gruppiert werden. Bei Gruppierung erscheint jedes Arbeitspaket als Gruppe — auch eines, das noch keine Aufgaben enthält; es zeigt einen Hinweis und eine Schaltfläche **Aufgabe hinzufügen**, die den Aufgabendialog mit diesem Paket vorausgewählt öffnet. Meilensteine erscheinen erst, sobald sie eine Aufgabe enthalten. Ziehen Sie Karten zwischen Spalten, um den Status zu aktualisieren. Jede Aufgabe unterstützt:
+
+- Eine Beschreibung, deren Feld im Aufgabendialog beim Tippen wächst — bis zu 16 Zeilen, danach scrollt es
+- Prioritätsstufen (Kritisch, Hoch, Mittel, Niedrig)
+- Zuständiger (mit Benachrichtigung bei Zuweisung)
+- Start- und Fälligkeitsdatum
+- Tags zur Kategorisierung
+- Kommentare zur Diskussion
+- Eine **externe Referenz** (siehe unten)
+
+#### Externe Referenz {: #external-reference }
+
+Oft liegt die Projektstruktur hier und die detaillierte Ausführung in einem anderen Tool — Jira, Microsoft Planner, Azure DevOps oder ähnlich. Eine Aufgabe oder ein Arbeitspaket kann auf den Eintrag verweisen, der es dort verfolgt: Tragen Sie in seinem Dialog unter **Externer Link** die Webadresse des Eintrags ein (sie muss mit `http://` oder `https://` beginnen) und optional unter **Anzeigename** eine kurze Bezeichnung wie `PROJ-123`. Ein Anzeigename braucht einen Link; um die Referenz zu entfernen, leeren Sie beide Felder (das Leeren nur des Links leert auch den Namen). Solange der Link gültig ist, öffnet die Schaltfläche am Ende des Felds ihn in einem neuen Tab.
+
+Die Referenz wird als Link angezeigt, der in einem neuen Tab öffnet: auf der Karte einer Aufgabe im Board und in der Spalte **Referenz** des [Gantt-Diagramms](#gantt-tab) — der Anzeigename, falls vorhanden, sonst ein Link-Symbol (fahren Sie darüber, um die Adresse zu sehen). Ein Klick öffnet den Eintrag, ohne die Aufgabe zu öffnen.
+
+Es ist nur ein Link: Turbo EA verbindet sich nicht mit dem anderen Tool, liest oder aktualisiert den Eintrag nicht und legt dort nichts an. Sie ist nicht Teil des gedruckten [Initiativberichts](#initiative-report) und wird nicht in einem Web-Portal veröffentlicht. Das ist etwas anderes als die Erweiterung [Jira Todo Sync](../extensions/jira-todos.md), die To-dos nach Jira spiegelt.
 
 Anzeigefilter (Ansichtsmodus, WBS-Filter, Gruppierungs-Umschalter) bleiben in der URL zwischen Seitenaktualisierungen erhalten.
 
-### Gantt-Tab
+### Gantt-Tab {: #gantt-tab }
 
 ![PPM Gantt-Diagramm](../assets/img/de/46_ppm_gantt.png)
 
@@ -168,6 +272,9 @@ Das Gantt-Diagramm visualisiert den Projektzeitplan mit:
 
 Interaktion mit dem Gantt-Diagramm:
 
+- **Auf eine Spaltenüberschrift klicken** (Titel, %, Verantwortlich, Startdatum, Enddatum oder Referenz), um die Liste danach zu sortieren: beim ersten Klick aufsteigend, beim zweiten absteigend und beim dritten zurück zur geplanten Reihenfolge. Ein Pfeil neben der Überschrift zeigt die aktive Sortierung. Die Einträge werden unter ihren Geschwistern sortiert, sodass ein verschachteltes Arbeitspaket oder eine verschachtelte Aufgabe unter ihrem übergeordneten Element bleibt. Einträge ohne Verantwortlichen, ohne eigenes Datum oder ohne externe Referenz stehen in beiden Richtungen am Ende, und die **+**-Zeile bleibt unten. Referenz sortiert nach dem, was die Spalte zeigt: dem Anzeigenamen oder, wenn keiner vorhanden ist, der Adresse. Die Auswahl wird in Ihrem Browser gespeichert. Auf einem Smartphone, wo nur Titel und % angezeigt werden, lassen sich nur diese beiden sortieren
+- **Auf einen Link in der Spalte Referenz klicken**, um die [externe Referenz](#external-reference) des Arbeitspakets oder der Aufgabe in einem neuen Tab zu öffnen. Der Klick öffnet weder den Dialog des Eintrags noch startet er ein Ziehen. Die Spalte wird auf einem Smartphone nicht angezeigt
+- **Eine Zeile in der Aufgabenliste ziehen**, um sie neu anzuordnen: Legen Sie sie über oder unter einer anderen Zeile ab, um sie dort einzufügen, oder auf einem Arbeitspaket, um sie am Ende darin zu verschieben. Direkt unter einem geöffneten Arbeitspaket abgelegt, wird sie zum ersten Element dieses Pakets; auf einer Aufgabe abgelegt, landet sie direkt nach dieser Aufgabe. Arbeitspakete bleiben immer über den Aufgaben mit demselben übergeordneten Element; eine neben einem Arbeitspaket abgelegte Aufgabe landet daher ganz oben bei den Aufgaben ihres übergeordneten Elements. Ein Meilenstein kann keine anderen Elemente enthalten. Solange die Liste nach einer Spaltenüberschrift sortiert ist, heben Sie zuerst die Sortierung auf.
 - **Skalenauswahl** — Tag, Woche, Monat, Quartal oder Jahr; die Auswahl wird im Browser gespeichert
 - **Zoom-Schaltflächen (+/−)** — Schrittweises Vergrößern bzw. Verkleinern entlang derselben fünf Skalen
 - **Punkte an den Balkenenden** — Vom rechten Punkt eines Balkens auf den linken Punkt eines anderen ziehen, um eine Finish-to-Start-Abhängigkeit zu erstellen. Funktioniert zwischen Arbeitspaketen und Aufgaben in jeder Kombination. Zyklen werden automatisch zurückgewiesen. **Pfeil doppelklicken**, um ihn zu entfernen.
@@ -177,6 +284,26 @@ Interaktion mit dem Gantt-Diagramm:
 
 Der letzte Tab zeigt die vollständige Kartendetailansicht mit allen Standardabschnitten.
 
+### Initiativbericht {: #initiative-report }
+
+![PPM-Initiativbericht](../assets/img/de/103_ppm_initiativbericht.png)
+
+Die Schaltfläche **Bericht** in der Kopfzeile der Initiative, neben dem Untertyp-Chip (auf dem Smartphone ein Symbol), öffnet den **Initiativbericht**: eine schreibgeschützte Seite, die zusammenfasst, was die Tabs zeigen, gestaltet wie die anderen Berichte, mit dem Namen der Initiative als Titel und einem Zurück-Pfeil, um zur Initiative zurückzukehren. Die Chips unter **Abschnitte** in der Werkzeugleiste blenden jeden Abschnitt ein oder aus; beim ersten Mal werden alle angezeigt, und Ihre Auswahl wird in Ihrem Browser gespeichert:
+
+| Abschnitt | Was angezeigt wird |
+|-----------|--------------------|
+| **Übersicht** | Kacheln für **Gesamtbudget**, **Ist-Kosten gesamt**, **Abweichung** und **Fertigstellung**; die **Gesundheitsübersicht** mit den drei Bewertungen des neuesten Statusberichts in Farbe und in Worten; die Balken unter **Finanzen** für Gesamt, CapEx und OpEx; der Bereich **Zeitachse** mit Start- und Enddatum, Untertyp und Initiativstatus; und die Beschreibung. Werte, die aus den untergeordneten Initiativen stammen, sind gekennzeichnet, mit einem erläuternden Hinweis |
+| **Statusberichte** | Der neueste Bericht vollständig, mit seinen Bewertungen, dann die früheren Berichte in einer Tabelle mit Datum, Berichterstatter und Gesundheitsbewertungen |
+| **Budget & Kosten** | Kacheln für Gesamtbudget, Ist-Kosten und Abweichung sowie für die CapEx- und OpEx-Ausgaben gegenüber ihrem Budget; die Diagramme **Ausgaben im Zeitverlauf** für das in ihrem Chip genannte Geschäftsjahr und für das gesamte Projekt; dann die Tabellen **Geplantes Budget** und **Kostenpositionen** mit allen Geschäftsjahren aufgeklappt |
+| **Risikomanagement** | Kacheln für **Risiken gesamt**, **Offen** und **Hohe Risiken**; die **Risiko-Heatmap** von Wahrscheinlichkeit gegen Auswirkung, jede Zelle nach Bewertungsstufe gefärbt und mit der Anzahl der Risiken darin, daneben eine Zählung **Nach Status**; dann jedes Risiko mit seiner Bewertung (und Wahrscheinlichkeit × Auswirkung), Status, Verantwortlichem, vollständiger Beschreibung und vollständiger Gegenmaßnahme, die höchste Bewertung zuerst |
+| **Aufgaben & Zeitplan** | Eine Tabelle der Arbeitspakete, jeweils mit ihren Aufgaben darunter, dann die Aufgaben ohne Arbeitspaket, neben einer Zeitleiste auf Quartalsskala: ein Balken für jedes Arbeitspaket, gefüllt entsprechend seiner Fertigstellung, ein Balken für jede Aufgabe in ihrer Statusfarbe, eine Raute für einen Meilenstein (wie im Gantt-Diagramm), ein Punkt für ein Element mit nur einem Datum und eine Linie für heute, wenn es im Zeitraum liegt. Jede Zeile zeigt außerdem ihren Fortschritt oder Status und ihre Priorität, und eine Legende erklärt die Markierungen |
+
+Um den Bericht zu drucken oder als PDF zu speichern, verwenden Sie wie bei jedem Bericht die Schaltfläche **Drucken / Als PDF speichern** in der Titelleiste; sie öffnet den Druckdialog des Browsers bzw. in Safari auf einem iPhone oder iPad das Druckblatt, in dem Sie ebenfalls als PDF speichern können. Die Seite wird im Querformat gedruckt, ohne die Werkzeugleiste und die Navigation der App, mit ihren Diagrammen in Druckgröße, und eine Zeile unter dem Titel nennt Untertyp, Initiativstatus, Start- und Enddatum sowie den Zeitpunkt des Drucks. Ein Abschnitt, in dem nichts erfasst ist, weist darauf hin.
+
+Um den Bericht in eine Präsentation zu übernehmen, wählen Sie **Als PowerPoint exportieren (.pptx)** im **⋮**-Menü der Titelleiste. Die Präsentation beginnt mit einer Titelfolie mit dem Namen der Initiative, dem Erstellungsdatum sowie Untertyp, Status, Start- und Enddatum. Jeder auf der Seite angezeigte Abschnitt folgt auf einer eigenen Folie, überschrieben mit dem Namen des Abschnitts, als Bild des Abschnitts, so wie Sie ihn sehen; ein langer Abschnitt wird auf weiteren Folien fortgesetzt („Budget & Kosten — Seite 2 / 3“), und eine Tabelle, die weiterläuft, wiederholt ihre Kopfzeile. Die Präsentation folgt den Chips unter **Abschnitte**: Ein ausgeblendeter Abschnitt oder einer, in dem nichts erfasst ist, wird weggelassen. Während die Präsentation erstellt wird, zeigt die Menüschaltfläche einen Ladeindikator; schlägt der Export fehl, weist eine Meldung darauf hin, und Sie können es erneut versuchen.
+
+Um einen **Risikobericht** weiterzugeben, zeigen Sie nur **Risikomanagement** an.
+
 ## Projektstrukturplan (PSP / WBS)
 
 Der PSP bietet eine hierarchische Zerlegung des Projektumfangs:
@@ -184,6 +311,7 @@ Der PSP bietet eine hierarchische Zerlegung des Projektumfangs:
 - **Arbeitspakete** — Logische Gruppierungen von Aufgaben mit Start-/Enddaten und Fortschrittsverfolgung
 - **Meilensteine** — Bedeutende Ereignisse oder Abschlusspunkte
 - **Hierarchie** — Eltern-Kind-Beziehungen zwischen PSP-Elementen
+- **Externe Referenz** — Ein optionaler Link zu dem Eintrag, der das Arbeitspaket in einem anderen Tool wie Jira oder Planner verfolgt, mit optionalem Anzeigenamen; im Dialog des Arbeitspakets festgelegt und in der Gantt-Spalte Referenz angezeigt. Nur ein Link, nie synchronisiert; siehe [Externe Referenz](#external-reference)
 - **Auto-Fertigstellung** — Der Fertigstellungsgrad wird automatisch aus den Aufgaben im Teilbaum eines Arbeitspakets berechnet: jede Aufgabe zählt als 0% (Zu erledigen, Blockiert), 50% (In Bearbeitung) oder 100% (Erledigt), gewichtet nach ihrer Dauer in Tagen (ein Tag, wenn ein Datum fehlt), und wird dann rekursiv zu den übergeordneten Elementen aufgerollt. Ein Arbeitspaket ohne Aufgaben irgendwo unterhalb behält den von Hand eingetragenen Wert. Der Mittelwert der Arbeitspakete oberster Ebene ist der Gesamtfortschritt der Initiative — die Zahl auf dem Übersicht-Tab und die Variable `ppm.completion`, die ein [berechnetes Feld](../admin/calculations.md#ppm-data-on-initiative-cards) auf der Karte und in einem Portal anzeigen kann
 
 ## Kartendetail-Integration

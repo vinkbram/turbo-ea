@@ -8,7 +8,7 @@ vi.mock("@/api/client", () => ({
   ApiError: class extends Error {},
 }));
 
-import "@/i18n";
+import i18n from "@/i18n";
 import { brand } from "@/theme/tokens";
 import type { Card, FieldDef } from "@/types";
 import DescriptionSection from "./DescriptionSection";
@@ -34,8 +34,11 @@ function renderSection(props: { extraFields: FieldDef[]; calculatedFieldKeys?: s
 }
 
 function enterEdit() {
-  // The pencil is the last icon button in the summary row.
-  const buttons = screen.getAllByRole("button");
+  // The pencil is the last icon button in the summary row; the fields' help
+  // icons are buttons too, so they are left out.
+  const buttons = screen
+    .getAllByRole("button")
+    .filter((b) => b.dataset.testid !== "help-tip");
   fireEvent.click(buttons[buttons.length - 1]);
 }
 
@@ -85,6 +88,45 @@ describe("DescriptionSection — calculated fields in the __description section"
     expect(save).toBeEnabled();
     fireEvent.click(save);
     expect(onSave).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("DescriptionSection — a field of an inactive or unlicensed extension", () => {
+  const extField: FieldDef = {
+    key: "progress",
+    label: "Progress",
+    type: "percentage",
+    ext: "sample-ext",
+    ext_locked: true,
+  };
+
+  it("locks it in edit mode: value + read-only chip, no editor", () => {
+    renderSection({ extraFields: [extField] });
+    enterEdit();
+    expect(screen.queryByRole("slider")).not.toBeInTheDocument();
+    expect(screen.queryByRole("spinbutton")).not.toBeInTheDocument();
+    expect(screen.getByText("40%")).toBeInTheDocument();
+    expect(screen.getByText("read-only")).toBeInTheDocument();
+    expect(screen.queryByText("auto")).not.toBeInTheDocument();
+    expect(screen.queryByText("calculated")).not.toBeInTheDocument();
+  });
+
+  it("does not block saving when it is required and empty, and saves the rest", async () => {
+    const onSave = vi.fn(async () => {});
+    render(
+      <DescriptionSection
+        card={{ ...card, attributes: {} } as unknown as Card}
+        onSave={onSave}
+        extraFields={[{ ...extField, required: true }]}
+      />,
+    );
+    enterEdit();
+    expect(screen.queryByText("read-only")).toBeInTheDocument();
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave.mock.calls[0][0]).toEqual({ description: "Some text", attributes: {} });
   });
 });
 
@@ -226,5 +268,77 @@ describe("DescriptionSection — the header is not a button inside a button", ()
     expect(summary).toHaveAttribute("aria-expanded", "true");
     fireEvent.click(summary);
     expect(summary).toHaveAttribute("aria-expanded", "false");
+  });
+});
+
+describe("DescriptionSection — field help in read mode", () => {
+  it("shows an info icon beside a field with help, in both layouts", () => {
+    renderSection({
+      extraFields: [
+        { ...progress, help: "Share of scope delivered" },
+        { key: "notes", label: "Notes", type: "multiline_text", help: "Free notes" },
+        { key: "plain", label: "Plain", type: "text" },
+      ],
+    });
+    expect(screen.getByRole("button", { name: "Share of scope delivered" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Free notes" })).toBeInTheDocument();
+    expect(screen.getAllByTestId("help-tip")).toHaveLength(2);
+  });
+
+  it("keeps the icon on a locked field while editing", () => {
+    renderSection({
+      extraFields: [{ ...progress, help: "Share of scope delivered" }],
+      calculatedFieldKeys: ["progress"],
+    });
+    enterEdit();
+    expect(screen.getByRole("textbox", { name: "Description" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Share of scope delivered" })).toBeInTheDocument();
+  });
+});
+
+describe("DescriptionSection — required extra fields (#1451)", () => {
+  const owner: FieldDef = { key: "owner", label: "Owner", type: "text", required: true };
+  const contact: FieldDef = { key: "contact", label: "Contact", type: "text", required: true };
+
+  function renderEditing(attributes: Record<string, unknown>) {
+    const onSave = vi.fn(async (_u: Record<string, unknown>) => {});
+    const utils = render(
+      <DescriptionSection
+        card={{ ...card, attributes } as unknown as Card}
+        onSave={onSave}
+        extraFields={[owner, contact]}
+      />,
+    );
+    enterEdit();
+    const input = (key: string) =>
+      utils.container.querySelector(`[data-field-key="${key}"] input`) as HTMLInputElement;
+    return { onSave, input };
+  }
+
+  it("saves one filled required field while another stays empty, with a hint on it", () => {
+    const { onSave, input } = renderEditing({});
+    fireEvent.change(input("owner"), { target: { value: "Jane" } });
+    expect(screen.queryByTestId("field-hint-owner")).toBeNull();
+    expect(screen.getByTestId("field-hint-contact")).toHaveTextContent(
+      i18n.t("validation:requiredStillEmpty"),
+    );
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave.mock.calls[0][0]).toEqual({
+      description: "Some text",
+      attributes: { owner: "Jane" },
+    });
+  });
+
+  it("blocks Save when a required field that had a value is emptied", () => {
+    const { onSave, input } = renderEditing({ owner: "Jane" });
+    fireEvent.change(input("owner"), { target: { value: "" } });
+    expect(screen.getByText(i18n.t("validation:requiredCleared"))).toBeInTheDocument();
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+    fireEvent.click(save);
+    expect(onSave).not.toHaveBeenCalled();
   });
 });

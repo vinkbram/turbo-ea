@@ -113,7 +113,7 @@ function categorize(eventType: string): ActivityCategory {
   if (eventType.startsWith("document.") || eventType.startsWith("file.")) return "document";
   if (eventType.startsWith("comment.")) return "comment";
   if (eventType.startsWith("tag.")) return "tag";
-  if (eventType.startsWith("process_diagram.")) return "diagram";
+  if (eventType.startsWith("process_diagram.") || eventType.startsWith("diagram.")) return "diagram";
   if (eventType.startsWith("process_flow.")) return "process";
   if (eventType.startsWith("adr.")) return "adr";
   if (eventType.startsWith("soaw.")) return "soaw";
@@ -148,26 +148,91 @@ function asString(v: unknown): string | null {
   return typeof v === "string" && v.length > 0 ? v : null;
 }
 
+/** What a document row reads when its payload carries no name (a comment event). */
+const DOCUMENT_FALLBACK_KEYS = {
+  adr: "dashboard.activity.document.adr",
+  soaw: "dashboard.activity.document.soaw",
+} as const;
+
+/**
+ * The decision or SoAW a card-less `adr.*` / `soaw.*` row is about: its name
+ * (a decision's payload carries `title`, a SoAW's `name`; a comment event
+ * neither, so it reads "a decision" / "a SoAW") and its preview page. Null
+ * for any other row, and for a document row that names a card (`adr.linked`,
+ * `adr.unlinked`), which links to that card.
+ */
+export function documentTarget(
+  e: Pick<EventEntry, "event_type" | "card_id" | "data">,
+  t: TFunction<"common">,
+): { name: string; link: string | null } | null {
+  const kind = e.event_type.startsWith("adr.") ? "adr" : e.event_type.startsWith("soaw.") ? "soaw" : null;
+  if (!kind || e.card_id) return null;
+  const data = (e.data ?? {}) as Record<string, unknown>;
+  const docId = asString(data.id) ?? asString(data.adr_id);
+  const name = asString(kind === "adr" ? data.title : data.name) ?? (t(DOCUMENT_FALLBACK_KEYS[kind]) as string);
+  return { name, link: docId ? `/ea-delivery/${kind}/${docId}/preview` : null };
+}
+
+/**
+ * The free-draw diagram a `diagram.*` row is about: its name and its viewer
+ * page. Such an event names no card (`card_id` is null and `data.id` is the
+ * diagram's id), so it must never be read as a card link (#1517). A deleted
+ * diagram keeps its name and has no page to open. Null for any other row.
+ */
+export function diagramTarget(
+  e: Pick<EventEntry, "event_type" | "card_id" | "data">,
+): { name: string | null; link: string | null } | null {
+  if (!e.event_type.startsWith("diagram.") || e.card_id) return null;
+  const data = (e.data ?? {}) as Record<string, unknown>;
+  const diagramId = asString(data.id);
+  const link = diagramId && e.event_type !== "diagram.deleted" ? `/diagrams/${diagramId}` : null;
+  return { name: asString(data.name), link };
+}
+
+/**
+ * The version a `diagram.updated` row restored (`restored_from_version`, set
+ * by `POST /diagrams/{id}/versions/{v}/restore`), or null for an ordinary save
+ * and for any other event.
+ */
+export function restoredFromVersion(e: Pick<EventEntry, "event_type" | "data">): number | null {
+  if (e.event_type !== "diagram.updated") return null;
+  const value = ((e.data ?? {}) as Record<string, unknown>).restored_from_version;
+  return typeof value === "number" && Number.isInteger(value) ? value : null;
+}
+
 export function formatActivityEvent(
   e: EventEntry,
   t: TFunction<"common">,
 ): FormattedActivity {
   const category = categorize(e.event_type);
   const data = (e.data ?? {}) as Record<string, unknown>;
-  const cardId = e.card_id ?? asString(data.id);
-  const cardLink = cardId ? `/cards/${cardId}` : null;
+  // A card-less decision, SoAW or diagram row links to that object, not to a card.
+  const target = documentTarget(e, t) ?? diagramTarget(e);
+  // Only a card event's payload `id` is a card id (the legacy rows that carry
+  // no `card_id`); any other family's `id` is its own object's.
+  const cardId = e.card_id ?? (e.event_type.startsWith("card.") ? asString(data.id) : null);
+  const cardLink = target ? target.link : cardId ? `/cards/${cardId}` : null;
   // Prefer the server-resolved name (set on every event with a card_id),
   // then the legacy in-payload name, then null.
-  const cardName = asString(e.card_name) ?? asString(data.name);
+  const cardName = target ? target.name : (asString(e.card_name) ?? asString(data.name));
 
   // The i18n config has `returnEmptyString: false`, which causes a missing
   // key to be returned verbatim instead of honouring `defaultValue`. We
   // therefore detect "missing" by comparing the result to a sentinel AND to
   // the key itself, so a brand-new backend event type doesn't leak its raw
   // translation key into the UI.
-  const actionKey = `dashboard.activity.action.${e.event_type}`;
+  // A restore from a diagram's version history is a `diagram.updated` that
+  // names the version it went back to.
+  const restoredFrom = restoredFromVersion(e);
+  const actionKey =
+    restoredFrom !== null
+      ? "dashboard.activity.action.diagram.restored"
+      : `dashboard.activity.action.${e.event_type}`;
   const MISSING = "__missing_action_label__";
-  let actionText = t(actionKey, { defaultValue: MISSING }) as string;
+  let actionText = t(actionKey, {
+    defaultValue: MISSING,
+    ...(restoredFrom !== null ? { version: restoredFrom } : {}),
+  }) as string;
   if (actionText === MISSING || actionText === actionKey || !actionText) {
     actionText = t("dashboard.activity.action.fallback", {
       type: e.event_type.replace(/[._]/g, " "),

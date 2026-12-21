@@ -1,6 +1,7 @@
 """Integration tests for PPM report endpoints.
 
-Covers the 3 endpoints in ppm_reports.py: group-options, dashboard, and gantt.
+Covers the 4 endpoints in ppm_reports.py: group-options, dashboard, gantt and
+filter-data.
 
 Integration tests requiring a PostgreSQL test database.
 """
@@ -241,6 +242,143 @@ class TestPpmGantt:
         assert data[0]["group_name"] is None
 
 
+class TestPpmGanttEveryGroup:
+    """An initiative belongs to the group of every card it is related to (#1452).
+
+    Grouped by Application, an initiative related to two Applications is listed
+    under both, as the Applications' own Relations sections list it.
+    """
+
+    @staticmethod
+    async def _by_name(client, user) -> dict[str, dict]:
+        resp = await client.get(
+            "/api/v1/reports/ppm/gantt",
+            params={"group_by": "Application"},
+            headers=auth_headers(user),
+        )
+        assert resp.status_code == 200
+        return {i["name"]: i for i in resp.json()}
+
+    @staticmethod
+    async def _rel_types(db):
+        await create_relation_type(
+            db,
+            key="relInitToApp",
+            label="affects",
+            source_type_key="Initiative",
+            target_type_key="Application",
+            sort_order=1,
+        )
+        # Stored Application → Initiative, ranked first.
+        await create_relation_type(
+            db,
+            key="relAppToInit",
+            label="is funded by",
+            source_type_key="Application",
+            target_type_key="Initiative",
+            sort_order=0,
+        )
+
+    async def test_an_initiative_related_to_two_cards_is_in_both_groups(self, client, db, ppm_env):
+        await self._rel_types(db)
+        crm = await create_card(db, card_type="Application", name="CRM")
+        erp = await create_card(db, card_type="Application", name="ERP")
+        shared = await create_card(db, card_type="Initiative", name="Shared")
+        single = await create_card(db, card_type="Initiative", name="Single")
+        for app in (erp, crm):
+            await create_relation(
+                db, type_key="relInitToApp", source_id=shared.id, target_id=app.id
+            )
+        await create_relation(db, type_key="relInitToApp", source_id=single.id, target_id=erp.id)
+
+        items = await self._by_name(client, ppm_env["admin"])
+        # Ordered by name within one relation type; the first is the single group.
+        assert items["Shared"]["groups"] == [
+            {"id": str(crm.id), "name": "CRM"},
+            {"id": str(erp.id), "name": "ERP"},
+        ]
+        assert (items["Shared"]["group_id"], items["Shared"]["group_name"]) == (
+            str(crm.id),
+            "CRM",
+        )
+        assert items["Single"]["groups"] == [{"id": str(erp.id), "name": "ERP"}]
+        assert items["Single"]["group_id"] == str(erp.id)
+
+    async def test_groups_follow_the_relation_type_order_and_never_repeat(
+        self, client, db, ppm_env
+    ):
+        await self._rel_types(db)
+        crm = await create_card(db, card_type="Application", name="CRM")
+        erp = await create_card(db, card_type="Application", name="ERP")
+        init = await create_card(db, card_type="Initiative", name="Init")
+        # CRM through the second-ranked type only; ERP through both.
+        await create_relation(db, type_key="relInitToApp", source_id=init.id, target_id=crm.id)
+        await create_relation(db, type_key="relInitToApp", source_id=init.id, target_id=erp.id)
+        await create_relation(db, type_key="relAppToInit", source_id=erp.id, target_id=init.id)
+
+        items = await self._by_name(client, ppm_env["admin"])
+        assert [g["name"] for g in items["Init"]["groups"]] == ["ERP", "CRM"]
+        assert items["Init"]["group_id"] == str(erp.id)
+
+    async def test_a_reader_without_inventory_view_still_sees_the_groups(self, client, db, ppm_env):
+        """The board reads group cards in module mode: a PPM-only role, with no
+        inventory grant and no type deny, still sees what an initiative relates to."""
+        await self._rel_types(db)
+        await create_role(db, key="ppm_only", label="PPM only", permissions={"ppm.view": True})
+        reader = await create_user(db, email="ppm@test.com", role="ppm_only")
+        crm = await create_card(db, card_type="Application", name="CRM")
+        init = await create_card(db, card_type="Initiative", name="Init")
+        await create_relation(db, type_key="relInitToApp", source_id=init.id, target_id=crm.id)
+
+        items = await self._by_name(client, reader)
+        assert items["Init"]["groups"] == [{"id": str(crm.id), "name": "CRM"}]
+
+    async def test_a_group_card_hidden_from_the_reader_is_dropped_alone(self, client, db, ppm_env):
+        from sqlalchemy import select
+
+        from app.core.permissions import MEMBER_PERMISSIONS
+        from app.models.card_type import CardType
+        from app.models.stakeholder import Stakeholder
+        from app.services.permission_service import PermissionService
+        from tests.conftest import create_stakeholder_role_def
+
+        await self._rel_types(db)
+        await create_role(db, key="member", label="Member", permissions=MEMBER_PERMISSIONS)
+        member = await create_user(db, email="member@test.com", role="member")
+        await create_stakeholder_role_def(
+            db, card_type_key="Application", key="responsible", permissions={"card.view": True}
+        )
+        crm = await create_card(db, card_type="Application", name="CRM")
+        secret = await create_card(db, card_type="Application", name="Secret")
+        init = await create_card(db, card_type="Initiative", name="Init")
+        only_secret = await create_card(db, card_type="Initiative", name="OnlySecret")
+        for app in (crm, secret):
+            await create_relation(db, type_key="relInitToApp", source_id=init.id, target_id=app.id)
+        await create_relation(
+            db, type_key="relInitToApp", source_id=only_secret.id, target_id=secret.id
+        )
+        db.add(Stakeholder(card_id=crm.id, user_id=member.id, role="responsible"))
+        ct = (await db.execute(select(CardType).where(CardType.key == "Application"))).scalar_one()
+        ct.role_permissions = {"member": {"inventory.view": False}}
+        await db.flush()
+        PermissionService.invalidate_type_permission_cache()
+
+        resp = await client.get(
+            "/api/v1/reports/ppm/gantt",
+            params={"group_by": "Application"},
+            headers=auth_headers(member),
+        )
+        assert resp.status_code == 200
+        items = {i["name"]: i for i in resp.json()}
+        assert items["Init"]["groups"] == [{"id": str(crm.id), "name": "CRM"}]
+        assert items["OnlySecret"]["groups"] == []
+        assert items["OnlySecret"]["group_id"] is None
+        assert str(secret.id) not in resp.text
+
+        admin_items = await self._by_name(client, ppm_env["admin"])
+        assert [g["name"] for g in admin_items["Init"]["groups"]] == ["CRM", "Secret"]
+
+
 class TestPpmGanttParent:
     """``parent_id`` names a parent only when that parent is a row on the board.
 
@@ -430,6 +568,7 @@ class TestPpmGanttSubtypeGroup:
         # The admin sees the whole chain, grouped under the top-most program.
         admin_items = await self._by_name(client, ppm_env["admin"], "subtype:program")
         assert admin_items["Held"]["group_id"] == str(top.id)
+        assert admin_items["Held"]["groups"] == [{"id": str(top.id), "name": "Top"}]
         assert admin_items["Secret"]["group_anchor"] is False
 
     async def test_an_unknown_subtype_leaves_every_row_ungrouped(self, client, db, ppm_env):
@@ -784,6 +923,234 @@ class TestPpmGroupOptions:
 # ---------------------------------------------------------------------------
 
 
+class TestPpmFilterData:
+    """``/reports/ppm/filter-data`` hands the board's Filters section what the
+    reports' matcher reads, for exactly the initiatives ``/gantt`` returns."""
+
+    URL = "/api/v1/reports/ppm/filter-data"
+
+    @staticmethod
+    async def _member(db):
+        from app.core.permissions import MEMBER_PERMISSIONS
+
+        await create_role(db, key="member", label="Member", permissions=MEMBER_PERMISSIONS)
+        return await create_user(db, email="member@test.com", role="member")
+
+    @staticmethod
+    async def _deny_view(db, type_key: str, role: str = "member"):
+        from sqlalchemy import select
+
+        from app.models.card_type import CardType
+        from app.services.permission_service import PermissionService
+
+        ct = (await db.execute(select(CardType).where(CardType.key == type_key))).scalar_one()
+        ct.role_permissions = {role: {"inventory.view": False}}
+        await db.flush()
+        PermissionService.invalidate_type_permission_cache()
+
+    async def test_shape_with_a_relation_and_a_tag(self, client, db, ppm_env):
+        from tests.conftest import create_tag, create_tag_group
+
+        await create_relation_type(
+            db,
+            key="relInitToOrg",
+            label="affects",
+            source_type_key="Initiative",
+            target_type_key="Organization",
+        )
+        init = await create_card(
+            db,
+            card_type="Initiative",
+            name="Alpha",
+            subtype="Project",
+            attributes={"businessValue": "high"},
+            lifecycle={"active": "2026-01-01"},
+        )
+        org = await create_card(db, card_type="Organization", name="Finance")
+        await create_relation(db, type_key="relInitToOrg", source_id=init.id, target_id=org.id)
+        group = await create_tag_group(db, name="Theme")
+        tag = await create_tag(db, group=group, name="Cloud", cards=[init])
+
+        resp = await client.get(self.URL, headers=auth_headers(ppm_env["admin"]))
+        assert resp.status_code == 200
+        body = resp.json()
+        assert set(body) == {
+            "items",
+            "relation_types",
+            "groupable_types",
+            "tag_groups",
+            "stakeholder_roles",
+            "stakeholder_people",
+        }
+
+        [item] = body["items"]
+        assert item == {
+            "id": str(init.id),
+            "name": "Alpha",
+            "subtype": "Project",
+            "attributes": {"businessValue": "high"},
+            "relations": [
+                {
+                    "relation_type": "relInitToOrg",
+                    "direction": "outgoing",
+                    "related_id": str(org.id),
+                    "related_name": "Finance",
+                    "related_type": "Organization",
+                    "attributes": {},
+                }
+            ],
+            "tag_ids": [str(tag.id)],
+            "stakeholders": {},
+        }
+        assert [rt["key"] for rt in body["relation_types"]] == ["relInitToOrg"]
+        assert body["relation_types"][0]["other_type_key"] == "Organization"
+        assert [m["id"] for m in body["groupable_types"]["Organization"]] == [str(org.id)]
+        assert [g["name"] for g in body["tag_groups"]] == ["Theme"]
+        assert [t["id"] for t in body["tag_groups"][0]["tags"]] == [str(tag.id)]
+
+    async def test_same_initiatives_as_the_gantt(self, client, db, ppm_env):
+        admin = ppm_env["admin"]
+        await create_card(db, card_type="Initiative", name="One")
+        await create_card(db, card_type="Initiative", name="Two")
+        gone = await create_card(db, card_type="Initiative", name="Gone", status="ARCHIVED")
+        await create_card(db, card_type="Application", name="Not An Initiative")
+
+        resp = await client.get(self.URL, headers=auth_headers(admin))
+        assert resp.status_code == 200
+        gantt = await client.get("/api/v1/reports/ppm/gantt", headers=auth_headers(admin))
+        assert gantt.status_code == 200
+
+        ids = {i["id"] for i in resp.json()["items"]}
+        assert ids == {i["id"] for i in gantt.json()}
+        assert {i["name"] for i in resp.json()["items"]} == {"One", "Two"}
+        assert str(gone.id) not in ids
+
+    async def test_a_hidden_initiative_type_is_still_built(self, client, db, ppm_env):
+        """``/gantt`` ignores the type's ``is_hidden``, so this endpoint does too."""
+        from sqlalchemy import select
+
+        from app.models.card_type import CardType
+
+        init = await create_card(db, card_type="Initiative", name="Hidden-Type Initiative")
+        ct = (await db.execute(select(CardType).where(CardType.key == "Initiative"))).scalar_one()
+        ct.is_hidden = True
+        await db.flush()
+
+        resp = await client.get(self.URL, headers=auth_headers(ppm_env["admin"]))
+        assert resp.status_code == 200
+        assert [i["id"] for i in resp.json()["items"]] == [str(init.id)]
+
+    async def test_an_initiative_hidden_by_the_read_scope_is_absent(self, client, db, ppm_env):
+        from app.models.stakeholder import Stakeholder
+        from tests.conftest import create_stakeholder_role_def
+
+        member = await self._member(db)
+        await create_stakeholder_role_def(
+            db, card_type_key="Initiative", key="responsible", permissions={"card.view": True}
+        )
+        secret = await create_card(db, card_type="Initiative", name="Secret Initiative")
+        held = await create_card(db, card_type="Initiative", name="Held Initiative")
+        db.add(Stakeholder(card_id=held.id, user_id=member.id, role="responsible"))
+        await self._deny_view(db, "Initiative")
+
+        resp = await client.get(self.URL, headers=auth_headers(member))
+        assert resp.status_code == 200
+        assert [i["id"] for i in resp.json()["items"]] == [str(held.id)]
+        assert str(secret.id) not in resp.text
+        assert "Secret Initiative" not in resp.text
+
+        # The admin still sees both.
+        admin = await client.get(self.URL, headers=auth_headers(ppm_env["admin"]))
+        assert {i["id"] for i in admin.json()["items"]} == {str(secret.id), str(held.id)}
+
+    async def test_a_related_card_of_a_denied_type_is_not_named(self, client, db, ppm_env):
+        member = await self._member(db)
+        await create_relation_type(
+            db,
+            key="relInitToApp",
+            label="changes",
+            source_type_key="Initiative",
+            target_type_key="Application",
+        )
+        await create_relation_type(
+            db,
+            key="relInitToOrg",
+            label="affects",
+            source_type_key="Initiative",
+            target_type_key="Organization",
+        )
+        init = await create_card(db, card_type="Initiative", name="Visible Initiative")
+        app = await create_card(db, card_type="Application", name="Secret App")
+        org = await create_card(db, card_type="Organization", name="Open Org")
+        await create_relation(db, type_key="relInitToApp", source_id=init.id, target_id=app.id)
+        await create_relation(db, type_key="relInitToOrg", source_id=init.id, target_id=org.id)
+        await self._deny_view(db, "Application")
+
+        resp = await client.get(self.URL, headers=auth_headers(member))
+        assert resp.status_code == 200
+        body = resp.json()
+        assert "Secret App" not in resp.text
+        assert str(app.id) not in resp.text
+        assert [rt["key"] for rt in body["relation_types"]] == ["relInitToOrg"]
+        assert "Application" not in body["groupable_types"]
+        [item] = body["items"]
+        assert [r["related_id"] for r in item["relations"]] == [str(org.id)]
+
+        # Non-vacuity: the admin is told about the application.
+        admin = await client.get(self.URL, headers=auth_headers(ppm_env["admin"]))
+        assert "Secret App" in admin.text
+        assert {rt["key"] for rt in admin.json()["relation_types"]} == {
+            "relInitToApp",
+            "relInitToOrg",
+        }
+
+    async def test_costs_are_redacted_without_cost_access(self, client, db, ppm_env):
+        from sqlalchemy import select
+
+        from app.models.card_type import CardType
+
+        ct = (await db.execute(select(CardType).where(CardType.key == "Initiative"))).scalar_one()
+        ct.fields_schema = [
+            {
+                "section": "g",
+                "fields": [
+                    {"key": "costBudget", "type": "cost", "weight": 0},
+                    {"key": "theme", "type": "text", "weight": 0},
+                ],
+            }
+        ]
+        await db.flush()
+        await create_role(db, key="ppm_only", label="PPM only", permissions={"ppm.view": True})
+        reader = await create_user(db, email="ppmonly@test.com", role="ppm_only")
+        await create_card(
+            db,
+            card_type="Initiative",
+            name="Costly",
+            attributes={"costBudget": 500, "theme": "cloud"},
+        )
+
+        resp = await client.get(self.URL, headers=auth_headers(reader))
+        assert resp.status_code == 200
+        assert resp.json()["items"][0]["attributes"] == {"theme": "cloud"}
+
+        admin = await client.get(self.URL, headers=auth_headers(ppm_env["admin"]))
+        assert admin.json()["items"][0]["attributes"] == {"costBudget": 500, "theme": "cloud"}
+
+    async def test_no_initiative_type_gives_the_empty_payload(self, client, db):
+        await create_role(db, key="admin", permissions={"*": True})
+        admin = await create_user(db, email="admin@test.com", role="admin")
+        await create_card_type(db, key="Organization", label="Organization")
+
+        resp = await client.get(self.URL, headers=auth_headers(admin))
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "items": [],
+            "relation_types": [],
+            "groupable_types": {},
+            "tag_groups": [],
+        }
+
+
 class TestPpmReportsPermission:
     async def test_viewer_can_access_dashboard(self, client, ppm_env):
         """Viewers have ppm.view=True so they should access the dashboard."""
@@ -807,6 +1174,13 @@ class TestPpmReportsPermission:
         )
         assert resp.status_code == 200
 
+    async def test_viewer_can_access_filter_data(self, client, ppm_env):
+        resp = await client.get(
+            "/api/v1/reports/ppm/filter-data",
+            headers=auth_headers(ppm_env["viewer"]),
+        )
+        assert resp.status_code == 200
+
     async def test_unauthenticated_rejected(self, client, ppm_env):
         resp = await client.get("/api/v1/reports/ppm/dashboard")
         assert resp.status_code in (401, 403)
@@ -822,6 +1196,20 @@ class TestPpmReportsPermission:
         user = await create_user(db, email="noppm@test.com", role="no_ppm")
         resp = await client.get(
             "/api/v1/reports/ppm/dashboard",
+            headers=auth_headers(user),
+        )
+        assert resp.status_code == 403
+
+    async def test_no_ppm_permission_denied_on_filter_data(self, client, db, ppm_env):
+        await create_role(
+            db,
+            key="no_ppm",
+            label="No PPM",
+            permissions={"ppm.view": False, "inventory.view": True},
+        )
+        user = await create_user(db, email="noppm@test.com", role="no_ppm")
+        resp = await client.get(
+            "/api/v1/reports/ppm/filter-data",
             headers=auth_headers(user),
         )
         assert resp.status_code == 403

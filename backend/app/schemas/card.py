@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
+
+from app.services.card_query_matches import MAX_IDS, MAX_KEY_CHARS, MAX_NODES
 
 # M-1: Limits for JSONB dict fields to prevent memory exhaustion
 _MAX_DICT_KEYS = 200
@@ -143,6 +145,8 @@ class TagRef(BaseModel):
     name: str
     color: str | None = None
     group_name: str | None = None
+    # Group names are not unique, so a caller replacing a group's tag needs the id.
+    tag_group_id: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -155,6 +159,16 @@ class StakeholderRef(BaseModel):
     role: str
 
     model_config = {"from_attributes": True}
+
+
+class LifecycleMaintainedRef(BaseModel):
+    """Lifecycle phases a licensed extension keeps up to date on a card (SDK
+    1.22). Sent only while the claim is in force; those phases cannot be
+    edited by hand."""
+
+    ext: str
+    name: str
+    phases: list[str]
 
 
 class CardResponse(BaseModel):
@@ -193,6 +207,9 @@ class CardResponse(BaseModel):
     logo_updated_at: datetime | None = None
     tags: list[TagRef] = []
     stakeholders: list[StakeholderRef] = []
+    # The phases an installed, licensed extension maintains — ``None`` unless
+    # that claim is in force (``lifecycle_gate.lock_payload``).
+    lifecycle_maintained: LifecycleMaintainedRef | None = None
 
     model_config = {"from_attributes": True}
 
@@ -307,6 +324,17 @@ class DataQualityFactor(BaseModel):
     name: str | None = None
 
 
+class DataQualityRequiredRole(BaseModel):
+    """A required stakeholder role nobody holds on the card (#1527): its key,
+    English label and its stored metamodel ``translations``
+    (``{"label": {locale: text}, "description": {...}}``), so the card page
+    names it in the user's language without loading the type's roles."""
+
+    key: str
+    label: str
+    translations: dict = Field(default_factory=dict)
+
+
 class DataQualityBreakdown(BaseModel):
     """Why a card scores what it scores, factor by factor (#1334)."""
 
@@ -318,6 +346,71 @@ class DataQualityBreakdown(BaseModel):
     # Keys of the empty required fields that hold the score at 0.
     blocked_by_required: list[str]
     factors: list[DataQualityFactor]
+    # The empty mandatory built-in attributes (description, lifecycle,
+    # subtype) that hold the score at 0 too (#1527).
+    blocked_by_required_builtins: list[str] = Field(default_factory=list)
+    # The required stakeholder roles nobody holds on the card, in the type's
+    # role order — they hold the score at 0 too (#1527).
+    blocked_by_required_roles: list[DataQualityRequiredRole] = Field(default_factory=list)
+
+
+class ApprovalMissingRelation(BaseModel):
+    """A mandatory relation side the card does not hold (metamodel keys only)."""
+
+    key: str
+    label: str
+    side: Literal["source", "target"]
+    other_type_key: str
+
+
+class ApprovalMissingTagGroup(BaseModel):
+    id: str
+    name: str
+
+
+class ApprovalMissingField(BaseModel):
+    """Something a card must have that it lacks (the scorer's definition), by
+    ``kind`` (#1527): a visible required field that is empty (``field``), an
+    empty mandatory built-in attribute (``builtin``: key ``description``,
+    ``lifecycle`` or ``subtype``, English label), or a required stakeholder
+    role nobody holds (``stakeholder_role``: the role key, its English label
+    and its stored metamodel ``translations``, ``{"label": {locale: text},
+    ...}``, so a client names it without the role list)."""
+
+    key: str
+    label: str
+    section: str | None = None
+    kind: Literal["field", "builtin", "stakeholder_role"] = "field"
+    translations: dict | None = None
+
+
+class ApprovalScoreShortfall(BaseModel):
+    """The card's displayed score is below its type's approval minimum."""
+
+    score: int
+    minimum: int
+
+
+class ApprovalBlockers(BaseModel):
+    """What stops a card being approved (discussion #1494). All four keys are
+    always present; nothing blocks when every list is empty and
+    ``data_quality`` is null."""
+
+    missing_relations: list[ApprovalMissingRelation] = Field(default_factory=list)
+    missing_tag_groups: list[ApprovalMissingTagGroup] = Field(default_factory=list)
+    missing_required_fields: list[ApprovalMissingField] = Field(default_factory=list)
+    data_quality: ApprovalScoreShortfall | None = None
+
+
+class ApprovalReadiness(BaseModel):
+    """``GET /cards/{id}/approval-readiness``: whether the gate would let the
+    card be approved now. Says nothing about the caller's permission."""
+
+    can_approve: bool
+    # ``approval_blocked_mandatory_missing`` / ``approval_blocked_policy``; null
+    # when nothing blocks.
+    code: str | None = None
+    blockers: ApprovalBlockers
 
 
 class CardTypeCount(BaseModel):
@@ -474,6 +567,9 @@ class CardRestoreResponse(BaseModel):
 # ----------------------------------------------------------------------------
 
 
+BulkApprovalStatus = Literal["DRAFT", "APPROVED", "BROKEN", "REJECTED"]
+
+
 class CardBulkCreateItem(BaseModel):
     """One row of a bulk-create request. Mirrors `CardCreate` plus an
     optional parent reference + a stable `row_index` so the caller can
@@ -498,7 +594,19 @@ class CardBulkCreateItem(BaseModel):
     attributes: dict | None = None
     external_id: str | None = None
     alias: str | None = None
-    approval_status: str | None = None
+    # Any status but DRAFT needs `inventory.approval_status` on the type, and
+    # APPROVED must also pass the approval gate; otherwise the card is created
+    # as DRAFT and its result says why (`approval_blocked`).
+    approval_status: BulkApprovalStatus | None = None
+
+    @field_validator("approval_status", mode="before")
+    @classmethod
+    def normalise_approval_status(cls, v: object) -> object:
+        """Case-insensitive; an empty cell means no status asked for."""
+        if isinstance(v, str):
+            v = v.strip().upper()
+            return v or None
+        return v
 
     @field_validator("lifecycle")
     @classmethod
@@ -521,13 +629,27 @@ class CardBulkCreateRequest(BaseModel):
     dry_run: bool = False
 
 
+class CardBulkApprovalBlocked(ApprovalBlockers):
+    """Why a created card was stored as DRAFT instead of the status asked for:
+    ``approval_permission_missing`` (no approval permission on the type, the
+    four blocker keys empty) or an approval-gate code with its blockers."""
+
+    requested: BulkApprovalStatus
+    code: str
+
+
 class CardBulkCreateResult(BaseModel):
-    """Per-row outcome. `id` is set on success, `error` on failure."""
+    """Per-row outcome. `id` is set on success, `error` on failure.
+
+    On a created row `approval_status` is the status the card was stored with
+    and `approval_blocked` is set when that is not the one requested."""
 
     row_index: int
     status: Literal["created", "failed"]
     id: str | None = None
     error: str | None = None
+    approval_status: str | None = None
+    approval_blocked: CardBulkApprovalBlocked | None = None
 
 
 class CardBulkCreateResponse(BaseModel):
@@ -535,6 +657,8 @@ class CardBulkCreateResponse(BaseModel):
     created: int
     failed: int
     dry_run: bool = False
+    # Created rows stored as DRAFT although another status was requested.
+    approval_downgraded: int = 0
 
 
 class CardRefInput(BaseModel):
@@ -574,3 +698,52 @@ class CardRefResolveRequest(BaseModel):
 
 class CardRefResolveResponse(BaseModel):
     results: list[CardRefResolveResult]
+
+
+class CardQueryMatchesRequest(BaseModel):
+    """``POST /cards/query/matches``: the cards behind a match, per row."""
+
+    query: dict[str, Any] = Field(
+        ...,
+        description=(
+            "The card query, in the grammar of `GET /cards?query=` (a plain query, "
+            "`all_of` or `any_of`)."
+        ),
+    )
+    nodes: list[Annotated[str, Field(max_length=MAX_KEY_CHARS)]] = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_NODES,
+        description=(
+            "Node keys `<line>:<hop path>`: the zero-based line among every line of "
+            "the query in document order, then the dot-joined zero-based indices into "
+            "`related` from the line's first card down to the node (`0:0`, `0:0.1`, "
+            "`2:0`). The first card of a line, a negated hop and a hop below one "
+            "have no key (400 `unknown_node`)."
+        ),
+    )
+    ids: list[uuid.UUID] = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_IDS,
+        description="The rows (cards the query lists) to answer for.",
+    )
+
+
+class CardQueryMatchCard(BaseModel):
+    id: str
+    name: str
+
+
+class CardQueryMatchCell(BaseModel):
+    cards: list[CardQueryMatchCard]
+    more: bool = Field(description="True when cards past the first 100 exist.")
+
+
+class CardQueryMatchesResponse(BaseModel):
+    rows: dict[str, dict[str, CardQueryMatchCell]] = Field(
+        description=(
+            "`{row card id: {node key: cell}}`; only non-empty cells, and a row "
+            "with none is absent."
+        )
+    )

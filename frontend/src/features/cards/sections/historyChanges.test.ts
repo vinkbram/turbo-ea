@@ -4,11 +4,13 @@ import {
   NO_VALUE,
   RISK_LEVEL_COLOR,
   attributeLabels,
+  changesDescribeRelation,
   eventDetailModel,
   eventMeta,
   eventSurvey,
   fieldLabelsFor,
   fmtVal,
+  maintainedPhasesText,
   parseChanges,
   resolveFieldLabel,
   type ChangeLabels,
@@ -49,11 +51,19 @@ describe("eventMeta", () => {
     });
   });
 
-  it("knows the 34 event types the backend emits on a card", () => {
-    expect(Object.keys(EVENT_META)).toHaveLength(34);
+  it("knows the 35 event types the backend emits on a card", () => {
+    expect(Object.keys(EVENT_META)).toHaveLength(35);
     expect(EVENT_META["tag.removed"]).toEqual({
       labelKey: "history.events.tagRemoved",
       icon: "label_off",
+      color: STATUS_COLORS.error,
+    });
+  });
+
+  it("labels a deleted comment as a removal", () => {
+    expect(eventMeta("comment.deleted", echo)).toEqual({
+      label: "t(history.events.commentDeleted)",
+      icon: "speaker_notes_off",
       color: STATUS_COLORS.error,
     });
   });
@@ -138,6 +148,36 @@ describe("parseChanges", () => {
     ]);
   });
 
+  it("shows a lifecycle claim as its localized phases, never the raw marker", () => {
+    const changes = {
+      lifecycle_maintained: {
+        old: null,
+        new: { ext: "acme-sync", phases: ["plan", "active", "phaseOut"] },
+      },
+    };
+    expect(
+      parseChanges(changes, labels({ fields: { lifecycle_maintained: "Automatic dates" } })),
+    ).toEqual([{ field: "Automatic dates", oldVal: "—", newVal: "Plan, Active, phaseOut" }]);
+    expect(
+      parseChanges(
+        { lifecycle_maintained: { old: { ext: "acme-sync", phases: [] }, new: "junk" } },
+        labels(),
+      ),
+    ).toEqual([{ field: "lifecycle_maintained", oldVal: "—", newVal: "—" }]);
+  });
+
+  it("reads a lifecycle claim's phases from an object marker only, skipping a non-string phase", () => {
+    const phases = { plan: "Plan", active: "Active" };
+    expect(maintainedPhasesText({ ext: "acme-sync", phases: ["active", 3, null, "plan"] }, phases)).toBe(
+      "Active, Plan",
+    );
+    expect(maintainedPhasesText({ ext: "acme-sync", phases: [7, { x: 1 }] }, phases)).toBe(NO_VALUE);
+    // A value that is not an object is no marker, even one carrying `phases`.
+    const notAnObject = Object.assign(() => undefined, { phases: ["active"] });
+    expect(maintainedPhasesText(notAnObject, phases)).toBe(NO_VALUE);
+    expect(maintainedPhasesText("active", phases)).toBe(NO_VALUE);
+  });
+
   it("treats a null whole-dict side as empty", () => {
     expect(parseChanges({ attributes: { old: null, new: { costTotal: 5 } } }, labels())).toEqual([
       { field: "Total cost", oldVal: "—", newVal: "5" },
@@ -163,6 +203,34 @@ describe("parseChanges", () => {
     ]);
   });
 
+  it("names a lifecycle that is not the card's through ownedPhase, the phase label given", () => {
+    const changes = {
+      lifecycle: {
+        old: { active: "2026-06-01" },
+        new: { active: "2026-07-01", endOfLife: "2030-01-01" },
+      },
+    };
+    expect(
+      parseChanges(changes, labels({ ownedPhase: (p) => `${p} (relation)` })),
+    ).toEqual([
+      { field: "Active (relation)", oldVal: "2026-06-01", newVal: "2026-07-01" },
+      { field: "endOfLife (relation)", oldVal: "—", newVal: "2030-01-01" },
+    ]);
+  });
+
+  it("leaves attribute and scalar rows alone when ownedPhase is given", () => {
+    const own = labels({ ownedPhase: (p) => `${p} (relation)` });
+    expect(
+      parseChanges(
+        { attributes: { old: { costTotal: 1 }, new: { costTotal: 2 } }, name: { old: "A", new: "B" } },
+        own,
+      ),
+    ).toEqual([
+      { field: "Total cost", oldVal: "1", newVal: "2" },
+      { field: "Name", oldVal: "A", newVal: "B" },
+    ]);
+  });
+
   it("names approval states as the badge does, falling back to the raw value", () => {
     expect(
       parseChanges({ approval_status: { old: "DRAFT", new: "BROKEN" } }, labels()),
@@ -170,6 +238,16 @@ describe("parseChanges", () => {
     expect(
       parseChanges({ approval_status: { old: null, new: "APPROVED" } }, labels()),
     ).toEqual([{ field: "Approval", oldVal: "—", newVal: "Approved" }]);
+  });
+});
+
+describe("changesDescribeRelation", () => {
+  it("is true for every relation event and nothing else", () => {
+    expect(changesDescribeRelation("relation.updated")).toBe(true);
+    expect(changesDescribeRelation("relation.created")).toBe(true);
+    expect(changesDescribeRelation("card.updated")).toBe(false);
+    expect(changesDescribeRelation("risk.updated")).toBe(false);
+    expect(changesDescribeRelation("xrelation.updated")).toBe(false);
   });
 });
 

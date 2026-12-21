@@ -268,6 +268,17 @@ def test_every_shard_names_the_tests_that_failed_on_unmutated_code(job, harness,
     assert "harness.md" in report[report.index("name: mutation-survivors") :]
 
 
+def test_the_harness_report_says_which_commit_a_rerun_would_test():
+    """The report names the run's commit and links it to main, so a red night
+    whose fix has merged since is answered with a new run, not a re-run. Both
+    values come from the runner's own variables, never `${{ }}` in the script."""
+    report = jobs(NIGHTLY)["report"]
+    step = report[report.index("- name: Name the tests that failed on unmutated code") :]
+    step = step[: step.index("- name:", 1)]
+    assert '--sha "$GITHUB_SHA" --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"' in step
+    assert "${{" not in step[step.index("run:") :]
+
+
 def test_the_budget_is_the_only_limit_on_a_shard():
     """More budget on a dispatched run must not run into the job timeout."""
     for job in ("backend", "frontend"):
@@ -400,7 +411,12 @@ def test_stryker_config_leaves_the_floor_to_the_gate():
     timeout = int(re.search(r"^    timeout-minutes: (\d+)$", job, flags=re.M).group(1))
     assert timeout >= config["dryRunTimeoutMinutes"] + 60
     # The coverage tooling Frontend Tests gates on is mutated like the app.
-    for script in ("scripts/app-asset.mjs", "scripts/e2e-coverage.mjs", "scripts/merge-lcov.mjs"):
+    for script in (
+        "scripts/app-asset.mjs",
+        "scripts/e2e-coverage.mjs",
+        "scripts/merge-lcov.mjs",
+        "scripts/pr-test-scope.mjs",
+    ):
         assert script in config["mutate"]
     assert "frontend/scripts" in job and "frontend/src" in job
     # gitignore-style: an unanchored "reports" also drops src/features/reports,
@@ -469,3 +485,17 @@ def test_the_budget_is_halved_without_integer_arithmetic(job, tmp_path):
         capture_output=True,
     )
     assert bad.returncode != 0
+
+
+def test_a_container_build_change_runs_the_guards_that_read_it():
+    # The Dockerfile, edge nginx and compose guards are text scans in Backend
+    # Unit Tests; without this filter a Dockerfile-only PR (a base-image bump)
+    # skipped them, which is the change they exist to check.
+    entries = _filter_entries("images")
+    for path in ("'Dockerfile'", "'nginx/**'", "'frontend/nginx.conf'", "'docker-compose.yml'"):
+        assert path in entries
+    assert "needs.changes.outputs.images == 'true'" in jobs(CI)["backend-test-unit"]
+    readers = {
+        job_id for job_id, body in jobs(CI).items() if "needs.changes.outputs.images" in body
+    }
+    assert readers == {"backend-test-unit"}

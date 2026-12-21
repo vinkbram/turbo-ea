@@ -24,7 +24,7 @@ Underfanen **Ændringer** er registret over mutationsbatches. Hver ændrende skr
 | **AI-værktøj** | En AI-assistent forbundet via [MCP-serveren](mcp.md) |
 | **Udvidelse** | En installeret [udvidelse](extensions.md), registreret som et `ext:<key>`-batch |
 
-Klik på et batch for at åbne dets panel: diffen pr. hændelse viser hvert felts gamle og nye værdi, og **Rul tilbage** omgør de skrivninger på kort, relationer, risici, interessentroller, tags og beslutningsudkast, som batchet foretog, og sletter et diagram, det oprettede (medmindre diagrammet er blevet publiceret siden). Redigeringer og sletninger af diagrammer er også anført, men kan ikke rulles tilbage: det tidligere lærred gemmes ikke. En diagramhændelse registrerer, hvilke kortlinks der er ændret, og lærredets størrelse, aldrig selve tegningen.
+Klik på et batch for at åbne dets panel: diffen pr. hændelse viser hvert felts gamle og nye værdi, og **Rul tilbage** omgør de skrivninger på kort, relationer, risici, interessentroller, tags og beslutningsudkast, som batchet foretog, og sletter et diagram, det oprettede (medmindre diagrammet er blevet publiceret siden). En relation, som batchet slettede, genoprettes med sine attributter, sin beskrivelse og sine datoer; en relation slettet før version 2.231.0, i bulk (regnearksimport, AI-assistent) eller af en undersøgelse anføres som ikke reversibel. Redigeringer og sletninger af diagrammer er også anført, men kan ikke rulles tilbage herfra. En tidligere version af et diagram kan i stedet gendannes fra dets [versionshistorik](../guide/diagrams.md#version-history); et slettet diagram kan ikke genopbygges. En diagramhændelse registrerer, hvilke kortlinks der er ændret, og lærredets størrelse, aldrig selve tegningen.
 
 Hvert kald, et AI-værktøj foretager gennem MCP-serveren, er et batch her, også dets **dry-runs**: en forhåndsvisning vises som et *Dry run*-batch, så du kan se både det, en agent foreslog, og det, den committede.
 
@@ -43,7 +43,7 @@ Underfanen **Sikkerhed og administration** viser én post pr. sikkerhedsrelevant
 - spærring af konti efter gentagne fejl;
 - registreringer samt adgangskoder, der angives, nulstilles eller ændres;
 - rolleovertagelse — en administrator, der starter og stopper **Vis som rolle…**;
-- administrative handlinger — ændringer af brugere, roller, indstillinger, metamodellen, tags, beregninger, udvidelser, importer, integrationer, offentlige portaler og publicerede diagrammer, undersøgelser og operatøradgang (se [Administrative handlinger](#administrative-actions));
+- administrative handlinger — ændringer af brugere, roller, indstillinger, metamodellen, tags, beregninger, udvidelser, importer, integrationer, offentlige portaler og publicerede diagrammer, undersøgelser, beslutninger registreret som truffet og operatøradgang (se [Administrative handlinger](#administrative-actions));
 - dataeksporter — CSV- og JSON-eksporterne af kort, workspace-eksporter og eksporter til en anden EA-platform (se [Dataeksporter](#data-exports)) — og eksporter af selve denne log.
 
 ### Kolonner
@@ -61,7 +61,7 @@ Underfanen **Sikkerhed og administration** viser én post pr. sikkerhedsrelevant
 | **Oprindelse** | Hvor anmodningen kom fra: web, API, AI-værktøj, udvidelse, ops eller system |
 | **Overtaget rolle** | Når en administrator så appen som en anden rolle, den rolle. Aktøren er stadig den egentlige administrator |
 
-Kolonner kan vises, skjules, omarrangeres og fastfryses som i enhver anden datatabel; **Hvornår** og **Handling** vises altid.
+Kolonner kan vises, skjules, omarrangeres, fastfryses og ændres i bredden som i enhver anden datatabel; **Hvornår** og **Handling** vises altid. En kolonne bevarer den bredde, du giver den, **Nulstil** → **Nulstil bredder** under fanen **Kolonner** i sidepanelet sætter alle kolonner tilbage til standardbredden, og en celle, hvis tekst er afskåret, viser hele teksten, når du holder musen over den.
 
 ### Filtre
 
@@ -106,6 +106,9 @@ Panelet har ingen handlinger. Poster kan hverken redigeres eller slettes.
 | `auth.password.changed` | en indlogget bruger ændrer sin egen adgangskode |
 | `auth.impersonation.started` | en administrator starter **Vis som rolle…**. Målet er den valgte rolle |
 | `auth.impersonation.stopped` | administratoren vender tilbage til sin egen rolle |
+| `auth.mcp.connected` | en person logger ind på MCP-serveren fra et AI-værktøj og åbner dermed en forbindelse. Målet er AI-værktøjets navn |
+| `auth.mcp.revoked` | en forbindelse afsluttes fra tabellen [Aktive forbindelser](mcp.md#active-connections) af dens ejer eller en administrator. Emnet er den person, forbindelsen tilhørte |
+| `auth.mcp.replay_detected` | et opdateringstoken, der allerede er blevet erstattet, fremvises igen, så forbindelsen afsluttes. Registreres som en fejl: nogen kan have en kopi af tokenet |
 
 **Årsagskoder** for `auth.login.failed`:
 
@@ -148,7 +151,7 @@ En gemning, der ikke ændrer noget, registreres ikke, og det gør en bruger, der
 |------|---------|------------------|
 | **Brugere og roller** | `admin.user.created`, `.updated`, `.deleted`, `.bulk_updated`, `.bulk_deleted`, `.unlocked`; `admin.user.invitation.resent`, `.deleted`; `admin.role.created`, `.updated`, `.archived`, `.restored`; `admin.stakeholder_role.created`, `.updated`, `.deleted`, `.archived`, `.restored` | Konti, der oprettes, redigeres, aktiveres eller deaktiveres, slettes (en ad gangen eller samlet) og låses op, med de ændrede felter — rolle, e-mail, navn, aktiv status; invitationer sendt igen eller tilbagekaldt; applikationsroller og interessentroller pr. type, med de tildelte eller fjernede tilladelser |
 | **Indstillinger** | `admin.settings.updated` | Én post pr. gemt indstilling — e-mail, godkendelse og SSO, registrering, AI, MCP, sprog, modulkontakter, branding, logo og favicon, opbevaringsperioder. Målet er indstillingen; detaljerne er dens gamle og nye værdi, med hemmeligheder maskeret |
-| **Metamodel** | `admin.metamodel.type.*` (including `.references_generated`), `admin.metamodel.relation_type.*`, `admin.metamodel.resource_type.*`, `admin.metamodel.category.*` (including `.reordered`), `admin.principle.*` (including `.imported`), `admin.regulation.*` | Korttyper, relationstyper og ressourcetyper, der oprettes, ændres, slettes eller gendannes, med de ændrede egenskaber; kortreferencer genereret for en type; EA-principper, også dem importeret fra kataloget; compliance-reguleringer; korttypekategorier (arkitekturlag), der oprettes, omdøbes, farves om, omarrangeres eller slettes |
+| **Metamodel** | `admin.metamodel.type.*` (including `.references_generated`), `admin.metamodel.relation_type.*`, `admin.metamodel.resource_type.*`, `admin.metamodel.category.*` (including `.reordered`), `admin.principle.*` (including `.imported`), `admin.regulation.*` | Korttyper, relationstyper og ressourcetyper, der oprettes, ændres, slettes eller gendannes, med de ændrede egenskaber; kortreferencer genereret for en type; EA-principper, også dem importeret fra kataloget eller fra et regneark (én post pr. import, med hvor mange der blev oprettet, opdateret, sprunget over og fejlede); compliance-reguleringer; korttypekategorier (arkitekturlag), der oprettes, omdøbes, farves om, omarrangeres eller slettes |
 | **Tags og beregninger** | `admin.tag_group.*`, `admin.tag.*`, `admin.calculation.*` | Taggrupper og tags; beregnede felter, der oprettes, ændres, slettes, aktiveres eller deaktiveres, med den gamle og den nye formel, og en kørsel af en beregning på alle kort (`.recalculated`) |
 | **Udvidelser** | `admin.extension.install.uploaded`, `.applied`, `.discarded`; `admin.extension.store.claimed`, `.refreshed`, `.installed`; `admin.extension.enabled`, `.disabled`, `.uninstalled`; `admin.extension.license.updated`, `.removed` | Pakker, der uploades, installeres eller kasseres; licenser og downloads fra udvidelsesbutikken; udvidelser, der aktiveres, deaktiveres og afinstalleres; licensen udskiftet eller fjernet — med udvidelsen og dens version, aldrig licensteksten |
 | **Workspace-overførsel og migrering** | `admin.workspace.import.uploaded`, `.applied`, `.completed`, `.discarded`; `admin.migration.uploaded`, `.field_mappings.updated`, `.applied`, `.deleted` | En uploadet [workspace-pakke](workspace-transfer.md), hvis import startes, fuldføres eller kasseres; en uploadet [platformmigrering](migration.md), hvis feltmapninger redigeres, og som anvendes eller slettes |
@@ -156,6 +159,7 @@ En gemning, der ikke ændrer noget, registreres ikke, og det gør en bruger, der
 | **Offentlig eksponering** | `admin.web_portal.created`, `.updated`, `.deleted`; `admin.diagram.published`, `.unpublished` | [Web-portaler](web-portals.md) og publicerede diagrammer — alt, der gør data tilgængelige uden en konto |
 | **Dashboards på startsiden** | `admin.dashboard.created`, `.updated`, `.deleted`, `.duplicated`, `.reset` | [Dashboards](../guide/dashboard.md#customizing-dashboards) oprettet, redigeret, slettet, duplikeret eller nulstillet til standard, med det ændrede navn, den ændrede beskrivelse, ikon, synlighed, rækkefølge og adgangsroller; hver tilføjet eller fjernet widget vises ved navn (flytning eller ændring af størrelsen på en widget registreres ikke) |
 | **Undersøgelser** | `admin.survey.sent`, `admin.survey.closed` | En undersøgelse sendt til modtagerne, eller lukket |
+| **Arkitekturbeslutninger** | `admin.adr.recorded` | En beslutning truffet uden for Turbo EA, der er [registreret som truffet](../guide/grc.md#recording-a-past-decision) uden underskrifter, med datoerne Truffet den og Gældende fra samt beslutningstagerne |
 | **Operatøradgang** | `admin.ops.rescue_access.granted`, `.revoked` | Nødadgang tildelt eller tilbagekaldt via [drifts-API'et](ops-api.md), registreret ved siden af de eksisterende `ops.*`-hændelser |
 
 ### Dataeksporter { #data-exports }
@@ -171,7 +175,7 @@ Hver gang data forlader instansen i bulk, registrerer en `access`-post, hvem der
 
 ## Hvad der ikke registreres
 
-- **Fornyelse af token.** Webappen fornyer sin session med faste mellemrum, så hver åben fane ville tilføje poster, og ingen af dem ville betyde noget.
+- **Fornyelse af token.** Webappen fornyer sin session med faste mellemrum, så hver åben fane ville tilføje poster, og ingen af dem ville betyde noget. Det samme gælder et AI-værktøj, der fornyer sin MCP-forbindelse hver time; kun et genbrugt opdateringstoken registreres (`auth.mcp.replay_detected`).
 - **Anmodninger, der afvises på grund af et udløbet eller ugyldigt sessionstoken.** De opstår, hver gang en session slutter naturligt.
 - **Læsninger af OData-feeds.** Excel og Power BI henter en gemt visnings OData-feed efter en tidsplan, så hver opdatering ville tilføje en post.
 - **Regneark og præsentationer bygget i browseren.** Inventarets og rapporternes Excel- og PowerPoint-downloads laves ud fra data, siden allerede har indlæst, så de er læsninger, ikke eksporter fra serveren.

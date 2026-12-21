@@ -56,6 +56,7 @@ import {
   type StakeholderRolesByType,
   type UserRef,
   type ValidateImportOptions,
+  keepMaintainedPhases,
   validateImport,
 } from "./excelImport";
 
@@ -147,6 +148,7 @@ describe("i18n keys used by these tests", () => {
     expect(err("noDataRows")).not.toBe("import.errors.noDataRows");
     expect(err("nameRequired", { row: 7 })).toContain("7");
     expect(warn("unknownTag", { row: 3, value: "x" })).toContain("x");
+    expect(err("parentArchived", { row: 3, name: "Ops" })).toContain('"Ops" is archived');
   });
 });
 
@@ -366,6 +368,11 @@ describe("validateImport — rows", () => {
       expect(oneCreate(bc()).creates[0].data).not.toHaveProperty("lifecycle");
     });
 
+    it("leaves data.lifecycle unset on a create whose lifecycle cells are all empty", () => {
+      const r = oneCreate(bc({ lifecycle_plan: "", lifecycle_active: "" }));
+      expect(r.creates[0].data).not.toHaveProperty("lifecycle");
+    });
+
     it("drops a row with an invalid date from the creates, like a row with an invalid attribute", () => {
       const r = run([bc({ lifecycle_active: "15/06/2024", lifecycle_plan: "2024-01-01" })]);
       expect(r.errors).toEqual([
@@ -426,6 +433,201 @@ describe("validateImport — rows", () => {
         },
       ]);
       expect(r.creates[0].data.parent_id).toBe(first.id);
+    });
+
+    describe("an archived card fetched by id (#1488)", () => {
+      const archivedOps = () =>
+        makeCard({ type: "BusinessCapability", name: "Ops", status: "ARCHIVED" });
+
+      it("never shadows the active card at its path, nor makes it ambiguous", () => {
+        const archived = archivedOps();
+        const active = makeCard({ type: "BusinessCapability", name: "Ops" });
+        // Archived first: the active card still wins.
+        const r = run([bc({ parent_path: "Ops" })], { existing: [archived, active] });
+        expect(r.errors).toEqual([]);
+        expect(r.warnings).toEqual([]);
+        expect(r.creates[0].data.parent_id).toBe(active.id);
+      });
+
+      it("is not a parent by path: a path only an archived card holds is invalid", () => {
+        const archived = archivedOps();
+        const r = run([bc({ parent_path: "Ops" })], { existing: [archived] });
+        expect(r.errors).toEqual([
+          { row: 2, column: "parent_path", message: err("invalidParentPath", { row: 2, path: "Ops" }) },
+        ]);
+        expect(r.warnings).toEqual([]);
+        expect(r.creates).toEqual([]);
+      });
+
+      it("is not a parent through its own row in the file either", () => {
+        // Archived "Ops" named by id in the file; an active orphan points at it.
+        const ops = archivedOps();
+        const child = makeCard({ type: "BusinessCapability", name: "Child" });
+        const r = run(
+          [
+            { id: ops.id, type: "BusinessCapability", name: "Ops" },
+            { id: child.id, type: "BusinessCapability", name: "Child", parent_path: "Ops" },
+          ],
+          { existing: [ops, child] },
+        );
+        expect(r.errors).toEqual([
+          { row: 3, column: "parent_path", message: err("parentArchived", { row: 3, name: "Ops" }) },
+        ]);
+        expect(r.warnings).toEqual([]);
+        expect(r.creates).toEqual([]);
+        expect(r.updates).toEqual([]);
+        expect(r.skipped).toBe(1);
+      });
+
+      it("takes no new child by parent_id, even when the file carries its row", () => {
+        const ops = archivedOps();
+        const inFile = run(
+          [{ id: ops.id, type: "BusinessCapability", name: "Ops" }, bc({ name: "New", parent_id: ops.id })],
+          { existing: [ops] },
+        );
+        expect(inFile.errors).toEqual([
+          { row: 3, column: "parent_id", message: err("parentArchived", { row: 3, name: "Ops" }) },
+        ]);
+        expect(inFile.creates).toEqual([]);
+        expect(inFile.skipped).toBe(1);
+        const alone = run([bc({ name: "New", parent_id: ops.id })], { existing: [ops] });
+        expect(alone.errors).toEqual([
+          { row: 2, column: "parent_id", message: err("parentArchived", { row: 2, name: "Ops" }) },
+        ]);
+        expect(alone.creates).toEqual([]);
+      });
+
+      it("stays the parent of its own children by parent_id", () => {
+        const ops = archivedOps();
+        const child = makeCard({ type: "BusinessCapability", name: "Child", parent_id: ops.id });
+        const r = run(
+          [{ id: child.id, type: "BusinessCapability", name: "Child", parent_id: ops.id }],
+          { existing: [ops, child] },
+        );
+        expect(r.errors).toEqual([]);
+        expect(r.updates).toEqual([]);
+        expect(r.skipped).toBe(1);
+      });
+    });
+
+    describe("a card matched by id keeps the parent its path still names", () => {
+      const cap = (name: string, over: Partial<Card> = {}) =>
+        makeCard({ type: "BusinessCapability", name, ...over });
+      const rowOf = (card: Card, over: Row = {}): Row => ({
+        id: card.id,
+        type: "BusinessCapability",
+        name: card.name,
+        ...over,
+      });
+
+      it("an untouched archived parent and child round-trip to nothing", () => {
+        const parent = cap("Ops", { status: "ARCHIVED" });
+        const child = cap("Child", { status: "ARCHIVED", parent_id: parent.id });
+        const r = run([rowOf(parent), rowOf(child, { parent_path: "Ops" })], {
+          existing: [parent, child],
+        });
+        expect(r.errors).toEqual([]);
+        expect(r.warnings).toEqual([]);
+        expect(r.updates).toEqual([]);
+        expect(r.creates).toEqual([]);
+        expect(r.skipped).toBe(2);
+      });
+
+      it("an active twin of the archived parent's name does not take the child", () => {
+        const parent = cap("Ops", { status: "ARCHIVED" });
+        const child = cap("Child", { status: "ARCHIVED", parent_id: parent.id });
+        const twin = cap("Ops");
+        const r = run([rowOf(parent), rowOf(child, { parent_path: "Ops" })], {
+          existing: [twin, parent, child],
+        });
+        expect(r.errors).toEqual([]);
+        expect(r.warnings).toEqual([]);
+        expect(r.updates).toEqual([]);
+        expect(r.creates).toEqual([]);
+        expect(r.skipped).toBe(2);
+      });
+
+      it("a path a filtered export cut short is a no-op beside an unrelated root twin", () => {
+        // Finance was not exported, so Billing's row has no parent_path and
+        // Invoices' row names "Billing" — which is also an unrelated root card.
+        const finance = cap("Finance");
+        const billing = cap("Billing", { parent_id: finance.id });
+        const invoices = cap("Invoices", { parent_id: billing.id });
+        const rootBilling = cap("Billing");
+        const r = run([rowOf(billing), rowOf(invoices, { parent_path: "Billing" })], {
+          existing: [finance, billing, invoices, rootBilling],
+        });
+        expect(r.errors).toEqual([]);
+        expect(r.warnings).toEqual([]);
+        expect(r.updates).toEqual([]);
+        expect(r.creates).toEqual([]);
+        expect(r.skipped).toBe(2);
+      });
+
+      it.each(["Id", "ID"])(
+        "finds the stored parent's file row under an %s header too",
+        (header) => {
+          const finance = cap("Finance");
+          const billing = cap("Billing", { parent_id: finance.id });
+          const invoices = cap("Invoices", { parent_id: billing.id });
+          const rootBilling = cap("Billing");
+          const r = run(
+            [
+              { [header]: billing.id, type: "BusinessCapability", name: "Billing" },
+              rowOf(invoices, { parent_path: "Billing" }),
+            ],
+            { existing: [finance, billing, invoices, rootBilling] },
+          );
+          expect(r.errors).toEqual([]);
+          expect(r.warnings).toEqual([]);
+          expect(r.updates).toEqual([]);
+          expect(r.skipped).toBe(2);
+        },
+      );
+
+      it("keeps the stored parent without an ambiguity warning when two active cards share its path", () => {
+        const ops = cap("Ops");
+        const opsTwin = cap("Ops");
+        const child = cap("Child", { parent_id: ops.id });
+        // A stale parent_id cell naming the twin: the path, read as the
+        // stored parent, wins over it.
+        const r = run([rowOf(child, { parent_path: "Ops", parent_id: opsTwin.id })], {
+          existing: [ops, opsTwin, child],
+        });
+        expect(r.errors).toEqual([]);
+        expect(r.warnings).toEqual([]);
+        expect(r.updates).toEqual([]);
+        expect(r.skipped).toBe(1);
+      });
+
+      it("reads a hand-typed slash against an archived parent's name (#1278)", () => {
+        const parent = cap("CI / CD", { status: "ARCHIVED" });
+        const child = cap("Child", { status: "ARCHIVED", parent_id: parent.id });
+        const r = run([rowOf(child, { parent_path: "CI / CD" })], { existing: [parent, child] });
+        expect(r.errors).toEqual([]);
+        expect(r.updates).toEqual([]);
+        expect(r.skipped).toBe(1);
+      });
+
+      it("still moves to another active parent when the path names one", () => {
+        const parent = cap("Ops", { status: "ARCHIVED" });
+        const child = cap("Child", { status: "ARCHIVED", parent_id: parent.id });
+        const r = run([rowOf(child, { parent_path: "Sales" })], { existing: [...CARDS, parent, child] });
+        expect(r.errors).toEqual([]);
+        expect(r.updates).toHaveLength(1);
+        expect(r.updates[0].data.parent_id).toBe(CARD_IDS.sales);
+        expect(r.updates[0].changes?.parent_id).toEqual({ old: parent.id, new: CARD_IDS.sales });
+      });
+
+      it("still rejects a parent path that names the card itself", () => {
+        const self = cap("Loop");
+        self.parent_id = self.id;
+        const r = run([rowOf(self, { parent_path: "Loop" })], { existing: [self] });
+        expect(r.errors).toEqual([
+          { row: 2, column: "parent_path", message: err("parentSelfReference", { row: 2 }) },
+        ]);
+        expect(r.updates).toEqual([]);
+      });
     });
 
     it("accepts a forward reference to a later row and clears a stale parent_id", () => {
@@ -812,6 +1014,32 @@ describe("validateImport — attributes", () => {
       expect(r.skipped).toBe(1);
     });
 
+    it("treats a field of an inactive or unlicensed extension as read-only, with its own reason", () => {
+      const types = CARD_TYPES.map((t) =>
+        t.key !== "Application"
+          ? t
+          : {
+              ...t,
+              fields_schema: t.fields_schema.map((s) => ({
+                ...s,
+                fields: s.fields.map((f) =>
+                  f.key === "goLiveDate" ? { ...f, ext: "sample-ext", ext_locked: true } : f,
+                ),
+              })),
+            },
+      );
+      expect(run([erp({ attr_goLiveDate: "2020-06-01" })], { types }).warnings).toEqual([]);
+      const differs = run([erp({ attr_goLiveDate: "2024-01-01" })], { types });
+      expect(differs.warnings).toEqual([
+        {
+          row: 2,
+          column: "attr_goLiveDate",
+          message: warn("extLockedFieldIgnored", { row: 2, field: label("Application", "goLiveDate") }),
+        },
+      ]);
+      expect(differs.updates).toEqual([]);
+    });
+
     it("treats a calculated field the same way, joining an array value for the comparison", () => {
       const calculated: CalculatedFieldsMap = { Application: ["coverage", "regions"] };
       const same = run([erp({ attr_coverage: "75", attr_regions: "emea, amer" })], { calculated });
@@ -1020,6 +1248,39 @@ describe("validateImport — update classification", () => {
     expect(r.skipped).toBe(1);
   });
 
+  describe("a row naming an archived card by id (#1488)", () => {
+    const LEGACY = cardById(CARD_IDS.erpArchived);
+    const archivedWarning = {
+      row: 2,
+      column: "id",
+      message: warn("archivedCard", { row: 2, name: "ERP Legacy" }),
+    };
+
+    it("updates the archived card and says it stays archived", () => {
+      const r = run([{ id: CARD_IDS.erpArchived, type: "Application", name: "ERP Retired" }]);
+      expect(r.errors).toEqual([]);
+      expect(r.creates).toEqual([]);
+      expect(r.updates).toHaveLength(1);
+      expect(r.updates[0].existing?.id).toBe(LEGACY.id);
+      expect(r.warnings).toEqual([archivedWarning]);
+    });
+
+    it("skips an unchanged archived row without a warning", () => {
+      const r = run([{ id: CARD_IDS.erpArchived, type: "Application", name: "ERP Legacy" }]);
+      expect(r.errors).toEqual([]);
+      expect(r.creates).toEqual([]);
+      expect(r.updates).toEqual([]);
+      expect(r.skipped).toBe(1);
+      expect(r.warnings).toEqual([]);
+    });
+
+    it("reports a type mismatch rather than the archived warning", () => {
+      const r = run([{ id: CARD_IDS.erpArchived, type: "Provider", name: "ERP Legacy" }]);
+      expect(r.errors.map((e) => e.column)).toEqual(["type"]);
+      expect(r.warnings).toEqual([]);
+    });
+  });
+
   it("ignores CRLF and surrounding whitespace differences introduced by the round-trip", () => {
     const card = makeCard({ type: "Provider", name: "Acme", description: "Line one\nLine two" });
     const r = run([{ id: card.id, type: "Provider", name: " Acme ", description: "Line one\r\nLine two  " }], {
@@ -1059,12 +1320,55 @@ describe("validateImport — update classification", () => {
     expect(row.data.lifecycle).toEqual({ plan: "2019-01-01", active: "2021-01-01", endOfLife: "2030-12-31" });
   });
 
-  it("documents current behaviour: a phase absent from the sheet reads as cleared", () => {
-    const row = oneUpdate(erp({ lifecycle_active: "2020-06-01" }));
+  it("leaves a phase whose column is absent untouched", () => {
+    const unchanged = run([erp({ lifecycle_active: "2020-06-01" })]);
+    expect(unchanged.errors).toEqual([]);
+    expect(unchanged.updates).toEqual([]);
+    expect(unchanged.skipped).toBe(1);
+
+    const row = oneUpdate(erp({ lifecycle_active: "2021-01-01" }));
+    expect(row.changes).toEqual({ lifecycle_active: { old: "2020-06-01", new: "2021-01-01" } });
+    expect(row.data.lifecycle).toEqual({ plan: "2019-01-01", active: "2021-01-01", endOfLife: "2030-12-31" });
+  });
+
+  it("clears every lifecycle date whose cell was emptied (#1393)", () => {
+    const row = oneUpdate(
+      erp({
+        lifecycle_plan: "",
+        lifecycle_phaseIn: "",
+        lifecycle_active: "",
+        lifecycle_phaseOut: "",
+        lifecycle_endOfLife: "",
+      }),
+    );
     expect(row.changes).toEqual({
       lifecycle_plan: { old: "2019-01-01", new: null },
+      lifecycle_active: { old: "2020-06-01", new: null },
       lifecycle_endOfLife: { old: "2030-12-31", new: null },
     });
+    expect(row.data.lifecycle).toEqual({});
+  });
+
+  it("clears a card's only lifecycle date when its cell is emptied", () => {
+    const card = makeCard({ type: "Provider", name: "Acme", lifecycle: { active: "2023-01-01" } });
+    const r = run([{ id: card.id, type: "Provider", name: "Acme", lifecycle_active: "" }], {
+      existing: [card],
+    });
+    expect(r.errors).toEqual([]);
+    expect(r.updates).toHaveLength(1);
+    expect(r.updates[0].changes).toEqual({ lifecycle_active: { old: "2023-01-01", new: null } });
+    expect(r.updates[0].data.lifecycle).toEqual({});
+  });
+
+  it("clears only the emptied phase, keeping the dates still in the sheet", () => {
+    const row = oneUpdate(erp({ lifecycle_plan: "2019-01-01", lifecycle_active: "", lifecycle_endOfLife: "2030-12-31" }));
+    expect(row.changes).toEqual({ lifecycle_active: { old: "2020-06-01", new: null } });
+    expect(row.data.lifecycle).toEqual({ plan: "2019-01-01", endOfLife: "2030-12-31" });
+  });
+
+  it("leaves data.lifecycle unset on an update whose sheet has no lifecycle column", () => {
+    const row = oneUpdate(erp({ name: "ERP Core v2" }));
+    expect(row.data).not.toHaveProperty("lifecycle");
   });
 
   it("records a changed attribute alone, leaving the others to the merge", () => {
@@ -1121,5 +1425,107 @@ describe("validateImport — update classification", () => {
     const row = oneUpdate(erp({ name: "ERP Core v2", attr_vendorScore: "4.2" }));
     expect(row.data.attributes).toBeUndefined();
     expect(APPLICATION_TYPE.fields_schema.flatMap((s) => s.fields).find((f) => f.key === "vendorScore")?.readonly).toBe(true);
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/*  Lifecycle phases an installed extension maintains                          */
+/* ------------------------------------------------------------------------- */
+
+describe("validateImport — lifecycle phases an extension maintains", () => {
+  const maintainedErp = {
+    ...ERP,
+    lifecycle_maintained: { ext: "acme-sync", name: "Acme Sync", phases: ["active", "endOfLife"] },
+  } as Card;
+  const existing = CARDS.map((c) => (c.id === ERP.id ? maintainedErp : c));
+  const stored = ERP.lifecycle as Record<string, string>;
+
+  it("drops the maintained phases, keeps a manual change and warns with the count", () => {
+    const r = run(
+      [
+        erp({
+          lifecycle_plan: "2018-01-01",
+          lifecycle_active: "2021-01-01",
+          lifecycle_endOfLife: "",
+        }),
+      ],
+      { existing },
+    );
+    expect(r.errors).toEqual([]);
+    expect(r.warnings).toEqual([
+      {
+        row: 2,
+        message: warn("lifecycleMaintainedIgnored", { row: 2, count: 2, name: "Acme Sync" }),
+      },
+    ]);
+    expect(warn("lifecycleMaintainedIgnored", { row: 2, count: 2, name: "Acme Sync" })).toContain(
+      "2 lifecycle dates",
+    );
+    expect(r.updates).toHaveLength(1);
+    const row = r.updates[0];
+    expect(row.data.lifecycle).toEqual({ ...stored, plan: "2018-01-01" });
+    expect(row.changes).toEqual({ lifecycle_plan: { old: stored.plan, new: "2018-01-01" } });
+  });
+
+  it("skips a row whose only change is to a maintained phase", () => {
+    const r = run([erp({ lifecycle_active: "2021-01-01" })], { existing });
+    expect(r.updates).toEqual([]);
+    expect(r.skipped).toBe(1);
+    expect(r.warnings).toEqual([
+      {
+        row: 2,
+        message: warn("lifecycleMaintainedIgnored", { row: 2, count: 1, name: "Acme Sync" }),
+      },
+    ]);
+    expect(warn("lifecycleMaintainedIgnored", { row: 2, count: 1, name: "Acme Sync" })).toContain(
+      "1 lifecycle date is",
+    );
+  });
+
+  it("says nothing when the sheet repeats the stored maintained dates", () => {
+    const r = run(
+      [erp({ lifecycle_active: stored.active, lifecycle_endOfLife: stored.endOfLife })],
+      { existing },
+    );
+    expect(r.warnings).toEqual([]);
+    expect(r.updates).toEqual([]);
+  });
+
+  it("warns without a name when the claim carries none", () => {
+    const unnamed = {
+      ...ERP,
+      lifecycle_maintained: { ext: "acme-sync", phases: ["active"] },
+    } as unknown as Card;
+    const r = run([erp({ lifecycle_active: "2021-01-01" })], {
+      existing: CARDS.map((c) => (c.id === ERP.id ? unnamed : c)),
+    });
+    expect(r.warnings).toEqual([
+      { row: 2, message: warn("lifecycleMaintainedIgnored", { row: 2, count: 1, name: "" }) },
+    ]);
+  });
+
+  it("changes nothing for a card without a maintained phase", () => {
+    const r = run([erp({ lifecycle_active: "2021-01-01" })]);
+    expect(r.warnings).toEqual([]);
+    expect(r.updates[0].changes).toEqual({
+      lifecycle_active: { old: stored.active, new: "2021-01-01" },
+    });
+  });
+});
+
+describe("keepMaintainedPhases", () => {
+  it("puts maintained phases back in place and counts the ones that differed", () => {
+    const card = {
+      ...ERP,
+      lifecycle: { active: "2020-06-01" },
+      lifecycle_maintained: { ext: "acme-sync", name: "Acme Sync", phases: ["active", "endOfLife"] },
+    } as Card;
+    const lc: Record<string, string> = { plan: "2019-01-01", active: "2021-01-01", endOfLife: "2030-01-01" };
+    expect(keepMaintainedPhases(lc, card)).toBe(2);
+    // Strict: a maintained phase without a stored date is removed, not set to undefined.
+    expect(lc).toStrictEqual({ plan: "2019-01-01", active: "2020-06-01" });
+    expect(Object.keys(lc)).toEqual(["plan", "active"]);
+    expect(keepMaintainedPhases({ active: "2020-06-01" }, card)).toBe(0);
+    expect(keepMaintainedPhases({ active: "x" }, ERP)).toBe(0);
   });
 });

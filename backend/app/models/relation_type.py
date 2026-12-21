@@ -34,3 +34,18 @@ class RelationType(Base, UUIDMixin, TimestampMixin):
     source_mandatory: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     target_visible: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     target_mandatory: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # Whether the UI offers the relation lifecycle editor on this type
+    # (migration 180). It governs the editor only: a relation of any type may
+    # carry dates, and they count whatever this says.
+    lifecycle_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    # The ArchiMate relationship this type is drawn as in an ArchiMate-notation
+    # diagram (an id of ``services/archimate.ARCHIMATE_RELATIONSHIPS``); NULL is
+    # unmapped. ``archimate_inverse`` means the ArchiMate source is this
+    # relation's *target* — not ``reversed``, which already means something on
+    # a diagram edge. Migration 186.
+    archimate_relationship: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    archimate_inverse: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )

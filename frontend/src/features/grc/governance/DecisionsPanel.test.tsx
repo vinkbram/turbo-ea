@@ -18,6 +18,41 @@ import type { ArchitectureDecision } from "@/types";
 vi.mock("@/api/client", () => import("@/test/apiMock").then((m) => m.apiClientModule()));
 vi.mock("@/hooks/useMetamodel", () => import("@/test/hooks").then((m) => m.useMetamodelModule()));
 vi.mock("@/features/ea-delivery/adrExport", () => ({ exportAdrsToDocx: vi.fn(async () => {}) }));
+// Mocked by its alias path so the mutation harness's copies see the same mock.
+vi.mock("@/features/ea-delivery/adrSpreadsheet", async () => {
+  const actual = await vi.importActual<typeof import("@/features/ea-delivery/adrSpreadsheet")>(
+    "@/features/ea-delivery/adrSpreadsheet",
+  );
+  return { ...actual, exportAdrsToXlsx: vi.fn() };
+});
+// The dialog has its own test; the panel's job is what it hands it.
+vi.mock("@/components/SpreadsheetImportDialog", () => ({
+  default: (props: {
+    open: boolean;
+    onClose: () => void;
+    onComplete: () => void;
+    title: string;
+    intro: string;
+    skippedHint: string;
+    endpoint: string;
+    parse: unknown;
+    downloadTemplate: unknown;
+  }) =>
+    props.open ? (
+      <div
+        data-testid="import-dialog"
+        data-title={props.title}
+        data-endpoint={props.endpoint}
+        data-intro={props.intro}
+        data-skipped={props.skippedHint}
+        data-has-parse={String(typeof props.parse === "function")}
+        data-has-template={String(typeof props.downloadTemplate === "function")}
+      >
+        <button type="button" data-testid="import-complete" onClick={props.onComplete} />
+        <button type="button" data-testid="import-close" onClick={props.onClose} />
+      </div>
+    ) : null,
+}));
 
 vi.mock("@/features/ea-delivery/AdrGrid", () => ({
   default: ({
@@ -30,9 +65,13 @@ vi.mock("@/features/ea-delivery/AdrGrid", () => ({
     onPreview,
     onDuplicate,
     onDelete,
+    onReopen,
+    canDeleteClosed,
     onExport,
     onQuickFilterChange,
     onFrozenColumnsChange,
+    columnWidths,
+    onColumnWidthsChange,
     autoHeight,
     loading,
   }: {
@@ -45,9 +84,13 @@ vi.mock("@/features/ea-delivery/AdrGrid", () => ({
     onPreview: (a: ArchitectureDecision) => void;
     onDuplicate: (a: ArchitectureDecision) => void;
     onDelete: (a: ArchitectureDecision) => void;
+    onReopen?: (a: ArchitectureDecision) => void;
+    canDeleteClosed?: boolean;
     onExport: (a: ArchitectureDecision[]) => void;
     onQuickFilterChange: (s: string) => void;
     onFrozenColumnsChange?: (next: string[]) => void;
+    columnWidths?: Record<string, number>;
+    onColumnWidthsChange?: (next: Record<string, number>) => void;
     autoHeight?: boolean;
     loading?: boolean;
   }) => (
@@ -58,8 +101,11 @@ vi.mock("@/features/ea-delivery/AdrGrid", () => ({
       data-hidden={[...hiddenColumns].join(",")}
       data-frozen={(frozenColumns ?? []).join(",")}
       data-order={(columnOrder ?? []).join(",")}
+      data-widths={JSON.stringify(columnWidths)}
       data-quick={quickFilterText}
       data-auto-height={String(Boolean(autoHeight))}
+      data-can-reopen={String(Boolean(onReopen))}
+      data-can-delete-closed={String(Boolean(canDeleteClosed))}
     >
       {adrs.map((a) => (
         <div key={a.id} data-testid={`row-${a.id}`}>
@@ -67,12 +113,24 @@ vi.mock("@/features/ea-delivery/AdrGrid", () => ({
           <button type="button" data-testid={`preview-${a.id}`} onClick={() => onPreview(a)} />
           <button type="button" data-testid={`dup-${a.id}`} onClick={() => onDuplicate(a)} />
           <button type="button" data-testid={`del-${a.id}`} onClick={() => onDelete(a)} />
+          <button type="button" data-testid={`reopen-${a.id}`} onClick={() => onReopen?.(a)} />
         </div>
       ))}
       <button type="button" data-testid="export-all" onClick={() => onExport(adrs)} />
       <button type="button" data-testid="export-none" onClick={() => onExport([])} />
+      {/* A selection holding a row the filters no longer show. */}
+      <button
+        type="button"
+        data-testid="export-with-hidden"
+        onClick={() => onExport([...adrs, { id: "hidden-row" } as ArchitectureDecision])}
+      />
       <button type="button" data-testid="quick" onClick={() => onQuickFilterChange("sso")} />
       <button type="button" data-testid="grid-freeze" onClick={() => onFrozenColumnsChange?.(["title"])} />
+      <button
+        type="button"
+        data-testid="grid-resize"
+        onClick={() => onColumnWidthsChange?.({ ...columnWidths, title: 333 })}
+      />
     </div>
   ),
 }));
@@ -81,7 +139,7 @@ vi.mock("@/features/ea-delivery/AdrFilterSidebar", async () => {
   const actual = await vi.importActual<typeof import("@/features/ea-delivery/AdrFilterSidebar")>(
     "@/features/ea-delivery/AdrFilterSidebar",
   );
-  type Filters = import("@/features/ea-delivery/AdrFilterSidebar").AdrFilters;
+  type Filters = import("@/features/ea-delivery/adrRegisterFilters").AdrFilters;
   return {
     ...actual,
     default: ({
@@ -101,6 +159,8 @@ vi.mock("@/features/ea-delivery/AdrFilterSidebar", async () => {
       columnOrder,
       onColumnOrderChange,
       extensionColumns,
+      hasCustomColumnWidths,
+      onResetColumnWidths,
     }: {
       filters: Filters;
       onFiltersChange: (f: Filters) => void;
@@ -118,6 +178,8 @@ vi.mock("@/features/ea-delivery/AdrFilterSidebar", async () => {
       columnOrder: string[];
       onColumnOrderChange: (next: string[]) => void;
       extensionColumns: { colId: string; label: string }[];
+      hasCustomColumnWidths?: boolean;
+      onResetColumnWidths?: () => void;
     }) => (
       <div
         data-testid="adr-sidebar"
@@ -126,11 +188,14 @@ vi.mock("@/features/ea-delivery/AdrFilterSidebar", async () => {
         data-types={JSON.stringify(availableCardTypes)}
         data-cards={JSON.stringify(availableLinkedCards)}
         data-signatories={JSON.stringify(availableSignatories)}
+        data-filters={JSON.stringify(filters)}
         data-hidden={[...hiddenColumns].join(",")}
         data-frozen={[...frozenColumns].join(",")}
         data-order={columnOrder.join(",")}
         data-ext={JSON.stringify(extensionColumns)}
+        data-custom-widths={String(hasCustomColumnWidths)}
       >
+        <button type="button" data-testid="reset-widths" onClick={() => onResetColumnWidths?.()} />
         <button type="button" data-testid="toggle-collapse" onClick={onToggleCollapse} />
         <button type="button" data-testid="set-width" onClick={() => onWidthChange(320)} />
         <button type="button" data-testid="hide-decision" onClick={() => onHiddenColumnsChange(new Set(["decision"]))} />
@@ -169,6 +234,7 @@ import i18n from "@/i18n";
 import { registerExtension, resetExtensionHost, UI_SDK_VERSION } from "@/lib/extensionHost";
 import { ADR_GRID_LS_KEY } from "@/features/ea-delivery/adrGridPrefs";
 import { exportAdrsToDocx } from "@/features/ea-delivery/adrExport";
+import { exportAdrsToXlsx } from "@/features/ea-delivery/adrSpreadsheet";
 import DecisionsPanel from "./DecisionsPanel";
 
 // A type the metamodel does not know is drawn in the theme's secondary text grey.
@@ -260,6 +326,7 @@ beforeEach(() => {
   resetExtensionHost();
   localStorage.clear();
   vi.mocked(exportAdrsToDocx).mockClear();
+  vi.mocked(exportAdrsToXlsx).mockClear();
   confirmSpy = installConfirm(true);
   mockApi.on("get", "/adr", ADRS);
 });
@@ -433,6 +500,58 @@ describe("DecisionsPanel — row actions", () => {
   });
 });
 
+describe("DecisionsPanel — closed decisions", () => {
+  const CLOSED = makeAdr({
+    id: "a9",
+    outcome: { kind: "withdrawn", at: "2026-11-27T10:00:00Z", by: null, note: null },
+  });
+
+  it("hides closed decisions until Show closed is on", async () => {
+    mockApi.on("get", "/adr", [...ADRS, CLOSED]);
+    const { user } = renderPanel();
+    await waitFor(() => expect(gridIds()).toBe("a1,a2,a3"));
+    await applyFilters(user, { showClosed: true });
+    expect(gridIds()).toBe("a1,a2,a3,a9");
+    await applyFilters(user, { showClosed: false, outcomes: ["withdrawn"] });
+    expect(gridIds()).toBe("a9");
+  });
+
+  it("offers Reopen to adr.manage and Delete on a closed row to adr.delete", async () => {
+    const { unmount } = renderPanel(userWith("adr.view"));
+    await waitFor(() => expect(gridIds()).toBe("a1,a2,a3"));
+    expect(grid()).toHaveAttribute("data-can-reopen", "false");
+    expect(grid()).toHaveAttribute("data-can-delete-closed", "false");
+    unmount();
+    renderPanel(userWith("adr.view", "adr.manage", "adr.delete"));
+    await waitFor(() => expect(gridIds()).toBe("a1,a2,a3"));
+    expect(grid()).toHaveAttribute("data-can-reopen", "true");
+    expect(grid()).toHaveAttribute("data-can-delete-closed", "true");
+  });
+
+  it("reopens a closed decision and shows the reply in its row", async () => {
+    mockApi.on("get", "/adr", [...ADRS, CLOSED]);
+    mockApi.on("post", "/adr/a9/reopen", { ...CLOSED, outcome: null });
+    const { user } = renderPanel(userWith("adr.view", "adr.manage"));
+    await waitFor(() => expect(gridIds()).toBe("a1,a2,a3"));
+    await applyFilters(user, { showClosed: true });
+    await user.click(screen.getByTestId("reopen-a9"));
+    await waitFor(() => expect(mockApi.callsOf("post", "/adr/a9/reopen")).toHaveLength(1));
+    // No longer closed: shown with "Show closed" off.
+    await applyFilters(user, { showClosed: false });
+    await waitFor(() => expect(gridIds()).toBe("a1,a2,a3,a9"));
+  });
+
+  it("shows the error when a reopen is refused", async () => {
+    mockApi.on("get", "/adr", [...ADRS, CLOSED]);
+    mockApi.fail("post", "/adr/a9/reopen", 409);
+    const { user } = renderPanel(userWith("adr.view", "adr.manage"));
+    await waitFor(() => expect(gridIds()).toBe("a1,a2,a3"));
+    await applyFilters(user, { showClosed: true });
+    await user.click(screen.getByTestId("reopen-a9"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("POST /adr/a9/reopen failed");
+  });
+});
+
 describe("DecisionsPanel — filtering", () => {
   it("filters by status, card type and linked card", async () => {
     const { user } = renderPanel();
@@ -544,6 +663,94 @@ describe("DecisionsPanel — column prefs", () => {
   });
 });
 
+describe("DecisionsPanel — column widths (#1514)", () => {
+  const prefs = () => JSON.parse(localStorage.getItem(ADR_GRID_LS_KEY) ?? "{}");
+  const gridWidths = () => JSON.parse(grid().getAttribute("data-widths") ?? "null");
+
+  it("starts with no widths and no Reset widths when nothing is stored", async () => {
+    renderPanel();
+    await waitFor(() => expect(gridIds()).toBe("a1,a2,a3"));
+    expect(gridWidths()).toEqual({});
+    expect(sidebar()).toHaveAttribute("data-custom-widths", "false");
+  });
+
+  it("seeds the widths from a legacy column-state snapshot, skipping flexing and unsized columns", async () => {
+    localStorage.setItem(
+      ADR_GRID_LS_KEY,
+      JSON.stringify({
+        columnState: [
+          { colId: "reference", width: 210, sort: "asc" },
+          { colId: "title", width: 412, flex: 1 },
+          { colId: "status", width: null },
+          { colId: null, width: 90 },
+          { colId: "ext-vs-savings", width: 175 },
+        ],
+      }),
+    );
+    renderPanel();
+    await waitFor(() => expect(gridIds()).toBe("a1,a2,a3"));
+    expect(gridWidths()).toEqual({ reference: 210, "ext-vs-savings": 175 });
+    expect(sidebar()).toHaveAttribute("data-custom-widths", "true");
+  });
+
+  it("prefers a stored widths map over the snapshot, dropping malformed entries", async () => {
+    localStorage.setItem(
+      ADR_GRID_LS_KEY,
+      JSON.stringify({
+        columnWidths: { title: 333, status: "wide", created: -4 },
+        columnState: [{ colId: "reference", width: 210 }],
+      }),
+    );
+    renderPanel();
+    await waitFor(() => expect(gridIds()).toBe("a1,a2,a3"));
+    expect(gridWidths()).toEqual({ title: 333 });
+  });
+
+  it("keeps an emptied widths map rather than falling back to the snapshot", async () => {
+    localStorage.setItem(
+      ADR_GRID_LS_KEY,
+      JSON.stringify({ columnWidths: {}, columnState: [{ colId: "reference", width: 210 }] }),
+    );
+    renderPanel();
+    await waitFor(() => expect(gridIds()).toBe("a1,a2,a3"));
+    expect(gridWidths()).toEqual({});
+    expect(sidebar()).toHaveAttribute("data-custom-widths", "false");
+  });
+
+  it("stores a grid resize beside the grid's own snapshot and filter model, and resets it from the sidebar", async () => {
+    const columnState = [{ colId: "title", sort: "desc" }];
+    const columnFilterModel = { title: { filterType: "text", type: "contains", filter: "x" } };
+    localStorage.setItem(
+      ADR_GRID_LS_KEY,
+      JSON.stringify({ columnState, columnFilterModel, hiddenColumns: ["signed"], groupBy: "status" }),
+    );
+    const { user } = renderPanel();
+    await waitFor(() => expect(gridIds()).toBe("a1,a2,a3"));
+
+    await user.click(screen.getByTestId("grid-resize"));
+    expect(gridWidths()).toEqual({ title: 333 });
+    expect(sidebar()).toHaveAttribute("data-custom-widths", "true");
+    expect(prefs()).toEqual({
+      columnState,
+      columnFilterModel,
+      hiddenColumns: ["signed"],
+      groupBy: "status",
+      columnWidths: { title: 333 },
+    });
+
+    await user.click(screen.getByTestId("reset-widths"));
+    expect(gridWidths()).toEqual({});
+    expect(sidebar()).toHaveAttribute("data-custom-widths", "false");
+    expect(prefs()).toEqual({
+      columnState,
+      columnFilterModel,
+      hiddenColumns: ["signed"],
+      groupBy: "status",
+      columnWidths: {},
+    });
+  });
+});
+
 describe("DecisionsPanel — first paint and defaults", () => {
   it("paints a spinner, not the grid, before the decisions are fetched", () => {
     const html = renderToStaticMarkup(wrapWithProviders(<DecisionsPanel />, { route: "/grc" }));
@@ -650,6 +857,7 @@ describe("DecisionsPanel — date bounds", () => {
       created_at: "2026-04-01",
       updated_at: "2026-04-02",
       signed_at: "2026-04-03",
+      decided_on: "2025-11-20",
     }),
     makeAdr({
       id: "b2",
@@ -657,11 +865,23 @@ describe("DecisionsPanel — date bounds", () => {
       created_at: "2026-04-10T23:59:59",
       updated_at: "2026-04-11T23:59:59",
       signed_at: "2026-04-12T23:59:59",
+      decided_on: "2026-04-12",
     }),
   ];
 
   beforeEach(() => {
     mockApi.on("get", "/adr", BOUNDARY);
+  });
+
+  it("filters on the decided date, both bounds inclusive", async () => {
+    const { user } = renderPanel();
+    await waitFor(() => expect(gridIds()).toBe("b1,b2"));
+    await applyFilters(user, { dateDecidedFrom: "2025-11-21" });
+    expect(gridIds()).toBe("b2");
+    await applyFilters(user, { dateDecidedFrom: "", dateDecidedTo: "2025-11-20" });
+    expect(gridIds()).toBe("b1");
+    await applyFilters(user, { dateDecidedFrom: "2026-04-12", dateDecidedTo: "2026-04-12" });
+    expect(gridIds()).toBe("b2");
   });
 
   it("includes a decision stamped exactly on a From date", async () => {
@@ -775,3 +995,171 @@ describe("DecisionsPanel — failures that are not API errors", () => {
     }
   });
 });
+
+describe("DecisionsPanel — spreadsheet export and import", () => {
+  const FULL = "/adr?include_content=true&include_earlier=false";
+
+  it("exports the rows the filters show, with their content, in on-screen order", async () => {
+    mockApi.on(
+      "get",
+      FULL,
+      [...ADRS].reverse().map((a) => ({ ...a, context: `<p>${a.id}</p>`, related_references: [] })),
+    );
+    const { user } = renderPanel();
+    await waitFor(() => expect(gridIds()).toBe("a1,a2,a3"));
+    await applyFilters(user, { statuses: ["signed", "in_review"] });
+    expect(gridIds()).toBe("a1,a3");
+
+    await user.click(screen.getByRole("button", { name: /^download Export$/ }));
+
+    await waitFor(() => expect(exportAdrsToXlsx).toHaveBeenCalledTimes(1));
+    const exported = vi.mocked(exportAdrsToXlsx).mock.calls[0][0];
+    expect(exported.map((a) => [a.id, a.context])).toEqual([
+      ["a1", "<p>a1</p>"],
+      ["a3", "<p>a3</p>"],
+    ]);
+    expect(mockApi.callsOf("get", FULL)).toHaveLength(1);
+    // The export is called before the button it re-enables has rendered.
+    await waitFor(() => expect(screen.getByRole("button", { name: /^download Export$/ })).toBeEnabled());
+  });
+
+  it("keeps a row the content fetch no longer returns rather than dropping it", async () => {
+    mockApi.on("get", FULL, [{ ...ADRS[0], context: "<p>full</p>" }]);
+    const { user } = renderPanel();
+    await waitFor(() => expect(gridIds()).toBe("a1,a2,a3"));
+    await user.click(screen.getByRole("button", { name: /^download Export$/ }));
+    await waitFor(() => expect(exportAdrsToXlsx).toHaveBeenCalledTimes(1));
+    const exported = vi.mocked(exportAdrsToXlsx).mock.calls[0][0];
+    expect(exported.map((a) => [a.id, a.context])).toEqual([
+      ["a1", "<p>full</p>"],
+      ["a2", null],
+      ["a3", null],
+    ]);
+  });
+
+  it("shows the error when the content cannot be fetched", async () => {
+    mockApi.fail("get", FULL, 500);
+    const { user } = renderPanel();
+    await waitFor(() => expect(gridIds()).toBe("a1,a2,a3"));
+    await user.click(screen.getByRole("button", { name: /^download Export$/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(`GET ${FULL} failed`);
+    expect(exportAdrsToXlsx).not.toHaveBeenCalled();
+  });
+
+  it("disables Export when the filters show nothing", async () => {
+    mockApi.on("get", "/adr", []);
+    renderPanel();
+    await waitFor(() => expect(gridIds()).toBe(""));
+    expect(screen.getByRole("button", { name: /^download Export$/ })).toBeDisabled();
+  });
+
+  it("offers Export to a reader but Import only to a user holding adr.manage", async () => {
+    renderPanel(userWith("adr.view"));
+    await waitFor(() => expect(gridIds()).toBe("a1,a2,a3"));
+    expect(screen.getByRole("button", { name: /^download Export$/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^upload Import$/ })).not.toBeInTheDocument();
+  });
+
+  it("opens the importer on the decisions endpoint and reloads the list when it completes", async () => {
+    const { user } = renderPanel(userWith("adr.view", "adr.manage"));
+    await waitFor(() => expect(gridIds()).toBe("a1,a2,a3"));
+    expect(screen.queryByTestId("import-dialog")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /^upload Import$/ }));
+    const dialog = screen.getByTestId("import-dialog");
+    expect(dialog).toHaveAttribute("data-endpoint", "/adr/bulk-import");
+    expect(dialog).toHaveAttribute("data-title", "Import architecture decisions");
+    expect(dialog.getAttribute("data-intro")).toMatch(/^Upload an \.xlsx file to create decision records/);
+    expect(dialog.getAttribute("data-skipped")).toMatch(/never changes an existing decision/);
+    expect(dialog).toHaveAttribute("data-has-parse", "true");
+    expect(dialog).toHaveAttribute("data-has-template", "true");
+
+    mockApi.on("get", "/adr", [ADRS[0]]);
+    await user.click(screen.getByTestId("import-complete"));
+    await waitFor(() => expect(gridIds()).toBe("a1"));
+    expect(mockApi.callsOf("get", "/adr")).toHaveLength(2);
+
+    await user.click(screen.getByTestId("import-close"));
+    expect(screen.queryByTestId("import-dialog")).not.toBeInTheDocument();
+  });
+});
+
+describe("DecisionsPanel — decision register", () => {
+  const REGISTER: ArchitectureDecision[] = [
+    makeAdr({ id: "r1", status: "signed", standing: "superseded", is_earlier_revision: true }),
+    makeAdr({ id: "r2", status: "signed", standing: "in_force", is_current: true }),
+    makeAdr({ id: "r3", status: "draft", standing: null }),
+    makeAdr({ id: "r4", status: "signed", standing: "amended" }),
+    makeAdr({ id: "r5", status: "signed", standing: "revoked" }),
+  ];
+
+  beforeEach(() => {
+    mockApi.on("get", "/adr", REGISTER);
+  });
+
+  it("loads the register once and starts with earlier revisions hidden", async () => {
+    renderPanel();
+    await waitFor(() => expect(gridIds()).toBe("r2,r3,r4,r5"));
+    expect(mockApi.callsOf("get", "/adr")).toHaveLength(1);
+    expect(JSON.parse(sidebar().getAttribute("data-filters")!)).toMatchObject({
+      standings: [],
+      showEarlierRevisions: false,
+    });
+  });
+
+  it("shows the earlier revisions when the switch is on, without fetching again", async () => {
+    const { user } = renderPanel();
+    await waitFor(() => expect(gridIds()).toBe("r2,r3,r4,r5"));
+    await applyFilters(user, { showEarlierRevisions: true });
+    expect(gridIds()).toBe("r1,r2,r3,r4,r5");
+    await applyFilters(user, { showEarlierRevisions: false });
+    expect(gridIds()).toBe("r2,r3,r4,r5");
+    expect(mockApi.callsOf("get", "/adr")).toHaveLength(1);
+  });
+
+  it("filters on standing, the In force preset and unsigned decisions", async () => {
+    const { user } = renderPanel();
+    await waitFor(() => expect(gridIds()).toBe("r2,r3,r4,r5"));
+    await applyFilters(user, { standings: ["in_force", "amended"] });
+    expect(gridIds()).toBe("r2,r4");
+    await applyFilters(user, { standings: ["none"] });
+    expect(gridIds()).toBe("r3");
+    await applyFilters(user, { standings: ["superseded"] });
+    expect(gridIds()).toBe("");
+    await applyFilters(user, { standings: ["superseded"], showEarlierRevisions: true });
+    expect(gridIds()).toBe("r1");
+  });
+
+  it("exports the sheet with the earlier revisions only when they are shown", async () => {
+    const withEarlier = "/adr?include_content=true&include_earlier=true";
+    const withoutEarlier = "/adr?include_content=true&include_earlier=false";
+    mockApi.on("get", withEarlier, REGISTER);
+    mockApi.on("get", withoutEarlier, REGISTER.slice(1));
+    const { user } = renderPanel();
+    await waitFor(() => expect(gridIds()).toBe("r2,r3,r4,r5"));
+
+    await user.click(screen.getByRole("button", { name: /^download Export$/ }));
+    await waitFor(() => expect(exportAdrsToXlsx).toHaveBeenCalledTimes(1));
+    expect(mockApi.callsOf("get", withoutEarlier)).toHaveLength(1);
+    expect(mockApi.callsOf("get", withEarlier)).toHaveLength(0);
+
+    await applyFilters(user, { showEarlierRevisions: true });
+    await user.click(screen.getByRole("button", { name: /^download Export$/ }));
+    await waitFor(() => expect(exportAdrsToXlsx).toHaveBeenCalledTimes(2));
+    expect(mockApi.callsOf("get", withEarlier)).toHaveLength(1);
+    const exported = vi.mocked(exportAdrsToXlsx).mock.calls[1][0];
+    expect(exported.map((a) => a.id)).toEqual(["r1", "r2", "r3", "r4", "r5"]);
+  });
+
+  it("exports to Word only the selected rows the filters still show", async () => {
+    mockApi.on("get", /^\/adr\/r\d$/, (p) => REGISTER.find((a) => p.endsWith(a.id)));
+    const { user } = renderPanel();
+    await waitFor(() => expect(gridIds()).toBe("r2,r3,r4,r5"));
+    await user.click(screen.getByTestId("export-with-hidden"));
+    await waitFor(() => expect(exportAdrsToDocx).toHaveBeenCalledTimes(1));
+    const exported = vi.mocked(exportAdrsToDocx).mock.calls[0][0];
+    expect(exported.map((a) => a.id)).toEqual(["r2", "r3", "r4", "r5"]);
+    expect(mockApi.callsOf("get", "/adr/hidden-row")).toHaveLength(0);
+  });
+});
+

@@ -78,11 +78,23 @@ def test_a_section_reports_at_most_fifty_errors_and_a_copy_of_its_reasons():
         "errors_total": 60,
         "skip_reasons": {"identical": 1},
         "references": {},
+        "notes": {},
     }
     report["skip_reasons"]["x"] = 1
     assert sr.skip_reasons == {"identical": 1}
     report["references"]["x"] = 1
     assert sr.references == {}
+    report["notes"]["x"] = 1
+    assert sr.notes == {}
+
+
+def test_a_section_tallies_its_notes_by_key():
+    sr = applier.SectionResult(sheet="Users")
+    sr.note("users_deactivated")
+    sr.note("users_deactivated", 2)
+    sr.note("other")
+    assert sr.notes == {"users_deactivated": 3, "other": 1}
+    assert sr.as_dict()["notes"] == {"users_deactivated": 3, "other": 1}
 
 
 def test_an_apply_result_totals_its_sections():
@@ -97,6 +109,7 @@ def test_an_apply_result_totals_its_sections():
     assert result.as_dict() == {
         "dry_run": True,
         "sections": [a.as_dict(), b.as_dict()],
+        "missing_extensions": [],
         "totals": {"created": 17, "updated": 34, "skipped": 3, "conflict": 68, "failed": 136},
     }
     assert applier.ApplyResult(dry_run=False).as_dict()["totals"] == {
@@ -502,16 +515,49 @@ async def test_imported_users_land_deactivated_with_safe_defaults(db):
     assert (sso.auth_provider, sso.locale, sso.display_name) == ("sso", "de", "S")
     assert counts(sr) == (3, 0, 2, 0, 2)
     assert sr.skip_reasons == {"user_exists": 2}
+    # Every created user is named as deactivated; a matched one is not (#1435).
+    assert sr.notes == {"users_deactivated": 3}
+
+
+async def test_a_dry_run_counts_the_users_it_would_create_deactivated(db):
+    await create_role(db, key="member", label="Member")
+    await create_user(db, email="here@test.com")
+    rows = [{"email": "here@test.com"}, {"email": "new@x.com"}]
+    sr = section()
+    await applier._apply_users(db, bundle(schema.SHEET_USERS, rows), sr, True)
+    assert sr.notes == {"users_deactivated": 1}
 
 
 # ── settings ────────────────────────────────────────────────────────────────
 
 
+_MAIL_RUNTIME = (
+    "EMAIL_METHOD",
+    "SMTP_HOST",
+    "SMTP_PORT",
+    "SMTP_USER",
+    "SMTP_FROM",
+    "SMTP_TLS",
+    "_app_base_url",
+    "EMAIL_OAUTH_TENANT_ID",
+    "EMAIL_OAUTH_CLIENT_ID",
+    "EMAIL_GRAPH_SENDER",
+)
+
+
 @pytest.fixture
 def runtime(monkeypatch):
-    applied = []
-    monkeypatch.setattr(applier, "apply_email_settings_to_runtime", applied.append)
-    return applied
+    """The running mail configuration, as a callable that reads it now.
+
+    An import used to push the bundle's mail settings onto it, in the preview
+    too; it must stay what it was. Every field is put back afterwards, so a
+    regression fails its own test and not the ones that run next.
+    """
+    from app.config import settings as app_config
+
+    for name in _MAIL_RUNTIME:
+        monkeypatch.setattr(app_config, name, getattr(app_config, name))
+    return lambda: {name: getattr(app_config, name) for name in _MAIL_RUNTIME}
 
 
 async def settings_row(db):
@@ -520,10 +566,27 @@ async def settings_row(db):
     ).scalar_one_or_none()
 
 
-async def test_settings_create_the_row_and_merge_without_secrets(db, runtime):
+# A bundle's mail settings as an instance before #1507 wrote them: every key
+# the runtime reads, none of them a secret.
+SOURCE_MAIL = {
+    "method": "graph_api",
+    "smtp_host": "mail.source.example",
+    "smtp_port": 2525,
+    "smtp_user": "source-user",
+    "smtp_from": "ea@source.example",
+    "smtp_tls": False,
+    "app_base_url": "https://ea.source.example",
+    "oauth_tenant_id": "source-tenant",
+    "oauth_client_id": "source-client",
+    "graph_sender": "ea@source.example",
+}
+
+
+async def test_settings_create_the_row_and_leave_the_mail_settings_alone(db, runtime):
+    before = runtime()
     rows = [
         {"key": "general_settings", "value": '{"theme": "dark"}'},
-        {"key": "email_settings", "value": '{"smtp_host": "mail", "smtp_password": "x"}'},
+        {"key": "email_settings", "value": json.dumps(SOURCE_MAIL)},
         {"key": "custom_logo_mime", "value": '"image/png"'},
         {"key": "custom_favicon_mime", "value": '"image/x-icon"'},
         {"value": '{"ignored": true}'},
@@ -533,15 +596,16 @@ async def test_settings_create_the_row_and_merge_without_secrets(db, runtime):
     await applier._apply_settings(db, bundle(schema.SHEET_SETTINGS, rows, assets), sr, False)
     row = await settings_row(db)
     assert row.general_settings == {"theme": "dark"}
-    assert row.email_settings == {"smtp_host": "mail"}
+    assert row.email_settings == {}
     assert (row.custom_logo_mime, row.custom_favicon_mime) == ("image/png", "image/x-icon")
     binaries = (await db.execute(select(AppSettings.custom_logo, AppSettings.custom_favicon))).one()
     assert tuple(binaries) == (b"LOGO", b"FAV")
-    assert runtime == [{"smtp_host": "mail"}]
-    assert counts(sr) == (0, 2, 0, 0, 0)
+    assert runtime() == before
+    assert counts(sr) == (0, 1, 0, 0, 0)
 
 
 async def test_unchanged_settings_are_skipped_and_the_runtime_is_left_alone(db, runtime):
+    before = runtime()
     db.add(
         AppSettings(
             id="default",
@@ -553,16 +617,17 @@ async def test_unchanged_settings_are_skipped_and_the_runtime_is_left_alone(db, 
     await db.flush()
     rows = [
         {"key": "general_settings", "value": '{"theme": "dark"}'},
-        {"key": "email_settings", "value": '{"smtp_host": "mail"}'},
+        {"key": "email_settings", "value": json.dumps(SOURCE_MAIL)},
         {"key": "custom_logo_mime", "value": ""},
     ]
     sr = section()
     await applier._apply_settings(db, bundle(schema.SHEET_SETTINGS, rows), sr, False)
     row = await settings_row(db)
     assert row.custom_logo_mime == "image/svg+xml"
-    assert runtime == []
-    assert counts(sr) == (0, 0, 2, 0, 0)
-    assert sr.skip_reasons == {"identical": 2}
+    assert row.email_settings == {"smtp_host": "mail"}
+    assert runtime() == before
+    assert counts(sr) == (0, 0, 1, 0, 0)
+    assert sr.skip_reasons == {"identical": 1}
 
 
 def settings_rows(general: dict, email: dict) -> list[dict]:
@@ -575,7 +640,9 @@ def settings_rows(general: dict, email: dict) -> list[dict]:
 async def test_a_bundle_cannot_plant_a_secret_on_a_fresh_instance(db, runtime):
     """Fixed in 2.157.3: the exporter strips secrets, the importer did not, so a
     hand-edited bundle wrote them — in plain text, or as another instance's
-    undecryptable ``enc:`` token."""
+    undecryptable ``enc:`` token. Since #1507 the blocks they sat in do not
+    land at all."""
+    before = runtime()
     general = {
         "theme": "dark",
         "sso": {"client_secret": "evil", "enabled": True},
@@ -599,39 +666,178 @@ async def test_a_bundle_cannot_plant_a_secret_on_a_fresh_instance(db, runtime):
     row = await settings_row(db)
     assert row.general_settings == {
         "theme": "dark",
-        "sso": {"enabled": True},
-        "ai": {"model": "m"},
         "ext.jira.project": "P",
         "ext.secret.mode": "an extension named secret",
     }
-    assert row.email_settings == {"smtp_host": "mail", "relay": {}}
-    assert runtime == [{"smtp_host": "mail", "relay": {}}]
-    assert counts(sr) == (0, 2, 0, 0, 0)
+    assert row.email_settings == {}
+    assert runtime() == before
+    assert counts(sr) == (0, 1, 0, 0, 0)
 
 
 async def test_an_import_keeps_the_target_s_own_secrets(db, runtime):
+    target_general = {
+        "sso": {"client_secret": "enc:mine", "client_id": "mine", "enabled": False},
+        "ext.jira.secret.token": "enc:mine-too",
+    }
+    target_email = {"smtp_password": "enc:pw", "smtp_host": "mine"}
     db.add(
         AppSettings(
             id="default",
-            general_settings={
-                "sso": {"client_secret": "enc:mine"},
-                "ext.jira.secret.token": "enc:mine-too",
-            },
-            email_settings={"smtp_password": "enc:pw"},
+            general_settings=json.loads(json.dumps(target_general)),
+            email_settings=dict(target_email),
         )
     )
     await db.flush()
-    general = {"sso": {"enabled": True}, "ext.jira.secret.token": "planted"}
+    general = {
+        "sso": {"enabled": True, "client_id": "theirs"},
+        "ext.jira.secret.token": "planted",
+    }
     email = {"smtp_host": "mail", "smtp_password": "evil"}
+    sr = section()
     await applier._apply_settings(
-        db, bundle(schema.SHEET_SETTINGS, settings_rows(general, email)), section(), False
+        db, bundle(schema.SHEET_SETTINGS, settings_rows(general, email)), sr, False
+    )
+    row = await settings_row(db)
+    assert row.general_settings == target_general
+    assert row.email_settings == target_email
+    assert counts(sr) == (0, 0, 1, 0, 0)
+
+
+# What an instance on 2.239.0 or earlier wrote into a bundle's general settings.
+SOURCE_GENERAL = {
+    "currency": "CHF",
+    "sso": {
+        "enabled": True,
+        "provider": "oidc",
+        "client_id": "source-client",
+        "issuer_url": "https://idp.source.example",
+        "authorization_endpoint": "https://idp.source.example/authorize",
+        "token_endpoint": "https://idp.source.example/token",
+        "jwks_uri": "https://idp.source.example/keys",
+        "role_claim": "groups",
+        "role_map": [{"value": "Everyone", "role": "admin"}],
+        "extra_scopes": "groups",
+    },
+    "ai": {
+        "enabled": True,
+        "providerType": "openai",
+        "providerUrl": "https://llm.source.example",
+        "model": "source-model",
+        "apiVersion": "2026-01",
+        "searchProvider": "duckduckgo",
+        "searchUrl": "",
+        "enabledTypes": ["Application", "ITComponent"],
+        "portfolioInsightsEnabled": True,
+    },
+    "mcp": {"enabled": True},
+    "registrationEnabled": True,
+    "updateCheck": {"latestVersion": "9.9.9", "notifiedVersion": "9.9.9"},
+    "extensionStoreCheck": {"knownKeys": ["source"]},
+    "lastAnnouncedVersion": "9.9.9",
+    "announcedFromVersion": "9.9.8",
+}
+
+
+async def test_an_older_bundle_does_not_change_how_the_target_signs_in_or_connects(db, runtime):
+    """#1507: a bundle exported before these settings stayed behind carries the
+    source's SSO client and endpoints, its AI provider, its mail server and its
+    access switches. The target keeps every one of its own; the workspace's
+    preferences, the two AI ones among them, still land."""
+    before = runtime()
+    target_general = {
+        "currency": "EUR",
+        "sso": {
+            "enabled": True,
+            "provider": "microsoft",
+            "client_id": "target-client",
+            "client_secret": "enc:target",
+            "tenant_id": "target-tenant",
+            "role_claim": "roles",
+            "role_map": [{"value": "EA-Admins", "role": "admin"}],
+        },
+        "ai": {
+            "enabled": False,
+            "providerType": "ollama",
+            "providerUrl": "http://ollama:11434",
+            "apiKey": "enc:target-key",
+            "model": "target-model",
+            "enabledTypes": ["Application"],
+            "portfolioInsightsEnabled": False,
+        },
+        "mcp": {"enabled": False},
+        "registrationEnabled": False,
+        "updateCheck": {"latestVersion": "2.238.0"},
+        "extensionStoreCheck": {"knownKeys": ["target"]},
+        "lastAnnouncedVersion": "2.238.0",
+        "announcedFromVersion": "2.237.0",
+    }
+    target_email = {
+        "method": "smtp_basic",
+        "smtp_host": "mail.target.example",
+        "smtp_password": "enc:target-pw",
+        "app_base_url": "https://ea.target.example",
+    }
+    db.add(
+        AppSettings(
+            id="default",
+            general_settings=json.loads(json.dumps(target_general)),
+            email_settings=dict(target_email),
+        )
+    )
+    await db.flush()
+
+    sr = section()
+    await applier._apply_settings(
+        db, bundle(schema.SHEET_SETTINGS, settings_rows(SOURCE_GENERAL, SOURCE_MAIL)), sr, False
     )
     row = await settings_row(db)
     assert row.general_settings == {
-        "sso": {"client_secret": "enc:mine", "enabled": True},
-        "ext.jira.secret.token": "enc:mine-too",
+        **target_general,
+        "currency": "CHF",
+        "ai": {
+            **target_general["ai"],
+            "enabledTypes": ["Application", "ITComponent"],
+            "portfolioInsightsEnabled": True,
+        },
     }
-    assert row.email_settings == {"smtp_password": "enc:pw", "smtp_host": "mail"}
+    assert row.email_settings == target_email
+    assert runtime() == before
+    assert counts(sr) == (0, 1, 0, 0, 0)
+
+
+async def test_an_older_bundle_configures_nothing_on_a_target_that_has_none(db, runtime):
+    """A new instance is configured by hand: no SSO block appears with the
+    source's client and no secret, no AI provider, no open registration."""
+    before = runtime()
+    sr = section()
+    await applier._apply_settings(
+        db, bundle(schema.SHEET_SETTINGS, settings_rows(SOURCE_GENERAL, SOURCE_MAIL)), sr, False
+    )
+    row = await settings_row(db)
+    assert row.general_settings == {
+        "currency": "CHF",
+        "ai": {"enabledTypes": ["Application", "ITComponent"], "portfolioInsightsEnabled": True},
+    }
+    assert row.email_settings == {}
+    assert runtime() == before
+    assert counts(sr) == (0, 1, 0, 0, 0)
+
+
+async def test_only_connection_settings_in_a_bundle_is_no_change_at_all(db, runtime):
+    """Nothing that travels differs, so the section reports a skip and not an
+    update the admin would look for in vain."""
+    db.add(AppSettings(id="default", general_settings={"currency": "CHF"}, email_settings={}))
+    await db.flush()
+    general = {k: v for k, v in SOURCE_GENERAL.items() if k != "ai"}
+    general["ai"] = {"enabled": True, "providerUrl": "https://llm.source.example"}
+    sr = section()
+    await applier._apply_settings(
+        db, bundle(schema.SHEET_SETTINGS, settings_rows(general, SOURCE_MAIL)), sr, False
+    )
+    row = await settings_row(db)
+    assert row.general_settings == {"currency": "CHF"}
+    assert counts(sr) == (0, 0, 1, 0, 0)
+    assert sr.skip_reasons == {"identical": 1}
 
 
 async def test_settings_that_are_not_objects_are_ignored(db, runtime):
@@ -876,8 +1082,8 @@ async def test_settings_keep_what_the_bundle_does_not_mention(db, runtime):
     await applier._apply_settings(db, bundle(schema.SHEET_SETTINGS, rows), sr, False)
     row = await settings_row(db)
     assert row.general_settings == {"theme": "light", "keep": 1}
-    assert row.email_settings == {"smtp_host": "new", "smtp_port": 25}
-    assert sr.updated == 5
+    assert row.email_settings == {"smtp_host": "old", "smtp_port": 25}
+    assert sr.updated == 4
 
 
 async def test_several_diagram_links_and_members_are_created(db, diagram_env):
@@ -908,3 +1114,289 @@ async def test_several_diagram_links_and_members_are_created(db, diagram_env):
         db, bundle(SHEET_DIAGRAM_GROUP_MEMBERS, member_rows), sr2
     )
     assert counts(sr2) == (2, 0, 0, 0, 0)
+
+
+# ── extension contributions survive a CardTypes import ──────────────────────
+# A row replaces fields_schema / subtypes / section_config whole. The shared
+# guard (`extensions/contribution_guard.py`) runs on the row before the
+# comparison, in preview and apply alike, so what an active extension
+# contributed here stays, a re-import is a no-op and the preview counts what
+# the apply writes. The heal after a real apply is only a fallback.
+
+IMPORT_EXT = "sample-ext"
+IMPORT_MANIFEST = {
+    "metamodel": {
+        "field_sections": [
+            {
+                "card_type": "Gadget",
+                "section": "Sample",
+                "fields": [{"key": "s1", "label": "S1", "type": "text"}],
+            }
+        ],
+        "subtypes": [{"card_type": "Gadget", "subtypes": [{"key": "sub", "label": "Sub"}]}],
+    }
+}
+CONTRIBUTED = {
+    "section": "Sample",
+    "ext": IMPORT_EXT,
+    "fields": [{"key": "s1", "label": "S1", "type": "text", "ext": IMPORT_EXT}],
+}
+ADMIN = {"section": "Core", "fields": [{"key": "c1", "label": "C1", "type": "text"}]}
+SUB = {"key": "sub", "label": "Sub", "ext": IMPORT_EXT}
+
+
+@pytest.fixture
+async def import_env(db, monkeypatch):
+    from app.models.extension import Extension
+    from app.services.extensions import field_contributions
+    from app.services.extensions.registry import extension_registry
+
+    extension_registry.clear()
+    db.add(
+        Extension(
+            key=IMPORT_EXT,
+            name="Sample",
+            version="1.0.0",
+            capabilities=["metamodel"],
+            manifest=IMPORT_MANIFEST,
+        )
+    )
+    ct = await create_card_type(
+        db,
+        key="Gadget",
+        label="Gadget",
+        fields_schema=json.loads(json.dumps([ADMIN, CONTRIBUTED])),
+        subtypes=[dict(SUB)],
+        section_config={"__order": ["custom:1", "relations", "custom:0"]},
+    )
+    healed: list = []
+    real_heal = field_contributions.heal_contributions
+
+    async def heal(session):
+        healed.append(await real_heal(session))
+        return healed[-1]
+
+    monkeypatch.setattr(field_contributions, "heal_contributions", heal)
+    await create_role(db, key="admin", label="Admin", permissions={"*": True})
+    user = await create_user(db, email="importer@test.com", role="admin")
+    yield SimpleNamespace(ct=ct, healed=healed, user=user)
+    extension_registry.clear()
+
+
+def type_row(fields_schema, **extra) -> dict:
+    row = {"key": "Gadget", "fields_schema": json.dumps(fields_schema)}
+    row.update({k: json.dumps(v) for k, v in extra.items()})
+    return row
+
+
+async def import_types(db, env, rows, *, dry_run: bool) -> applier.SectionResult:
+    result = await applier.apply_selected(
+        db,
+        bundle(schema.SHEET_CARD_TYPES, rows),
+        env.user,
+        sheets={schema.SHEET_CARD_TYPES},
+        dry_run=dry_run,
+    )
+    return result.sections[0]
+
+
+async def test_an_import_keeps_an_active_extensions_section_and_order(db, import_env):
+    rows = [
+        type_row(
+            [ADMIN],
+            subtypes=[],
+            section_config={"__order": ["relations", "custom:0"]},
+        )
+    ]
+    # Everything the row lacks is the active extension's: nothing to write.
+    preview = await import_types(db, import_env, rows, dry_run=True)
+    assert counts(preview) == (0, 0, 1, 0, 0)
+    await db.refresh(import_env.ct)
+    applied = await import_types(db, import_env, rows, dry_run=False)
+    assert counts(applied) == counts(preview)
+    ct = await card_type(db, "Gadget")
+    assert ct.fields_schema == [ADMIN, CONTRIBUTED]
+    assert ct.subtypes == [SUB]
+    assert ct.section_config == {"__order": ["custom:1", "relations", "custom:0"]}
+    # The guard kept everything: the fallback heal found nothing to do.
+    assert import_env.healed == [[]]
+
+
+async def test_a_restored_section_goes_back_where_the_stored_config_had_it(db, import_env):
+    """The restored section is placed from THIS instance's stored
+    ``section_config``: next to its stored neighbour (here below Relations,
+    where an admin dragged it — not the default ``before:relations``), and it
+    gets its own stored per-section entry back."""
+    import_env.ct.section_config = {
+        "__order": ["relations", "custom:0", "custom:1"],
+        "custom:1": {"defaultExpanded": False},
+    }
+    await db.flush()
+    rows = [type_row([ADMIN], section_config={"__order": ["relations", "custom:0"]})]
+    sr = await import_types(db, import_env, rows, dry_run=False)
+    assert counts(sr) == (0, 0, 1, 0, 0)
+    ct = await card_type(db, "Gadget")
+    assert ct.fields_schema == [ADMIN, CONTRIBUTED]
+    assert ct.section_config == {
+        "__order": ["relations", "custom:0", "custom:1"],
+        "custom:1": {"defaultExpanded": False},
+    }
+
+
+async def test_an_identical_bundle_imported_again_is_a_no_op(db, import_env):
+    relabelled = {"section": "Main", "fields": [{"key": "c1", "label": "Renamed", "type": "text"}]}
+    rows = [type_row([relabelled], section_config={"__order": ["relations", "custom:0"]})]
+    preview = await import_types(db, import_env, rows, dry_run=True)
+    assert counts(preview) == (0, 1, 0, 0, 0)
+    assert (await card_type(db, "Gadget")).fields_schema == [ADMIN, CONTRIBUTED]
+    first = await import_types(db, import_env, rows, dry_run=False)
+    assert counts(first) == counts(preview)
+    ct = await card_type(db, "Gadget")
+    assert ct.fields_schema == [relabelled, CONTRIBUTED]
+    assert ct.section_config == {"__order": ["custom:1", "relations", "custom:0"]}
+    second = await import_types(db, import_env, rows, dry_run=False)
+    assert counts(second) == (0, 0, 1, 0, 0)
+    assert second.skip_reasons == {"identical": 1}
+
+
+async def test_a_bundle_cannot_drop_or_mint_a_stamp(db, import_env):
+    unstamped = {"section": "Sample", "fields": [{"key": "s1", "label": "S1", "type": "text"}]}
+    claimed = {
+        "section": "Core",
+        "ext": "foreign-ext",
+        "fields": [{"key": "c1", "label": "C1", "type": "text", "ext": "foreign-ext"}],
+    }
+    sub = {"key": "sub", "label": "Sub"}
+    rows = [type_row([claimed, unstamped], subtypes=[sub])]
+    sr = await import_types(db, import_env, rows, dry_run=False)
+    assert counts(sr) == (0, 0, 1, 0, 0)
+    ct = await card_type(db, "Gadget")
+    assert ct.fields_schema == [ADMIN, CONTRIBUTED]
+    assert ct.subtypes == [SUB]
+
+
+async def test_a_stamped_key_new_to_this_instance_keeps_its_stamp(db, import_env):
+    foreign = {
+        "section": "Foreign",
+        "ext": "foreign-ext",
+        "fields": [{"key": "f1", "label": "F1", "type": "text", "ext": "foreign-ext"}],
+    }
+    foreign_sub = {"key": "fsub", "label": "F", "ext": "foreign-ext"}
+    rows = [type_row([ADMIN, CONTRIBUTED, foreign], subtypes=[SUB, foreign_sub])]
+    assert counts(await import_types(db, import_env, rows, dry_run=False)) == (0, 1, 0, 0, 0)
+    ct = await card_type(db, "Gadget")
+    assert ct.fields_schema == [ADMIN, CONTRIBUTED, foreign]
+    assert ct.subtypes == [SUB, foreign_sub]
+    assert counts(await import_types(db, import_env, rows, dry_run=False)) == (0, 0, 1, 0, 0)
+
+
+async def test_an_inactive_extensions_stamps_can_be_dropped_by_an_import(db, import_env):
+    import_env.ct.fields_schema = [
+        *import_env.ct.fields_schema,
+        {"section": "Leftover", "ext": "gone-ext", "fields": [{"key": "n", "label": "N"}]},
+    ]
+    await db.flush()
+    rows = [type_row([ADMIN, CONTRIBUTED])]
+    assert counts(await import_types(db, import_env, rows, dry_run=False)) == (0, 1, 0, 0, 0)
+    assert (await card_type(db, "Gadget")).fields_schema == [ADMIN, CONTRIBUTED]
+
+
+async def test_the_heal_is_isolated_from_the_import(db, import_env, monkeypatch):
+    """A raising extension in the fallback heal never fails the import."""
+    from app.services.extensions import field_contributions
+
+    async def broken(session, key, manifest):
+        raise RuntimeError("bad manifest")
+
+    monkeypatch.setattr(field_contributions, "apply_field_contributions", broken)
+    import_env.ct.fields_schema = [ADMIN]  # missing before the import
+    await db.flush()
+    sr = await import_types(db, import_env, [type_row([ADMIN])], dry_run=False)
+    assert counts(sr) == (0, 0, 1, 0, 0)
+    assert import_env.healed == [[]]
+    assert (await card_type(db, "Gadget")).fields_schema == [ADMIN]
+
+
+# A bundle may keep a stamp on a key new to this instance only as an ORPHAN
+# stamp (no such extension installed here). A stamp naming an extension that
+# IS installed here is kept only on what that extension's manifest contributes
+# to the type — on an existing type and on a type the import creates alike.
+FORGED = {
+    "section": "Forged",
+    "ext": IMPORT_EXT,
+    "fields": [{"key": "forged", "label": "F", "type": "text", "ext": IMPORT_EXT}],
+}
+FORGED_SUB = {"key": "fsub", "label": "F", "ext": IMPORT_EXT}
+ORPHAN = {
+    "section": "Foreign",
+    "ext": "foreign-ext",
+    "fields": [{"key": "f1", "label": "F1", "type": "text", "ext": "foreign-ext"}],
+}
+
+
+def unstamped(item):
+    out = {k: v for k, v in item.items() if k != "ext"}
+    if "fields" in out:
+        out["fields"] = [{k: v for k, v in f.items() if k != "ext"} for f in out["fields"]]
+    return out
+
+
+async def test_a_forged_stamp_of_an_installed_extension_is_stripped(db, import_env):
+    rows = [type_row([ADMIN, CONTRIBUTED, FORGED, ORPHAN], subtypes=[SUB, FORGED_SUB])]
+    assert counts(await import_types(db, import_env, rows, dry_run=False)) == (0, 1, 0, 0, 0)
+    ct = await card_type(db, "Gadget")
+    assert ct.fields_schema == [ADMIN, CONTRIBUTED, unstamped(FORGED), ORPHAN]
+    assert ct.subtypes == [SUB, unstamped(FORGED_SUB)]
+    assert counts(await import_types(db, import_env, rows, dry_run=False)) == (0, 0, 1, 0, 0)
+
+
+async def test_a_contributed_key_new_to_this_instance_keeps_its_stamp(db, import_env):
+    import_env.ct.fields_schema = [ADMIN]
+    import_env.ct.subtypes = []
+    await db.flush()
+    rows = [type_row([ADMIN, CONTRIBUTED], subtypes=[SUB])]
+    assert counts(await import_types(db, import_env, rows, dry_run=False)) == (0, 1, 0, 0, 0)
+    ct = await card_type(db, "Gadget")
+    assert ct.fields_schema == [ADMIN, CONTRIBUTED]
+    assert ct.subtypes == [SUB]
+
+
+async def test_a_new_type_takes_the_same_stamp_rule(db, import_env):
+    from sqlalchemy import select
+
+    from app.models.extension import Extension
+
+    ext = (await db.execute(select(Extension).where(Extension.key == IMPORT_EXT))).scalar_one()
+    widget_contribution = {
+        "card_type": "Widget",
+        "section": "Sample",
+        "fields": [{"key": "s1", "label": "S1", "type": "text"}],
+    }
+    ext.manifest = {
+        "metamodel": {
+            "field_sections": [
+                *IMPORT_MANIFEST["metamodel"]["field_sections"],
+                widget_contribution,
+            ],
+            "subtypes": [{"card_type": "Widget", "subtypes": [{"key": "sub", "label": "Sub"}]}],
+        }
+    }
+    await db.flush()
+    flagged = {
+        **CONTRIBUTED,
+        "ext_protected": True,
+        "fields": [{**CONTRIBUTED["fields"][0], "ext_locked": True}],
+    }
+    row = {
+        "key": "Widget",
+        "label": "Widget",
+        "fields_schema": json.dumps([flagged, FORGED, ORPHAN]),
+        "subtypes": json.dumps([SUB, FORGED_SUB]),
+    }
+    sr = await import_types(db, import_env, [row], dry_run=False)
+    assert counts(sr)[0] == 1
+    ct = await card_type(db, "Widget")
+    assert ct.fields_schema == [CONTRIBUTED, unstamped(FORGED), ORPHAN]
+    assert ct.subtypes == [SUB, unstamped(FORGED_SUB)]
+    again = await import_types(db, import_env, [row], dry_run=False)
+    assert counts(again) == (0, 0, 1, 0, 0)

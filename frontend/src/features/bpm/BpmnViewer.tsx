@@ -2,6 +2,8 @@
  * BpmnViewer — Read-only BPMN viewer embedded in ProcessFlowTab.
  * Uses bpmn-js NavigatedViewer for smaller bundle.
  * Click element to see details in popover. Color overlay for automation.
+ * Pools and lanes get link dots in their header band but no popover
+ * (`opensElementPopover`).
  *
  * A step's linked cards show on the canvas as one coloured dot per card type
  * under the step's name (`linkDots.ts`, shared with the editor) — never as
@@ -15,6 +17,9 @@ import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
 import LinkifiedText from "@/components/LinkifiedText";
 import ElementTypeChip from "./ElementTypeChip";
+import InheritedOrgChips from "./InheritedOrgChips";
+import type { InheritedOrgLike } from "@/types";
+import { isLaneType } from "./elementTypes";
 import Popover from "@mui/material/Popover";
 import Chip from "@mui/material/Chip";
 import MaterialSymbol from "@/components/MaterialSymbol";
@@ -24,6 +29,7 @@ import type { LinkKind } from "./calledProcess";
 import {
   LINK_DOTS_OVERLAY_TYPE,
   LINK_TYPE_COLORS,
+  elementLinkTitles,
   escapeHtml,
   linkDotPlacement,
   linkDotsFor,
@@ -36,6 +42,7 @@ export { escapeHtml };
 import "bpmn-js/dist/assets/diagram-js.css";
 import "bpmn-js/dist/assets/bpmn-js.css";
 import "bpmn-js/dist/assets/bpmn-font/css/bpmn-embedded.css";
+import { useReadableColor } from "@/hooks/useReadableColor";
 
 /**
  * The subset of a process element this viewer actually reads.
@@ -63,6 +70,20 @@ export interface BpmnViewerElement {
   business_process_id?: string | null;
   business_process_name?: string | null;
   organizations?: { id: string; name: string }[];
+  /** Organizations inherited from the nearest linked pool or lane. A portal
+   *  carries names (and the container's name) only, no ids. */
+  inherited_organizations?: InheritedOrgLike[];
+}
+
+/**
+ * Whether clicking `element` opens the details popover. A pool or lane is
+ * drawn for its link dots but opens nothing: a lane fills its pool, so nearly
+ * every click on the diagram's background lands on one, and a popover there
+ * would fire on every stray click. An element the payload does not list
+ * (a sequence flow, the root) opens nothing either.
+ */
+export function opensElementPopover(element: BpmnViewerElement | null | undefined): boolean {
+  return Boolean(element) && !isLaneType(element!.element_type);
 }
 
 /**
@@ -100,6 +121,7 @@ export default function BpmnViewer({
 }: Props) {
   const { t } = useTranslation(["bpm", "common"]);
   const navigate = useNavigate();
+  const readable = useReadableColor();
   const dotColors = useMemo(() => ({ ...LINK_TYPE_COLORS, ...typeColors }), [typeColors]);
   const containerRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<any>(null);
@@ -151,16 +173,7 @@ export default function BpmnViewer({
             // the popover. A kind is linked when the payload names a card for
             // it; the portal payload carries names and no ids, so names are
             // the one signal both hosts share.
-            const dots = linkDotsFor(
-              {
-                process: el.business_process_name,
-                application: el.application_name,
-                data_object: el.data_object_name,
-                it_component: el.it_component_name,
-                organization: (el.organizations ?? []).map((o) => o.name).join(", "),
-              },
-              dotColors,
-            );
+            const dots = linkDotsFor(elementLinkTitles(el), dotColors);
             const placement = linkDotPlacement(shape);
             const html = linkDotsHtml(dots, placement.width);
             if (html) {
@@ -182,7 +195,7 @@ export default function BpmnViewer({
           const id = e.element?.id;
           if (!id || !elements) return;
           const el = elements.find((x) => x.bpmn_element_id === id);
-          if (el) {
+          if (el && opensElementPopover(el)) {
             onElementClick?.(id);
             const gfx = elementRegistry.getGraphics(id);
             if (gfx) {
@@ -259,7 +272,7 @@ export default function BpmnViewer({
                   label={`${t("viewer.process")}: ${popover.element.business_process_name}`}
                   size="small"
                   variant="outlined"
-                  sx={{ borderColor: CALLED_PROCESS_COLOR, color: CALLED_PROCESS_COLOR }}
+                  sx={{ borderColor: readable(CALLED_PROCESS_COLOR), color: readable(CALLED_PROCESS_COLOR) }}
                   onClick={
                     popover.element.business_process_id
                       ? () => navigate(calledProcessPath(popover.element.business_process_id!))
@@ -270,6 +283,7 @@ export default function BpmnViewer({
               {(popover.element.organizations || []).map((org) => (
                 <Chip key={org.id} label={org.name} size="small" color="info" />
               ))}
+              <InheritedOrgChips organizations={popover.element.inherited_organizations} />
             </Box>
           </Box>
         )}

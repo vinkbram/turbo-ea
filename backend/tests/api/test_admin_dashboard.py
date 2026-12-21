@@ -202,6 +202,33 @@ class TestAdminDashboardReport:
         overdue = body["oldest_overdue_todos"][0]
         assert overdue["assignee_name"] == env["bob"].display_name
 
+    async def test_a_person_who_stays_signed_in_is_active_not_idle(self, client, db):
+        """#1537: the browser renews its session through ``/auth/refresh``;
+        someone whose last real sign-in was 100 days ago but who kept the app
+        open is active, not idle."""
+        await create_role(db, key="admin", permissions={"*": True})
+        await create_role(db, key="member", permissions=MEMBER_PERMISSIONS)
+        admin = await create_user(db, email="admin@test.com", role="admin")
+        stays = await create_user(db, email="stays@test.com", role="member")
+        now = datetime.now(timezone.utc)
+        admin.last_login = now
+        stays.last_login = now - timedelta(days=100)
+        await db.flush()
+        url = "/api/v1/reports/admin-dashboard"
+
+        before = (await client.get(url, headers=auth_headers(admin))).json()
+        assert before["kpis"]["active_users_30d"] == 1
+        assert "stays@test.com" in {u["email"] for u in before["idle_users"]}
+
+        refreshed = await client.post("/api/v1/auth/refresh", headers=auth_headers(stays))
+        assert refreshed.status_code == 200
+
+        resp = await client.get(url, headers=auth_headers(admin))
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["kpis"]["active_users_30d"] == 2
+        assert "stays@test.com" not in {u["email"] for u in body["idle_users"]}
+
 
 class TestAdminDashboardRecentActivity:
     async def test_recent_activity_keeps_ops_events(self, client, db):
@@ -346,3 +373,34 @@ class TestStakeholderDirectory:
         # Card types ordered by holders_count desc — Application (2) before
         # BusinessProcess (1).
         assert type_keys == ["Application", "BusinessProcess"]
+
+    async def test_roles_carry_their_description(self, client, db, env):
+        """The directory shows what each role means beside its name (#1351)."""
+        await create_stakeholder_role_def(
+            db,
+            card_type_key="Application",
+            key="contractOwner",
+            label="Contract Owner",
+            description="Signs and renews the vendor contract.",
+            sort_order=2,
+        )
+        a1 = await create_card(db, card_type="Application", name="A1", user_id=env["admin"].id)
+        db.add_all(
+            [
+                Stakeholder(card_id=a1.id, user_id=env["alice"].id, role="contractOwner"),
+                Stakeholder(card_id=a1.id, user_id=env["alice"].id, role="observer"),
+                Stakeholder(card_id=a1.id, user_id=env["alice"].id, role="ghost"),
+            ]
+        )
+        await db.flush()
+
+        resp = await client.get(
+            "/api/v1/reports/stakeholder-directory", headers=auth_headers(env["admin"])
+        )
+        assert resp.status_code == 200
+        [app_node] = resp.json()["card_types"]
+        roles = {r["role_key"]: r for r in app_node["roles"]}
+        assert roles["contractOwner"]["role_description"] == "Signs and renews the vendor contract."
+        assert roles["observer"]["role_description"] is None
+        # A role with no definition left keeps the key and no description.
+        assert roles["ghost"]["role_description"] is None

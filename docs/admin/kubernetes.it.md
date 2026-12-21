@@ -96,6 +96,7 @@ L'elenco completo e commentato è nel [`values.yaml`](https://github.com/vincent
 | `backend.persistence.*` | Il volume `/app/data`: `size`, `storageClass` oppure `existingClaim` per portarne uno vostro. Conservato con `helm uninstall`. |
 | `backend.extraEnv` / `extraEnvFrom` | Qualsiasi variabile backend della configurazione Compose: `SMTP_*`, `TURBO_EA_PROXY_AUTH_*`, `NVD_API_KEY`, `EXTENSION_*`. |
 | `ai.providerUrl` / `ai.model` | Endpoint LLM esterno per i suggerimenti IA. |
+| `customLanguages.catalogueUrl` | La libreria di lingue della community elencata in [Lingue personalizzate](custom-languages.md#installing-a-language-from-the-community-library). `""` la disattiva, come in un cluster isolato da internet. |
 | `mcp.enabled` | Distribuire il server MCP su `<publicUrl>/mcp`. |
 | `ingress.*` | Classe, annotazioni, TLS. Gli host valgono per impostazione predefinita l'host di `publicUrl`, percorso `/`. |
 | `frontend.replicaCount` / `nginx.replicaCount`, `autoscaling`, `pdb` | Scalabilità dei livelli senza stato. |
@@ -141,6 +142,8 @@ Due limiti sono impostati sull'nginx di bordo ma vanno alzati **anche** sul cont
 
 2 GB è ciò che accetta l'nginx di frontiera; un load balancer o un WAF a monte può limitare ulteriormente una richiesta, e il backend richiede circa il doppio della dimensione del bundle in spazio temporaneo (il caricamento viene scritto in `/tmp`, poi in `data/workspace_transfers/`). Provate un import con la dimensione reale del vostro bundle prima di farci affidamento.
 
+Le intestazioni delle richieste sono un terzo limite. Turbo EA invia elenchi di ID delle card nell'URL, quindi la sua riga di richiesta più lunga è appena sotto gli 8 KB, e un proxy di accesso vi aggiunge cookie e intestazioni di token. L'nginx di bordo accetta entrambi insieme. Il valore predefinito di ingress-nginx è sufficiente finché non interviene un proxy di questo tipo; in tal caso imposta `large-client-header-buffers: "4 16k"` nella ConfigMap del controller — è un'impostazione valida per l'intero controller, non un'annotazione dell'Ingress.
+
 Per TLS, o un blocco `tls:` di cert-manager sull'Ingress, oppure il certificato gestito del cloud (ACM, ManagedCertificate di GKE) con TLS sul bilanciatore. Nel cluster il traffico verso nginx è HTTP semplice; è un `publicUrl` che inizia con `https://` a rendere `secure` il cookie.
 
 **Mantenete privato l'Ingress.** Turbo EA non ha bisogno di essere raggiungibile da Internet (vedere [Esposizione in rete](../getting-started/setup.md)). Su **EKS** impostate `alb.ingress.kubernetes.io/scheme: internal`, come fa l'esempio AWS più sotto; il controller colloca quindi l'ALB nelle subnet con il tag `kubernetes.io/role/internal-elb`. Su **GKE** usate la classe di Ingress `gce-internal`, che crea un Application Load Balancer interno e richiede una subnet solo proxy nella regione. Con l'**application routing di AKS** create un `NginxIngressController` le cui `loadBalancerAnnotations` impostano `service.beta.kubernetes.io/azure-load-balancer-internal: "true"` e puntate l'Ingress sulla sua classe. Gli utenti raggiungono quindi il nome host tramite la vostra VPN o il vostro gateway di accesso zero-trust.
@@ -156,7 +159,7 @@ Le migrazioni girano all'avvio del nuovo pod backend, esattamente come in Compos
 
 ## Hardening
 
-Ogni container gira come uid 1000 con file system radice in sola lettura, senza capability, senza escalation di privilegi e con il profilo seccomp `RuntimeDefault`; il token della ServiceAccount non viene montato. Ciò soddisfa da subito il Pod Security Standard *restricted*. `networkPolicy.enabled: true` aggiunge policy di rifiuto predefinito tra i livelli (impostate `networkPolicy.ingressController` sull'etichetta di namespace del vostro controller); le regole di egress sono opzionali perché il backend parla anche con lo store delle estensioni, endoflife.date, l'NVD, il vostro server SMTP e il vostro endpoint LLM. I controller di ammissione che verificano le firme possono vincolare immagini e chart all'identità cosign indicata sopra.
+Ogni container gira come uid 1000 con file system radice in sola lettura, senza capability, senza escalation di privilegi e con il profilo seccomp `RuntimeDefault`; il token della ServiceAccount non viene montato. Ciò soddisfa da subito il Pod Security Standard *restricted*. `networkPolicy.enabled: true` aggiunge policy di rifiuto predefinito tra i livelli (impostate `networkPolicy.ingressController` sull'etichetta di namespace del vostro controller); le regole di egress sono opzionali perché il backend parla anche con lo store delle estensioni, endoflife.date, l'NVD, la libreria di lingue della community (raw.githubusercontent.com), il vostro server SMTP e il vostro endpoint LLM. I controller di ammissione che verificano le firme possono vincolare immagini e chart all'identità cosign indicata sopra.
 
 ## AWS (EKS)
 
@@ -284,3 +287,4 @@ Azure Container Apps, Google Cloud Run e AWS ECS Fargate eseguono le stesse imma
 | L'importazione dell'area di lavoro fallisce a pochi megabyte | È il limite di body dell'ingress controller, non quello di nginx: vedere la tabella in *Ingress e TLS*. |
 | Gli aggiornamenti in tempo reale si fermano dopo un intervallo fisso | L'idle o request timeout del bilanciatore chiude il flusso di eventi; alzatelo secondo la stessa tabella. Il browser si riconnette, nulla va perso, ma l'intervallo di riconnessione appare come un ritardo. |
 | Le estensioni spariscono dopo un riavvio | `backend.persistence.enabled` è `false`, oppure il PVC è stato eliminato. |
+| Un'esportazione dell'Inventario non riesce con *Bad Request* / *HTTP 400*, oppure la scheda di rete del browser mostra `400 Request Header Or Cookie Too Large` o `414` | Un proxy ha rifiutato le intestazioni della richiesta: un lungo elenco di ID delle card nell'URL più i cookie e le intestazioni di token di un proxy di accesso. Passa alla versione 2.217.1 o successiva, il cui nginx di bordo accetta entrambi; se la risposta arriva dall'ingress controller, aumenta i suoi buffer delle intestazioni — vedi *Ingress e TLS*. |

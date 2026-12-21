@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
@@ -7,7 +7,6 @@ import Button from "@mui/material/Button";
 import Card from "@mui/material/Card";
 import CardContent from "@mui/material/CardContent";
 import Chip from "@mui/material/Chip";
-import Checkbox from "@mui/material/Checkbox";
 import IconButton from "@mui/material/IconButton";
 import Dialog from "@mui/material/Dialog";
 import DialogTitle from "@mui/material/DialogTitle";
@@ -21,11 +20,6 @@ import Switch from "@mui/material/Switch";
 import Alert from "@mui/material/Alert";
 import Tooltip from "@mui/material/Tooltip";
 import Divider from "@mui/material/Divider";
-import Table from "@mui/material/Table";
-import TableHead from "@mui/material/TableHead";
-import TableBody from "@mui/material/TableBody";
-import TableRow from "@mui/material/TableRow";
-import TableCell from "@mui/material/TableCell";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import TagPicker from "@/components/TagPicker";
 import { api } from "@/api/client";
@@ -35,6 +29,7 @@ import {
   useTypeLabel,
   useRelationLabel,
   useFieldLabel,
+  useResolveLabel,
   useSubtypeLabel,
 } from "@/hooks/useResolveLabel";
 import { usePpmEnabled } from "@/hooks/usePpmEnabled";
@@ -43,14 +38,38 @@ import { useBpmEnabled } from "@/hooks/useBpmEnabled";
 import CardFilterSection from "@/features/reports/CardFilterSection";
 import {
   EMPTY_CARD_FILTERS,
+  clearCardFilterValues,
   type CardFilterValue,
   type FilterMember,
 } from "@/features/reports/cardFilters";
 import type { RelTypeDef, TagGroupDef } from "@/features/reports/portfolioHelpers";
 import { useCardFilterOptions } from "@/features/reports/useCardFilterOptions";
+import { useStakeholderFilterFacets } from "@/features/reports/useStakeholderFilterFacets";
+import type {
+  StakeholderHolders,
+  StakeholderPerson,
+  StakeholderRoleDef,
+} from "@/lib/stakeholderFilters";
+import { unshownStakeholderPicks as unshownPicks } from "@/lib/stakeholderFilters";
+import { picksSelfAssignableRole } from "@/lib/stakeholderRoles";
 import type { WebPortal, TagGroup, PortalView, PpmGroupOption } from "@/types";
-import { legacyTagsSpanGroups, portalCardFilters, portalFiltersBody } from "./webPortalFilters";
+import {
+  canBeVisitorFilter,
+  eligibleVisitorFilters,
+  effectiveVisitorFilters,
+  hiddenStakeholderPresetRoles,
+  legacyTagsSpanGroups,
+  portalCardFilters,
+  portalFiltersBody,
+  storedVisitorFilters,
+  toggleVisitorFilters,
+  visitorFiltersBody,
+  type VisitorFilterInput,
+} from "./webPortalFilters";
+import PortalDisplayConfig from "./PortalDisplayConfig";
+import { fieldGroups, type DisplayGroup } from "./portalDisplayGroups";
 import { alpha, useTheme } from "@mui/material/styles";
+import { useReadableColor } from "@/hooks/useReadableColor";
 
 interface ToggleEntry {
   card: boolean;
@@ -90,6 +109,14 @@ interface FilterOptionsResponse {
   relation_types: RelTypeDef[];
   groupable_types: Record<string, FilterMember[]>;
   tag_groups: TagGroupDef[];
+  /**
+   * The Stakeholders row, only for an admin with `stakeholders.view` on the
+   * type: the type's roles, the people named, and who holds which role on
+   * the cards the admin may read. Absent otherwise: no Stakeholders row.
+   */
+  stakeholder_roles?: StakeholderRoleDef[];
+  stakeholder_people?: StakeholderPerson[];
+  stakeholder_holders?: StakeholderHolders;
 }
 
 function slugify(text: string): string {
@@ -102,6 +129,11 @@ function slugify(text: string): string {
 const EMPTY_REL_TYPES: RelTypeDef[] = [];
 const EMPTY_GROUPABLE: Record<string, FilterMember[]> = {};
 const EMPTY_TAG_GROUPS: TagGroupDef[] = [];
+const NO_HOLDER_ITEMS: { stakeholders?: StakeholderHolders }[] = [];
+const NO_LOCKED_FILTERS: ReadonlyMap<string, string> = new Map();
+// Stryker disable all: spacing is presentation; jsdom lays nothing out
+const OBSERVER_HINT_SX = { mt: 1 };
+// Stryker restore all
 
 export default function WebPortalsAdmin() {
   const theme = useTheme();
@@ -111,6 +143,7 @@ export default function WebPortalsAdmin() {
   const relLabel = useRelationLabel();
   const fieldLabel = useFieldLabel();
   const stLabel = useSubtypeLabel();
+  const rl = useResolveLabel();
 
   const BUILT_IN_PROPERTIES = BUILT_IN_PROPERTY_KEYS.map((key) => ({
     key,
@@ -140,6 +173,10 @@ export default function WebPortalsAdmin() {
   const [approvalStatuses, setApprovalStatuses] = useState<string[]>([]);
   const [tagGroups, setTagGroups] = useState<TagGroup[]>([]);
   const [showLogo, setShowLogo] = useState(true);
+  // The visitor filter column: the admin's list, or null while it follows the
+  // computed default; and whether visitors may add more filters.
+  const [visitorFilters, setVisitorFilters] = useState<string[] | null>(null);
+  const [visitorCanAdd, setVisitorCanAdd] = useState(true);
   const [accessMode, setAccessMode] = useState<"public" | "sso">("public");
   const [view, setView] = useState<PortalView>("cards");
   const [ppmShowCosts, setPpmShowCosts] = useState(true);
@@ -203,6 +240,8 @@ export default function WebPortalsAdmin() {
     setCardFiltersCollapsed(false);
     setApprovalStatuses([]);
     setShowLogo(true);
+    setVisitorFilters(null);
+    setVisitorCanAdd(true);
     setAccessMode("public");
     setView("cards");
     setBpmShowElementLinks(false);
@@ -238,6 +277,8 @@ export default function WebPortalsAdmin() {
     setShowLogo(
       (portal.card_config as Record<string, unknown>)?.show_logo !== false
     );
+    setVisitorFilters(storedVisitorFilters(portal.card_config));
+    setVisitorCanAdd(portal.card_config?.visitor_can_add_filters !== false);
     setFilterSubtypes(
       ((portal.filters as Record<string, unknown>)?.subtypes as string[]) || []
     );
@@ -292,14 +333,91 @@ export default function WebPortalsAdmin() {
     filterOptionsPath,
     { keepPreviousData: false },
   );
-  const { relationOptions, relSubtypes, subtypeOptions, facetFields } = useCardFilterOptions({
+  const {
+    relationOptions,
+    relSubtypes,
+    subtypeOptions,
+    catalog: fieldCatalog,
+    kindByKey: conditionKinds,
+  } = useCardFilterOptions({
     cardTypeKey: filterOptionsPath ? cardType : "",
     relationTypes: filterOptions?.relation_types ?? EMPTY_REL_TYPES,
     groupableTypes: filterOptions?.groupable_types ?? EMPTY_GROUPABLE,
     includeDescendants: cardFilters.includeDescendants,
+    // A portal never filters on costs, whoever sets it up.
+    canViewCosts: false,
   });
-  const allFields =
-    selectedType?.fields_schema?.flatMap((s) => s.fields) || [];
+  // The Stakeholders row: the holders of every role as one item, which is
+  // all the facets need to offer "people who hold role R on cards of this type".
+  const holderItems = useMemo(
+    () =>
+      filterOptions?.stakeholder_holders
+        ? [{ stakeholders: filterOptions.stakeholder_holders }]
+        : NO_HOLDER_ITEMS,
+    [filterOptions],
+  );
+  const { facets: stakeholderFacets } = useStakeholderFilterFacets({
+    roles: filterOptions?.stakeholder_roles,
+    people: filterOptions?.stakeholder_people,
+    items: holderItems,
+    picks: cardFilters.stakeholderFilters,
+  });
+  // `stakeholder_roles` in the options is the server's word that this admin
+  // may see who is assigned to the type, and so set the stakeholder preset.
+  // Unknown while the options load or after they failed: then nothing is
+  // said about the permission (`lockedVisitorFilters`).
+  const maySetStakeholders = !!filterOptions?.stakeholder_roles;
+  // The roles of a stored stakeholder preset the server did not show this
+  // admin (no permission to view who is assigned to the portal's type): the
+  // preset applies, cannot be changed here, and locks the view and card type.
+  const hiddenPresetRoles = hiddenStakeholderPresetRoles(editingPortal);
+  // Stored picks for roles the Stakeholders row has no facet for — a role
+  // archived since, or every role for an admin who may not see stakeholders.
+  // The published page still applies them, so they are never dropped quietly.
+  const unshownStakeholderPicks = useMemo(
+    () => unshownPicks(cardFilters.stakeholderFilters, stakeholderFacets),
+    [cardFilters.stakeholderFilters, stakeholderFacets],
+  );
+  const unshownRoleCount = Object.keys(unshownStakeholderPicks).length;
+  const unshownPickCount = Object.values(unshownStakeholderPicks).reduce(
+    (n, ids) => n + ids.length,
+    0,
+  );
+  const removeUnshownStakeholderPicks = () =>
+    setCardFilters((prev) => ({
+      ...prev,
+      stakeholderFilters: Object.fromEntries(
+        Object.entries(prev.stakeholderFilters).filter(
+          ([role]) => !Object.prototype.hasOwnProperty.call(unshownStakeholderPicks, role),
+        ),
+      ),
+    }));
+  // The visitor stakeholder filter publishes who holds each role: an admin
+  // who may not see that can untick it, never tick it where it was not. It
+  // counts as stored only on the portal's stored card type: on another type
+  // it would publish that type's people, so the server judges it new there.
+  const storedVisitorStakeholders =
+    !!editingPortal &&
+    editingPortal.card_type === cardType &&
+    storedVisitorFilters(editingPortal.card_config)?.includes("subscribers") === true;
+  // Why the box cannot be ticked now: the options are still loading (say
+  // nothing about the permission yet), they failed to load (no options once
+  // loading is over: the query keeps no previous data, so an error always
+  // leaves none), or the admin may not see stakeholders on this type.
+  const visitorStakeholderLock = maySetStakeholders || storedVisitorStakeholders
+    ? null
+    : filterOptionsLoading
+      ? t("webPortals.cardFiltersLoading")
+      : !filterOptions
+        ? t("webPortals.visitorStakeholderFilterUnavailable")
+        : t("webPortals.visitorStakeholderFilterNeedsPermission");
+  const lockedVisitorFilters = useMemo(
+    () =>
+      visitorStakeholderLock === null
+        ? NO_LOCKED_FILTERS
+        : new Map([["subscribers", visitorStakeholderLock]]),
+    [visitorStakeholderLock],
+  );
 
   // Relation types applicable to the selected card type
   // Since the API excludes hidden types, check that the other-end type exists in visible types
@@ -318,6 +436,17 @@ export default function WebPortalsAdmin() {
       )
     : [];
 
+  // What the visitor filter column reads: which rows can be a filter, and the
+  // default it is compared against (`defaultVisitorFilters`).
+  const visitorInput: VisitorFilterInput = {
+    subtypes: selectedType?.subtypes,
+    fieldsSchema: selectedType?.fields_schema ?? [],
+    relationKeys: applicableRelTypes.map((r) => r.key),
+    toggles,
+  };
+  const eligibleFilters = new Set(eligibleVisitorFilters(visitorInput));
+  const checkedFilters = new Set(effectiveVisitorFilters(visitorFilters, visitorInput));
+
   const getOtherTypeLabel = (rt: { source_type_key: string; target_type_key: string }) => {
     const otherKey =
       rt.source_type_key === cardType
@@ -325,6 +454,39 @@ export default function WebPortalsAdmin() {
         : rt.source_type_key;
     const tp = types.find((tp) => tp.key === otherKey);
     return tp ? typeLabel(tp) : otherKey;
+  };
+
+  // The Display configuration's groups: the built-in properties, each section
+  // of the card type with its fields, then the relation types.
+  const generalGroup: DisplayGroup = {
+    key: "general",
+    label: t("webPortals.generalProperties"),
+    rows: BUILT_IN_PROPERTIES.map((prop) => ({
+      key: prop.key,
+      label: prop.label,
+      defaultCard: DEFAULT_CARD[prop.key],
+      defaultDetail: DEFAULT_DETAIL[prop.key],
+      // Tags and stakeholders are the built-ins a visitor may filter on.
+      filterKey: prop.key === "tags" || prop.key === "subscribers" ? prop.key : undefined,
+    })),
+  };
+  const sectionGroups = fieldGroups(selectedType?.fields_schema ?? [], {
+    sectionLabel: (section) => rl(section.section, section.translations),
+    descriptionLabel: t("common:labels.description"),
+    fieldLabel,
+    canBeFilter: canBeVisitorFilter,
+  });
+  const relationGroup: DisplayGroup = {
+    key: "relations",
+    label: t("webPortals.relatedItems"),
+    rows: applicableRelTypes.map((rt) => ({
+      key: `rel:${rt.key}`,
+      label: getOtherTypeLabel(rt),
+      hint: rt.source_type_key === cardType ? relLabel(rt) : relLabel(rt, true),
+      defaultCard: false,
+      defaultDetail: false,
+      filterKey: `rel:${rt.key}`,
+    })),
   };
 
   const commitDomainInput = (raw: string): string[] => {
@@ -367,7 +529,17 @@ export default function WebPortalsAdmin() {
       : null;
     // `card_config` collapses to null when there is nothing in it — each board's
     // block has to count, or its switches silently vanish on save.
-    const hasCardConfig = hasToggles || !showLogo || ppmConfig !== null || bpmConfig !== null;
+    // Visitor filters belong to a card-list portal: the list only when it
+    // differs from the computed default, the switch only when off.
+    const visitorList = isBoard ? undefined : visitorFiltersBody(visitorFilters, visitorInput);
+    const visitorAddOff = !isBoard && !visitorCanAdd;
+    const hasCardConfig =
+      hasToggles ||
+      !showLogo ||
+      ppmConfig !== null ||
+      bpmConfig !== null ||
+      visitorList !== undefined ||
+      visitorAddOff;
     // Fold any un-committed text in the domain input into the list on save.
     const effectiveDomains =
       accessMode === "sso" && domainInput.trim()
@@ -392,12 +564,17 @@ export default function WebPortalsAdmin() {
         subtypes: filterSubtypes,
         tagIds: filterTagIds,
         approvalStatuses,
+        kindByKey: conditionKinds,
+        // The server keeps a preset it did not show this admin.
+        withholdStakeholders: hiddenPresetRoles > 0,
       }),
       card_config: hasCardConfig
         ? {
             ...(hasToggles ? { toggles } : {}),
             ...(ppmConfig ? { ppm: ppmConfig } : {}),
             ...(bpmConfig ? { bpm: bpmConfig } : {}),
+            ...(visitorList !== undefined ? { visitor_filters: visitorList } : {}),
+            ...(visitorAddOff ? { visitor_can_add_filters: false } : {}),
             show_logo: showLogo,
           }
         : null,
@@ -442,6 +619,7 @@ export default function WebPortalsAdmin() {
     return ct ? typeLabel(ct) : key;
   };
 
+  const readable = useReadableColor();
   const getTypeColor = (key: string) => {
     const ct = types.find((tp) => tp.key === key);
     return ct?.color || theme.palette.grey[700];
@@ -521,7 +699,7 @@ export default function WebPortalsAdmin() {
                     height: 20,
                     fontSize: "0.65rem",
                     bgcolor: alpha(getTypeColor(portal.card_type), 0.094),
-                    color: getTypeColor(portal.card_type),
+                    color: readable(getTypeColor(portal.card_type)),
                     fontWeight: 600,
                   }}
                 />
@@ -746,6 +924,7 @@ export default function WebPortalsAdmin() {
             select
             label={t("webPortals.portalType")}
             value={view}
+            disabled={hiddenPresetRoles > 0}
             onChange={(e) => {
               const next = e.target.value as PortalView;
               setView(next);
@@ -753,6 +932,7 @@ export default function WebPortalsAdmin() {
               // and filters below key off the card type, so reset them whenever
               // the target changes.
               setToggles({});
+              setVisitorFilters(null);
               setFilterSubtypes([]);
               setFilterTagIds([]);
               setCardFilters(EMPTY_CARD_FILTERS);
@@ -761,7 +941,9 @@ export default function WebPortalsAdmin() {
             }}
             sx={{ mb: 2 }}
             helperText={
-              view === "ppm_portfolio"
+              hiddenPresetRoles > 0
+                ? t("webPortals.stakeholderPresetLocksScope")
+                : view === "ppm_portfolio"
                 ? t("webPortals.portalTypePpmHelper")
                 : view === "process_navigator"
                   ? t("webPortals.portalTypeBpmHelper")
@@ -804,16 +986,19 @@ export default function WebPortalsAdmin() {
             value={cardType}
             // Pinned for a board portal — kept visible but locked, because the
             // subtype and tag pickers below still resolve against it.
-            disabled={view !== "cards"}
+            disabled={view !== "cards" || hiddenPresetRoles > 0}
             onChange={(e) => {
               setCardType(e.target.value);
               setToggles({});
+              setVisitorFilters(null);
               setFilterSubtypes([]);
               setFilterTagIds([]);
               setCardFilters(EMPTY_CARD_FILTERS);
             }}
             helperText={
-              view === "ppm_portfolio"
+              hiddenPresetRoles > 0
+                ? t("webPortals.stakeholderPresetLocksScope")
+                : view === "ppm_portfolio"
                 ? t("webPortals.cardTypePinnedHelper")
                 : view === "process_navigator"
                   ? t("webPortals.cardTypePinnedBpmHelper")
@@ -845,19 +1030,52 @@ export default function WebPortalsAdmin() {
                 relationOptions={relationOptions}
                 tagGroups={filterOptions?.tag_groups ?? EMPTY_TAG_GROUPS}
                 subtypeOptions={subtypeOptions}
-                fields={facetFields}
+                catalog={fieldCatalog}
                 relSubtypes={relSubtypes}
+                stakeholderFacets={stakeholderFacets}
+                // Clear all clears what the rows show; picks the dialog cannot
+                // show stay (see the notice).
                 onClearAll={() =>
                   setCardFilters((prev) => ({
-                    ...EMPTY_CARD_FILTERS,
-                    includeDescendants: prev.includeDescendants,
+                    ...clearCardFilterValues(prev),
+                    stakeholderFilters: unshownPicks(prev.stakeholderFilters, stakeholderFacets),
                   }))
                 }
                 disabledReason={filterOptionsLoading ? t("webPortals.cardFiltersLoading") : undefined}
+                // A preset this admin may not see still narrows the page: its
+                // roles count, so the chip never reads zero while it applies.
+                unshownCount={unshownPickCount + hiddenPresetRoles}
+                notice={
+                  hiddenPresetRoles > 0 && filterOptions && !filterOptionsLoading ? (
+                    <Alert severity="info">
+                      {t("webPortals.unshownStakeholdersNoPermission", { count: hiddenPresetRoles })}
+                    </Alert>
+                  ) : unshownRoleCount > 0 && filterOptions && !filterOptionsLoading ? (
+                    <Alert
+                      severity="info"
+                      action={
+                        maySetStakeholders ? (
+                          <Button color="inherit" size="small" onClick={removeUnshownStakeholderPicks}>
+                            {t("webPortals.unshownStakeholdersRemove")}
+                          </Button>
+                        ) : undefined
+                      }
+                    >
+                      {maySetStakeholders
+                        ? t("webPortals.unshownStakeholdersInactive", { count: unshownRoleCount })
+                        : t("webPortals.unshownStakeholdersNoPermission", { count: unshownRoleCount })}
+                    </Alert>
+                  ) : undefined
+                }
               />
               <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.5 }}>
                 {t("webPortals.cardFiltersHelper")}
               </Typography>
+              {picksSelfAssignableRole(cardFilters.stakeholderFilters) && (
+                <Alert severity="info" sx={OBSERVER_HINT_SX}>
+                  {t("webPortals.observerPresetHint")}
+                </Alert>
+              )}
               {editingPortal?.card_type === cardType &&
                 legacyTagsSpanGroups(
                   editingPortal.filters as Record<string, unknown> | undefined,
@@ -1156,200 +1374,41 @@ export default function WebPortalsAdmin() {
             <Typography variant="caption" color="text.secondary" sx={{ display: "block", mb: 1.5 }}>
               {t("webPortals.displayConfigHint")}
             </Typography>
-              <Table size="small" sx={{ "& td, & th": { py: 0.5, px: 1 } }}>
-                <TableHead>
-                  <TableRow>
-                    <TableCell sx={{ fontWeight: 600, width: "50%" }}>{t("webPortals.columns.property")}</TableCell>
-                    <TableCell align="center" sx={{ fontWeight: 600 }}>{t("webPortals.columns.summaryCard")}</TableCell>
-                    <TableCell align="center" sx={{ fontWeight: 600 }}>{t("webPortals.columns.expandedDetail")}</TableCell>
-                  </TableRow>
-                </TableHead>
-                <TableBody>
-                  {BUILT_IN_PROPERTIES.map((prop) => {
-                    const tog = toggles[prop.key];
-                    const cardChecked = tog ? tog.card : (DEFAULT_CARD[prop.key] ?? true);
-                    const detailChecked = tog ? tog.detail : (DEFAULT_DETAIL[prop.key] ?? true);
-                    return (
-                      <TableRow key={prop.key}>
-                        <TableCell>
-                          <Typography variant="body2">{prop.label}</Typography>
-                        </TableCell>
-                        <TableCell align="center">
-                          <Checkbox
-                            size="small"
-                            checked={cardChecked}
-                            onChange={(e) =>
-                              setToggles((prev) => ({
-                                ...prev,
-                                [prop.key]: {
-                                  card: e.target.checked,
-                                  detail: detailChecked,
-                                },
-                              }))
-                            }
-                          />
-                        </TableCell>
-                        <TableCell align="center">
-                          <Checkbox
-                            size="small"
-                            checked={detailChecked}
-                            onChange={(e) =>
-                              setToggles((prev) => ({
-                                ...prev,
-                                [prop.key]: {
-                                  card: cardChecked,
-                                  detail: e.target.checked,
-                                },
-                              }))
-                            }
-                          />
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-
-                  {allFields.length > 0 && (
-                    <TableRow>
-                      <TableCell
-                        colSpan={3}
-                        sx={{
-                          pt: 1.5,
-                          pb: 0.5,
-                          fontWeight: 600,
-                          fontSize: "0.75rem",
-                          textTransform: "uppercase",
-                          letterSpacing: 0.5,
-                          color: "text.secondary",
-                          borderBottom: "none",
-                        }}
-                      >
-                        {t("webPortals.customFields")}
-                      </TableCell>
-                    </TableRow>
-                  )}
-
-                  {allFields.map((field, idx) => {
-                    const fKey = `field:${field.key}`;
-                    const tog = toggles[fKey];
-                    const cardChecked = tog ? tog.card : idx < 3;
-                    const detailChecked = tog ? tog.detail : true;
-                    return (
-                      <TableRow key={fKey}>
-                        <TableCell>
-                          <Typography variant="body2">{fieldLabel(field)}</Typography>
-                        </TableCell>
-                        <TableCell align="center">
-                          <Checkbox
-                            size="small"
-                            checked={cardChecked}
-                            onChange={(e) =>
-                              setToggles((prev) => ({
-                                ...prev,
-                                [fKey]: {
-                                  card: e.target.checked,
-                                  detail: detailChecked,
-                                },
-                              }))
-                            }
-                          />
-                        </TableCell>
-                        <TableCell align="center">
-                          <Checkbox
-                            size="small"
-                            checked={detailChecked}
-                            onChange={(e) =>
-                              setToggles((prev) => ({
-                                ...prev,
-                                [fKey]: {
-                                  card: cardChecked,
-                                  detail: e.target.checked,
-                                },
-                              }))
-                            }
-                          />
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-
-                  {applicableRelTypes.length > 0 && (
-                    <TableRow>
-                      <TableCell
-                        colSpan={3}
-                        sx={{
-                          pt: 1.5,
-                          pb: 0.5,
-                          fontWeight: 600,
-                          fontSize: "0.75rem",
-                          textTransform: "uppercase",
-                          letterSpacing: 0.5,
-                          color: "text.secondary",
-                          borderBottom: "none",
-                        }}
-                      >
-                        {t("webPortals.relatedItems")}
-                      </TableCell>
-                    </TableRow>
-                  )}
-
-                  {applicableRelTypes.map((rt) => {
-                    const rKey = `rel:${rt.key}`;
-                    const tog = toggles[rKey];
-                    const cardChecked = tog ? tog.card : false;
-                    const detailChecked = tog ? tog.detail : false;
-                    const verb =
-                      rt.source_type_key === cardType
-                        ? relLabel(rt)
-                        : relLabel(rt, true);
-                    return (
-                      <TableRow key={rKey}>
-                        <TableCell>
-                          <Typography variant="body2">
-                            {getOtherTypeLabel(rt)}{" "}
-                            <Typography
-                              component="span"
-                              variant="caption"
-                              color="text.secondary"
-                            >
-                              ({verb})
-                            </Typography>
-                          </Typography>
-                        </TableCell>
-                        <TableCell align="center">
-                          <Checkbox
-                            size="small"
-                            checked={cardChecked}
-                            onChange={(e) =>
-                              setToggles((prev) => ({
-                                ...prev,
-                                [rKey]: {
-                                  card: e.target.checked,
-                                  detail: detailChecked,
-                                },
-                              }))
-                            }
-                          />
-                        </TableCell>
-                        <TableCell align="center">
-                          <Checkbox
-                            size="small"
-                            checked={detailChecked}
-                            onChange={(e) =>
-                              setToggles((prev) => ({
-                                ...prev,
-                                [rKey]: {
-                                  card: cardChecked,
-                                  detail: e.target.checked,
-                                },
-                              }))
-                            }
-                          />
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                </TableBody>
-              </Table>
+              <PortalDisplayConfig
+                key={cardType}
+                general={generalGroup}
+                sections={sectionGroups}
+                relations={relationGroup}
+                subtypeRow={(selectedType?.subtypes ?? []).length > 0}
+                toggles={toggles}
+                onTogglesChange={setToggles}
+                filters={{
+                  eligible: eligibleFilters,
+                  checked: checkedFilters,
+                  locked: lockedVisitorFilters,
+                  onChange: (keys, checked) =>
+                    setVisitorFilters(toggleVisitorFilters(visitorFilters, visitorInput, keys, checked)),
+                }}
+              />
+              <FormControlLabel
+                control={
+                  <Switch
+                    checked={visitorCanAdd}
+                    onChange={(e) => setVisitorCanAdd(e.target.checked)}
+                  />
+                }
+                label={
+                  <Box>
+                    <Typography variant="body1" fontWeight={500}>
+                      {t("webPortals.visitorCanAddFilters")}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary">
+                      {t("webPortals.visitorCanAddFiltersHint")}
+                    </Typography>
+                  </Box>
+                }
+                sx={{ mt: 1.5, display: "flex", alignItems: "flex-start" }}
+              />
             </>
           )}
 

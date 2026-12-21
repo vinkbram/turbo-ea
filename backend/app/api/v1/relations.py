@@ -28,8 +28,12 @@ from app.services import card_write_service
 from app.services.calculation_engine import run_calculations_for_card
 from app.services.card_read_scope import CardReadScope, require_card_readable
 from app.services.card_resolver import CardResolver
-from app.services.cost_field_filter import cost_field_keys_from_relation_schema
+from app.services.cost_field_filter import (
+    cost_field_keys_from_relation_schema,
+    keep_stored_cost_values,
+)
 from app.services.data_quality import calc_data_quality
+from app.services.lifecycle import lifecycle_in_effect_sql
 from app.services.permission_service import PermissionService
 from app.services.relation_orientation import orient_endpoints
 
@@ -89,6 +93,7 @@ def _rel_to_response(
         target=target_ref,
         attributes=attrs,
         description=r.description,
+        lifecycle=dict(r.lifecycle or {}),
         created_at=r.created_at,
     )
 
@@ -277,6 +282,28 @@ async def list_relations(
     ]
 
 
+async def _closed_cost_keys(
+    db: AsyncSession, user: User, type_key: str, source_id: uuid.UUID, target_id: uuid.UUID
+) -> frozenset[str]:
+    """Cost attributes of ``type_key`` this caller may not write on the pair.
+
+    Empty when the relation type has no cost attribute (no further query) or
+    the caller has cost access on the source card — the source as the relation
+    type runs, so a pair sent the other way round is judged by the same card
+    the stored row will be (#1140).
+    """
+    schema = await db.execute(
+        select(RelationType.attributes_schema).where(RelationType.key == type_key)
+    )
+    cost_keys = cost_field_keys_from_relation_schema(schema.scalar_one_or_none())
+    if not cost_keys:
+        return frozenset()
+    source, _ = await orient_endpoints(db, type_key, source_id, target_id)
+    if await PermissionService.can_view_costs(db, user, source):
+        return frozenset()
+    return cost_keys
+
+
 @router.post("", response_model=RelationResponse, status_code=201)
 async def create_relation(
     body: RelationCreate,
@@ -289,7 +316,13 @@ async def create_relation(
     await require_card_readable(db, user, uuid.UUID(body.target_id), mode="module")
     # Idempotent upsert on (type, source, target) — discussion #905 — via the
     # shared card write service, so every write path merges instead of
-    # duplicating.
+    # duplicating. Landing on an existing row replaces its attributes, so the
+    # cost values a caller may not see are kept, as on PATCH.
+    preserve: frozenset[str] = frozenset()
+    if body.attributes is not None:
+        preserve = await _closed_cost_keys(
+            db, user, body.type, uuid.UUID(body.source_id), uuid.UUID(body.target_id)
+        )
     rel, _, _ = await card_write_service.upsert_relation(
         db,
         card_write_service.WriteActor.from_user(user),
@@ -298,6 +331,8 @@ async def create_relation(
         target_id=uuid.UUID(body.target_id),
         attributes=body.attributes,
         description=body.description,
+        lifecycle=body.lifecycle,
+        preserve_attribute_keys=preserve,
     )
 
     await db.commit()
@@ -324,6 +359,11 @@ async def update_relation(
     if not rel or not await _relation_readable(db, user, rel):
         raise HTTPException(404, "Relation not found")
     update_data = body.model_dump(exclude_unset=True)
+    # ``lifecycle`` replaces the stored one only when it changes, and is never
+    # set to NULL (an explicit null means "leave it", like an omitted key);
+    # ``{}`` clears it. Its old and new values ride on the event.
+    new_lifecycle = update_data.pop("lifecycle", None)
+    lifecycle_before = dict(rel.lifecycle or {})
     # If the user lacks cost access on the source card, preserve any existing
     # cost-typed values on the relation. PATCH replaces `attributes` wholesale,
     # so we merge old cost values back into the incoming payload to prevent a
@@ -335,15 +375,15 @@ async def update_relation(
             )
             cost_keys = cost_field_keys_from_relation_schema(rt_row.scalar_one_or_none())
             if cost_keys:
-                old_attrs = dict(rel.attributes or {})
-                merged = {k: v for k, v in update_data["attributes"].items() if k not in cost_keys}
-                for key in cost_keys:
-                    if key in old_attrs:
-                        merged[key] = old_attrs[key]
-                update_data["attributes"] = merged
+                update_data["attributes"] = keep_stored_cost_values(
+                    rel.attributes, update_data["attributes"], cost_keys
+                )
     changed_fields = sorted(update_data.keys())
     for field, value in update_data.items():
         setattr(rel, field, value)
+    if new_lifecycle is not None and new_lifecycle != lifecycle_before:
+        rel.lifecycle = new_lifecycle
+        changed_fields = sorted([*changed_fields, "lifecycle"])
 
     # Run calculated fields for both source and target cards, then rescore.
     source_card = await db.get(Card, rel.source_id)
@@ -363,7 +403,7 @@ async def update_relation(
             source_card=source_card,
             target_card=target_card,
             actor_id=user.id,
-            extra={"fields": changed_fields},
+            extra=card_write_service.relation_update_extra(changed_fields, lifecycle_before, rel),
         )
 
     await db.commit()
@@ -388,29 +428,7 @@ async def delete_relation(
     rel = result.scalar_one_or_none()
     if not rel or not await _relation_readable(db, user, rel):
         raise HTTPException(404, "Relation not found")
-    source_card = await db.get(Card, rel.source_id)
-    target_card = await db.get(Card, rel.target_id)
-    await _emit_relation_events(
-        db,
-        event_type="relation.deleted",
-        rel=rel,
-        source_card=source_card,
-        target_card=target_card,
-        actor_id=user.id,
-    )
-    await db.delete(rel)
-    # Flush before rescoring so the mandatory-relation check does not still
-    # see the row that was just removed.
-    await db.flush()
-
-    # Run calculated fields for both source and target cards, then rescore.
-    if source_card:
-        await run_calculations_for_card(db, source_card)
-        source_card.data_quality = await calc_data_quality(db, source_card)
-    if target_card:
-        await run_calculations_for_card(db, target_card)
-        target_card.data_quality = await calc_data_quality(db, target_card)
-
+    await card_write_service.delete_relation(db, card_write_service.WriteActor.from_user(user), rel)
     await db.commit()
 
 
@@ -493,6 +511,7 @@ async def bulk_relations(
         actor_id=user.id,
         dry_run=body.dry_run,
         read_scope=await CardReadScope.load(db, user),
+        cost_guard_user=user,
     )
 
     if body.dry_run:
@@ -537,16 +556,20 @@ async def _require_cardinality_room(
     also allows one per target. ``n:m`` is unconstrained. Only the bulk path
     applies this: ``POST /relations`` carries no cardinality guard, and the
     card detail dialog enforces the same rule client-side.
+
+    Only a relation in effect today takes room: an ended one is history and a
+    planned one has not started, so neither blocks a new relation.
     """
+    in_effect = lifecycle_in_effect_sql(Relation)
     if rt.cardinality in ("1:1", "1:n") and await db.scalar(
-        select(exists().where(Relation.type == rt.key, Relation.source_id == source_id))
+        select(exists().where(Relation.type == rt.key, Relation.source_id == source_id, in_effect))
     ):
         raise HTTPException(
             422,
             f"Cardinality {rt.cardinality} forbids a second '{rt.key}' relation from this source",
         )
     if rt.cardinality == "1:1" and await db.scalar(
-        select(exists().where(Relation.type == rt.key, Relation.target_id == target_id))
+        select(exists().where(Relation.type == rt.key, Relation.target_id == target_id, in_effect))
     ):
         raise HTTPException(
             422, f"Cardinality 1:1 forbids a second '{rt.key}' relation to this target"
@@ -560,6 +583,7 @@ async def apply_relation_operations(
     actor_id: uuid.UUID,
     dry_run: bool,
     read_scope: CardReadScope | None = None,
+    cost_guard_user: User | None = None,
 ) -> tuple[list[RelationBulkResult], int, int, int]:
     """Apply relation upsert/delete ops within the CURRENT transaction and
     return ``(results, upserted, deleted, failed)``.
@@ -575,8 +599,15 @@ async def apply_relation_operations(
 
     ``read_scope`` (module mode) makes a card hidden from the caller resolve as
     missing, whether it was referenced by name or by id.
+
+    ``cost_guard_user`` is the person the batch acts for: an upsert landing on
+    an existing row keeps the cost attributes that person may not see on the
+    source card, as ``PATCH /relations/{id}`` does. ``None`` (a system caller)
+    writes what it was given.
     """
     operations = list(operations)
+    # Cost access per source card, asked once however many ops name the card.
+    cost_access: dict[uuid.UUID, bool] = {}
 
     # Preload every referenced relation type in one query.
     rt_keys: set[str] = {op.type for op in operations}
@@ -655,15 +686,39 @@ async def apply_relation_operations(
                         target_id=target_id,
                         attributes=op.attributes,
                         description=op.description,
+                        lifecycle=op.lifecycle,
                     )
                     await db.flush()
                     op_events.append(await _pending_event(db, "relation.created", rel))
-                elif changed := card_write_service.merge_relation_fields(
-                    rel, attributes=op.attributes, description=op.description
-                ):
-                    op_events.append(
-                        await _pending_event(db, "relation.updated", rel, {"fields": changed})
-                    )
+                else:
+                    attributes = op.attributes
+                    cost_keys = cost_field_keys_from_relation_schema(rt_def.attributes_schema)
+                    if attributes is not None and cost_keys and cost_guard_user is not None:
+                        if source_id not in cost_access:
+                            cost_access[source_id] = await PermissionService.can_view_costs(
+                                db, cost_guard_user, source_id
+                            )
+                        if not cost_access[source_id]:
+                            attributes = keep_stored_cost_values(
+                                rel.attributes, attributes, cost_keys
+                            )
+                    lifecycle_before = dict(rel.lifecycle or {})
+                    if changed := card_write_service.merge_relation_fields(
+                        rel,
+                        attributes=attributes,
+                        description=op.description,
+                        lifecycle=op.lifecycle,
+                    ):
+                        op_events.append(
+                            await _pending_event(
+                                db,
+                                "relation.updated",
+                                rel,
+                                card_write_service.relation_update_extra(
+                                    changed, lifecycle_before, rel
+                                ),
+                            )
+                        )
 
                 op_impacted += [source_id, target_id]
                 op_result = RelationBulkResult(

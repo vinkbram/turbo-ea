@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { useState } from "react";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 
 vi.mock("@/api/client", () => import("@/test/apiMock").then((m) => m.apiClientModule()));
@@ -63,8 +64,8 @@ function renderTab(over: Partial<Props> = {}) {
 function scriptData(initiatives: Card[] = [PROGRAM, CHILD, OTHER]) {
   mockApi.on("get", CARDS_URL, cardPage(initiatives));
   mockApi.on("get", "/diagrams", [LINKED_DIAGRAM, ORPHAN_DIAGRAM]);
-  mockApi.on("get", "/soaw", [LINKED_SOAW, ORPHAN_SOAW]);
-  mockApi.on("get", "/adr", [ORPHAN_ADR]);
+  mockApi.on("get", "/soaw?include_earlier=false", [LINKED_SOAW, ORPHAN_SOAW]);
+  mockApi.on("get", "/adr?include_earlier=false", [ORPHAN_ADR]);
   mockApi.on("get", "/favorites?type=Initiative", [{ id: "f1", card_id: "init-3" }]);
   mockApi.on("post", /^\/favorites\//, { ok: true });
   mockApi.on("delete", /^\/favorites\//, undefined);
@@ -140,6 +141,38 @@ describe("InitiativesTab", () => {
     await user.click(screen.getByText("Data Platform"));
     expect(onSelectInitiative).toHaveBeenCalledWith("init-3");
     expect(localStorage.getItem("turboea-delivery-last-selected")).toBe("init-3");
+  });
+
+  it("keeps the SoAW menu anchor in the document when the page re-renders on the click", async () => {
+    // The report page keeps the clicked button in state as the menu's anchor, so the
+    // click re-renders the whole tree. A remounted row detaches that button and MUI
+    // then opens the menu in the top-left corner of the screen.
+    let anchor: HTMLElement | null = null;
+    function Page() {
+      const [, setMenu] = useState<HTMLElement | null>(null);
+      return (
+        <InitiativesTab
+          selectedInitiativeId="init-1"
+          onSelectInitiative={vi.fn()}
+          onCreateSoaw={vi.fn()}
+          onCreateAdr={vi.fn()}
+          onCreateDiagram={vi.fn()}
+          onLinkDiagrams={vi.fn()}
+          onUnlinkDiagram={vi.fn()}
+          onSoawContextMenu={(el) => {
+            anchor = el;
+            setMenu(el);
+          }}
+        />
+      );
+    }
+    const { user } = renderWithProviders(<Page />);
+    await screen.findByText("Migration SoAW");
+
+    await user.click(screen.getByRole("button", { name: "more_vert" }));
+    expect(anchor).not.toBeNull();
+    await waitFor(() => expect(screen.getByRole("button", { name: "more_vert" })).toBe(anchor));
+    expect(anchor!.isConnected).toBe(true);
   });
 
   it("restores the last selected initiative when the URL names none", async () => {

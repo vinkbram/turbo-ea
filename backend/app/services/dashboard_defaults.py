@@ -8,6 +8,11 @@ so a type cannot exist on one side only.
 ``DEFAULT_DASHBOARDS`` reproduces the three tabs the homepage showed before it
 became editable — Overview, My Workspace, Admin — on a 12-column grid whose row
 height is about 60 px (a KPI tile is 2 rows, a chart 5, a list section 6).
+The Overview's last row holds the Data quality leaderboard, a radar of the
+average data quality per card type and a donut of the Applications by TIME
+model — the one default widget that names a card type and a field, so seeding
+and **Reset to default** keep only the widgets whose query still resolves
+(``dashboard_service.resolvable_widgets``).
 The built-in *names* are not here: they live in ``DASHBOARD_NAMES`` in
 ``seed.py``, where the ``/translate`` seed pass and ``test_i18n_seed.py`` look.
 
@@ -47,6 +52,7 @@ WIDGET_TYPES: frozenset[str] = frozenset(
         "unassigned_todos",
         "stakeholder_directory",
         "quality_leaderboard",
+        "inventory_views",
     }
 )
 
@@ -60,6 +66,16 @@ LEADERBOARD_MIN_CARDS = (1, 100)
 LEADERBOARD_MAX_ROWS = (3, 50)
 LEADERBOARD_DEFAULT_CONFIG: Mapping[str, Any] = MappingProxyType(
     {"rank_by": "average_quality", "min_cards": 3, "counting_roles_only": True, "max_rows": 10}
+)
+
+# An ``inventory_views`` widget lists the saved inventory views the reader can
+# open, read from ``GET /bookmarks?filter=…``: every one they can open
+# (``all``), their own (``my``) or those shared with them (``shared``);
+# ``query_only`` keeps the query views alone. It lists views by that rule,
+# never by pinned ids (no id may sit in a widget config).
+INVENTORY_VIEWS_FILTERS: tuple[str, ...] = ("all", "my", "shared")
+INVENTORY_VIEWS_DEFAULT_CONFIG: Mapping[str, Any] = MappingProxyType(
+    {"filter": "all", "query_only": False}
 )
 
 # A ``kpi`` widget shows one of these preset metrics (read from the existing
@@ -94,12 +110,27 @@ CHART_KINDS: frozenset[str] = frozenset(
         "heatmap",
         "treemap",
         "sankey",
+        "radar",
+        "stacked_bar",
+        "area",
+        "bubble",
+        "calendar",
+        "map",
     }
 )
 
-# Chart kinds a module ``source`` series cannot feed: each needs two
-# dimensions (or a relation type), and a series is one list of keys.
-TWO_DIMENSION_CHARTS: frozenset[str] = frozenset({"heatmap", "sankey", "stacked_column"})
+# Chart kinds that need two dimensions (or, for a sankey, a relation type).
+TWO_DIMENSION_CHARTS: frozenset[str] = frozenset(
+    {"heatmap", "sankey", "stacked_column", "stacked_bar"}
+)
+
+# Chart kinds a module ``source`` series cannot feed: a series is one list of
+# keys, so neither a two-dimension chart, a ``bubble`` (cards on two measures,
+# read from ``/dashboards/points``), a ``calendar`` (cards updated per day,
+# read from ``/dashboards/calendar``) nor a ``map`` (cards placed by a text
+# field, read from ``/dashboards/places``) can draw one. ``radar`` and
+# ``area`` take a keyed series like ``bar`` and ``line``.
+SOURCE_EXCLUDED_CHARTS: frozenset[str] = TWO_DIMENSION_CHARTS | {"bubble", "calendar", "map"}
 
 # A ``kpi`` or ``chart`` widget may draw a series of a module report the
 # frontend already fetches (``source`` + ``series``) instead of a ``query``.
@@ -198,7 +229,36 @@ _OVERVIEW: list[dict[str, Any]] = [
     _chart("chart-lifecycle", "lifecycle_phase", "column", "dashboard.lifecycleOverview", 6, 7, 6),
     _w("browse-by-type", "browse_by_type", 0, 12, 5, 6),
     _w("recent-activity", "recent_activity", 5, 12, 7, 6, {"max_rows": 12}),
-    _w("quality-leaderboard", "quality_leaderboard", 0, 18, 6, 6, dict(LEADERBOARD_DEFAULT_CONFIG)),
+    _w("quality-leaderboard", "quality_leaderboard", 0, 18, 4, 6, dict(LEADERBOARD_DEFAULT_CONFIG)),
+    _w(
+        "chart-quality-by-type",
+        "chart",
+        4,
+        18,
+        4,
+        6,
+        {
+            "query": {"group_by": "type", "metric": "avg", "metric_field": "@data_quality"},
+            "chart": "radar",
+            "title_key": "dashboard.preset.qualityByType",
+        },
+    ),
+    # The first default naming a card type and a field: ``resolvable_widgets``
+    # leaves it out where Application or its ``timeModel`` is gone or hidden.
+    _w(
+        "chart-time-model",
+        "chart",
+        8,
+        18,
+        4,
+        6,
+        {
+            "query": {"card_type": "Application", "group_by": "field:timeModel"},
+            "chart": "donut",
+            "drill": True,
+            "title_key": "dashboard.preset.timeModel",
+        },
+    ),
 ]
 
 _WORKSPACE: list[dict[str, Any]] = [

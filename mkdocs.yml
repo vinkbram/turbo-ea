@@ -46,6 +46,14 @@ theme:
     logo: material/book-open-page-variant
 
 # ---------------------------------------------------------------------------
+# Hooks
+# ---------------------------------------------------------------------------
+# Makes the per-language <link rel="alternate" hreflang> tags absolute and adds
+# x-default, so search engines show each reader the manual in their language.
+hooks:
+  - scripts/docs/hreflang_hook.py
+
+# ---------------------------------------------------------------------------
 # Plugins
 # ---------------------------------------------------------------------------
 plugins:
@@ -60,6 +68,8 @@ plugins:
         - locale: es
           name: Español
           build: true
+          site_name: "Turbo EA — Manual de usuario"
+          site_description: "Manual de usuario de Turbo EA, la plataforma de Gestión de Arquitectura Empresarial"
           nav_translations:
             Home: Inicio
             Getting Started: Primeros pasos
@@ -99,6 +109,7 @@ plugins:
             Principles Catalogue: Catálogo de principios
             Administration: Administración
             General Settings: Configuración general
+            Custom Languages: Idiomas personalizados
             Metamodel: Metamodelo
             Calculations: Cálculos
             Tags: Etiquetas
@@ -118,6 +129,7 @@ plugins:
             Workspace Transfer: Transferencia de espacio de trabajo
             Extensions: Extensiones
             Extension Store: Tienda de extensiones
+            Building Extensions: Crear extensiones
             Operations & Upgrades: Operaciones y actualizaciones
             Kubernetes & Cloud: Kubernetes y nube
             Managed Container Services: Servicios de contenedores gestionados
@@ -130,6 +142,8 @@ plugins:
         - locale: de
           name: Deutsch
           build: true
+          site_name: "Turbo EA — Benutzerhandbuch"
+          site_description: "Benutzerhandbuch für Turbo EA, die Plattform für Enterprise Architecture Management"
           nav_translations:
             Home: Startseite
             Getting Started: Erste Schritte
@@ -169,6 +183,7 @@ plugins:
             Principles Catalogue: Prinzipienkatalog
             Administration: Administration
             General Settings: Allgemeine Einstellungen
+            Custom Languages: Benutzerdefinierte Sprachen
             Metamodel: Metamodell
             Calculations: Berechnungen
             Tags: Tags
@@ -188,6 +203,7 @@ plugins:
             Workspace Transfer: Workspace-Transfer
             Extensions: Erweiterungen
             Extension Store: Erweiterungs-Store
+            Building Extensions: Erweiterungen entwickeln
             Operations & Upgrades: Betrieb & Upgrades
             Kubernetes & Cloud: Kubernetes & Cloud
             Managed Container Services: Verwaltete Container-Dienste
@@ -200,6 +216,8 @@ plugins:
         - locale: fr
           name: Français
           build: true
+          site_name: "Turbo EA — Manuel utilisateur"
+          site_description: "Manuel utilisateur de Turbo EA, la plateforme de gestion de l'architecture d'entreprise"
           nav_translations:
             Home: Accueil
             Getting Started: Premiers pas
@@ -239,6 +257,7 @@ plugins:
             Principles Catalogue: Catalogue de principes
             Administration: Administration
             General Settings: Paramètres généraux
+            Custom Languages: Langues personnalisées
             Metamodel: Métamodèle
             Calculations: Calculs
             Tags: Tags
@@ -258,6 +277,7 @@ plugins:
             Workspace Transfer: Transfert d'espace de travail
             Extensions: Extensions
             Extension Store: Boutique d'extensions
+            Building Extensions: Créer des extensions
             Operations & Upgrades: Exploitation et mises à niveau
             Kubernetes & Cloud: Kubernetes et cloud
             Managed Container Services: Services de conteneurs managés
@@ -270,6 +290,8 @@ plugins:
         - locale: it
           name: Italiano
           build: true
+          site_name: "Turbo EA — Manuale utente"
+          site_description: "Manuale utente di Turbo EA, la piattaforma per la gestione dell'Enterprise Architecture"
           nav_translations:
             Home: Home
             Getting Started: Per iniziare
@@ -309,6 +331,7 @@ plugins:
             Principles Catalogue: Catalogo dei principi
             Administration: Amministrazione
             General Settings: Impostazioni generali
+            Custom Languages: Lingue personalizzate
             Metamodel: Metamodello
             Calculations: Calcoli
             Tags: Tag
@@ -328,6 +351,7 @@ plugins:
             Workspace Transfer: Trasferimento workspace
             Extensions: Estensioni
             Extension Store: Store delle estensioni
+            Building Extensions: Creare estensioni
             Operations & Upgrades: Operazioni e aggiornamenti
             Kubernetes & Cloud: Kubernetes e cloud
             Managed Container Services: Servizi di container gestiti
@@ -340,6 +364,8 @@ plugins:
         - locale: pt
           name: Português
           build: true
+          site_name: "Turbo EA — Manual do usuário"
+          site_description: "Manual do usuário do Turbo EA, a plataforma de Gestão de Arquitetura Empresarial"
           nav_translations:
             Home: Início
             Getting Started: Primeiros passos
@@ -379,6 +405,7 @@ plugins:
             Principles Catalogue: Catálogo de princípios
             Administration: Administração
             General Settings: Configurações gerais
+            Custom Languages: Idiomas personalizados
             Metamodel: Metamodelo
             Calculations: Cálculos
             Tags: Tags
@@ -398,6 +425,7 @@ plugins:
             Workspace Transfer: Transferência de workspace
             Extensions: Extensões
             Extension Store: Loja de extensões
+            Building Extensions: Criar extensões
             Operations & Upgrades: Operações e atualizações
             Kubernetes & Cloud: Kubernetes e nuvem
             Managed Container Services: Serviços de contêineres gerenciados
@@ -410,6 +438,8 @@ plugins:
         - locale: zh
           name: 中文
           build: true
+          site_name: "Turbo EA — 用户手册"
+          site_description: "Turbo EA 企业架构管理平台用户手册"
           nav_translations:
             Home: 首页
             Getting Started: 快速开始
@@ -449,6 +479,7 @@ plugins:
             Principles Catalogue: 原则目录
             Administration: 管理
             General Settings: 常规设置
+            Custom Languages: 自定义语言
             Metamodel: 元模型
             Calculations: 计算
             Tags: 标签
@@ -468,6 +499,7 @@ plugins:
             Workspace Transfer: 工作区迁移
             Extensions: 扩展
             Extension Store: 扩展商店
+            Building Extensions: 构建扩展
             Operations & Upgrades: 运维与升级
             Kubernetes & Cloud: Kubernetes 与云
             Managed Container Services: 托管容器服务
@@ -480,6 +512,8 @@ plugins:
         - locale: ru
           name: Русский
           build: true
+          site_name: "Turbo EA — Руководство пользователя"
+          site_description: "Руководство пользователя Turbo EA, платформы для управления корпоративной архитектурой"
           nav_translations:
             Home: Главная
             Getting Started: Начало работы
@@ -519,6 +553,7 @@ plugins:
             Principles Catalogue: Каталог принципов
             Administration: Администрирование
             General Settings: Общие настройки
+            Custom Languages: Пользовательские языки
             Metamodel: Метамодель
             Calculations: Вычисления
             Tags: Теги
@@ -538,6 +573,7 @@ plugins:
             Workspace Transfer: Перенос рабочей области
             Extensions: Расширения
             Extension Store: Магазин расширений
+            Building Extensions: Создание расширений
             Operations & Upgrades: Эксплуатация и обновления
             Kubernetes & Cloud: Kubernetes и облако
             Managed Container Services: Управляемые контейнерные сервисы
@@ -550,6 +586,8 @@ plugins:
         - locale: da
           name: Dansk
           build: true
+          site_name: "Turbo EA — Brugermanual"
+          site_description: "Brugermanual til Turbo EA, platformen til Enterprise Architecture Management"
           nav_translations:
             Home: Hjem
             Getting Started: Kom godt i gang
@@ -589,6 +627,7 @@ plugins:
             Principles Catalogue: Principkatalog
             Administration: Administration
             General Settings: Generelle indstillinger
+            Custom Languages: Brugerdefinerede sprog
             Metamodel: Metamodel
             Calculations: Beregninger
             Tags: Tags
@@ -608,6 +647,7 @@ plugins:
             Workspace Transfer: Workspace-overførsel
             Extensions: Udvidelser
             Extension Store: Udvidelsesbutik
+            Building Extensions: Byg udvidelser
             Operations & Upgrades: Drift og opgraderinger
             Kubernetes & Cloud: Kubernetes og cloud
             Managed Container Services: Administrerede containertjenester
@@ -620,6 +660,8 @@ plugins:
         - locale: ar
           name: العربية
           build: true
+          site_name: "Turbo EA — دليل المستخدم"
+          site_description: "دليل المستخدم لمنصة Turbo EA لإدارة هندسة المؤسسة"
           nav_translations:
             Home: الرئيسية
             Getting Started: البدء
@@ -659,6 +701,7 @@ plugins:
             Principles Catalogue: كتالوج المبادئ
             Administration: الإدارة
             General Settings: الإعدادات العامة
+            Custom Languages: اللغات المخصصة
             Metamodel: النموذج الفوقي
             Calculations: الحسابات
             Tags: الوسوم
@@ -678,6 +721,7 @@ plugins:
             Workspace Transfer: نقل مساحة العمل
             Extensions: الإضافات
             Extension Store: متجر الإضافات
+            Building Extensions: بناء الإضافات
             Operations & Upgrades: العمليات والترقيات
             Kubernetes & Cloud: Kubernetes والسحابة
             Managed Container Services: خدمات الحاويات المُدارة
@@ -758,6 +802,7 @@ nav:
   - Administration:
       - admin/index.md
       - General Settings: admin/settings.md
+      - Custom Languages: admin/custom-languages.md
       - Metamodel: admin/metamodel.md
       - Calculations: admin/calculations.md
       - Tags: admin/tags.md
@@ -776,6 +821,7 @@ nav:
       - Platform Migration: admin/migration.md
       - Workspace Transfer: admin/workspace-transfer.md
       - Extension Store: admin/extensions.md
+      - Building Extensions: admin/extension-authoring.md
       - Operations & Upgrades: admin/operations.md
       - Kubernetes & Cloud: admin/kubernetes.md
       - Managed Container Services: admin/managed-containers.md
@@ -788,6 +834,7 @@ nav:
       - Jira Todo Sync: extensions/jira-todos.md
       - Slack Notifications: extensions/slack-notify.md
       - DORA Register of Information: extensions/dora-roi.md
+      - EU AI Act Register: extensions/eu-ai-act.md
       - Roadmap Studio: extensions/roadmap-studio.md
       - Automations: extensions/automations.md
   - Reference:
@@ -847,10 +894,13 @@ extra:
   # version:
   #   provider: mike
 
-  # Optional: social links in footer
-  # social:
-  #   - icon: fontawesome/brands/github
-  #     link: https://github.com/youruser/turbo-ea
+  # Footer icon linking back to the product website
+  social:
+    - icon: material/web
+      link: https://www.turbo-ea.org/
+      name: Turbo EA website
 
-# Optional: copyright line in footer
-copyright: Turbo EA — Enterprise Architecture Management Platform
+# Footer line on every page. The link back to the product website is deliberate:
+# the manual is a separate site and otherwise never points at www.turbo-ea.org.
+copyright: >-
+  <a href="https://www.turbo-ea.org/">Turbo EA</a> — Enterprise Architecture Management Platform

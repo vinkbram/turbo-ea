@@ -22,6 +22,7 @@ import type { EventEntry, FieldDef } from "@/types";
 import {
   NO_VALUE,
   attributeLabels,
+  changesDescribeRelation,
   eventDetailModel,
   eventMeta,
   eventSurvey,
@@ -30,6 +31,7 @@ import {
   type EventDetail,
 } from "@/features/cards/sections/historyChanges";
 import { STATUS_COLORS } from "@/theme/tokens";
+import { useReadableColor } from "@/hooks/useReadableColor";
 
 // ── Tab: History ────────────────────────────────────────────────
 function getFieldLabels(t: (key: string) => string): Record<string, string> {
@@ -38,6 +40,7 @@ function getFieldLabels(t: (key: string) => string): Record<string, string> {
     description: t("common:labels.description"),
     subtype: t("common:labels.subtype"),
     lifecycle: t("history.fields.lifecycle"),
+    lifecycle_maintained: t("history.fields.lifecycleMaintained"),
     parent_id: t("common:labels.parent"),
     parent_label: t("history.fields.parentLabel"),
     alias: t("history.fields.alias"),
@@ -67,6 +70,7 @@ interface EventDetailViewProps {
 /** Renders the one-liner `eventDetailModel` decided on (relations, risks,
  *  documents, files, flow approvals, or the plain summary). */
 function EventDetailView({ detail, typeIconFor, t }: EventDetailViewProps) {
+  const readable = useReadableColor();
   if (!detail) return null;
   if (detail.kind === "plain") return <PlainSummary text={detail.text} />;
 
@@ -116,7 +120,7 @@ function EventDetailView({ detail, typeIconFor, t }: EventDetailViewProps) {
               height: 18,
               fontSize: "0.7rem",
               bgcolor: levelColor ? levelColor + "22" : undefined,
-              color: levelColor,
+              color: levelColor ? readable(levelColor) : undefined,
               textTransform: "capitalize",
             }}
           />
@@ -163,6 +167,7 @@ function PlainSummary({ text }: { text: string }) {
 function HistoryTab({ fsId, cardType }: { fsId: string; cardType?: string }) {
   const { t } = useTranslation(["cards", "common"]);
   const theme = useTheme();
+  const readable = useReadableColor();
   const { formatDateTime } = useDateFormat();
   const fieldLabels = getFieldLabels(t);
   const phaseLabels = getPhaseLabels(t);
@@ -202,12 +207,16 @@ function HistoryTab({ fsId, cardType }: { fsId: string; cardType?: string }) {
       {events.map((e) => {
         const meta = eventMeta(e.event_type, t);
         const changes = e.data?.changes as Record<string, unknown> | undefined;
+        const aboutRelation = changesDescribeRelation(e.event_type);
         const rows = changes
           ? parseChanges(changes, {
               fields: fieldLabelsFor(e.event_type, fieldLabels, resourceLabels),
               phases: phaseLabels,
               attributes: attrLabels,
               statuses: statusLabels,
+              ...(aboutRelation
+                ? { ownedPhase: (phase: string) => t("history.relationPhase", { phase }) }
+                : null),
             })
           : [];
         const summary = typeof e.data?.summary === "string" ? (e.data.summary as string) : null;
@@ -254,7 +263,9 @@ function HistoryTab({ fsId, cardType }: { fsId: string; cardType?: string }) {
                   (relations, stakeholders, risks, documents, files). Renders
                   clickable peer cards for relations, links to the risk page
                   for risk events, etc. Falls back to plain summary text. */}
-              {rows.length === 0 && (
+              {/* A relation event keeps its line above its rows: the rows are
+                  the relation's attributes and dates, not the card's. */}
+              {(rows.length === 0 || aboutRelation) && (
                 <EventDetailView
                   detail={eventDetailModel(e.event_type, e.data, summary)}
                   typeIconFor={typeIconFor}
@@ -281,7 +292,7 @@ function HistoryTab({ fsId, cardType }: { fsId: string; cardType?: string }) {
                           <Typography
                             variant="caption"
                             sx={{
-                              color: theme.palette.error.main, bgcolor: alpha(theme.palette.error.main, 0.1), borderRadius: 0.5, px: 0.75, py: 0.125,
+                              color: readable(theme.palette.error.main), bgcolor: alpha(theme.palette.error.main, 0.1), borderRadius: 0.5, px: 0.75, py: 0.125,
                               textDecoration: "line-through", maxWidth: 250, overflow: "hidden",
                               textOverflow: "ellipsis", whiteSpace: "nowrap",
                             }}
@@ -293,7 +304,7 @@ function HistoryTab({ fsId, cardType }: { fsId: string; cardType?: string }) {
                         <Typography
                           variant="caption"
                           sx={{
-                            color: theme.palette.success.main, bgcolor: alpha(theme.palette.success.main, 0.1), borderRadius: 0.5, px: 0.75, py: 0.125,
+                            color: readable(theme.palette.success.main), bgcolor: alpha(theme.palette.success.main, 0.1), borderRadius: 0.5, px: 0.75, py: 0.125,
                             fontWeight: 500, maxWidth: 250, overflow: "hidden",
                             textOverflow: "ellipsis", whiteSpace: "nowrap",
                           }}

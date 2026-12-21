@@ -17,7 +17,12 @@ import {
   matchesFacet,
   rawValues,
 } from "@/lib/fieldFacets";
+import { matchesConditions } from "@/lib/fieldFilters";
+import type { FilterKind } from "@/lib/fieldFilters";
 import { parseSideKey } from "@/lib/relationSort";
+import { matchesStakeholderFilters } from "@/lib/stakeholderFilters";
+import type { StakeholderFilters, StakeholderHolders } from "@/lib/stakeholderFilters";
+import { isAliveAtDate } from "@/lib/lifecycleAtDate";
 
 /* ------------------------------------------------------------------ */
 /*  Data shapes                                                       */
@@ -34,6 +39,9 @@ export interface AppRelation {
   /** Relation attribute values keyed by attribute field key, e.g.
    * `{ usageType: "owner" }`. Drives the relation-subtype colour/filters. */
   attributes?: Record<string, unknown>;
+  /** The relation's own lifecycle, sent only when it has dates; absent means
+   *  always in effect. `relationsAtDate` reads it. */
+  lifecycle?: Record<string, string>;
 }
 
 /**
@@ -49,6 +57,38 @@ export function relationOnSide(rel: AppRelation, facetKey: string): boolean {
   return (rel.direction === "outgoing") === isSource;
 }
 
+/** How the Portfolio report groups its cards. `relTypeKey` narrows a relation
+ *  axis to ONE relation type; without it the axis means "related to
+ *  `typeKey` at all", which is what every saved report carrying a
+ *  `rel:<cardType>` key has always meant. */
+export type GroupByMode =
+  | { kind: "attribute"; fieldKey: string }
+  | { kind: "relation"; typeKey: string; relTypeKey?: string };
+
+/** The relations that place `app` in a relation grouping's groups. */
+export function groupingRelations(
+  app: { relations: AppRelation[] },
+  typeKey: string,
+  relTypeKey?: string,
+): AppRelation[] {
+  return app.relations.filter(
+    (r) => r.related_type === typeKey && (!relTypeKey || relationOnSide(r, relTypeKey)),
+  );
+}
+
+/** While grouped by a related card, the lifecycles of the relations behind the
+ *  groups — the timeline counts one starting or ending as a card moving between
+ *  groups. `undefined` for an attribute grouping: no relation moves anything. */
+export function groupingRelationLifecycles(
+  apps: readonly { relations: AppRelation[] }[],
+  mode: GroupByMode,
+): (Record<string, string> | undefined)[] | undefined {
+  if (mode.kind !== "relation") return undefined;
+  return apps.flatMap((a) =>
+    groupingRelations(a, mode.typeKey, mode.relTypeKey).map((r) => r.lifecycle),
+  );
+}
+
 export interface AppData {
   id: string;
   name: string;
@@ -58,6 +98,8 @@ export interface AppData {
   relations: AppRelation[];
   org_ids: string[];
   tag_ids?: string[];
+  /** Who holds which stakeholder role, by role key (only for a reader with `stakeholders.view`). */
+  stakeholders?: StakeholderHolders;
 }
 
 export interface FieldOption {
@@ -78,6 +120,9 @@ export interface FieldDef {
 export interface SectionDef {
   section: string;
   fields: FieldDef[];
+  translations?: Record<string, string>;
+  /** The section's fields are offered by "Add filter" only, not shown by default. */
+  hideInFilters?: boolean;
 }
 
 export interface RelTypeDef {
@@ -139,6 +184,16 @@ export interface FilterState {
    *  reads `"true"` / `"false"` and a multi-select matches any one value.
    *  Absent, or a key it does not name, keeps the plain scalar comparison. */
   facetFields?: FieldDef[];
+  /** Text / number / date conditions by field key (`CardFilterValue.attrConditions`). */
+  attrConditions?: Readonly<Record<string, unknown>>;
+  /** The reader's catalog kinds (`catalogKinds`): a condition applies only on a
+   *  field listed here with its shape's kind. Absent = no condition applies. */
+  conditionKinds?: ReadonlyMap<string, FilterKind>;
+  /** "Role X is held by one of these people" (`CardFilterValue.stakeholderFilters`). */
+  stakeholderFilters?: StakeholderFilters;
+  /** The payload's stakeholder role keys (`stakeholderRoleKeys`): a pick applies
+   *  only for a role listed here. Absent = no stakeholder pick applies. */
+  stakeholderRoles?: ReadonlySet<string>;
   /** Flat list of selected tag ids (bucketed by group at filter time) */
   tagFilterIds: string[];
   tagGroups: TagGroupDef[];
@@ -201,50 +256,16 @@ export function extractRelSubtypes(
 /*  Lifecycle helpers                                                 */
 /* ------------------------------------------------------------------ */
 
-export function parseDate(s: string | undefined): number | null {
-  // An absent or empty value is an invalid date like any other unparsable one.
-  const d = new Date(s ?? "");
-  return isNaN(d.getTime()) ? null : d.getTime();
-}
-
-/** A bare lifecycle map (`plan`/`phaseIn`/`active`/`phaseOut`/`endOfLife` → ISO date). */
-export type Lifecycle = Record<string, string> | undefined;
-
-/**
- * Whether the card is in the landscape at `dateMs` — i.e. its go-live date has
- * arrived.
- *
- * A card enters on its `active` date and not before. The timeline's go-live
- * marks sit on `active`, so taking the EARLIEST start phase as the birthday
- * made a card with `plan 2027 / active 2029` appear in 2027 — two years before
- * the mark that announces it, on a date carrying no mark at all.
- *
- * With no `active` date the card never went live:
- *  - carrying a `plan`/`phaseIn` date makes it upcoming, so it shows only when
- *    planned cards are previewed;
- *  - carrying neither leaves it no birthday to miss, so it counts as started.
- *    That fail-open branch is what keeps undated landscape furniture visible,
- *    and what keeps a card holding only `phaseOut`/`endOfLife` (the shape the
- *    endoflife.date mass-link writes) from being invisible its entire life —
- *    it must already exist to be phasing out.
- */
-export function hasStartedByDate(lifecycle: Lifecycle, dateMs: number): boolean {
-  const active = parseDate(lifecycle?.active);
-  if (active != null) return active <= dateMs;
-  // The phases that say a card is MEANT to go live but has not done so yet.
-  return !["plan", "phaseIn"].some((p) => parseDate(lifecycle?.[p]) != null);
-}
-
-/** Whether the card has reached end of life by `dateMs` (inclusive). */
-export function isRetiredByDate(lifecycle: Lifecycle, dateMs: number): boolean {
-  const eol = parseDate(lifecycle?.endOfLife);
-  return eol != null && eol <= dateMs;
-}
-
-/** Whether the card is part of the landscape at `dateMs`: born, not yet retired. */
-export function isAliveAtDate(lifecycle: Lifecycle, dateMs: number): boolean {
-  return hasStartedByDate(lifecycle, dateMs) && !isRetiredByDate(lifecycle, dateMs);
-}
+// The rule itself lives in the leaf `@/lib/lifecycleAtDate` so card detail
+// and the diagram can share it without importing a report feature; it is
+// re-exported here so every existing import keeps resolving.
+export {
+  hasStartedByDate,
+  isAliveAtDate,
+  isRetiredByDate,
+  parseDate,
+  type Lifecycle,
+} from "@/lib/lifecycleAtDate";
 
 export function isAppAliveAtDate(app: AppData, dateMs: number): boolean {
   return isAliveAtDate(app.lifecycle, dateMs);
@@ -255,7 +276,10 @@ export function isAppAliveAtDate(app: AppData, dateMs: number): boolean {
 /* ------------------------------------------------------------------ */
 
 export type ColorResolution =
-  | { kind: "none" }
+  /** `color`: what a card wears when nothing colours it — the report's card
+   *  type's configured colour, threaded in by the caller that holds the
+   *  metamodel; `DEFAULT_APP_COLOR` when absent. */
+  | { kind: "none"; color?: string }
   | { kind: "field"; field: FieldDef }
   | { kind: "rel"; sub: RelSubtype };
 
@@ -276,19 +300,22 @@ export interface ColorBucket {
 }
 
 /** Resolve a Color By selection (own field key or `rel:<composite>`) into a
- * descriptor. Returns `{ kind: "none" }` for an empty/unknown selection. */
+ * descriptor. Returns `{ kind: "none" }` for an empty/unknown selection,
+ * carrying `defaultColor` when the caller passes one. */
 export function resolveColorBy(
   colorBy: string,
   selectFields: FieldDef[],
   relSubtypes: RelSubtype[],
+  defaultColor?: string,
 ): ColorResolution {
+  const none: ColorResolution = defaultColor ? { kind: "none", color: defaultColor } : { kind: "none" };
   if (colorBy.startsWith(REL_SUBTYPE_PREFIX)) {
     const composite = colorBy.slice(REL_SUBTYPE_PREFIX.length);
     const sub = relSubtypes.find((s) => s.composite === composite);
-    return sub ? { kind: "rel", sub } : { kind: "none" };
+    return sub ? { kind: "rel", sub } : none;
   }
   const field = selectFields.find((f) => f.key === colorBy);
-  return field ? { kind: "field", field } : { kind: "none" };
+  return field ? { kind: "field", field } : none;
 }
 
 /** Distinct, non-empty subtype values a card carries across its relations of
@@ -318,7 +345,7 @@ export function appColorBucket(
   memberId?: string,
 ): ColorBucket {
   if (res.kind === "none") {
-    return { key: "__none__", color: DEFAULT_APP_COLOR, label: "", isUnset: false };
+    return { key: "__none__", color: res.color || DEFAULT_APP_COLOR, label: "", isUnset: false };
   }
   if (res.kind === "field") {
     const b = facetBucket(res.field, (app.attributes || {})[res.field.key], labels);
@@ -457,6 +484,24 @@ export function relationMemberMatchesSubtypeFilters(
   return true;
 }
 
+/**
+ * The card as it stands at `dateMs`: only the relations in effect then by
+ * their own dates (`isAliveAtDate`, the one rule — `lib/relationLifecycle.ts`).
+ * Everything a report places, groups, colours or filters by a RELATED card
+ * reads `relations`, so projecting the card once is what makes an application
+ * an organisation starts using in 2027 sit under that organisation from 2027,
+ * while the card itself stays in the report throughout. A card with no dated
+ * relation, or with none ended or planned at the date, is returned as the same
+ * object.
+ */
+export function relationsAtDate<T extends { relations: AppRelation[] }>(
+  app: T,
+  dateMs: number,
+): T {
+  const relations = app.relations.filter((r) => isAliveAtDate(r.lifecycle, dateMs));
+  return relations.length === app.relations.length ? app : { ...app, relations };
+}
+
 export function matchesFilters(app: AppData, filters: FilterState): boolean {
   if (!isAppAliveAtDate(app, filters.timelineDate)) return false;
   return matchesStaticFilters(app, filters);
@@ -497,6 +542,11 @@ export function matchesStaticFilters(
     if (realVals.includes(v as string)) continue;
     return false;
   }
+  // Text / number / date conditions: the rule lives in `lib/fieldFilters.ts`.
+  if (!matchesConditions(attrs, filters.attrConditions, filters.conditionKinds)) return false;
+  // Stakeholders: the rule lives in `lib/stakeholderFilters.ts`.
+  const { stakeholderFilters, stakeholderRoles } = filters;
+  if (!matchesStakeholderFilters(app.stakeholders, stakeholderFilters, stakeholderRoles)) return false;
   // Relation filters. A key is a CARD type ("related to an Organization at
   // all") or a RELATION type ("owned by an Organization"), so that several
   // relation types reaching one card type can be filtered apart. Card-type keys

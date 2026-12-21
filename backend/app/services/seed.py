@@ -1302,6 +1302,107 @@ DASHBOARD_NAMES: list[dict[str, Any]] = [
     },
 ]
 
+# ── Lifecycle phase help ─────────────────────────────────────────────
+#
+# The default explanation of each lifecycle phase, served until an admin saves
+# their own (see ``services/lifecycle_phase_help.py``).
+
+LIFECYCLE_PHASE_HELP: list[dict[str, Any]] = [
+    {
+        "key": "plan",
+        "label": (
+            "Planned or under evaluation: the decision to introduce it has been "
+            "taken or is being prepared, but nothing is in use yet. The date is "
+            "when planning started."
+        ),
+        "translations": {
+            "de": "Geplant oder in Evaluierung: Die Entscheidung zur Einführung ist getroffen oder wird vorbereitet, aber noch nichts ist im Einsatz. Das Datum ist der Planungsbeginn.",
+            "fr": "Planifié ou en cours d'évaluation : la décision de l'introduire a été prise ou est en préparation, mais rien n'est encore utilisé. La date correspond au début de la planification.",
+            "es": "Planificado o en evaluación: la decisión de introducirlo se ha tomado o se está preparando, pero aún no se usa nada. La fecha es el inicio de la planificación.",
+            "it": "Pianificato o in valutazione: la decisione di introdurlo è stata presa o è in preparazione, ma nulla è ancora in uso. La data è l'inizio della pianificazione.",
+            "pt": "Planeado ou em avaliação: a decisão de o introduzir foi tomada ou está em preparação, mas ainda nada está em uso. A data é o início do planeamento.",
+            "zh": "已规划或评估中：引入的决定已经做出或正在准备，但尚未投入使用。日期为规划开始的时间。",
+            "ru": "Запланировано или оценивается: решение о внедрении принято или готовится, но ничего пока не используется. Дата — начало планирования.",
+            "da": "Planlagt eller under evaluering: Beslutningen om at indføre det er truffet eller under forberedelse, men intet er i brug endnu. Datoen er, hvornår planlægningen startede.",
+            "ar": "مخطَّط له أو قيد التقييم: تم اتخاذ قرار إدخاله أو يجري إعداده، لكن لا شيء قيد الاستخدام بعد. التاريخ هو بداية التخطيط.",
+        },
+    },
+    {
+        "key": "phaseIn",
+        "label": (
+            "Being introduced: implementation, rollout or onboarding is under way "
+            "and the first users or dependent systems are moving onto it. The date "
+            "is when the rollout started."
+        ),
+        "translations": {
+            "de": "Wird eingeführt: Implementierung, Rollout oder Onboarding laufen, und die ersten Nutzer oder abhängigen Systeme wechseln darauf. Das Datum ist der Rollout-Beginn.",
+            "fr": "En cours d'introduction : la mise en œuvre, le déploiement ou l'intégration est en cours et les premiers utilisateurs ou systèmes dépendants basculent dessus. La date correspond au début du déploiement.",
+            "es": "En introducción: la implantación, el despliegue o la incorporación están en marcha y los primeros usuarios o sistemas dependientes se están pasando a él. La fecha es el inicio del despliegue.",
+            "it": "In fase di introduzione: implementazione, rollout o onboarding sono in corso e i primi utenti o sistemi dipendenti vi stanno passando. La data è l'inizio del rollout.",
+            "pt": "Em introdução: a implementação, o lançamento ou a integração estão em curso e os primeiros utilizadores ou sistemas dependentes estão a migrar para ele. A data é o início do lançamento.",
+            "zh": "引入中：实施、推广或上线接入正在进行，首批用户或依赖系统正在迁移到它。日期为推广开始的时间。",
+            "ru": "Внедряется: идут реализация, развёртывание или подключение, первые пользователи или зависимые системы переходят на него. Дата — начало развёртывания.",
+            "da": "Under indførelse: Implementering, udrulning eller onboarding er i gang, og de første brugere eller afhængige systemer flytter over på det. Datoen er, hvornår udrulningen startede.",
+            "ar": "قيد الإدخال: التنفيذ أو الطرح أو الإلحاق جارٍ، والمستخدمون الأوائل أو الأنظمة المعتمدة عليه تنتقل إليه. التاريخ هو بداية الطرح.",
+        },
+    },
+    {
+        "key": "active",
+        "label": (
+            "In productive use and fully supported. The date is the go-live; this "
+            "stays the current phase until the phase-out date is reached."
+        ),
+        "translations": {
+            "de": "Im produktiven Einsatz und voll unterstützt. Das Datum ist der Go-live; dies bleibt die aktuelle Phase, bis das Datum der Ausphasung erreicht ist.",
+            "fr": "En usage productif et pleinement pris en charge. La date correspond à la mise en service ; elle reste la phase courante jusqu'à la date de retrait progressif.",
+            "es": "En uso productivo y con soporte completo. La fecha es la puesta en producción; sigue siendo la fase actual hasta que se alcance la fecha de retirada progresiva.",
+            "it": "In uso produttivo e pienamente supportato. La data è il go-live; resta la fase corrente fino al raggiungimento della data di dismissione graduale.",
+            "pt": "Em utilização produtiva e totalmente suportado. A data é a entrada em produção; mantém-se como fase atual até ser atingida a data de descontinuação progressiva.",
+            "zh": "已投入生产使用并获得全面支持。日期为上线时间；在到达逐步退出日期之前，这一直是当前阶段。",
+            "ru": "Находится в промышленной эксплуатации и полностью поддерживается. Дата — запуск в эксплуатацию; этап остаётся текущим, пока не наступит дата вывода из эксплуатации.",
+            "da": "I produktiv brug og fuldt understøttet. Datoen er go-live; dette forbliver den aktuelle fase, indtil datoen for udfasning nås.",
+            "ar": "قيد الاستخدام الإنتاجي ومدعوم بالكامل. التاريخ هو موعد التشغيل الفعلي، وتبقى هذه المرحلة الحالية حتى بلوغ تاريخ الإيقاف التدريجي.",
+        },
+    },
+    {
+        "key": "phaseOut",
+        "label": (
+            "Being withdrawn: no new users or dependencies are added, existing ones"
+            " move to a successor and the item is wound down. The date is when the "
+            "withdrawal started."
+        ),
+        "translations": {
+            "de": "Wird ausgephast: Es kommen keine neuen Nutzer oder Abhängigkeiten hinzu, bestehende wechseln zu einem Nachfolger, und das Element wird zurückgebaut. Das Datum ist der Beginn der Ausphasung.",
+            "fr": "En cours de retrait : aucun nouvel utilisateur ni nouvelle dépendance n'est ajouté, les existants passent à un successeur et l'élément est progressivement arrêté. La date correspond au début du retrait.",
+            "es": "En retirada: no se añaden nuevos usuarios ni dependencias, los existentes pasan a un sucesor y el elemento se va desmantelando. La fecha es el inicio de la retirada.",
+            "it": "In dismissione: non vengono aggiunti nuovi utenti o dipendenze, quelli esistenti passano a un successore e l'elemento viene gradualmente spento. La data è l'inizio della dismissione.",
+            "pt": "Em descontinuação: não são adicionados novos utilizadores nem dependências, os existentes passam para um sucessor e o elemento é desativado gradualmente. A data é o início da descontinuação.",
+            "zh": "退出中：不再增加新用户或依赖，现有的迁移到后继者，该项逐步停用。日期为退出开始的时间。",
+            "ru": "Выводится из эксплуатации: новые пользователи и зависимости не добавляются, существующие переходят на преемника, элемент постепенно сворачивается. Дата — начало вывода.",
+            "da": "Under udfasning: Der tilføjes ingen nye brugere eller afhængigheder, eksisterende flyttes til en efterfølger, og elementet nedlægges gradvist. Datoen er, hvornår udfasningen startede.",
+            "ar": "قيد الإيقاف التدريجي: لا يُضاف مستخدمون أو اعتماديات جديدة، وينتقل الحاليون إلى بديل، ويجري إنهاء العنصر تدريجيًا. التاريخ هو بداية الإيقاف.",
+        },
+    },
+    {
+        "key": "endOfLife",
+        "label": (
+            "No longer in use or supported: retired, decommissioned or replaced. "
+            "The date is when it was, or will be, switched off."
+        ),
+        "translations": {
+            "de": "Nicht mehr im Einsatz oder unterstützt: stillgelegt, außer Betrieb genommen oder ersetzt. Das Datum ist der Zeitpunkt, an dem es abgeschaltet wurde oder wird.",
+            "fr": "N'est plus utilisé ni pris en charge : retiré, mis hors service ou remplacé. La date correspond au moment où il a été ou sera arrêté.",
+            "es": "Ya no se usa ni tiene soporte: retirado, dado de baja o sustituido. La fecha es cuando se apagó o se apagará.",
+            "it": "Non più in uso né supportato: ritirato, dismesso o sostituito. La data è il momento in cui è stato o sarà spento.",
+            "pt": "Já não está em uso nem suportado: retirado, desativado ou substituído. A data é o momento em que foi ou será desligado.",
+            "zh": "不再使用或不受支持：已退役、已停用或已被取代。日期为其被关闭或将被关闭的时间。",
+            "ru": "Больше не используется и не поддерживается: выведено из эксплуатации, остановлено или заменено. Дата — момент, когда оно было или будет отключено.",
+            "da": "Ikke længere i brug eller understøttet: udfaset, nedlagt eller erstattet. Datoen er, hvornår det blev eller bliver slukket.",
+            "ar": "لم يعد قيد الاستخدام أو مدعومًا: أُخرج من الخدمة أو أُوقف أو استُبدل. التاريخ هو موعد إيقاف تشغيله أو الموعد المقرر لذلك.",
+        },
+    },
+]
+
 
 # ── 14 Card Types (from Meta_Model.xml + BPM) ────────────────────────
 
@@ -1309,6 +1410,7 @@ TYPES = [
     # -- Strategy & Transformation layer --
     {
         "key": "Objective",
+        "archimate_element": "goal",
         "label": "Objective",
         "description": "Strategic objectives and goals that drive the enterprise architecture.",
         "icon": "flag",
@@ -1460,6 +1562,7 @@ TYPES = [
     },
     {
         "key": "Platform",
+        "archimate_element": "grouping",
         "label": "Platform",
         "description": "Technology or business platforms that group applications and components.",
         "icon": "layers",
@@ -1598,6 +1701,7 @@ TYPES = [
     },
     {
         "key": "Initiative",
+        "archimate_element": "work-package",
         "label": "Initiative",
         "description": "Projects, programs, and epics that transform the enterprise architecture.",
         "icon": "rocket_launch",
@@ -1930,6 +2034,10 @@ TYPES = [
             {
                 "key": "responsible",
                 "label": "Responsible",
+                "description": (
+                    "Accountable for this card: keeps its information current "
+                    "and is the first person to ask about it."
+                ),
                 "translations": {
                     "label": {
                         "de": "Verantwortlicher",
@@ -1942,11 +2050,25 @@ TYPES = [
                         "da": "Ansvarlig",
                         "ar": "المسؤول",
                     },
+                    "description": {
+                        "de": "Verantwortlich für diese Karte: hält ihre Informationen aktuell und ist die erste Ansprechperson dazu.",
+                        "fr": "Responsable de cette fiche : tient ses informations à jour et est la première personne à solliciter à son sujet.",
+                        "es": "Responsable de esta ficha: mantiene su información al día y es la primera persona a quien consultar sobre ella.",
+                        "it": "Responsabile di questa scheda: ne mantiene aggiornate le informazioni ed è la prima persona a cui rivolgersi.",
+                        "pt": "Responsável por esta ficha: mantém as suas informações atualizadas e é a primeira pessoa a quem recorrer sobre ela.",
+                        "zh": "对此卡片负责：保持其信息最新，并且是咨询该卡片时的首位联系人。",
+                        "ru": "Отвечает за эту карточку: поддерживает её данные в актуальном состоянии и является первым, к кому следует обращаться.",
+                        "da": "Ansvarlig for dette kort: holder oplysningerne opdaterede og er den første, man spørger om det.",
+                        "ar": "المسؤول عن هذه البطاقة: يُبقي معلوماتها محدّثة وهو أول شخص يُرجع إليه بشأنها.",
+                    },
                 },
             },
             {
                 "key": "itProjectManager",
                 "label": "IT Project Manager",
+                "description": (
+                    "Runs the initiative day to day: plan, budget, delivery and status reporting."
+                ),
                 "translations": {
                     "label": {
                         "de": "IT-Projektleiter",
@@ -1959,11 +2081,26 @@ TYPES = [
                         "da": "IT-projektleder",
                         "ar": "مدير مشروع تقني",
                     },
+                    "description": {
+                        "de": "Leitet die Initiative im Tagesgeschäft: Planung, Budget, Umsetzung und Statusberichte.",
+                        "fr": "Pilote l'initiative au quotidien : planning, budget, livraison et reporting d'avancement.",
+                        "es": "Dirige la iniciativa en el día a día: planificación, presupuesto, entrega e informes de estado.",
+                        "it": "Gestisce l'iniziativa giorno per giorno: pianificazione, budget, consegna e reporting di stato.",
+                        "pt": "Dirige a iniciativa no dia a dia: planeamento, orçamento, entrega e relatórios de estado.",
+                        "zh": "负责日常管理该项目：计划、预算、交付和状态汇报。",
+                        "ru": "Руководит инициативой в повседневном режиме: план, бюджет, поставка результатов и отчётность о статусе.",
+                        "da": "Leder initiativet i det daglige: plan, budget, levering og statusrapportering.",
+                        "ar": "يدير المبادرة يوميًا: الخطة والميزانية والتسليم وإعداد تقارير الحالة.",
+                    },
                 },
             },
             {
                 "key": "observer",
                 "label": "Observer",
+                "description": (
+                    "Follows the card to stay informed. Observers hold no responsibility "
+                    "for it and do not count towards its data quality."
+                ),
                 "translations": {
                     "label": {
                         "de": "Beobachter",
@@ -1975,6 +2112,17 @@ TYPES = [
                         "ru": "Наблюдатель",
                         "da": "Observatør",
                         "ar": "مراقب",
+                    },
+                    "description": {
+                        "de": "Verfolgt die Karte, um informiert zu bleiben. Beobachter tragen dafür keine Verantwortung und zählen nicht zur Datenqualität.",
+                        "fr": "Suit la fiche pour rester informé. Les observateurs n'en portent aucune responsabilité et ne comptent pas dans sa qualité des données.",
+                        "es": "Sigue la ficha para mantenerse informado. Los observadores no tienen responsabilidad sobre ella y no cuentan para su calidad de datos.",
+                        "it": "Segue la scheda per restare informato. Gli osservatori non hanno alcuna responsabilità su di essa e non contano per la sua qualità dei dati.",
+                        "pt": "Segue a ficha para se manter informado. Os observadores não têm responsabilidade sobre ela e não contam para a sua qualidade dos dados.",
+                        "zh": "关注卡片以保持知情。观察者不对其承担责任，也不计入其数据质量。",
+                        "ru": "Следит за карточкой, чтобы быть в курсе. Наблюдатели не несут за неё ответственности и не учитываются в качестве данных.",
+                        "da": "Følger kortet for at holde sig orienteret. Observatører har intet ansvar for det og tæller ikke med i dets datakvalitet.",
+                        "ar": "يتابع البطاقة للبقاء على اطلاع. لا يتحمل المراقبون أي مسؤولية عنها ولا يُحتسبون ضمن جودة بياناتها.",
                     },
                 },
             },
@@ -2007,6 +2155,7 @@ TYPES = [
     # -- Business Architecture layer --
     {
         "key": "Organization",
+        "archimate_element": "business-actor",
         "label": "Organization",
         "description": "Organizational units, regions, legal entities, teams, and customers.",
         "icon": "corporate_fare",
@@ -2032,6 +2181,7 @@ TYPES = [
             },
             {
                 "key": "region",
+                "archimate_element": "location",
                 "label": "Region",
                 "translations": {
                     "de": "Region",
@@ -2175,6 +2325,7 @@ TYPES = [
     },
     {
         "key": "BusinessCapability",
+        "archimate_element": "capability",
         "label": "Business Capability",
         "description": "Stable decomposition of what the business does, independent of how it is done.",
         "icon": "account_tree",
@@ -2478,6 +2629,7 @@ TYPES = [
     },
     {
         "key": "BusinessContext",
+        "archimate_element": "business-function",
         "label": "Business Context",
         "description": "Business processes, value streams, customer journeys, and products.",
         "icon": "swap_horiz",
@@ -2487,6 +2639,7 @@ TYPES = [
         "subtypes": [
             {
                 "key": "process",
+                "archimate_element": "business-process",
                 "label": "Process",
                 "translations": {
                     "de": "Prozess",
@@ -2503,6 +2656,7 @@ TYPES = [
             },
             {
                 "key": "valueStream",
+                "archimate_element": "value-stream",
                 "label": "Value Stream",
                 "translations": {
                     "de": "Wertstrom",
@@ -2519,6 +2673,7 @@ TYPES = [
             },
             {
                 "key": "customerJourney",
+                "archimate_element": "value-stream",
                 "label": "Customer Journey",
                 "translations": {
                     "de": "Customer Journey",
@@ -2535,6 +2690,7 @@ TYPES = [
             },
             {
                 "key": "businessProduct",
+                "archimate_element": "product",
                 "label": "Business Product",
                 "translations": {
                     "de": "Geschäftsprodukt",
@@ -2551,6 +2707,7 @@ TYPES = [
             },
             {
                 "key": "esgCapability",
+                "archimate_element": "capability",
                 "label": "ESG Capability",
                 "translations": {
                     "de": "ESG-Fähigkeit",
@@ -2696,6 +2853,7 @@ TYPES = [
     # -- BPM layer --
     {
         "key": "BusinessProcess",
+        "archimate_element": "business-process",
         "label": "Business Process",
         "description": "Business processes with BPMN 2.0 flow modeling, lifecycle, and maturity tracking.",
         "icon": "route",
@@ -2933,6 +3091,10 @@ TYPES = [
             {
                 "key": "responsible",
                 "label": "Responsible",
+                "description": (
+                    "Accountable for this card: keeps its information current "
+                    "and is the first person to ask about it."
+                ),
                 "translations": {
                     "label": {
                         "de": "Verantwortlicher",
@@ -2945,11 +3107,26 @@ TYPES = [
                         "da": "Ansvarlig",
                         "ar": "المسؤول",
                     },
+                    "description": {
+                        "de": "Verantwortlich für diese Karte: hält ihre Informationen aktuell und ist die erste Ansprechperson dazu.",
+                        "fr": "Responsable de cette fiche : tient ses informations à jour et est la première personne à solliciter à son sujet.",
+                        "es": "Responsable de esta ficha: mantiene su información al día y es la primera persona a quien consultar sobre ella.",
+                        "it": "Responsabile di questa scheda: ne mantiene aggiornate le informazioni ed è la prima persona a cui rivolgersi.",
+                        "pt": "Responsável por esta ficha: mantém as suas informações atualizadas e é a primeira pessoa a quem recorrer sobre ela.",
+                        "zh": "对此卡片负责：保持其信息最新，并且是咨询该卡片时的首位联系人。",
+                        "ru": "Отвечает за эту карточку: поддерживает её данные в актуальном состоянии и является первым, к кому следует обращаться.",
+                        "da": "Ansvarlig for dette kort: holder oplysningerne opdaterede og er den første, man spørger om det.",
+                        "ar": "المسؤول عن هذه البطاقة: يُبقي معلوماتها محدّثة وهو أول شخص يُرجع إليه بشأنها.",
+                    },
                 },
             },
             {
                 "key": "processOwner",
                 "label": "Process Owner",
+                "description": (
+                    "Owns the process end to end: its design, performance and "
+                    "improvement, and signs off changes to it."
+                ),
                 "translations": {
                     "label": {
                         "de": "Prozessverantwortlicher",
@@ -2962,11 +3139,26 @@ TYPES = [
                         "da": "Procesejer",
                         "ar": "مالك العملية",
                     },
+                    "description": {
+                        "de": "Verantwortet den Prozess durchgängig: Gestaltung, Leistung und Verbesserung, und genehmigt Änderungen daran.",
+                        "fr": "Est responsable du processus de bout en bout : sa conception, sa performance et son amélioration, et valide les changements.",
+                        "es": "Es responsable del proceso de principio a fin: su diseño, rendimiento y mejora, y aprueba los cambios en él.",
+                        "it": "È responsabile del processo end to end: progettazione, prestazioni e miglioramento, e approva le modifiche.",
+                        "pt": "É responsável pelo processo de ponta a ponta: conceção, desempenho e melhoria, e aprova as alterações ao mesmo.",
+                        "zh": "端到端负责该流程：其设计、绩效和改进，并批准对其的变更。",
+                        "ru": "Отвечает за процесс от начала до конца: его проектирование, эффективность и улучшение, и утверждает изменения в нём.",
+                        "da": "Ejer processen fra ende til anden: dets design, ydeevne og forbedring, og godkender ændringer af det.",
+                        "ar": "يملك العملية من البداية إلى النهاية: تصميمها وأداءها وتحسينها، ويعتمد التغييرات عليها.",
+                    },
                 },
             },
             {
                 "key": "observer",
                 "label": "Observer",
+                "description": (
+                    "Follows the card to stay informed. Observers hold no responsibility "
+                    "for it and do not count towards its data quality."
+                ),
                 "translations": {
                     "label": {
                         "de": "Beobachter",
@@ -2978,6 +3170,17 @@ TYPES = [
                         "ru": "Наблюдатель",
                         "da": "Observatør",
                         "ar": "مراقب",
+                    },
+                    "description": {
+                        "de": "Verfolgt die Karte, um informiert zu bleiben. Beobachter tragen dafür keine Verantwortung und zählen nicht zur Datenqualität.",
+                        "fr": "Suit la fiche pour rester informé. Les observateurs n'en portent aucune responsabilité et ne comptent pas dans sa qualité des données.",
+                        "es": "Sigue la ficha para mantenerse informado. Los observadores no tienen responsabilidad sobre ella y no cuentan para su calidad de datos.",
+                        "it": "Segue la scheda per restare informato. Gli osservatori non hanno alcuna responsabilità su di essa e non contano per la sua qualità dei dati.",
+                        "pt": "Segue a ficha para se manter informado. Os observadores não têm responsabilidade sobre ela e não contam para a sua qualidade dos dados.",
+                        "zh": "关注卡片以保持知情。观察者不对其承担责任，也不计入其数据质量。",
+                        "ru": "Следит за карточкой, чтобы быть в курсе. Наблюдатели не несут за неё ответственности и не учитываются в качестве данных.",
+                        "da": "Følger kortet for at holde sig orienteret. Observatører har intet ansvar for det og tæller ikke med i dets datakvalitet.",
+                        "ar": "يتابع البطاقة للبقاء على اطلاع. لا يتحمل المراقبون أي مسؤولية عنها ولا يُحتسبون ضمن جودة بياناتها.",
                     },
                 },
             },
@@ -3010,6 +3213,7 @@ TYPES = [
     # -- Application & Data Architecture layer --
     {
         "key": "Application",
+        "archimate_element": "application-component",
         "label": "Application",
         "description": "Software applications, microservices, and deployments in the IT landscape.",
         "icon": "apps",
@@ -3339,6 +3543,7 @@ TYPES = [
     },
     {
         "key": "Interface",
+        "archimate_element": "application-interface",
         "label": "Interface",
         "description": "Data flows and integrations between applications.",
         "icon": "sync_alt",
@@ -3494,6 +3699,7 @@ TYPES = [
     },
     {
         "key": "DataObject",
+        "archimate_element": "data-object",
         "label": "Data Object",
         "description": "Business data objects and their classifications.",
         "icon": "database",
@@ -3601,6 +3807,7 @@ TYPES = [
     # -- Technical Architecture layer --
     {
         "key": "ITComponent",
+        "archimate_element": "node",
         "label": "IT Component",
         "description": "Technology components: software, hardware, SaaS, PaaS, IaaS, services.",
         "icon": "memory",
@@ -3612,6 +3819,7 @@ TYPES = [
         "subtypes": [
             {
                 "key": "software",
+                "archimate_element": "system-software",
                 "label": "Software",
                 "translations": {
                     "de": "Software",
@@ -3628,6 +3836,7 @@ TYPES = [
             },
             {
                 "key": "hardware",
+                "archimate_element": "device",
                 "label": "Hardware",
                 "translations": {
                     "de": "Hardware",
@@ -3644,6 +3853,7 @@ TYPES = [
             },
             {
                 "key": "saas",
+                "archimate_element": "technology-service",
                 "label": "SaaS",
                 "translations": {
                     "de": "SaaS",
@@ -3660,6 +3870,7 @@ TYPES = [
             },
             {
                 "key": "paas",
+                "archimate_element": "technology-service",
                 "label": "PaaS",
                 "translations": {
                     "de": "PaaS",
@@ -3692,6 +3903,7 @@ TYPES = [
             },
             {
                 "key": "service",
+                "archimate_element": "technology-service",
                 "label": "Service",
                 "translations": {
                     "de": "Dienst",
@@ -3708,6 +3920,7 @@ TYPES = [
             },
             {
                 "key": "aiModel",
+                "archimate_element": "artifact",
                 "label": "AI Model",
                 "translations": {
                     "de": "KI-Modell",
@@ -3889,6 +4102,7 @@ TYPES = [
     },
     {
         "key": "TechCategory",
+        "archimate_element": "grouping",
         "label": "Tech Category",
         "description": "Technology categories for classifying IT components (e.g., Databases, Middleware).",
         "icon": "category",
@@ -3925,6 +4139,7 @@ TYPES = [
     },
     {
         "key": "Provider",
+        "archimate_element": "business-actor",
         "label": "Provider",
         "description": "External technology providers and vendors.",
         "icon": "storefront",
@@ -4293,6 +4508,12 @@ SUCCESSOR_TRANSLATIONS: dict = {
 }
 
 
+# In ArchiMate a successor is *triggered by* what it succeeds: the ArchiMate
+# source is the row's target (the predecessor), hence inverse. Shared with the
+# lineage relation type ``metamodel.py`` auto-provisions.
+SUCCESSOR_ARCHIMATE: dict = {"archimate_relationship": "triggering", "archimate_inverse": True}
+
+
 def _successor_relation(key: str, type_key: str, sort_order: int) -> dict:
     """One card type's lineage relation type.
 
@@ -4310,6 +4531,7 @@ def _successor_relation(key: str, type_key: str, sort_order: int) -> dict:
         "cardinality": "n:m",
         "sort_order": sort_order,
         "translations": copy.deepcopy(SUCCESSOR_TRANSLATIONS),
+        **SUCCESSOR_ARCHIMATE,
     }
 
 
@@ -4317,6 +4539,8 @@ RELATIONS = [
     # Strategy & Transformation connections
     {
         "key": "relObjectiveToBC",
+        "archimate_relationship": "realization",
+        "archimate_inverse": True,
         "label": "improves",
         "reverse_label": "is improved by",
         "source_type_key": "Objective",
@@ -4350,6 +4574,7 @@ RELATIONS = [
     },
     {
         "key": "relPlatformToObjective",
+        "archimate_relationship": "influence",
         "label": "supports",
         "reverse_label": "is supported by",
         "source_type_key": "Platform",
@@ -4383,6 +4608,7 @@ RELATIONS = [
     },
     {
         "key": "relPlatformToApp",
+        "archimate_relationship": "aggregation",
         "label": "runs",
         "reverse_label": "runs on",
         "source_type_key": "Platform",
@@ -4416,6 +4642,7 @@ RELATIONS = [
     },
     {
         "key": "relPlatformToITC",
+        "archimate_relationship": "aggregation",
         "label": "implements",
         "reverse_label": "is implemented by",
         "source_type_key": "Platform",
@@ -4449,6 +4676,7 @@ RELATIONS = [
     },
     {
         "key": "relInitiativeToObjective",
+        "archimate_relationship": "realization",
         "label": "supports",
         "reverse_label": "is supported by",
         "source_type_key": "Initiative",
@@ -4482,6 +4710,7 @@ RELATIONS = [
     },
     {
         "key": "relInitiativeToPlatform",
+        "archimate_relationship": "association",
         "label": "affects",
         "reverse_label": "is affected by",
         "source_type_key": "Initiative",
@@ -4515,6 +4744,7 @@ RELATIONS = [
     },
     {
         "key": "relInitiativeToBC",
+        "archimate_relationship": "realization",
         "label": "improves",
         "reverse_label": "is improved by",
         "source_type_key": "Initiative",
@@ -4548,6 +4778,7 @@ RELATIONS = [
     },
     {
         "key": "relInitiativeToApp",
+        "archimate_relationship": "association",
         "label": "affects",
         "reverse_label": "is affected by",
         "source_type_key": "Initiative",
@@ -4581,6 +4812,7 @@ RELATIONS = [
     },
     {
         "key": "relInitiativeToInterface",
+        "archimate_relationship": "association",
         "label": "affects",
         "reverse_label": "is affected by",
         "source_type_key": "Initiative",
@@ -4614,6 +4846,7 @@ RELATIONS = [
     },
     {
         "key": "relInitiativeToDataObj",
+        "archimate_relationship": "association",
         "label": "affects",
         "reverse_label": "is affected by",
         "source_type_key": "Initiative",
@@ -4647,6 +4880,7 @@ RELATIONS = [
     },
     {
         "key": "relInitiativeToITC",
+        "archimate_relationship": "association",
         "label": "affects",
         "reverse_label": "is affected by",
         "source_type_key": "Initiative",
@@ -4681,6 +4915,7 @@ RELATIONS = [
     # Organization connections
     {
         "key": "relOrgToObjective",
+        "archimate_relationship": "association",
         "label": "owns",
         "reverse_label": "is owned by",
         "source_type_key": "Organization",
@@ -4714,6 +4949,7 @@ RELATIONS = [
     },
     {
         "key": "relOrgToInitiative",
+        "archimate_relationship": "assignment",
         "label": "owns",
         "reverse_label": "is owned by",
         "source_type_key": "Organization",
@@ -4747,6 +4983,7 @@ RELATIONS = [
     },
     {
         "key": "relOrgToBizCtx",
+        "archimate_relationship": "assignment",
         "label": "owns",
         "reverse_label": "is owned by",
         "source_type_key": "Organization",
@@ -4780,6 +5017,8 @@ RELATIONS = [
     },
     {
         "key": "relOrgToApp",
+        "archimate_relationship": "serving",
+        "archimate_inverse": True,
         "label": "uses",
         "reverse_label": "is used by",
         "source_type_key": "Organization",
@@ -4832,6 +5071,7 @@ RELATIONS = [
     },
     {
         "key": "relOrgToITC",
+        "archimate_relationship": "association",
         "label": "owns",
         "reverse_label": "is owned by",
         "source_type_key": "Organization",
@@ -4866,6 +5106,7 @@ RELATIONS = [
     # Application connections
     {
         "key": "relAppToBC",
+        "archimate_relationship": "realization",
         "label": "supports",
         "reverse_label": "is supported by",
         "source_type_key": "Application",
@@ -4918,6 +5159,7 @@ RELATIONS = [
     },
     {
         "key": "relAppToBizCtx",
+        "archimate_relationship": "serving",
         "label": "supports",
         "reverse_label": "is supported by",
         "source_type_key": "Application",
@@ -4951,6 +5193,7 @@ RELATIONS = [
     },
     {
         "key": "relAppToInterface",
+        "archimate_relationship": "flow",
         "label": "provides / consumes",
         "reverse_label": "is provided / consumed by",
         "source_type_key": "Application",
@@ -4985,6 +5228,7 @@ RELATIONS = [
     },
     {
         "key": "relAppToDataObj",
+        "archimate_relationship": "access",
         "label": "CRUD",
         "reverse_label": "is used by",
         "source_type_key": "Application",
@@ -5019,6 +5263,8 @@ RELATIONS = [
     },
     {
         "key": "relAppToITC",
+        "archimate_relationship": "serving",
+        "archimate_inverse": True,
         "label": "uses",
         "reverse_label": "is used by",
         "source_type_key": "Application",
@@ -5071,6 +5317,8 @@ RELATIONS = [
     # IT Component connections
     {
         "key": "relITCToTechCat",
+        "archimate_relationship": "aggregation",
+        "archimate_inverse": True,
         "label": "belongs to",
         "reverse_label": "includes",
         "source_type_key": "ITComponent",
@@ -5104,6 +5352,7 @@ RELATIONS = [
     },
     {
         "key": "relITCToPlatform",
+        "archimate_relationship": "realization",
         "label": "implements",
         "reverse_label": "is implemented by",
         "source_type_key": "ITComponent",
@@ -5138,6 +5387,7 @@ RELATIONS = [
     # Interface connections
     {
         "key": "relInterfaceToDataObj",
+        "archimate_relationship": "access",
         "label": "transfers",
         "reverse_label": "is transferred by",
         "source_type_key": "Interface",
@@ -5171,6 +5421,8 @@ RELATIONS = [
     },
     {
         "key": "relInterfaceToITC",
+        "archimate_relationship": "serving",
+        "archimate_inverse": True,
         "label": "uses",
         "reverse_label": "is used by",
         "source_type_key": "Interface",
@@ -5205,6 +5457,7 @@ RELATIONS = [
     # Provider connections
     {
         "key": "relProviderToInitiative",
+        "archimate_relationship": "association",
         "label": "supports",
         "reverse_label": "is supported by",
         "source_type_key": "Provider",
@@ -5238,6 +5491,7 @@ RELATIONS = [
     },
     {
         "key": "relProviderToApp",
+        "archimate_relationship": "association",
         "label": "offers",
         "reverse_label": "is offered by",
         "source_type_key": "Provider",
@@ -5271,6 +5525,7 @@ RELATIONS = [
     },
     {
         "key": "relProviderToITC",
+        "archimate_relationship": "association",
         "label": "offers",
         "reverse_label": "is offered by",
         "source_type_key": "Provider",
@@ -5305,6 +5560,7 @@ RELATIONS = [
     # Business Context connections
     {
         "key": "relBizCtxToBC",
+        "archimate_relationship": "association",
         "label": "is associated with",
         "reverse_label": "is associated with",
         "source_type_key": "BusinessContext",
@@ -5339,6 +5595,7 @@ RELATIONS = [
     # BPM — Business Process connections
     {
         "key": "relProcessToBC",
+        "archimate_relationship": "realization",
         "label": "supports",
         "reverse_label": "is supported by",
         "source_type_key": "BusinessProcess",
@@ -5391,6 +5648,8 @@ RELATIONS = [
     },
     {
         "key": "relProcessToApp",
+        "archimate_relationship": "serving",
+        "archimate_inverse": True,
         "label": "is supported by",
         "reverse_label": "supports",
         "source_type_key": "BusinessProcess",
@@ -5519,6 +5778,7 @@ RELATIONS = [
     },
     {
         "key": "relProcessToDataObj",
+        "archimate_relationship": "access",
         "label": "uses",
         "reverse_label": "is used by",
         "source_type_key": "BusinessProcess",
@@ -5553,6 +5813,8 @@ RELATIONS = [
     },
     {
         "key": "relProcessToITC",
+        "archimate_relationship": "serving",
+        "archimate_inverse": True,
         "label": "uses",
         "reverse_label": "is used by",
         "source_type_key": "BusinessProcess",
@@ -5586,6 +5848,8 @@ RELATIONS = [
     },
     {
         "key": "relProcessDependency",
+        "archimate_relationship": "serving",
+        "archimate_inverse": True,
         "label": "depends on",
         "reverse_label": "is depended on by",
         "source_type_key": "BusinessProcess",
@@ -5619,6 +5883,7 @@ RELATIONS = [
     },
     {
         "key": "relProcessCalls",
+        "archimate_relationship": "triggering",
         "label": "calls",
         "reverse_label": "is called by",
         "source_type_key": "BusinessProcess",
@@ -5652,6 +5917,8 @@ RELATIONS = [
     },
     {
         "key": "relProcessToOrg",
+        "archimate_relationship": "assignment",
+        "archimate_inverse": True,
         "label": "is owned by",
         "reverse_label": "owns",
         "source_type_key": "BusinessProcess",
@@ -5685,6 +5952,7 @@ RELATIONS = [
     },
     {
         "key": "relProcessToInitiative",
+        "archimate_relationship": "association",
         "label": "is affected by",
         "reverse_label": "affects",
         "source_type_key": "BusinessProcess",
@@ -5718,6 +5986,7 @@ RELATIONS = [
     },
     {
         "key": "relProcessToObjective",
+        "archimate_relationship": "influence",
         "label": "supports",
         "reverse_label": "is supported by",
         "source_type_key": "BusinessProcess",
@@ -5751,6 +6020,7 @@ RELATIONS = [
     },
     {
         "key": "relProcessToBizCtx",
+        "archimate_relationship": "realization",
         "label": "realizes",
         "reverse_label": "is realized by",
         "source_type_key": "BusinessProcess",
@@ -5896,6 +6166,26 @@ def _fill_missing_meta_locales(existing: dict | None, seed: dict | None) -> dict
     return merged
 
 
+def _nonblank_translations(trans: dict | None) -> dict:
+    """Drop every blank locale from a seed ``MetamodelTranslations`` map.
+
+    Applied per property (``label``, ``description``, ...): a locale whose text
+    is not a non-blank string (empty, whitespace, ``None``) is removed, so it is never inserted into a row nor
+    merged into one. :func:`_fill_missing_locales` is existing-wins, so a ``""``
+    that once landed in a row would block the real seed text forever. Values
+    that are not locale maps are passed through untouched.
+    """
+    cleaned: dict = {}
+    for prop, locales in (trans or {}).items():
+        if isinstance(locales, dict):
+            cleaned[prop] = {
+                loc: text for loc, text in locales.items() if isinstance(text, str) and text.strip()
+            }
+        else:
+            cleaned[prop] = locales
+    return cleaned
+
+
 def _fill_builtin_attribute_translations(stored: object, seed: list[dict]) -> list | None:
     """Fill missing locales on a built-in relation type's attribute definitions.
 
@@ -5956,6 +6246,502 @@ def _inject_english_translations_relation(rel_def: dict) -> dict:
     return r
 
 
+# Stakeholder roles every built-in type gets unless it lists its own
+# ``stakeholder_roles`` (Initiative, BusinessProcess); Application adds its
+# two owner roles. Module-level so the i18n parity tests can walk them.
+_DEFAULT_ROLES: list[dict[str, Any]] = [
+    {
+        "key": "responsible",
+        "label": "Responsible",
+        "description": (
+            "Accountable for this card: keeps its information current "
+            "and is the first person to ask about it."
+        ),
+        "translations": {
+            "label": {
+                "de": "Verantwortlicher",
+                "fr": "Responsable",
+                "es": "Responsable",
+                "it": "Responsabile",
+                "pt": "Responsável",
+                "zh": "负责人",
+                "ru": "Ответственный",
+                "da": "Ansvarlig",
+                "ar": "المسؤول",
+            },
+            "description": {
+                "de": "Verantwortlich für diese Karte: hält ihre Informationen aktuell und ist die erste Ansprechperson dazu.",
+                "fr": "Responsable de cette fiche : tient ses informations à jour et est la première personne à solliciter à son sujet.",
+                "es": "Responsable de esta ficha: mantiene su información al día y es la primera persona a quien consultar sobre ella.",
+                "it": "Responsabile di questa scheda: ne mantiene aggiornate le informazioni ed è la prima persona a cui rivolgersi.",
+                "pt": "Responsável por esta ficha: mantém as suas informações atualizadas e é a primeira pessoa a quem recorrer sobre ela.",
+                "zh": "对此卡片负责：保持其信息最新，并且是咨询该卡片时的首位联系人。",
+                "ru": "Отвечает за эту карточку: поддерживает её данные в актуальном состоянии и является первым, к кому следует обращаться.",
+                "da": "Ansvarlig for dette kort: holder oplysningerne opdaterede og er den første, man spørger om det.",
+                "ar": "المسؤول عن هذه البطاقة: يُبقي معلوماتها محدّثة وهو أول شخص يُرجع إليه بشأنها.",
+            },
+        },
+    },
+    {
+        "key": "observer",
+        "label": "Observer",
+        "description": (
+            "Follows the card to stay informed. Observers hold no responsibility "
+            "for it and do not count towards its data quality."
+        ),
+        # Watching a card is passive — it must not fill the card's
+        # "stakeholders" data-quality slot on someone else's behalf.
+        "counts_for_quality": False,
+        "translations": {
+            "label": {
+                "de": "Beobachter",
+                "fr": "Observateur",
+                "es": "Observador",
+                "it": "Osservatore",
+                "pt": "Observador",
+                "zh": "观察者",
+                "ru": "Наблюдатель",
+                "da": "Observatør",
+                "ar": "مراقب",
+            },
+            "description": {
+                "de": "Verfolgt die Karte, um informiert zu bleiben. Beobachter tragen dafür keine Verantwortung und zählen nicht zur Datenqualität.",
+                "fr": "Suit la fiche pour rester informé. Les observateurs n'en portent aucune responsabilité et ne comptent pas dans sa qualité des données.",
+                "es": "Sigue la ficha para mantenerse informado. Los observadores no tienen responsabilidad sobre ella y no cuentan para su calidad de datos.",
+                "it": "Segue la scheda per restare informato. Gli osservatori non hanno alcuna responsabilità su di essa e non contano per la sua qualità dei dati.",
+                "pt": "Segue a ficha para se manter informado. Os observadores não têm responsabilidade sobre ela e não contam para a sua qualidade dos dados.",
+                "zh": "关注卡片以保持知情。观察者不对其承担责任，也不计入其数据质量。",
+                "ru": "Следит за карточкой, чтобы быть в курсе. Наблюдатели не несут за неё ответственности и не учитываются в качестве данных.",
+                "da": "Følger kortet for at holde sig orienteret. Observatører har intet ansvar for det og tæller ikke med i dets datakvalitet.",
+                "ar": "يتابع البطاقة للبقاء على اطلاع. لا يتحمل المراقبون أي مسؤولية عنها ولا يُحتسبون ضمن جودة بياناتها.",
+            },
+        },
+    },
+]
+_APP_ROLES: list[dict[str, Any]] = _DEFAULT_ROLES + [
+    {
+        "key": "technicalApplicationOwner",
+        "label": "Technical Application Owner",
+        "description": (
+            "Answers for the application's technical side: architecture, "
+            "hosting, integrations, operations and technical change."
+        ),
+        "translations": {
+            "label": {
+                "de": "Technischer Anwendungsverantwortlicher",
+                "fr": "Responsable technique de l'application",
+                "es": "Responsable técnico de la aplicación",
+                "it": "Responsabile tecnico dell'applicazione",
+                "pt": "Responsável técnico da aplicação",
+                "zh": "技术应用负责人",
+                "ru": "Технический владелец приложения",
+                "da": "Teknisk applikationsejer",
+                "ar": "المالك التقني للتطبيق",
+            },
+            "description": {
+                "de": "Verantwortet die technische Seite der Anwendung: Architektur, Hosting, Integrationen, Betrieb und technische Änderungen.",
+                "fr": "Répond du côté technique de l'application : architecture, hébergement, intégrations, exploitation et évolutions techniques.",
+                "es": "Responde del lado técnico de la aplicación: arquitectura, alojamiento, integraciones, operaciones y cambios técnicos.",
+                "it": "Risponde del lato tecnico dell'applicazione: architettura, hosting, integrazioni, operatività e modifiche tecniche.",
+                "pt": "Responde pelo lado técnico da aplicação: arquitetura, alojamento, integrações, operações e alterações técnicas.",
+                "zh": "负责应用的技术方面：架构、托管、集成、运维和技术变更。",
+                "ru": "Отвечает за техническую сторону приложения: архитектуру, хостинг, интеграции, эксплуатацию и технические изменения.",
+                "da": "Har ansvaret for applikationens tekniske side: arkitektur, hosting, integrationer, drift og tekniske ændringer.",
+                "ar": "يتحمل مسؤولية الجانب التقني للتطبيق: البنية والاستضافة والتكاملات والتشغيل والتغييرات التقنية.",
+            },
+        },
+    },
+    {
+        "key": "businessApplicationOwner",
+        "label": "Business Application Owner",
+        "description": (
+            "Answers for the application's business side: what it is used for, "
+            "who uses it, its value and its functional roadmap."
+        ),
+        "translations": {
+            "label": {
+                "de": "Fachlicher Anwendungsverantwortlicher",
+                "fr": "Responsable métier de l'application",
+                "es": "Responsable de negocio de la aplicación",
+                "it": "Responsabile aziendale dell'applicazione",
+                "pt": "Responsável de negócio da aplicação",
+                "zh": "业务应用负责人",
+                "ru": "Бизнес-владелец приложения",
+                "da": "Forretningsapplikationsejer",
+                "ar": "مالك تطبيق الأعمال",
+            },
+            "description": {
+                "de": "Verantwortet die fachliche Seite der Anwendung: wofür sie genutzt wird, wer sie nutzt, ihren Wert und ihre funktionale Roadmap.",
+                "fr": "Répond du côté métier de l'application : à quoi elle sert, qui l'utilise, sa valeur et sa feuille de route fonctionnelle.",
+                "es": "Responde del lado de negocio de la aplicación: para qué se usa, quién la usa, su valor y su hoja de ruta funcional.",
+                "it": "Risponde del lato aziendale dell'applicazione: a cosa serve, chi la usa, il suo valore e la sua roadmap funzionale.",
+                "pt": "Responde pelo lado de negócio da aplicação: para que é usada, quem a utiliza, o seu valor e o seu roteiro funcional.",
+                "zh": "负责应用的业务方面：用途、使用者、价值及功能路线图。",
+                "ru": "Отвечает за бизнес-сторону приложения: для чего оно используется, кто им пользуется, его ценность и функциональную дорожную карту.",
+                "da": "Har ansvaret for applikationens forretningsside: hvad den bruges til, hvem der bruger den, dens værdi og funktionelle køreplan.",
+                "ar": "يتحمل مسؤولية الجانب الأعمالي للتطبيق: الغرض من استخدامه ومستخدموه وقيمته وخارطة طريقه الوظيفية.",
+            },
+        },
+    },
+]
+
+
+# Built-in compliance regulations and resource types. Module-level so the
+# custom-language share filter (``metamodel_strings.seed_english``) can read
+# their keys and labels; ``seed_metamodel`` inserts them insert-only.
+BUILTIN_REGULATIONS: list[dict[str, Any]] = [
+    {
+        "key": "eu_ai_act",
+        "label": "EU AI Act (Regulation (EU) 2024/1689)",
+        "description": (
+            "Assess EU AI Act compliance. For each AI-bearing card classify "
+            "the risk tier (prohibited / high_risk / limited_risk / minimal) "
+            "using use-case signals in the description, and emit findings for "
+            "obligations that apply at that tier: risk management system, "
+            "data governance, technical documentation, transparency, human "
+            "oversight, accuracy / robustness / cybersecurity, logging, "
+            "post-market monitoring, conformity assessment. Also emit "
+            "landscape-level findings (e.g., missing registry of high-risk "
+            "systems, no AI governance role assigned)."
+        ),
+        "sort_order": 10,
+    },
+    {
+        "key": "gdpr",
+        "label": "GDPR (Regulation (EU) 2016/679)",
+        "description": (
+            "Assess GDPR compliance. Flag applications that likely process "
+            "personal data without a documented lawful basis, those that may "
+            "transfer personal data outside the EU without SCCs, and "
+            "high-risk processing that requires a DPIA. Emit landscape findings "
+            "for gaps such as missing DPO assignment or no record of "
+            "processing activities."
+        ),
+        "sort_order": 20,
+    },
+    {
+        "key": "nis2",
+        "label": "NIS2 Directive (Directive (EU) 2022/2555)",
+        "description": (
+            "Assess NIS2 Directive compliance. Consider the cards as the IT "
+            "estate of an essential or important entity. Flag gaps in: "
+            "incident response capability, supply-chain risk concentration "
+            "(single-vendor reliance), business continuity / disaster recovery, "
+            "vulnerability management for essential services."
+        ),
+        "sort_order": 30,
+    },
+    {
+        "key": "dora",
+        "label": "DORA (Regulation (EU) 2022/2554)",
+        "description": (
+            "Assess DORA (Digital Operational Resilience Act) compliance for "
+            "financial-services cards. Flag: ICT third-party concentration, "
+            "missing critical-function mapping, no resilience testing, "
+            "incident classification / reporting gaps."
+        ),
+        "sort_order": 40,
+    },
+    {
+        "key": "soc2",
+        "label": "SOC 2 (Trust Services Criteria)",
+        "description": (
+            "Assess SOC 2 Trust Services Criteria coverage over the landscape. "
+            "Flag: stakeholder / owner assignment gaps (access control), "
+            "change-management gaps (no approval workflow), monitoring / "
+            "availability gaps, confidentiality gaps around sensitive cards."
+        ),
+        "sort_order": 50,
+    },
+    {
+        "key": "iso27001",
+        "label": "ISO/IEC 27001:2022",
+        "description": (
+            "Assess ISO/IEC 27001:2022 Annex A control coverage. Flag: asset "
+            "inventory completeness (data-quality gaps), access control "
+            "ownership, supplier relationships (vendor / provider linkage), "
+            "operations security, incident management."
+        ),
+        "sort_order": 60,
+    },
+]
+
+BUILTIN_RESOURCE_TYPES: list[dict[str, Any]] = [
+    # Link types — `icon` is a Material Symbol name.
+    {
+        "kind": "link_type",
+        "key": "documentation",
+        "label": "Documentation",
+        "icon": "menu_book",
+        "sort_order": 10,
+        "translations": {
+            "de": "Dokumentation",
+            "fr": "Documentation",
+            "es": "Documentación",
+            "it": "Documentazione",
+            "pt": "Documentação",
+            "zh": "文档",
+            "ru": "Документация",
+            "da": "Dokumentation",
+            "ar": "التوثيق",
+        },
+    },
+    {
+        "kind": "link_type",
+        "key": "contract",
+        "label": "Contract",
+        "icon": "contract",
+        "sort_order": 20,
+        "translations": {
+            "de": "Vertrag",
+            "fr": "Contrat",
+            "es": "Contrato",
+            "it": "Contratto",
+            "pt": "Contrato",
+            "zh": "合同",
+            "ru": "Договор",
+            "da": "Kontrakt",
+            "ar": "عقد",
+        },
+    },
+    {
+        "kind": "link_type",
+        "key": "security",
+        "label": "Security",
+        "icon": "shield",
+        "sort_order": 30,
+        "translations": {
+            "de": "Sicherheit",
+            "fr": "Sécurité",
+            "es": "Seguridad",
+            "it": "Sicurezza",
+            "pt": "Segurança",
+            "zh": "安全",
+            "ru": "Безопасность",
+            "da": "Sikkerhed",
+            "ar": "الأمان",
+        },
+    },
+    {
+        "kind": "link_type",
+        "key": "compliance",
+        "label": "Compliance",
+        "icon": "verified",
+        "sort_order": 40,
+        "translations": {
+            "de": "Compliance",
+            "fr": "Conformité",
+            "es": "Cumplimiento",
+            "it": "Conformità",
+            "pt": "Conformidade",
+            "zh": "合规",
+            "ru": "Соответствие",
+            "da": "Compliance",
+            "ar": "الامتثال",
+        },
+    },
+    {
+        "kind": "link_type",
+        "key": "architecture",
+        "label": "Architecture",
+        "icon": "architecture",
+        "sort_order": 50,
+        "translations": {
+            "de": "Architektur",
+            "fr": "Architecture",
+            "es": "Arquitectura",
+            "it": "Architettura",
+            "pt": "Arquitetura",
+            "zh": "架构",
+            "ru": "Архитектура",
+            "da": "Arkitektur",
+            "ar": "المعمارية",
+        },
+    },
+    {
+        "kind": "link_type",
+        "key": "operations",
+        "label": "Operations",
+        "icon": "settings",
+        "sort_order": 60,
+        "translations": {
+            "de": "Betrieb",
+            "fr": "Opérations",
+            "es": "Operaciones",
+            "it": "Operazioni",
+            "pt": "Operações",
+            "zh": "运维",
+            "ru": "Эксплуатация",
+            "da": "Drift",
+            "ar": "العمليات",
+        },
+    },
+    {
+        "kind": "link_type",
+        "key": "support",
+        "label": "Support",
+        "icon": "support_agent",
+        "sort_order": 70,
+        "translations": {
+            "de": "Support",
+            "fr": "Support",
+            "es": "Soporte",
+            "it": "Supporto",
+            "pt": "Suporte",
+            "zh": "支持",
+            "ru": "Поддержка",
+            "da": "Support",
+            "ar": "الدعم",
+        },
+    },
+    {
+        "kind": "link_type",
+        "key": "other",
+        "label": "Other",
+        "icon": "link",
+        "sort_order": 80,
+        "translations": {
+            "de": "Sonstiges",
+            "fr": "Autre",
+            "es": "Otro",
+            "it": "Altro",
+            "pt": "Outro",
+            "zh": "其他",
+            "ru": "Прочее",
+            "da": "Andet",
+            "ar": "أخرى",
+        },
+    },
+    # File categories — no icon (rendered as plain chips).
+    {
+        "kind": "file_category",
+        "key": "architecture",
+        "label": "Architecture",
+        "icon": None,
+        "sort_order": 10,
+        "translations": {
+            "de": "Architektur",
+            "fr": "Architecture",
+            "es": "Arquitectura",
+            "it": "Architettura",
+            "pt": "Arquitetura",
+            "zh": "架构",
+            "ru": "Архитектура",
+            "da": "Arkitektur",
+            "ar": "المعمارية",
+        },
+    },
+    {
+        "kind": "file_category",
+        "key": "security",
+        "label": "Security",
+        "icon": None,
+        "sort_order": 20,
+        "translations": {
+            "de": "Sicherheit",
+            "fr": "Sécurité",
+            "es": "Seguridad",
+            "it": "Sicurezza",
+            "pt": "Segurança",
+            "zh": "安全",
+            "ru": "Безопасность",
+            "da": "Sikkerhed",
+            "ar": "الأمان",
+        },
+    },
+    {
+        "kind": "file_category",
+        "key": "compliance",
+        "label": "Compliance",
+        "icon": None,
+        "sort_order": 30,
+        "translations": {
+            "de": "Compliance",
+            "fr": "Conformité",
+            "es": "Cumplimiento",
+            "it": "Conformità",
+            "pt": "Conformidade",
+            "zh": "合规",
+            "ru": "Соответствие",
+            "da": "Compliance",
+            "ar": "الامتثال",
+        },
+    },
+    {
+        "kind": "file_category",
+        "key": "operations",
+        "label": "Operations",
+        "icon": None,
+        "sort_order": 40,
+        "translations": {
+            "de": "Betrieb",
+            "fr": "Opérations",
+            "es": "Operaciones",
+            "it": "Operazioni",
+            "pt": "Operações",
+            "zh": "运维",
+            "ru": "Эксплуатация",
+            "da": "Drift",
+            "ar": "العمليات",
+        },
+    },
+    {
+        "kind": "file_category",
+        "key": "meeting_notes",
+        "label": "Meeting Notes",
+        "icon": None,
+        "sort_order": 50,
+        "translations": {
+            "de": "Besprechungsnotizen",
+            "fr": "Notes de réunion",
+            "es": "Notas de reunión",
+            "it": "Note riunione",
+            "pt": "Notas de reunião",
+            "zh": "会议记录",
+            "ru": "Протоколы совещаний",
+            "da": "Mødenoter",
+            "ar": "ملاحظات الاجتماع",
+        },
+    },
+    {
+        "kind": "file_category",
+        "key": "design",
+        "label": "Design",
+        "icon": None,
+        "sort_order": 60,
+        "translations": {
+            "de": "Design",
+            "fr": "Conception",
+            "es": "Diseño",
+            "it": "Design",
+            "pt": "Design",
+            "zh": "设计",
+            "ru": "Дизайн",
+            "da": "Design",
+            "ar": "التصميم",
+        },
+    },
+    {
+        "kind": "file_category",
+        "key": "other",
+        "label": "Other",
+        "icon": None,
+        "sort_order": 70,
+        "translations": {
+            "de": "Sonstiges",
+            "fr": "Autre",
+            "es": "Otro",
+            "it": "Altro",
+            "pt": "Outro",
+            "zh": "其他",
+            "ru": "Прочее",
+            "da": "Andet",
+            "ar": "أخرى",
+        },
+    },
+]
+
+
 async def seed_metamodel(db: AsyncSession) -> None:
     """Seed the default metamodel, adding any missing types and relations.
 
@@ -5964,82 +6750,6 @@ async def seed_metamodel(db: AsyncSession) -> None:
     existing built-in types get their fields_schema updated to pick up
     new sections (e.g. the BPM Assessment section on BusinessCapability).
     """
-    _default_roles = [
-        {
-            "key": "responsible",
-            "label": "Responsible",
-            "translations": {
-                "label": {
-                    "de": "Verantwortlicher",
-                    "fr": "Responsable",
-                    "es": "Responsable",
-                    "it": "Responsabile",
-                    "pt": "Responsável",
-                    "zh": "负责人",
-                    "ru": "Ответственный",
-                    "da": "Ansvarlig",
-                    "ar": "المسؤول",
-                },
-            },
-        },
-        {
-            "key": "observer",
-            "label": "Observer",
-            # Watching a card is passive — it must not fill the card's
-            # "stakeholders" data-quality slot on someone else's behalf.
-            "counts_for_quality": False,
-            "translations": {
-                "label": {
-                    "de": "Beobachter",
-                    "fr": "Observateur",
-                    "es": "Observador",
-                    "it": "Osservatore",
-                    "pt": "Observador",
-                    "zh": "观察者",
-                    "ru": "Наблюдатель",
-                    "da": "Observatør",
-                    "ar": "مراقب",
-                },
-            },
-        },
-    ]
-    _app_roles = _default_roles + [
-        {
-            "key": "technicalApplicationOwner",
-            "label": "Technical Application Owner",
-            "translations": {
-                "label": {
-                    "de": "Technischer Anwendungsverantwortlicher",
-                    "fr": "Responsable technique de l'application",
-                    "es": "Responsable técnico de la aplicación",
-                    "it": "Responsabile tecnico dell'applicazione",
-                    "pt": "Responsável técnico da aplicação",
-                    "zh": "技术应用负责人",
-                    "ru": "Технический владелец приложения",
-                    "da": "Teknisk applikationsejer",
-                    "ar": "المالك التقني للتطبيق",
-                },
-            },
-        },
-        {
-            "key": "businessApplicationOwner",
-            "label": "Business Application Owner",
-            "translations": {
-                "label": {
-                    "de": "Fachlicher Anwendungsverantwortlicher",
-                    "fr": "Responsable métier de l'application",
-                    "es": "Responsable de negocio de la aplicación",
-                    "it": "Responsabile aziendale dell'applicazione",
-                    "pt": "Responsável de negócio da aplicação",
-                    "zh": "业务应用负责人",
-                    "ru": "Бизнес-владелец приложения",
-                    "da": "Forretningsapplikationsejer",
-                    "ar": "مالك تطبيق الأعمال",
-                },
-            },
-        },
-    ]
-
     # Load existing keys so we can skip or update
     existing_types_result = await db.execute(select(CardType))
     existing_types = {t.key: t for t in existing_types_result.scalars().all()}
@@ -6163,7 +6873,7 @@ async def seed_metamodel(db: AsyncSession) -> None:
                 existing.fields_schema = updated_schema
             continue
 
-        roles = _app_roles if key == "Application" else _default_roles
+        roles = _APP_ROLES if key == "Application" else _DEFAULT_ROLES
         fst = CardType(
             key=key,
             label=t["label"],
@@ -6174,6 +6884,7 @@ async def seed_metamodel(db: AsyncSession) -> None:
             has_hierarchy=t.get("has_hierarchy", False),
             has_successors=t.get("has_successors", False),
             allow_card_logo=t.get("allow_card_logo", False),
+            archimate_element=t.get("archimate_element"),
             subtypes=t.get("subtypes", []),
             fields_schema=t.get("fields_schema", []),
             stakeholder_roles=t.get("stakeholder_roles", roles),
@@ -6221,6 +6932,8 @@ async def seed_metamodel(db: AsyncSession) -> None:
             is_hidden=False,
             sort_order=r.get("sort_order", i),
             translations=r.get("translations", {}),
+            archimate_relationship=r.get("archimate_relationship"),
+            archimate_inverse=r.get("archimate_inverse", False),
         )
         db.add(rt)
 
@@ -6291,21 +7004,26 @@ async def seed_metamodel(db: AsyncSession) -> None:
         if "stakeholder_roles" in t:
             roles_for_type = t["stakeholder_roles"]
         elif type_key == "Application":
-            roles_for_type = _app_roles
+            roles_for_type = _APP_ROLES
         else:
-            roles_for_type = _default_roles
+            roles_for_type = _DEFAULT_ROLES
 
         for idx, sr in enumerate(roles_for_type):
             sr_key = sr["key"]
             existing_srd = existing_srd_map.get((type_key, sr_key))
             if existing_srd:
-                # Merge translations into existing role definitions
-                seed_trans = sr.get("translations", {})
+                # Fill gaps only, existing wins: the seed runs on every start,
+                # so it may give a built-in role the description it lacks but
+                # must never overwrite one an admin wrote, nor any locale the
+                # row already carries (label or description).
+                seed_description = sr.get("description")
+                if seed_description and not (existing_srd.description or "").strip():
+                    existing_srd.description = seed_description
+                seed_trans = _nonblank_translations(sr.get("translations"))
                 if seed_trans:
-                    merged = dict(existing_srd.translations or {})
-                    for prop, locale_map in seed_trans.items():
-                        merged[prop] = {**merged.get(prop, {}), **locale_map}
-                    existing_srd.translations = merged
+                    merged = _fill_missing_meta_locales(existing_srd.translations, seed_trans)
+                    if merged != (existing_srd.translations or {}):
+                        existing_srd.translations = merged
                 continue
             permissions = DEFAULT_CARD_PERMISSIONS_BY_ROLE.get(sr_key, {})
             db.add(
@@ -6313,10 +7031,13 @@ async def seed_metamodel(db: AsyncSession) -> None:
                     card_type_key=type_key,
                     key=sr_key,
                     label=sr["label"],
+                    description=sr.get("description"),
                     permissions=permissions,
                     sort_order=idx,
                     counts_for_quality=sr.get("counts_for_quality", True),
-                    translations=sr.get("translations", {}),
+                    # No seeded role is required; an admin opts in per type.
+                    required=sr.get("required", False),
+                    translations=_nonblank_translations(sr.get("translations")),
                 )
             )
 
@@ -6328,85 +7049,9 @@ async def seed_metamodel(db: AsyncSession) -> None:
     # Alembic migration handles the same seed on existing DBs that
     # arrive at this version via migrations; this branch covers fresh
     # DBs that come up via ``create_all`` and skip migrations.
-    _builtin_regulations = [
-        {
-            "key": "eu_ai_act",
-            "label": "EU AI Act (Regulation (EU) 2024/1689)",
-            "description": (
-                "Assess EU AI Act compliance. For each AI-bearing card classify "
-                "the risk tier (prohibited / high_risk / limited_risk / minimal) "
-                "using use-case signals in the description, and emit findings for "
-                "obligations that apply at that tier: risk management system, "
-                "data governance, technical documentation, transparency, human "
-                "oversight, accuracy / robustness / cybersecurity, logging, "
-                "post-market monitoring, conformity assessment. Also emit "
-                "landscape-level findings (e.g., missing registry of high-risk "
-                "systems, no AI governance role assigned)."
-            ),
-            "sort_order": 10,
-        },
-        {
-            "key": "gdpr",
-            "label": "GDPR (Regulation (EU) 2016/679)",
-            "description": (
-                "Assess GDPR compliance. Flag applications that likely process "
-                "personal data without a documented lawful basis, those that may "
-                "transfer personal data outside the EU without SCCs, and "
-                "high-risk processing that requires a DPIA. Emit landscape findings "
-                "for gaps such as missing DPO assignment or no record of "
-                "processing activities."
-            ),
-            "sort_order": 20,
-        },
-        {
-            "key": "nis2",
-            "label": "NIS2 Directive (Directive (EU) 2022/2555)",
-            "description": (
-                "Assess NIS2 Directive compliance. Consider the cards as the IT "
-                "estate of an essential or important entity. Flag gaps in: "
-                "incident response capability, supply-chain risk concentration "
-                "(single-vendor reliance), business continuity / disaster recovery, "
-                "vulnerability management for essential services."
-            ),
-            "sort_order": 30,
-        },
-        {
-            "key": "dora",
-            "label": "DORA (Regulation (EU) 2022/2554)",
-            "description": (
-                "Assess DORA (Digital Operational Resilience Act) compliance for "
-                "financial-services cards. Flag: ICT third-party concentration, "
-                "missing critical-function mapping, no resilience testing, "
-                "incident classification / reporting gaps."
-            ),
-            "sort_order": 40,
-        },
-        {
-            "key": "soc2",
-            "label": "SOC 2 (Trust Services Criteria)",
-            "description": (
-                "Assess SOC 2 Trust Services Criteria coverage over the landscape. "
-                "Flag: stakeholder / owner assignment gaps (access control), "
-                "change-management gaps (no approval workflow), monitoring / "
-                "availability gaps, confidentiality gaps around sensitive cards."
-            ),
-            "sort_order": 50,
-        },
-        {
-            "key": "iso27001",
-            "label": "ISO/IEC 27001:2022",
-            "description": (
-                "Assess ISO/IEC 27001:2022 Annex A control coverage. Flag: asset "
-                "inventory completeness (data-quality gaps), access control "
-                "ownership, supplier relationships (vendor / provider linkage), "
-                "operations security, incident management."
-            ),
-            "sort_order": 60,
-        },
-    ]
     existing_regs_result = await db.execute(select(ComplianceRegulation))
     existing_reg_keys = {r.key for r in existing_regs_result.scalars().all()}
-    for reg in _builtin_regulations:
+    for reg in BUILTIN_REGULATIONS:
         if reg["key"] in existing_reg_keys:
             continue
         db.add(
@@ -6423,284 +7068,10 @@ async def seed_metamodel(db: AsyncSession) -> None:
         )
 
     # ── Built-in resource types (Resources tab: link types & file categories) ──
-    _builtin_resource_types = [
-        # Link types — `icon` is a Material Symbol name.
-        {
-            "kind": "link_type",
-            "key": "documentation",
-            "label": "Documentation",
-            "icon": "menu_book",
-            "sort_order": 10,
-            "translations": {
-                "de": "Dokumentation",
-                "fr": "Documentation",
-                "es": "Documentación",
-                "it": "Documentazione",
-                "pt": "Documentação",
-                "zh": "文档",
-                "ru": "Документация",
-                "da": "Dokumentation",
-                "ar": "التوثيق",
-            },
-        },
-        {
-            "kind": "link_type",
-            "key": "contract",
-            "label": "Contract",
-            "icon": "contract",
-            "sort_order": 20,
-            "translations": {
-                "de": "Vertrag",
-                "fr": "Contrat",
-                "es": "Contrato",
-                "it": "Contratto",
-                "pt": "Contrato",
-                "zh": "合同",
-                "ru": "Договор",
-                "da": "Kontrakt",
-                "ar": "عقد",
-            },
-        },
-        {
-            "kind": "link_type",
-            "key": "security",
-            "label": "Security",
-            "icon": "shield",
-            "sort_order": 30,
-            "translations": {
-                "de": "Sicherheit",
-                "fr": "Sécurité",
-                "es": "Seguridad",
-                "it": "Sicurezza",
-                "pt": "Segurança",
-                "zh": "安全",
-                "ru": "Безопасность",
-                "da": "Sikkerhed",
-                "ar": "الأمان",
-            },
-        },
-        {
-            "kind": "link_type",
-            "key": "compliance",
-            "label": "Compliance",
-            "icon": "verified",
-            "sort_order": 40,
-            "translations": {
-                "de": "Compliance",
-                "fr": "Conformité",
-                "es": "Cumplimiento",
-                "it": "Conformità",
-                "pt": "Conformidade",
-                "zh": "合规",
-                "ru": "Соответствие",
-                "da": "Compliance",
-                "ar": "الامتثال",
-            },
-        },
-        {
-            "kind": "link_type",
-            "key": "architecture",
-            "label": "Architecture",
-            "icon": "architecture",
-            "sort_order": 50,
-            "translations": {
-                "de": "Architektur",
-                "fr": "Architecture",
-                "es": "Arquitectura",
-                "it": "Architettura",
-                "pt": "Arquitetura",
-                "zh": "架构",
-                "ru": "Архитектура",
-                "da": "Arkitektur",
-                "ar": "المعمارية",
-            },
-        },
-        {
-            "kind": "link_type",
-            "key": "operations",
-            "label": "Operations",
-            "icon": "settings",
-            "sort_order": 60,
-            "translations": {
-                "de": "Betrieb",
-                "fr": "Opérations",
-                "es": "Operaciones",
-                "it": "Operazioni",
-                "pt": "Operações",
-                "zh": "运维",
-                "ru": "Эксплуатация",
-                "da": "Drift",
-                "ar": "العمليات",
-            },
-        },
-        {
-            "kind": "link_type",
-            "key": "support",
-            "label": "Support",
-            "icon": "support_agent",
-            "sort_order": 70,
-            "translations": {
-                "de": "Support",
-                "fr": "Support",
-                "es": "Soporte",
-                "it": "Supporto",
-                "pt": "Suporte",
-                "zh": "支持",
-                "ru": "Поддержка",
-                "da": "Support",
-                "ar": "الدعم",
-            },
-        },
-        {
-            "kind": "link_type",
-            "key": "other",
-            "label": "Other",
-            "icon": "link",
-            "sort_order": 80,
-            "translations": {
-                "de": "Sonstiges",
-                "fr": "Autre",
-                "es": "Otro",
-                "it": "Altro",
-                "pt": "Outro",
-                "zh": "其他",
-                "ru": "Прочее",
-                "da": "Andet",
-                "ar": "أخرى",
-            },
-        },
-        # File categories — no icon (rendered as plain chips).
-        {
-            "kind": "file_category",
-            "key": "architecture",
-            "label": "Architecture",
-            "icon": None,
-            "sort_order": 10,
-            "translations": {
-                "de": "Architektur",
-                "fr": "Architecture",
-                "es": "Arquitectura",
-                "it": "Architettura",
-                "pt": "Arquitetura",
-                "zh": "架构",
-                "ru": "Архитектура",
-                "da": "Arkitektur",
-                "ar": "المعمارية",
-            },
-        },
-        {
-            "kind": "file_category",
-            "key": "security",
-            "label": "Security",
-            "icon": None,
-            "sort_order": 20,
-            "translations": {
-                "de": "Sicherheit",
-                "fr": "Sécurité",
-                "es": "Seguridad",
-                "it": "Sicurezza",
-                "pt": "Segurança",
-                "zh": "安全",
-                "ru": "Безопасность",
-                "da": "Sikkerhed",
-                "ar": "الأمان",
-            },
-        },
-        {
-            "kind": "file_category",
-            "key": "compliance",
-            "label": "Compliance",
-            "icon": None,
-            "sort_order": 30,
-            "translations": {
-                "de": "Compliance",
-                "fr": "Conformité",
-                "es": "Cumplimiento",
-                "it": "Conformità",
-                "pt": "Conformidade",
-                "zh": "合规",
-                "ru": "Соответствие",
-                "da": "Compliance",
-                "ar": "الامتثال",
-            },
-        },
-        {
-            "kind": "file_category",
-            "key": "operations",
-            "label": "Operations",
-            "icon": None,
-            "sort_order": 40,
-            "translations": {
-                "de": "Betrieb",
-                "fr": "Opérations",
-                "es": "Operaciones",
-                "it": "Operazioni",
-                "pt": "Operações",
-                "zh": "运维",
-                "ru": "Эксплуатация",
-                "da": "Drift",
-                "ar": "العمليات",
-            },
-        },
-        {
-            "kind": "file_category",
-            "key": "meeting_notes",
-            "label": "Meeting Notes",
-            "icon": None,
-            "sort_order": 50,
-            "translations": {
-                "de": "Besprechungsnotizen",
-                "fr": "Notes de réunion",
-                "es": "Notas de reunión",
-                "it": "Note riunione",
-                "pt": "Notas de reunião",
-                "zh": "会议记录",
-                "ru": "Протоколы совещаний",
-                "da": "Mødenoter",
-                "ar": "ملاحظات الاجتماع",
-            },
-        },
-        {
-            "kind": "file_category",
-            "key": "design",
-            "label": "Design",
-            "icon": None,
-            "sort_order": 60,
-            "translations": {
-                "de": "Design",
-                "fr": "Conception",
-                "es": "Diseño",
-                "it": "Design",
-                "pt": "Design",
-                "zh": "设计",
-                "ru": "Дизайн",
-                "da": "Design",
-                "ar": "التصميم",
-            },
-        },
-        {
-            "kind": "file_category",
-            "key": "other",
-            "label": "Other",
-            "icon": None,
-            "sort_order": 70,
-            "translations": {
-                "de": "Sonstiges",
-                "fr": "Autre",
-                "es": "Otro",
-                "it": "Altro",
-                "pt": "Outro",
-                "zh": "其他",
-                "ru": "Прочее",
-                "da": "Andet",
-                "ar": "أخرى",
-            },
-        },
-    ]
 
     existing_rt_result = await db.execute(select(ResourceType))
     existing_rt_keys = {(r.kind, r.key) for r in existing_rt_result.scalars().all()}
-    for rt in _builtin_resource_types:
+    for rt in BUILTIN_RESOURCE_TYPES:
         if (rt["kind"], rt["key"]) in existing_rt_keys:
             continue
         db.add(

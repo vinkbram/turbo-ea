@@ -4,12 +4,12 @@
  * and sides (`SankeySection`), the card type / grouping / measure
  * (`QuerySection`), the filters (`FiltersSection`), and the presentation
  * (`PresentationSection`); a module widget gets `SourceForm`, the Data quality
- * leaderboard `LeaderboardSection`. A live preview
+ * leaderboard `LeaderboardSection`, the Inventory views list `ViewsSection`. A live preview
  * renders the real widget with the draft, so what the admin sees is what the
  * dashboard will show. Save is offered only for a draft the backend accepts
  * (`widgetConfigModel.draftProblem`).
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
@@ -27,16 +27,21 @@ import { useMetamodel } from "@/hooks/useMetamodel";
 import { useReadableCardTypes } from "@/hooks/useReadableCardTypes";
 import type { DashboardQuery, DashboardWidget } from "@/types";
 import { DashboardSourcesProvider } from "../DashboardSources";
+import { OPTIONAL_SECOND_DIMENSION_KINDS, TWO_DIMENSION_KINDS } from "../widgets/chartConfig";
 import { useDashboardModules } from "../useDashboardModules";
 import { WIDGET_REGISTRY } from "../widgets/registry";
 import WidgetFrame from "../widgets/WidgetFrame";
+import BubbleSection from "./sections/BubbleSection";
+import CalendarSection from "./sections/CalendarSection";
 import FiltersSection from "./sections/FiltersSection";
+import MapSection, { defaultLocationField } from "./sections/MapSection";
 import LeaderboardSection from "./sections/LeaderboardSection";
 import PresentationSection from "./sections/PresentationSection";
 import QuerySection from "./sections/QuerySection";
 import SankeySection from "./sections/SankeySection";
 import SelectField from "./sections/SelectField";
 import SourceForm from "./sections/SourceForm";
+import ViewsSection from "./sections/ViewsSection";
 import {
   ACTIVITY_FILTERS,
   MAX_ACTIVITY_ROWS,
@@ -52,6 +57,7 @@ import {
   gaugeIsPercent,
   gaugeMeasureOptions,
   keepsFlag,
+  locationFields,
   measureOptions,
   readableRelationTypes,
   relationPresenceOptions,
@@ -115,6 +121,9 @@ function ConfigForm({
   const isChart = kind === "chart";
   const isSankey = isChart && draft.chart === "sankey";
   const isGauge = isChart && draft.chart === "gauge";
+  const isBubble = isChart && draft.chart === "bubble";
+  const isCalendar = isChart && draft.chart === "calendar";
+  const isMap = isChart && draft.chart === "map";
   const selectedType = cardTypes.find((ct) => ct.key === query.card_type);
   const dimensions = chartDimensionOptions(dimensionOptions(selectedType, relations), draft.chart);
   // A gauge measures a rate or a total against a target, never any average.
@@ -126,7 +135,13 @@ function ConfigForm({
   const sankeyRt = isSankey ? relations.find((rt) => rt.key === query.relation_type) : undefined;
 
   // Drop a choice the new card type, relation or chart kind no longer offers.
+  const typeBefore = useRef(query.card_type);
+  const chartBefore = useRef(draft.chart);
   useEffect(() => {
+    const typeChanged = typeBefore.current !== query.card_type;
+    typeBefore.current = query.card_type;
+    const becameMap = isMap && chartBefore.current !== draft.chart;
+    chartBefore.current = draft.chart;
     setDraft((d) => {
       const q = { ...d.query };
       let changed = false;
@@ -144,6 +159,35 @@ function ConfigForm({
         if (q.group_by_2 && !dimensions.includes(q.group_by_2)) clear("group_by_2");
       }
       if (q.metric_field && !measures.includes(q.metric_field)) clear("metric_field");
+      // A bubble's Y and size measures sit beside the query.
+      let { yField, sizeField } = d;
+      if (yField && !measures.includes(yField)) {
+        yField = "";
+        changed = true;
+      }
+      if (sizeField && !measures.includes(sizeField)) {
+        sizeField = "";
+        changed = true;
+      }
+      // A map's location is a text field of its card type.
+      let { locationField } = d;
+      if (locationField && !locationFields(selectedType).some((f) => f.key === locationField)) {
+        locationField = "";
+        changed = true;
+      }
+      // Switching to a map from another kind starts on the type's location
+      // field; a stored map whose field is gone says so instead.
+      const usualLocation = becameMap && !locationField ? defaultLocationField(selectedType) : "";
+      if (usualLocation) {
+        locationField = usualLocation;
+        changed = true;
+      }
+      // A map's parent is a card of its type, by name: another type has no such card.
+      let { beneath } = d;
+      if (typeChanged && beneath) {
+        beneath = "";
+        changed = true;
+      }
       if (q.subtype && !(selectedType?.subtypes ?? []).some((s) => s.key === q.subtype)) clear("subtype");
       let { flags, relationPresence } = d;
       // A flag no longer on the menu but still accepted stays (never dropped
@@ -157,7 +201,7 @@ function ConfigForm({
         relationPresence = { rt: null, has: true };
         changed = true;
       }
-      return changed ? { ...d, query: q, flags, relationPresence } : d;
+      return changed ? { ...d, query: q, flags, relationPresence, yField, sizeField, locationField, beneath } : d;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- re-run on the inputs the option lists derive from
   }, [query.card_type, query.relation_type, query.metric, draft.chart, canViewCosts, relations, types]);
@@ -174,7 +218,7 @@ function ConfigForm({
   const percent = isGauge && gaugeIsPercent(kind, draft, { types });
 
   const showQuery = kind === "kpi" || isChart;
-  const showPreview = showQuery || kind === "source" || kind === "leaderboard";
+  const showPreview = showQuery || kind === "source" || kind === "leaderboard" || kind === "views";
   const secondaryAvailable = kind === "kpi" && secondaryApplies(cleanQuery(draftQuery(draft), "kpi", draft.chart));
   // A relation-presence filter is a flag on a type; a sankey keeps the
   // static flags only.
@@ -209,18 +253,34 @@ function ConfigForm({
 
             {isSankey && <SankeySection {...draftProps} relations={relations} types={types} />}
 
-            {showQuery && !isSankey && (
+            {isBubble && (
+              <BubbleSection
+                {...draftProps}
+                cardTypes={cardTypes}
+                measures={measures}
+                colorDimensions={dimensions}
+              />
+            )}
+
+            {isCalendar && <CalendarSection {...draftProps} cardTypes={cardTypes} />}
+
+            {isMap && <MapSection {...draftProps} cardTypes={cardTypes} measures={measures} />}
+
+            {showQuery && !isSankey && !isBubble && !isCalendar && !isMap && (
               <QuerySection
                 {...draftProps}
                 cardTypes={cardTypes}
                 dimensions={dimensions}
                 measures={measures}
                 grouping={isChart && !isGauge}
-                secondGrouping={draft.chart === "heatmap" || draft.chart === "stacked_column"}
+                secondGrouping={
+                  TWO_DIMENSION_KINDS.includes(draft.chart) || OPTIONAL_SECOND_DIMENSION_KINDS.includes(draft.chart)
+                }
+                secondOptional={OPTIONAL_SECOND_DIMENSION_KINDS.includes(draft.chart)}
               />
             )}
 
-            {showQuery && (
+            {showQuery && !isCalendar && (
               <FiltersSection
                 {...draftProps}
                 flagOptions={isSankey ? sankeyFlags : flagsOffered}
@@ -238,6 +298,8 @@ function ConfigForm({
             )}
 
             {kind === "leaderboard" && <LeaderboardSection draft={draft} set={set} cardTypes={cardTypes} />}
+
+            {kind === "views" && <ViewsSection draft={draft} set={set} />}
 
             {kind === "activity" && (
               <>

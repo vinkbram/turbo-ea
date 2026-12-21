@@ -10,10 +10,17 @@ Inverse operations (the ``_INVERSES`` table is the single list):
 
 - ``card.created`` → hard delete the card (and clean up its relations).
 - ``card.updated`` → restore the ``old`` value of every changed field
-  from ``event.data.changes``.
+  from ``event.data.changes`` — except a PPM roll-up (``data["source"]``
+  ``ppm_rollup`` / ``ppm_cost_rollup``), which is declined: those fields are
+  calculated from the project's PPM rows, which no rollback changes.
 - ``card.archived`` / ``card.restored`` → restore / re-archive.
 - ``relation.created`` (``relation.upserted`` on older rows) → delete
   the relation.
+- ``relation.deleted`` carrying a ``relation_snapshot`` → recreate the row
+  under its old id, in its relation type's direction, with the attributes,
+  description and lifecycle it had. A delete recorded without one (before
+  2.231.0, in bulk through ``POST /relations/bulk`` or by a survey apply) is
+  not reversed.
 - ``risk.added`` with ``created`` → delete the risk the batch raised, the
   way ``DELETE /risks/{id}`` does (owner Todo, compliance back-links,
   the cascade); ``risk.added`` without it → unlink that one card.
@@ -22,7 +29,8 @@ Inverse operations (the ``_INVERSES`` table is the single list):
 - ``stakeholder.added`` / ``stakeholder.removed`` / ``stakeholder.role_changed``
   → remove / re-assign / restore the role, then rescore the card.
 - ``tag.added`` / ``tag.removed`` → remove / re-add the tag, then rescore.
-- ``adr.created`` → delete the decision while it is still a draft.
+- ``adr.created`` → delete the decision while it is still a draft (a created
+  revision included: it is a draft carrying ``revision_of``).
 - ``todo.created`` **by an extension** (``data["ext"]`` set — a rule or a
   sync wrote it) → delete the todo while it is still open. A person's own
   todo is a request to a person and stays; so does one already completed,
@@ -32,7 +40,10 @@ Deliberately NOT reversed, and reported under ``unsupported_events`` so the
 caller sees the coverage before committing: **todos a person created** (a
 todo is a request to a person, and reopening or deleting one behind their
 back is not an undo), **notifications** (already delivered), ``risk.removed`` (no snapshot
-to rebuild from — deletion is a human act), and anything else whose
+to rebuild from — deletion is a human act), **PPM roll-ups of an Initiative
+card** (``card.updated`` with ``source`` ``ppm_rollup`` / ``ppm_cost_rollup``:
+restoring them would reset the project's calculated fields while the work
+packages, tasks, budgets and costs they come from stay), and anything else whose
 handler publishes no structured ``before`` state (comments, documents,
 SoAW, ADR transitions).
 
@@ -72,14 +83,19 @@ from app.models.diagram import Diagram
 from app.models.event import Event
 from app.models.mutation_batch import MutationBatch
 from app.models.relation import Relation
+from app.models.relation_type import RelationType
 from app.models.risk import Risk, RiskCard
 from app.models.risk_mitigation_task import RiskMitigationTask
 from app.models.stakeholder import Stakeholder
 from app.models.survey import Survey, SurveyResponse
 from app.models.tag import CardTag, Tag
 from app.models.todo import Todo
+from app.services import adr_service, card_write_service, review_outcome
+from app.services.card_write_service import RELATION_SNAPSHOT_KEY
 from app.services.event_bus import event_bus
+from app.services.extensions import field_gate, lifecycle_gate
 from app.services.mutation_batch_service import batch_to_dict, create_batch
+from app.services.relation_orientation import orient_endpoints
 
 # ---------------------------------------------------------------------------
 # Planning
@@ -124,17 +140,63 @@ def _plan_card_restored(event: Event, data: dict) -> dict[str, Any]:
 _LEGACY_ATTR_PREFIX = "attr_"
 
 
+# ``card.updated`` sources whose change PPM calculated from its own rows
+# (``_publish_initiative_rollup`` in ``api/v1/ppm.py``). PPM rows publish no
+# event a rollback could reverse, so the card has to keep following them.
+_DERIVED_CARD_UPDATE_SOURCES = frozenset({"ppm_rollup", "ppm_cost_rollup"})
+
+_DERIVED_CARD_UPDATE_REASON = (
+    "card.updated is not reversed: the change was calculated from the project's "
+    "PPM work packages, tasks, budgets and costs, which a rollback leaves in "
+    "place; the card keeps following them."
+)
+
+
 def _plan_card_updated(event: Event, data: dict) -> dict[str, Any]:
+    if data.get("source") in _DERIVED_CARD_UPDATE_SOURCES:
+        return _unsupported(event, _DERIVED_CARD_UPDATE_REASON)
     changes = data.get("changes") or {}
-    return {
+    op = {
         "op": "restore_card_fields",
         "card_id": _card_id_of(event, data),
         "fields": {k: v.get("old") for k, v in changes.items()},
     }
+    # A maintain / release write of the data bridge (SDK 1.22) names the
+    # extension that made it: rolling such a write back restores the dates AND
+    # the claim, unblocked by that extension's own claim. Any other write —
+    # the owner's plain ``update_card`` or an ``on_behalf_of`` edit included —
+    # carries no maintainer and is restored like a foreign one, so its
+    # whole-dict lifecycle snapshot cannot revert the maintained phases.
+    maintainer = data.get("lifecycle_maintainer")
+    if not maintainer and "lifecycle_maintained" in changes and data.get("ext"):
+        # Only the two bridge calls ever write the claim column.
+        maintainer = data["ext"]
+    if maintainer:
+        op["maintainer"] = maintainer
+    return op
 
 
 def _plan_relation_created(event: Event, data: dict) -> dict[str, Any]:
     return {"op": "delete_relation", "relation_id": data.get("id")}
+
+
+def _plan_relation_deleted(event: Event, data: dict) -> dict[str, Any]:
+    snapshot = data.get(RELATION_SNAPSHOT_KEY)
+    if not isinstance(snapshot, dict):
+        return _unsupported(
+            event,
+            "relation.deleted carries no snapshot of the relation (a delete recorded "
+            "before 2.231.0, in bulk or by a survey apply).",
+        )
+    return {
+        "op": "recreate_relation",
+        "relation_id": data.get("id"),
+        "type": data.get("type"),
+        "source_id": data.get("source_id"),
+        "target_id": data.get("target_id"),
+        RELATION_SNAPSHOT_KEY: snapshot,
+        "detail": data.get("relation_label") or data.get("type") or "",
+    }
 
 
 def _plan_risk_added(event: Event, data: dict) -> dict[str, Any]:
@@ -220,7 +282,11 @@ def _plan_adr_created(event: Event, data: dict) -> dict[str, Any]:
     adr_id = data.get("adr_id") or data.get("id")
     if not adr_id:
         return _unsupported(event, "adr.created carries no decision id")
-    return {"op": "delete_adr", "adr_id": adr_id, "detail": data.get("reference_number") or ""}
+    reference = data.get("reference_number") or ""
+    revision = data.get("revision_number")
+    # A revision shares its decision's reference: name the revision too.
+    detail = adr_service.reference_label(reference, revision) if reference else ""
+    return {"op": "delete_adr", "adr_id": adr_id, "detail": detail}
 
 
 def _plan_diagram_created(event: Event, data: dict) -> dict[str, Any]:
@@ -278,6 +344,7 @@ _INVERSES: dict[str, Callable[[Event, dict], dict[str, Any]]] = {
     "card.updated": _plan_card_updated,
     "relation.created": _plan_relation_created,
     "relation.upserted": _plan_relation_created,  # legacy name on old rows
+    "relation.deleted": _plan_relation_deleted,
     "risk.added": _plan_risk_added,
     "risk.updated": _plan_risk_updated,
     "stakeholder.added": _plan_stakeholder_added,
@@ -292,19 +359,28 @@ _INVERSES: dict[str, Callable[[Event, dict], dict[str, Any]]] = {
 }
 
 # Event families that are never reversed, with the reason the plan reports.
+# ``adr.comment_`` / ``soaw.comment_`` cover the discussion events
+# (``adr.comment_added`` …): a comment others have read cannot be unsaid.
 _DECLINED: dict[str, str] = {
     "todo.": "Todos are requests to people; reopening or deleting one is not an undo.",
     "notification.": "A notification has already been delivered.",
     "risk.removed": "A deleted risk cannot be rebuilt — no snapshot is recorded.",
     "diagram.updated": "The previous canvas is not snapshotted.",
     "diagram.deleted": "A deleted diagram cannot be rebuilt — no snapshot is recorded.",
+    "adr.comment_": "A posted comment has been read; delete it from the discussion.",
+    "soaw.comment_": "A posted comment has been read; delete it from the discussion.",
 }
+
+# A ``_DECLINED`` key ending in one of these is a family prefix; any other key
+# names one event type.
+_FAMILY_PREFIX_ENDINGS = (".", "_")
 
 # Ops whose events repeat per linked card or per relation end: one reversal.
 _DEDUPE_KEYS: dict[str, tuple[str, ...]] = {
     "delete_risk": ("risk_id",),
     "restore_risk_fields": ("risk_id",),
     "delete_relation": ("relation_id",),
+    "recreate_relation": ("relation_id",),
     "delete_adr": ("adr_id",),
     "delete_diagram": ("diagram_id",),
     "delete_card": ("card_id",),
@@ -322,7 +398,7 @@ def _plan_inverse(event: Event) -> dict[str, Any]:
     # decides per event (extension-written or not), so the decline never runs.
     if planner is None or not et.startswith("todo."):
         for prefix, reason in _DECLINED.items():
-            if et == prefix or (prefix.endswith(".") and et.startswith(prefix)):
+            if et == prefix or (prefix.endswith(_FAMILY_PREFIX_ENDINGS) and et.startswith(prefix)):
                 return _unsupported(event, f"{et} is not reversed: {reason}")
     if planner is None:
         return _unsupported(event)
@@ -502,9 +578,40 @@ async def _apply_restore_card_fields(db: AsyncSession, op: dict[str, Any]) -> di
     # JSON (UUIDs as strings, dicts intact). Re-coerce parent_id back to
     # UUID; everything else is set verbatim.
     legacy_attrs: dict[str, Any] = {}
+    restored_attrs: dict[str, Any] | None = None
+    # Lifecycle phases an installed, licensed extension maintains keep their
+    # current dates and are reported — unless the change being undone is a
+    # maintain / release write of the extension whose claim is in force (or
+    # no claim is in force at all): then both the dates and the claim go back.
+    # The claim itself is restored only then; another extension's live claim
+    # is never replaced or wiped by rolling back an older batch.
+    current_lock = lifecycle_gate.effective_lock(card.lifecycle_maintained)
+    maintainer = op.get("maintainer")
+    # Another extension's claim in force right now, which this rollback keeps.
+    foreign_lock = current_lock if current_lock and current_lock.ext != maintainer else None
+    own_claim = foreign_lock is None
+    lifecycle_lock = None if maintainer and own_claim else current_lock
+    result = _ok(op)
     for k, v in (op.get("fields") or {}).items():
+        if k == "lifecycle_maintained":
+            if foreign_lock is not None:
+                # The display name of the extension whose claim stayed in place.
+                result["lifecycle_claim_kept"] = foreign_lock.name
+                continue
+            setattr(card, k, v)
+            continue
         if k.startswith(_LEGACY_ATTR_PREFIX):
             legacy_attrs[k[len(_LEGACY_ATTR_PREFIX) :]] = v
+            continue
+        if k == "attributes":
+            restored_attrs = dict(v or {})
+            continue
+        if k == "lifecycle" and lifecycle_lock is not None:
+            card.lifecycle, locked_phases = lifecycle_gate.apply_lifecycle_snapshot_lock(
+                card.lifecycle, v, lifecycle_lock.phases
+            )
+            if locked_phases:
+                result["locked_phases"] = locked_phases
             continue
         if k == "parent_id" and v:
             v = uuid.UUID(v)
@@ -514,14 +621,25 @@ async def _apply_restore_card_fields(db: AsyncSession, op: dict[str, Any]) -> di
         # attribute instead of the whole ``attributes`` dict, and ``setattr``
         # of ``attr_<key>`` wrote nothing. Restore each key onto the card's
         # attributes; an attribute that did not exist before is removed.
-        attrs = dict(card.attributes or {})
+        restored_attrs = dict(card.attributes or {} if restored_attrs is None else restored_attrs)
         for key, old in legacy_attrs.items():
             if old is None:
-                attrs.pop(key, None)
+                restored_attrs.pop(key, None)
             else:
-                attrs[key] = old
-        card.attributes = attrs
-    return _ok(op)
+                restored_attrs[key] = old
+    if restored_attrs is None:
+        return result
+    # A field an inactive or unlicensed extension contributed is read-only:
+    # the rollback keeps its current value and reports it, restoring the rest.
+    # The snapshot is the whole column, so a locked key missing from it did
+    # not exist then — one the batch added is reported, not called restored.
+    locked = await field_gate.locked_fields_for_type(db, card.type)
+    card.attributes, skipped = field_gate.apply_snapshot_lock(
+        card.attributes, restored_attrs, locked
+    )
+    if skipped:
+        return {**result, "locked_fields": skipped}
+    return result
 
 
 async def _apply_delete_relation(db: AsyncSession, op: dict[str, Any]) -> dict[str, Any]:
@@ -532,6 +650,53 @@ async def _apply_delete_relation(db: AsyncSession, op: dict[str, Any]) -> dict[s
     if rel is None:
         return _skip(op, "already_deleted")
     await db.delete(rel)
+    return _ok(op)
+
+
+async def _apply_recreate_relation(db: AsyncSession, op: dict[str, Any]) -> dict[str, Any]:
+    """Inverse of a ``relation.deleted`` that kept a snapshot: put the row
+    back under its old id, turned into its relation type's direction like
+    every relation writer, then recalculate and rescore both ends. Nothing is
+    written when the row — or another row on the same ``(type, source,
+    target)`` — already exists, or when a card or the relation type is gone."""
+    rid = _uuid(op.get("relation_id"))
+    source_id, target_id = _uuid(op.get("source_id")), _uuid(op.get("target_id"))
+    type_key = op.get("type")
+    snapshot = op.get(RELATION_SNAPSHOT_KEY)
+    if (
+        rid is None
+        or source_id is None
+        or target_id is None
+        or not type_key
+        or not isinstance(snapshot, dict)
+    ):
+        return _skip(op, "missing_target")
+    existing = (await db.execute(select(Relation).where(Relation.id == rid))).scalar_one_or_none()
+    if existing is not None:
+        return _skip(op, "already_exists")
+    rt = (
+        await db.execute(select(RelationType).where(RelationType.key == type_key))
+    ).scalar_one_or_none()
+    if rt is None:
+        return _skip(op, "relation_type_not_found")
+    source, target = await _get_card(db, source_id), await _get_card(db, target_id)
+    if source is None or target is None:
+        return _skip(op, "card_not_found")
+    source_id, target_id = await orient_endpoints(db, rt, source_id, target_id)
+    if await card_write_service.find_relation(db, type_key, source_id, target_id) is not None:
+        return _skip(op, "already_exists")
+    rel = card_write_service.add_relation(
+        db,
+        type_key=type_key,
+        source_id=source_id,
+        target_id=target_id,
+        attributes=snapshot.get("attributes"),
+        description=snapshot.get("description"),
+        lifecycle=snapshot.get("lifecycle"),
+    )
+    rel.id = rid
+    await db.flush()
+    await card_write_service.recalculate_relation_ends(db, source, target)
     return _ok(op)
 
 
@@ -764,11 +929,12 @@ async def _apply_delete_adr(db: AsyncSession, op: dict[str, Any]) -> dict[str, A
     ).scalar_one_or_none()
     if adr is None:
         return _skip(op, "already_deleted")
-    if adr.status != "draft":
+    if adr.status != "draft" or review_outcome.is_closed(adr):
         # Signing is a human act on top of the draft; the draft is no
-        # longer only what the batch created.
+        # longer only what the batch created. So is a rejection or a
+        # withdrawal, which closes it (a closed draft is no plain draft).
         return _skip(op, "adr_not_draft")
-    await db.delete(adr)
+    await adr_service.delete_draft(db, adr)
     return _ok(op)
 
 
@@ -839,6 +1005,7 @@ _APPLIERS: dict[str, Callable[[AsyncSession, dict[str, Any]], Awaitable[dict[str
     "archive_card": _apply_archive_card,
     "restore_card_fields": _apply_restore_card_fields,
     "delete_relation": _apply_delete_relation,
+    "recreate_relation": _apply_recreate_relation,
     "delete_risk": _apply_delete_risk,
     "unlink_risk_card": _apply_unlink_risk_card,
     "restore_risk_fields": _apply_restore_risk_fields,

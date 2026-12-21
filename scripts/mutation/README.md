@@ -244,24 +244,52 @@ Each of these was found the hard way while wiring it up; keep them.
   each run leaves in the kept directory; the first run, with no digest
   yet, asks git what changed since the commit mutmut's stats were built at,
   fetching that commit into the shallow checkout, and treats every test
-  module as changed if git cannot say.
+  module as changed if git cannot say. The reopening covers every file in
+  the shard's cache, not only the files the shard owns that night. Each
+  backend shard keeps its own `mutants/`, and the digest moves on every
+  night, so a file the day's merges dealt back to a shard used to arrive
+  with the verdicts that shard had given it on its last visit, before the
+  tests that run it changed. Nightly run 61 reported `deps.py` falling from
+  53.3% to 45.9% that way: shard 1's map linked two tests to
+  `get_optional_user`, yet all 23 of its mutants still read "no tests".
+  Files outside the shard's scope are reopened but never named, so this
+  costs no test time. For the same reason a shard also resets every "no
+  tests" verdict in its scope whose function mutmut's map links to at least
+  one test: mutmut writes that verdict only when the map links none, so such
+  a verdict is out of date, and once re-tested it becomes a real one.
 - **A new function is linked to the tests that already run it.** mutmut
   records the functions a test runs once, the first time it sees the test,
   and the PR jobs use the nightly's map. A function written after that is
-  linked only to tests that are new too, so a helper extracted from code the
+  linked only to tests that are new too. A helper extracted from code the
   existing tests already ran scored "no tests" on every mutant, in its PR
-  and every night after (#1222). Before naming, `relink_untested` takes each
-  function in scope that the map links to no test, finds the tests linked to
-  the functions that call it (resolved through imports, `self`/`cls` and
-  module attributes, never a bare `obj.name`, which would make every `d.get`
-  a caller of a new `get`; up through three levels of callers linked to
-  none) and the tests of its module, narrowed to the test modules named
-  after it — a route handler is a caller mutmut never links, being
-  decorated — and drops their durations from `mutmut-stats.json`: mutmut
-  then takes them for new and collects them again. A shard also resets the function's "no tests"
-  verdicts so they are named. Each function is tried once per version of its
-  code (mutmut's own hash, kept in `mutants/mutmut-relinked.json`), so one no
-  test reaches costs one extra stats pass, not one a night.
+  and every night after (#1222). One that came with tests of its own was
+  scored against those alone: #1538 moved the body of the workspace import's
+  `_run` into a new `_run_sections`, the map linked it to that pull
+  request's 41 tests and not to the 265 that had run the same code the night
+  before, 104 of its 167 mutants survived, and `workspace_io/applier.py`
+  fell from 99.5% to 95.6%, under its 97% floor (nightly of 2026-12-17).
+  Before naming, `relink_underlinked` therefore takes each function in
+  scope, linked to a test or not, finds the tests linked to the functions
+  that call it (resolved through imports, `self`/`cls` and module
+  attributes, never a bare `obj.name`, which would make every `d.get` a
+  caller of a new `get`; up through three levels of callers linked to none)
+  and the tests of its module, narrowed to the test modules named after it —
+  a route handler is a caller mutmut never links, being decorated — and
+  drops the durations of those the map does not link to it from
+  `mutmut-stats.json`: mutmut then takes them for new and collects them
+  again. In a PR job that is all, since its mutants are named anyway. A
+  shard looks at every function with a mutant unchecked, untested or
+  **survived**, generates a second time so the collection happens before
+  anything is named, and resets the survived and "no tests" verdicts of the
+  functions the map now links to a test it lacked: only those, because most
+  of a module's tests do not run a given function, and re-testing every
+  survivor whose function was looked at would be some 13,000 of the slowest
+  mutants. Each function is tried once per version of its code (mutmut's own
+  hash, kept in `mutants/mutmut-relinked.json`), so one whose callers' tests
+  do not reach it costs one extra collection, not one a night. The first
+  night a shard runs this it looks at every function with a survivor: on
+  shard 6's state of 2026-12-17 that was 199 functions and 3,582 of 20,205
+  tests to collect again, about ten minutes of test time.
 - **`TEST_DB_REQUIRED=1`.** `backend/tests/conftest.py` skips every database
   test when Postgres is unreachable. Under mutmut that reads as "nothing kills
   anything" and still exits 0, so the mutation jobs turn the skip into a
@@ -296,7 +324,60 @@ Each of these was found the hard way while wiring it up; keep them.
   slower and a correct `findByText` on a large page ran out of 1 s with no
   race anywhere (CardDetail, 2026-10-08). The normal suite keeps 1 s, so a
   slow render still fails a PR; a test that still fails in the sandbox has
-  a race.
+  a race. One such race comes from TipTap itself: its `focus()` command
+  focuses the editor a frame later, inside `requestAnimationFrame`, so a
+  test that simulates a blur right after `focus()` must first wait for
+  `editor.isFocused`, or the late focus lands after the blur and undoes it
+  (RichTextEditor, nightly run 61).
+- **One kind of those races, a test that reads too early, the race probe
+  reproduces in seconds.** Its shape is a `waitFor` whose condition is
+  already true on its first check — `expect(api.get).toHaveBeenCalled()`,
+  which proves the request was *sent* — followed by a synchronous query for
+  what the *answer* renders. Testing Library then lets one zero-delay timer
+  pass before the test continues, and React's scheduler posts its work
+  through `setImmediate`: on a quick run React usually wins, under Stryker it
+  loses about one time in twenty, and the nightly runs the suite some 130
+  times. Run 68 was this (`RelationsSection.lifecycle.test.tsx`, fixed by
+  `1407ad7`). `frontend/src/test/raceProbe.ts`, loaded first by
+  `frontend/vitest.race.config.ts`, holds every `setImmediate` callback back
+  2 ms on the real clock, so every React commit lands after that timer: a
+  correct test passes as before, and that test fails 5 runs of 5.
+  `cd frontend && npm run test:race -- <file>` reproduces it without
+  Stryker; the `Frontend Race Probe` job runs it on every pull request's own
+  tests, so a new one is caught before it merges. A wait on a mock call
+  proves the request was sent, not that its answer rendered: wait for the
+  element the assertion reads (`findBy*`), or put the assertion inside the
+  `waitFor`. **What it does not force:** a wait that turns true later (an
+  `onError` called before the `finally` that re-enables a button; run 60's
+  callback asserted unwaited after the commit whose effect calls it, which
+  fails under the probe 3 runs of 5), and timing that goes through
+  `requestAnimationFrame` (run 61, TipTap's late focus, above).
+- **The sweep is the nightly's view of the suite, in about half an hour.**
+  `cd frontend && npm run test:race:sweep` (`vitest.race-sweep.config.ts`)
+  holds React's work back 60 ms — above `waitFor`'s 50 ms poll, which a wait
+  that turns true later needs — with what Stryker's dry run loads: the
+  sandbox's 5 s wait and `MUTATION_SANDBOX=1`. A wait that only ran out of
+  the suite's 1 s budget passes there, so what fails is a wrong order, as in
+  the nightly. It is a diagnosis tool, run by hand, not a CI gate. A
+  whole-suite run at 60 ms (the earlier probe, the 1 s wait) failed 83 tests
+  in 35 files, 71 in 29 when re-run in sweep mode; the next night, run 69
+  went red on one of them (`MentionPopup`'s scroll on a key, a race in the
+  product). That list was re-swept file by file until it passed 3 runs of 3;
+  the whole suite has not been swept clean in one run. Each failure is one of three things: an early read, fixed
+  in the test; a race in the product, fixed with a regression test that
+  fails on the old code at any speed when it is small and clear, reported
+  otherwise; or an artifact of the delay, left alone with the reason
+  written down. The probe itself was one: it delayed every `setImmediate`
+  user, so fake timers' async ticks ran out of their 15 s; it now holds back
+  only React's scheduler. For a test the nightly names, run the sweep on
+  its file (`npm run test:race:sweep -- <file>`) before touching it.
+- **A re-run re-tests the same commit.** A scheduled run takes its snapshot
+  when it starts, and "Re-run failed jobs" tests that snapshot again: run 68
+  failed on a test fixed on `main` an hour after the snapshot, and its re-run
+  failed the same way. When the fix is already on `main`, start a new run
+  (Actions → *Mutation nightly* → *Run workflow* on `main`) instead; the
+  harness section of the report names the run's commit and links what `main`
+  has gained since.
 - **A test that fails on unmutated code is named, and the shard stays red.**
   Every red nightly of October 2026 was one such test — Stryker's initial
   run of a chunk, or mutmut's clean test of a shard — and its name sat
@@ -358,9 +439,10 @@ Each of these was found the hard way while wiring it up; keep them.
   until GitHub shuts it down. Stryker gets no such cap, because V8 reserves
   more address space than any sensible limit.
 - **The frontend coverage tooling is in Stryker's scope too.** `stryker.config.json`
-  names `scripts/app-asset.mjs`, `scripts/e2e-coverage.mjs` and
-  `scripts/merge-lcov.mjs` beside `src/**` — the three files `Frontend Tests`
-  gates on (the merged figure, its floor, the diff gate's input) — so the PR
+  names `scripts/app-asset.mjs`, `scripts/e2e-coverage.mjs`,
+  `scripts/merge-lcov.mjs` and `scripts/pr-test-scope.mjs` beside `src/**` — the
+  files `Frontend Tests` gates on (the merged figure, its floor, the diff gate's
+  input, which tests a pull request runs) — so the PR
   job diffs `frontend/src` *and* `frontend/scripts`, and `mutable_files` walks
   both for the nightly. The generator scripts next to them stay out: they are
   named file by file, never as `scripts/**`.

@@ -44,14 +44,10 @@ def _parse(s: str) -> dict | list:
 
 class TestConfirmationGate:
     @pytest.mark.asyncio
-    async def test_commit_above_threshold_without_token_rejected(
-        self, fake_token, monkeypatch
-    ):
+    async def test_commit_above_threshold_without_token_rejected(self, fake_token, monkeypatch):
         monkeypatch.setattr(server, "MCP_BATCH_CONFIRMATION_THRESHOLD", 2)
         monkeypatch.setattr(server, "MCP_REQUIRE_DRYRUN_FIRST", True)
-        rows = [
-            {"row_index": i, "type": "Application", "name": f"A{i}"} for i in range(3)
-        ]
+        rows = [{"row_index": i, "type": "Application", "name": f"A{i}"} for i in range(3)]
         post_mock = AsyncMock()  # must not be called
         with patch.object(server.TurboEAClient, "post", post_mock):
             out = await server.create_cards_bulk(cards=rows, dry_run=False)
@@ -67,9 +63,7 @@ class TestConfirmationGate:
         # Dry-run is *exactly* how the agent obtains the token, so it
         # must never be rejected by the gate.
         monkeypatch.setattr(server, "MCP_BATCH_CONFIRMATION_THRESHOLD", 2)
-        rows = [
-            {"row_index": i, "type": "Application", "name": f"A{i}"} for i in range(5)
-        ]
+        rows = [{"row_index": i, "type": "Application", "name": f"A{i}"} for i in range(5)]
         write_calls: list = []
 
         async def router(path, json=None):
@@ -90,13 +84,9 @@ class TestConfirmationGate:
         assert len(write_calls) == 1
 
     @pytest.mark.asyncio
-    async def test_commit_above_threshold_with_token_passes(
-        self, fake_token, monkeypatch
-    ):
+    async def test_commit_above_threshold_with_token_passes(self, fake_token, monkeypatch):
         monkeypatch.setattr(server, "MCP_BATCH_CONFIRMATION_THRESHOLD", 2)
-        rows = [
-            {"row_index": i, "type": "Application", "name": f"A{i}"} for i in range(3)
-        ]
+        rows = [{"row_index": i, "type": "Application", "name": f"A{i}"} for i in range(3)]
         write_calls: list = []
         open_calls: list = []
         commit_calls: list = []
@@ -203,9 +193,7 @@ class TestMutationBatchWrapper:
             patch.object(server.TurboEAClient, "post", AsyncMock(side_effect=router)),
             pytest.raises(RuntimeError, match="boom"),
         ):
-            async with mutation_batch(
-                "t", tool_name="create_risks", row_count=30, dry_run=True
-            ):
+            async with mutation_batch("t", tool_name="create_risks", row_count=30, dry_run=True):
                 raise RuntimeError("boom")
         assert calls[1] == (
             "/mutation-batches/b1/commit",
@@ -263,12 +251,59 @@ def _tool_call(tool: str, n: int, **kw):
         return server.update_risks(updates=rows, **kw)
     if tool == "set_card_logos":
         rows = [
-            {"card_id": f"c{i}", "image_base64": _PNG_B64, "mime": "image/png"}
-            for i in range(n)
+            {"card_id": f"c{i}", "image_base64": _PNG_B64, "mime": "image/png"} for i in range(n)
         ]
         return server.set_card_logos(items=rows, **kw)
+    if tool == "set_card_tags":
+        rows = [{"card_id": f"c{i}", "tag_ids": ["t1"], "mode": "add"} for i in range(n)]
+        return server.set_card_tags(operations=rows, **kw)
+    if tool == "create_tag_groups":
+        return server.create_tag_groups(groups=[{"name": f"G{i}"} for i in range(n)], **kw)
+    if tool == "save_ppm_work_packages":
+        rows = [{"title": f"W{i}"} for i in range(n)]
+        return server.save_ppm_work_packages(initiative_id=_PPM_INITIATIVE, items=rows, **kw)
+    if tool == "save_ppm_tasks":
+        rows = [{"title": f"T{i}", "wbs_id": _ppm_id("a", 0)} for i in range(n)]
+        return server.save_ppm_tasks(initiative_id=_PPM_INITIATIVE, items=rows, **kw)
+    if tool == "save_ppm_status_reports":
+        rows = [{"report_date": f"2026-11-{i + 1:02d}"} for i in range(n)]
+        return server.save_ppm_status_reports(initiative_id=_PPM_INITIATIVE, items=rows, **kw)
+    if tool == "save_ppm_risks":
+        rows = [{"title": f"R{i}", "probability": 4} for i in range(n)]
+        return server.save_ppm_risks(initiative_id=_PPM_INITIATIVE, items=rows, **kw)
+    if tool == "set_ppm_dependencies":
+        links = [
+            {
+                "pred_kind": "wbs",
+                "pred_id": _ppm_id("a", i),
+                "succ_kind": "task",
+                "succ_id": _ppm_id("b", i),
+            }
+            for i in range(n)
+        ]
+        return server.set_ppm_dependencies(initiative_id=_PPM_INITIATIVE, add=links, **kw)
     assert tool == "clear_card_logos"
     return server.clear_card_logos(card_ids=[f"c{i}" for i in range(n)], **kw)
+
+
+_PPM_INITIATIVE = "00000000-0000-4000-8000-0000000000f1"
+
+
+def _ppm_id(prefix: str, i: int) -> str:
+    """The id of the i-th canned work package ("a") or task ("b")."""
+    return f"00000000-0000-4000-8000-{prefix}{i:011d}"
+
+
+def _ppm_canned(path: str) -> object:
+    """What ``_Backend`` answers to a PPM read: the module on, ten work
+    packages and ten tasks, and no dependencies, reports, risks or comments."""
+    if path == "/settings/ppm-enabled":
+        return {"enabled": True}
+    if path.endswith("/wbs"):
+        return [{"id": _ppm_id("a", i), "title": f"W{i}", "is_milestone": False} for i in range(10)]
+    if path.endswith("/tasks"):
+        return [{"id": _ppm_id("b", i), "title": f"T{i}"} for i in range(10)]
+    return []
 
 
 # What each preview records on its dry-run batch for 3 rows (``_Backend``
@@ -280,6 +315,27 @@ PREVIEW_SUMMARY = {
     "update_risks": {"rows": 3, "status": "previewed"},
     "set_card_logos": {"rows": 3, "would_set": 3},
     "clear_card_logos": {"rows": 3, "would_clear": 3},
+    "set_card_tags": {"rows": 3, "would_update": 0, "failed": 0},
+    "create_tag_groups": {"rows": 3, "would_create": {"groups": 3, "tags": 0}},
+    "save_ppm_work_packages": {"rows": 3, "status": "previewed"},
+    "save_ppm_tasks": {"rows": 3, "status": "previewed"},
+    "save_ppm_status_reports": {"rows": 3, "status": "previewed"},
+    "save_ppm_risks": {"rows": 3, "status": "previewed"},
+    "set_ppm_dependencies": {"rows": 3, "status": "previewed"},
+}
+
+# The backend requests a preview makes, each itself a dry run (``dry_run:
+# true`` in the body); every other tool builds its preview without one.
+PREVIEW_BACKEND_POSTS = {
+    "upsert_relations_bulk": ["/relations/bulk"],
+    "set_card_tags": ["/cards/tags/bulk"],
+    "create_tag_groups": ["/tag-groups"] * 3,
+    # The PPM previews are built by the MCP server and post nothing.
+    "save_ppm_work_packages": [],
+    "save_ppm_tasks": [],
+    "save_ppm_status_reports": [],
+    "save_ppm_risks": [],
+    "set_ppm_dependencies": [],
 }
 
 NEW_CYCLE_TOOLS = [
@@ -289,6 +345,13 @@ NEW_CYCLE_TOOLS = [
     "update_risks",
     "set_card_logos",
     "clear_card_logos",
+    "set_card_tags",
+    "create_tag_groups",
+    "save_ppm_work_packages",
+    "save_ppm_tasks",
+    "save_ppm_status_reports",
+    "save_ppm_risks",
+    "set_ppm_dependencies",
 ]
 
 
@@ -322,9 +385,16 @@ class _Backend:
         }
 
     async def get(self, path, params=None):
+        if path == "/settings/ppm-enabled" or path.startswith("/ppm/"):
+            return _ppm_canned(path)
+        if path == "/cards" and "query" in (params or {}):
+            # save_inventory_view's preview runs the query.
+            return {"items": [], "total": 0}
         if path == "/cards":
             ids = (params or {}).get("ids", "").split(",")
-            return {"items": [{"id": i, "type": "Application", "logo_updated_at": "x"} for i in ids]}
+            return {
+                "items": [{"id": i, "type": "Application", "logo_updated_at": "x"} for i in ids]
+            }
         if path == "/metamodel/types":
             return [{"key": "Application", "allow_card_logo": True}]
         return {}
@@ -332,6 +402,10 @@ class _Backend:
     async def patch(self, path, json=None):
         self.writes.append(("patch", path))
         return {"id": path}
+
+    async def put(self, path, json=None):
+        self.writes.append(("put", path))
+        return {"status": "updated"}
 
     async def delete(self, path):
         self.writes.append(("delete", path))
@@ -350,9 +424,7 @@ class _Backend:
             patch.object(server.TurboEAClient, "get", AsyncMock(side_effect=self.get)),
             patch.object(server.TurboEAClient, "patch", AsyncMock(side_effect=self.patch)),
             patch.object(server.TurboEAClient, "delete", AsyncMock(side_effect=self.delete)),
-            patch.object(
-                server.TurboEAClient, "post_file", AsyncMock(side_effect=self.post_file)
-            ),
+            patch.object(server.TurboEAClient, "post_file", AsyncMock(side_effect=self.post_file)),
         )
 
 
@@ -400,13 +472,13 @@ class TestEveryBulkToolFollowsTheCycle:
         assert close_path == "/mutation-batches/B-1/commit"
         assert close_body["confirm_token"] == "TOK-1"
         assert close_body["summary"] == PREVIEW_SUMMARY[tool]
-        # A preview writes nothing: only relations ask the backend for one,
-        # and that request is itself a dry run.
+        # A preview writes nothing: the backend requests it makes are
+        # themselves dry runs.
         assert backend.writes == []
-        expected = ["/relations/bulk"] if tool == "upsert_relations_bulk" else []
+        expected = PREVIEW_BACKEND_POSTS.get(tool, [])
         assert backend.non_batch_posts() == expected
-        if expected:
-            assert backend.posts[1][1]["dry_run"] is True
+        previews = [body for path, body in backend.posts if path in expected]
+        assert [body["dry_run"] for body in previews] == [True] * len(expected)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("tool", NEW_CYCLE_TOOLS)
@@ -499,9 +571,7 @@ class TestEveryBulkToolFollowsTheCycle:
         assert backend.posts[-1][1]["summary"] == {"rows": 3, "would_clear": 3}
 
     @pytest.mark.asyncio
-    async def test_set_logos_preview_counts_every_row_asked_for(
-        self, fake_token, threshold_two
-    ):
+    async def test_set_logos_preview_counts_every_row_asked_for(self, fake_token, threshold_two):
         # Two rows are dropped by the preview's type check; the batch still
         # opens with all three so the commit (which skips that check) is not
         # left without a token.
@@ -610,11 +680,31 @@ class TestToolAnnotations:
         assert tool.annotations is not None
         assert tool.annotations.readOnlyHint is True
 
+    @pytest.mark.parametrize(
+        "name",
+        ["list_process_flow_versions", "get_process_flow_version", "get_process_flow_elements"],
+    )
+    def test_process_flow_reads_are_read_only(self, name):
+        assert server.mcp._tool_manager._tools[name].annotations == server._READ_ANNOT
+
+    @pytest.mark.parametrize(
+        "name", ["submit_process_flow", "approve_process_flow", "link_process_flow_elements"]
+    )
+    def test_process_flow_steps_are_additive_writes(self, name):
+        """Additive, not destructive: a step moves a version forward and the
+        previous published revision is archived, never deleted."""
+        assert server.mcp._tool_manager._tools[name].annotations == server._WRITE_ADDITIVE_ANNOT
+
     def test_create_cards_bulk_is_not_read_only(self):
         tool = server.mcp._tool_manager._tools["create_cards_bulk"]
         assert tool.annotations is not None
         assert tool.annotations.readOnlyHint is False
         assert tool.annotations.idempotentHint is True
+
+    def test_set_ppm_dependencies_is_destructive(self):
+        """It removes dependency links, so connectors must warn before it runs."""
+        tool = server.mcp._tool_manager._tools["set_ppm_dependencies"]
+        assert tool.annotations == server._WRITE_DESTRUCTIVE_ANNOT
 
     def test_upsert_relations_bulk_is_destructive(self):
         tool = server.mcp._tool_manager._tools["upsert_relations_bulk"]
@@ -660,7 +750,6 @@ class TestDocumentedToolCounts:
         assert not missing, f"tools missing from docs/admin/mcp.md: {missing}"
 
 
-
 # ── The batch rule, on every write tool ─────────────────────────────────────
 #
 # Every write tool opens a mutation batch before its first backend write — on
@@ -678,20 +767,35 @@ _NOT_A_BATCH = {
 
 _BATCH_TOOLS_EXPECTED = [
     "add_card_comment",
+    "add_document_comment",
+    "add_ppm_task_comment",
+    "approve_process_flow",
     "archive_cards",
-    "assign_card_tags",
     "assign_stakeholders",
+    "call_extension_write",
     "clear_card_logos",
     "create_adr",
     "create_cards_bulk",
     "create_diagram",
     "create_risks",
     "create_soaw",
-    "create_tag_group",
-    "create_tags",
+    "create_tag_groups",
     "import_bpmn",
+    "link_process_flow_elements",
+    "revise_adr",
+    "save_inventory_view",
+    "save_ppm_risks",
+    "save_ppm_status_reports",
+    "save_ppm_tasks",
+    "save_ppm_work_packages",
     "set_card_logos",
+    "set_card_tags",
+    "set_ppm_dependencies",
     "sign_adr",
+    "start_ai_translation",
+    "stop_ai_translation",
+    "submit_process_flow",
+    "submit_translations",
     "transition_card_lifecycle",
     "update_adr",
     "update_cards_bulk",
@@ -709,6 +813,44 @@ def _batch_write_tools() -> list[str]:
         if tool.annotations in write_annots and name not in _NOT_A_BATCH
     )
 
+
+# The flow-step tools take UUIDs; the version's id decides the status its
+# preview reads, so submit sees a draft and approve a pending revision.
+_FLOW_PROCESS = "00000000-0000-4000-8000-0000000000b1"
+_FLOW_DRAFT = "00000000-0000-4000-8000-0000000000d1"
+_FLOW_PENDING = "00000000-0000-4000-8000-0000000000e1"
+_FLOW_STATUS = {_FLOW_DRAFT: "draft", _FLOW_PENDING: "pending"}
+
+# A fake extension offering one write operation, so call_extension_write's
+# commit has something to send inside its batch.
+_EXT_KEY = "sample-ext"
+_EXT_CATALOGUE = {
+    "extensions": [
+        {
+            "key": _EXT_KEY,
+            "name": "Sample",
+            "version": "1.0.0",
+            "tools": [
+                {
+                    "name": "create_item",
+                    "title": "Create item",
+                    "description": "Creates an item.",
+                    "kind": "write",
+                    "method": "POST",
+                    "path": "/items",
+                    "path_params": [],
+                    "query_params": [],
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}},
+                        "required": ["name"],
+                    },
+                    "supports_dry_run": False,
+                }
+            ],
+        }
+    ]
+}
 
 # One minimal, valid call per write tool, as ``(dry_run) -> coroutine``.
 _BATCH_TOOL_CALLS = {
@@ -732,39 +874,67 @@ _BATCH_TOOL_CALLS = {
     "import_bpmn": lambda dry_run: server.import_bpmn(
         business_process_name="P", bpmn_xml="<bpmn:definitions/>", dry_run=dry_run
     ),
+    "submit_process_flow": lambda dry_run: server.submit_process_flow(
+        business_process_id=_FLOW_PROCESS, version_id=_FLOW_DRAFT, dry_run=dry_run
+    ),
+    "approve_process_flow": lambda dry_run: server.approve_process_flow(
+        business_process_id=_FLOW_PROCESS, version_id=_FLOW_PENDING, dry_run=dry_run
+    ),
+    "link_process_flow_elements": lambda dry_run: server.link_process_flow_elements(
+        business_process_id=_FLOW_PROCESS,
+        version_id=_FLOW_DRAFT,
+        links=[{"bpmn_element_id": "Activity_1", "application_id": _FLOW_PROCESS}],
+        dry_run=dry_run,
+    ),
     "transition_card_lifecycle": lambda dry_run: server.transition_card_lifecycle(
         card_id="c1", target="approve", dry_run=dry_run
     ),
     "add_card_comment": lambda dry_run: server.add_card_comment(
         card_id="c1", body="hi", dry_run=dry_run
     ),
+    "add_ppm_task_comment": lambda dry_run: server.add_ppm_task_comment(
+        task_id=_ppm_id("b", 0), content="hi", dry_run=dry_run
+    ),
+    "add_document_comment": lambda dry_run: server.add_document_comment(
+        document_type="adr",
+        document_id="00000000-0000-0000-0000-0000000000a1",
+        body="hi",
+        dry_run=dry_run,
+    ),
     "sign_adr": lambda dry_run: server.sign_adr(adr_id="a1", dry_run=dry_run),
+    "submit_translations": lambda dry_run: server.submit_translations(
+        locale="nl", translations={"common": {"actions.save": "Opslaan"}}, dry_run=dry_run
+    ),
+    "start_ai_translation": lambda dry_run: server.start_ai_translation(
+        locale="nl", dry_run=dry_run
+    ),
+    "stop_ai_translation": lambda dry_run: server.stop_ai_translation(locale="nl", dry_run=dry_run),
+    "save_inventory_view": lambda dry_run: server.save_inventory_view(
+        name="V", query={"type": "Application"}, dry_run=dry_run
+    ),
     "create_adr": lambda dry_run: server.create_adr(
         title="t", sections=[{"heading": "Context", "body": "b"}], dry_run=dry_run
     ),
     "update_adr": lambda dry_run: server.update_adr(adr_id="a1", title="t", dry_run=dry_run),
+    "revise_adr": lambda dry_run: server.revise_adr(
+        adr_id="00000000-0000-0000-0000-0000000000a1", dry_run=dry_run
+    ),
+    "call_extension_write": lambda dry_run: server.call_extension_write(
+        extension=_EXT_KEY, tool="create_item", arguments={"name": "n"}, dry_run=dry_run
+    ),
     "create_soaw": lambda dry_run: server.create_soaw(
         initiative_id="i1",
         title="t",
         sections=[{"heading": "h", "body": "b"}],
         dry_run=dry_run,
     ),
-    # Fork: the tag tools.
-    "assign_card_tags": lambda dry_run: server.assign_card_tags(
-        operations=[
-            {
-                "action": "add",
-                "card_id": "00000000-0000-0000-0000-000000000001",
-                "tags": ["Commerce"],
-            }
-        ],
-        dry_run=dry_run,
-    ),
-    "create_tag_group": lambda dry_run: server.create_tag_group(name="Region", dry_run=dry_run),
-    "create_tags": lambda dry_run: server.create_tags(
-        group="Domain", tags=[{"name": "Finance"}], dry_run=dry_run
-    ),
 }
+
+
+#: The tools that bind their preview's token to their arguments, with the
+#: scope their ``_BATCH_TOOL_CALLS`` arguments give. Every other tool's open
+#: body carries no scope.
+_BATCH_SCOPES: dict[str, str] = {"start_ai_translation": "nl|missing|keep"}
 
 
 class _BatchRecorder(_Backend):
@@ -776,12 +946,18 @@ class _BatchRecorder(_Backend):
         self.calls: list[tuple[str, str, str | None]] = []
 
     async def get(self, path, params=None):
-        if path == "/tag-groups":
-            # Fork: the tag tools resolve names against the vocabulary.
-            return [{"id": "g1", "name": "Domain", "tags": [{"id": "t1", "name": "Commerce"}]}]
+        if path == "/extensions/agent-tools":
+            return _EXT_CATALOGUE
         if path == "/cards" and "search" in (params or {}):
             # import_bpmn's lookup of the BusinessProcess card by name.
             return {"items": [{"id": "bp-1", "name": params["search"], "parent_id": None}]}
+        if path.endswith("/draft-elements"):
+            # link_process_flow_elements reads the version's steps.
+            return [{"bpmn_element_id": "Activity_1"}]
+        if path.startswith(f"/bpm/processes/{_FLOW_PROCESS}/flow/versions/"):
+            # The flow-step previews read the version first.
+            vid = path.rsplit("/", 1)[1]
+            return {"id": vid, "status": _FLOW_STATUS[vid]}
         return await super().get(path, params)
 
     async def post_multipart(self, path, data=None, **kwargs):
@@ -796,13 +972,10 @@ class _BatchRecorder(_Backend):
                 self.calls.append((method, path, client._batch_id))
                 return await inner(path, *args, **kwargs)
 
-            return patch.object(
-                server.TurboEAClient, method, autospec=True, side_effect=recorded
-            )
+            return patch.object(server.TurboEAClient, method, autospec=True, side_effect=recorded)
 
-        return [
-            wrap(m) for m in ("post", "get", "patch", "delete", "post_file", "post_multipart")
-        ]
+        methods = ("post", "get", "patch", "put", "delete", "post_file", "post_multipart")
+        return [wrap(m) for m in methods]
 
 
 class TestEveryWriteToolIsABatch:
@@ -821,9 +994,7 @@ class TestEveryWriteToolIsABatch:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("dry_run", [True, False], ids=["preview", "commit"])
     @pytest.mark.parametrize("tool", _batch_write_tools())
-    async def test_the_call_opens_writes_in_and_closes_one_batch(
-        self, fake_token, tool, dry_run
-    ):
+    async def test_the_call_opens_writes_in_and_closes_one_batch(self, fake_token, tool, dry_run):
         if tool not in _BATCH_TOOL_CALLS:
             pytest.fail(f"{tool} has no argument set in _BATCH_TOOL_CALLS")
         rec = _BatchRecorder()
@@ -835,10 +1006,10 @@ class TestEveryWriteToolIsABatch:
         writes = [c for c in rec.calls if c[0] != "get"]
         # 1. The first write opens the batch (lookups may come before it).
         assert writes[0] == ("post", "/mutation-batches?row_count=1", None), rec.calls
-        assert rec.posts[0] == (
-            "/mutation-batches?row_count=1",
-            {"tool_name": tool, "dry_run": dry_run},
-        )
+        opened = {"tool_name": tool, "dry_run": dry_run}
+        if tool in _BATCH_SCOPES:
+            opened["scope"] = _BATCH_SCOPES[tool]
+        assert rec.posts[0] == ("/mutation-batches?row_count=1", opened)
         # 3. The last call of any kind closes it.
         assert rec.calls[-1] == ("post", "/mutation-batches/B-1/commit", None), rec.calls
         assert writes[-1] == rec.calls[-1]
@@ -849,3 +1020,105 @@ class TestEveryWriteToolIsABatch:
             assert inner, f"{tool} committed without writing anything"
         # 4. The caller is handed the batch id.
         assert data["batch_id"] == "B-1", data
+
+
+# ── Unknown arguments are refused, on every tool ────────────────────────────
+#
+# The SDK's argument models ignore keys they do not declare, so a call that
+# passed step links to ``import_bpmn`` "succeeded" and the links were lost.
+# ``_StrictFastMCP`` makes every registered tool refuse such a call instead.
+
+_UNKNOWN_TAIL = ". Nothing was done; call again with valid arguments only."
+
+
+def _registered_tools() -> list[str]:
+    return sorted(server.mcp._tool_manager._tools)
+
+
+class TestUnknownArgumentsAreRefused:
+    @pytest.mark.parametrize("name", _registered_tools())
+    def test_every_tool_refuses_an_unknown_argument(self, name):
+        tool = server.mcp._tool_manager._tools[name]
+        declared = list(tool.fn_metadata.arg_model.model_fields)
+        with pytest.raises(server.UnknownArgumentsError) as exc:
+            tool.fn_metadata.arg_model.model_validate({"zz_not_an_argument": 1})
+        message = str(exc.value)
+        assert message.startswith("Unknown argument(s): zz_not_an_argument. Valid arguments: ")
+        assert all(arg in message for arg in declared)
+        assert message.endswith(_UNKNOWN_TAIL)
+
+    @pytest.mark.parametrize("name", _registered_tools())
+    def test_every_published_schema_forbids_extra_properties(self, name):
+        tool = server.mcp._tool_manager._tools[name]
+        assert tool.parameters["additionalProperties"] is False
+        # Same title and properties as the SDK would publish.
+        assert tool.parameters["title"] == f"{name}Arguments"
+        assert set(tool.parameters.get("properties", {})) == set(
+            tool.fn_metadata.arg_model.model_fields
+        )
+
+    def test_the_refusal_names_every_unknown_argument_and_every_valid_one(self):
+        model = server.mcp._tool_manager._tools["get_process_flow_version"].fn_metadata.arg_model
+        with pytest.raises(server.UnknownArgumentsError) as exc:
+            model.model_validate({"version_id": "v", "links": [], "dry_run": True})
+        assert str(exc.value) == (
+            "Unknown argument(s): dry_run, links. Valid arguments: "
+            "business_process_id, version_id" + _UNKNOWN_TAIL
+        )
+
+    def test_a_tool_with_no_arguments_says_so(self):
+        model = server.mcp._tool_manager._tools["list_card_types"].fn_metadata.arg_model
+        with pytest.raises(server.UnknownArgumentsError) as exc:
+            model.model_validate({"type_key": "Application"})
+        assert str(exc.value) == (
+            "Unknown argument(s): type_key. Valid arguments: none" + _UNKNOWN_TAIL
+        )
+
+    def test_known_arguments_still_validate(self):
+        model = server.mcp._tool_manager._tools["get_process_flow_version"].fn_metadata.arg_model
+        parsed = model.model_validate({"business_process_id": "p", "version_id": "v"})
+        assert parsed.model_dump() == {"business_process_id": "p", "version_id": "v"}
+        # The SDK's own config (arbitrary types) is kept beside the new rule.
+        assert model.model_config["arbitrary_types_allowed"] is True
+        assert model.model_config["extra"] == "forbid"
+
+    def test_input_that_is_not_an_object_is_left_to_pydantic(self):
+        from pydantic import ValidationError
+
+        model = server.mcp._tool_manager._tools["get_card"].fn_metadata.arg_model
+        with pytest.raises(ValidationError):
+            model.model_validate(["card_id"])
+
+    @pytest.mark.asyncio
+    async def test_a_call_through_the_server_is_refused_before_the_tool_runs(self, fake_token):
+        from mcp.server.fastmcp.exceptions import ToolError
+
+        get = AsyncMock(return_value={"id": "c1"})
+        with patch.object(server.TurboEAClient, "get", get), pytest.raises(ToolError) as exc:
+            await server.mcp.call_tool("get_card", {"card_id": "c1", "links": [1]})
+        get.assert_not_called()
+        assert str(exc.value) == (
+            "Error executing tool get_card: Unknown argument(s): links. "
+            "Valid arguments: card_id" + _UNKNOWN_TAIL
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_valid_call_through_the_server_still_runs(self, fake_token):
+        get = AsyncMock(return_value={"id": "c1", "name": "CRM"})
+        with patch.object(server.TurboEAClient, "get", get):
+            await server.mcp.call_tool("get_card", {"card_id": "c1"})
+        get.assert_awaited_once_with("/cards/c1")
+
+    def test_a_tool_registered_under_its_own_name_is_made_strict(self):
+        app = server._StrictFastMCP("probe")
+
+        def probe(a: int) -> str:
+            return str(a)
+
+        app.add_tool(probe, name="renamed")
+        app.add_tool(probe)
+        for name in ("renamed", "probe"):
+            tool = app._tool_manager.get_tool(name)
+            assert tool.parameters["additionalProperties"] is False
+            with pytest.raises(server.UnknownArgumentsError):
+                tool.fn_metadata.arg_model.model_validate({"a": 1, "b": 2})

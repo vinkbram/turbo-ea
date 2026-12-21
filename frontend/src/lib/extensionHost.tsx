@@ -74,6 +74,30 @@
  * It is the only chart stack: since SDK 1.33 it also draws scatter plots and
  * shaded reference areas (`markArea`), and the two deprecated chart entries of
  * 1.8 / 1.9 are gone.
+ * Since SDK 1.37 `CardDetailSidePanel` takes an optional plain-data `focus`
+ * (`{field?, section?, relation?: {type, side?}}`) that opens the card on the
+ * place to fill, as the data-quality breakdown does on the card page.
+ * Since SDK 1.38 a relation's own dates take part in time travel: an LDV edge
+ * (`GEdge`) may carry the relation's `lifecycle` and a `relationState`
+ * ("planned" / "ended"), which the view draws as its own dimmed state, and the
+ * `loadTimeline` helpers take optional relation inputs —
+ * `computeTimelineRange` and `computeTimelineMilestones` a list of relation
+ * lifecycles (milestones then count `linking` / `unlinking` apart from cards),
+ * `computeConnectionChanges` (now on the loader) edges with a `lifecycle` and
+ * an optional `moves` (cards entering / leaving a view for another reason) —
+ * plus `relationAtDate`, the planned / ended visibility rule. Every addition
+ * is optional and omitting it reproduces the previous results exactly.
+ * Since SDK 1.45 an extension page reads the metamodel through the same cached
+ * `useMetamodel` hook core pages use, names card types, relation types and
+ * subtypes with core's translated labels (`useTypeLabel` / `typeLabel`,
+ * `useRelationLabel` / `relationLabel`, `useSubtypeLabel` / `subtypeLabel`,
+ * beside 1.19's field and option resolvers), and applies core's "in effect on
+ * a date" rule — `isAliveAtDate` on the UTC day `todayLifecycleMs` returns —
+ * plus `isPpmCostField`, which says whether a cost field is fed by PPM lines.
+ * Since SDK 1.46 an extension report can leave an opened saved report the way
+ * a core report does: `useSavedReport` also returns `resetSavedReport`, which
+ * drops `?saved_report_id` and returns the viewer to their own auto-saved
+ * layout without deleting it (what `ReportShell`'s `onResetSavedReport` takes).
  *
  * Since SDK 1.12 the preferred way to add a plug point is the GENERIC SLOT
  * registry, not a new named extension point. An extension declares
@@ -124,7 +148,26 @@ import * as tokens from "@/theme/tokens";
 // no code-split graph, and no cycle back through cardDetailUtils.
 import { OptionChip, SELECT_CHIP_BASE, chipWidthForField } from "@/components/OptionChip";
 import { readableTextColor } from "@/lib/color";
-import { fieldLabel, optionLabel, useFieldLabel, useOptionLabel } from "@/hooks/useResolveLabel";
+import {
+  fieldLabel,
+  optionLabel,
+  relationLabel,
+  subtypeLabel,
+  typeLabel,
+  useFieldLabel,
+  useOptionLabel,
+  useRelationLabel,
+  useSubtypeLabel,
+  useTypeLabel,
+} from "@/hooks/useResolveLabel";
+// SDK 1.45 — the metamodel hook, and the "in effect on a date" rule. Small
+// leaf modules (`useMetamodel` is already reached through CardPicker) that
+// import nothing back from here, so static imports close no cycle and pull no
+// code-split graph into the eager bundle.
+import { useMetamodel } from "@/hooks/useMetamodel";
+import { isAliveAtDate } from "@/lib/lifecycleAtDate";
+import { todayLifecycleMs } from "@/lib/relationLifecycle";
+import { isPpmCostField } from "@/lib/ppmCostFields";
 // SDK 1.20 - the workspace date format, and in-app navigation. Both are things
 // an extension can only otherwise approximate: a hand-rolled toLocaleDateString
 // ignores Admin -> Settings -> Date format, and an <a href> to a core route
@@ -141,6 +184,7 @@ import { DateField } from "@/components/DateField";
 // MUI-only leaf modules like FilterSelect, so static imports are safe: no
 // code-split graph is dragged into the eager bundle and no cycle back here.
 import ColumnFreezeToggle from "@/components/grid/ColumnFreezeToggle";
+import ColumnsResetMenu from "@/components/grid/ColumnsResetMenu";
 import { FilterCheckboxList, FilterSectionHeader } from "@/components/FilterSidebarSection";
 // SDK 1.25 — the card-detail lifecycle line, and gantt dependency-arrow
 // routing. `LifecycleSection` is props-driven (it commits through an `onSave`
@@ -151,12 +195,77 @@ import { FilterCheckboxList, FilterSectionHeader } from "@/components/FilterSide
 // of the section is only safe because of that lift. `buildGanttArrowPath` is
 // pure geometry, so a finish-to-start arrow drawn by an extension is the same
 // shape as one drawn by the PPM gantt instead of a second convention.
+// SDK 1.39 — `LifecycleSection` takes an optional `footer` node, mounted at
+// the end of the section only while it is expanded; the section itself still
+// makes no API call (card detail passes its relation lifecycles panel there).
+// SDK 1.41 — `LifecycleSection` takes an optional `maintained`
+// (`{phases, name}`): phases an installed extension maintains show a chip and
+// are not editable, and its save keeps them at their stored values. Omitted,
+// the section is unchanged; `phaseAnnotation` keeps its meaning.
+// SDK 1.42 — `LifecycleSection` takes an optional `onEditingChange(editing)`,
+// called when its edit mode opens and closes (dirty or not), so a host that
+// re-reads the card while it is open can hold off until editing ends.
+// Omitted, nothing changes.
 import LifecycleSection from "@/features/cards/sections/LifecycleSection";
 import { PHASES, getPhaseLabels } from "@/lib/lifecyclePhases";
 import { buildGanttArrowPath } from "@/features/ppm/ganttArrowPath";
-import type { ArchitectureDecision, Card } from "@/types";
+// SDK 1.48 — the rules a form over a card's fields asks around the field
+// editor. A types-only leaf, lifted out of `cardDetailUtils` (which imports
+// THIS module) so a static import closes no cycle.
+import {
+  isEmptyAttrValue,
+  isEnforcedRequiredField,
+  isValidUrl,
+  isWriteLockedField,
+  missingRequiredFields,
+  requiredFieldState,
+} from "@/lib/fieldRules";
+// Types only (erased at build): the components themselves are reached through
+// a dynamic import, see `ExtensionFieldValue` / `ExtensionFieldEditor`.
+import type {
+  FieldEditorProps,
+  FieldValueProps,
+} from "@/features/cards/sections/cardDetailUtils";
+import type {
+  ArchitectureDecision,
+  Card,
+  CardPanelFocus,
+  DecisionStanding,
+  ReviewOutcomeKind,
+} from "@/types";
 
-export const UI_SDK_VERSION = "1.33";
+// SDK 1.40 — ADR panels receive the decision's review `outcome`
+// (changes_requested | rejected | withdrawn, null for none), and `readOnly` is
+// also true on a closed decision (rejected or withdrawn): it stays a draft
+// but is locked until it is reopened. `status` keeps its three values.
+// SDK 1.41 — `LifecycleSection` accepts `maintained` (see its import above).
+// SDK 1.42 — `LifecycleSection` accepts `onEditingChange` (see its import above).
+// SDK 1.43 — one display text per grid cell (#1470): `loadAgGrid()` also
+// resolves `displayColumns`, the mapper that points a column's header filter,
+// quick filter and sort at its `valueFormatter`; a field type may declare
+// `fieldTypes[].text(value, field, config)`, the plain text its value shows as
+// (what the Inventory grid filters, sorts and exports); and cell-menu callbacks
+// from `useCellContextMenu` receive `CellMenuContext.rawValue` next to
+// `filterValue` (the stored value vs the text shown).
+// SDK 1.45 — metamodel reads and core's label and date rules for extension
+// pages: `useMetamodel`; `useTypeLabel` / `typeLabel`, `useRelationLabel` /
+// `relationLabel` (`reverse` for the reverse verb) and `useSubtypeLabel` /
+// `subtypeLabel`; `isAliveAtDate(lifecycle, dateMs)` (end of life inclusive)
+// with `todayLifecycleMs()`, the UTC day the server counts on; and
+// `isPpmCostField(typeKey, fieldKey)`.
+// SDK 1.46 — `useSavedReport` also returns `resetSavedReport`, which leaves an
+// opened saved report without deleting the viewer's localStorage auto-save.
+// SDK 1.47 — lasting column widths and cut-off text on hover for every grid
+// (#1514): `loadAgGrid()` also resolves `useColumnWidths`, `TruncatedText` and
+// `titleWhenTruncated`, and `ColumnsResetMenu` is the Columns tab's Reset
+// (a menu: Reset columns / Reset widths). Plain cells get their hover text from `useColumnFreeze` unchanged.
+// SDK 1.48 — a card field shown and edited as core does it: `FieldValue` and
+// `FieldEditor` (lazy wrappers over the card page's own pair, one control per
+// field type, extension field types included), and the rules a form asks
+// around them: `isWriteLockedField`, `isEnforcedRequiredField`,
+// `isEmptyAttrValue`, `requiredFieldState`, `missingRequiredFields` and
+// `isValidUrl`.
+export const UI_SDK_VERSION = "1.48";
 
 /**
  * Core nav groups an extension route may request placement into (instead of the
@@ -257,6 +366,17 @@ export interface ExtensionFieldTypeContribution {
   label: string;
   display?: React.ComponentType<ExtensionFieldDisplayProps>;
   editor?: React.ComponentType<ExtensionFieldEditorProps>;
+  /**
+   * The plain text this value shows as — what the Inventory grid filters,
+   * sorts and exports (SDK 1.43). Same arguments as `display`'s props. Runs
+   * guarded: a throw or a non-string result falls back to the raw value's text.
+   * Omitted, the grid filters and sorts on the stored value, as before.
+   */
+  text?: (
+    value: unknown,
+    field: ExtensionFieldDisplayProps["field"],
+    config?: Record<string, unknown>,
+  ) => string;
   defaultConfig?: Record<string, unknown>;
   // Optional admin-side editor for this type's `config` object (SDK 1.5). When
   // present, the metamodel field editor mounts it (inside ExtensionBoundary)
@@ -297,11 +417,26 @@ export interface ExtensionSurveyTemplateContribution {
 export interface ExtensionAdrPanelProps {
   adrId: string;
   status: string; // draft | in_review | signed
-  signed: boolean; // convenience: status === "signed" (attributes are frozen)
-  // The panel must not allow edits when true: it is either a signed (frozen)
-  // ADR or the read-only preview page. Editing is only offered on the editor
-  // page for an unsigned ADR.
+  signed: boolean; // convenience: status === "signed"
+  // THE contract: when true the panel must not offer edits and must not PATCH
+  // the decision's attributes. Since SDK 1.34 it is true whenever the decision
+  // is not a draft — in review as well as signed, because a decision sent for
+  // review is locked so signatories sign exactly what they were sent — and
+  // always on the read-only preview page. Since SDK 1.40 it is also true on a
+  // closed decision (rejected or withdrawn: a draft locked until reopened).
+  // Gate editing on `readOnly`, never on `signed` or `status`.
   readOnly: boolean;
+  // SDK 1.34: where a signed decision stands today (scheduled | in_force |
+  // amended | superseded | revoked | expired), null before signing, and
+  // whether this is its chain's current revision. Optional: older hosts omit
+  // them.
+  standing?: DecisionStanding | null;
+  isCurrent?: boolean;
+  // SDK 1.40: how the last review ended without a signature —
+  // changes_requested (an editable draft sent back), rejected or withdrawn
+  // (closed: the decision is a locked draft until reopened, and `readOnly` is
+  // true) — or null for none. Optional: older hosts omit it.
+  outcome?: ReviewOutcomeKind | null;
 }
 
 /**
@@ -309,8 +444,8 @@ export interface ExtensionAdrPanelProps {
  * cards, so this is the sanctioned place to attach ADR-scoped UI — e.g. a
  * custom form that reads/writes the ADR `ext.*` attributes bag via
  * `PATCH /adr/{id}`. `appliesTo` has no analogue (there is only one ADR
- * "type"); gate with `permission` if needed. Rendered read-only-friendly: the
- * component should respect `signed` to disable editing once frozen.
+ * "type"); gate with `permission` if needed. The component must respect
+ * `readOnly` (true outside a draft and on the preview page) to disable editing.
  */
 export interface ExtensionAdrPanelContribution {
   id: string;
@@ -397,7 +532,12 @@ export interface ExtensionFieldVisibilityProps {
  *     which spaces its own band — would otherwise render off the row's centre
  *     line.
  *   - `risk.detail.panel`   (component) — RiskDetailPage
- *   - `adr.header`, `adr.signature.footer` (component) — ADREditor/ADRPreview
+ *   - `adr.header`, `adr.signature.footer` (component) — ADREditor/ADRPreview,
+ *     context `{adrId, status, signed, readOnly, attributes, standing,
+ *     isCurrent}`. `adr.header`'s `readOnly` (SDK 1.34) follows the panel
+ *     contract (true outside a draft and on the preview); `adr.signature.footer`
+ *     passes `readOnly: false` on the editor for post-decision content and must
+ *     never PATCH the decision's attributes (they are locked outside a draft).
  *   - `notification.preferences.channels` (data) — one column per
  *     extension-delivered notification channel. `build({channelKey})` returns
  *     `{label, order?}`; the column only renders when the BACKEND also reports
@@ -599,6 +739,41 @@ export function useExtensionFieldTypes(): Record<string, RegisteredFieldType> {
 }
 
 /**
+ * Whether the registered field type of `field` supplies a `text` function
+ * (SDK 1.43). False for a type no extension registers (missing, disabled,
+ * unlicensed) and for one that registers no `text` — a grid then leaves the
+ * column exactly as it was before `text` existed.
+ */
+export function extensionFieldHasText(field: { type: string }): boolean {
+  return typeof getExtensionFieldTypes()[field.type]?.contribution.text === "function";
+}
+
+/**
+ * The text an `ext.*` field's value shows as, from its field type's `text`
+ * (SDK 1.43) — or `null` when no registered type supplies one, or the
+ * extension's code throws or returns something other than a string. Guarded
+ * like the ADR grid's extension columns: extension code never breaks a grid.
+ */
+export function extensionFieldText(
+  field: { key: string; label: string; type: string; config?: Record<string, unknown> },
+  value: unknown,
+): string | null {
+  const registered = getExtensionFieldTypes()[field.type];
+  const text = registered?.contribution.text;
+  if (typeof text !== "function") return null;
+  try {
+    const out = text(
+      value,
+      { key: field.key, label: field.label, type: field.type, config: field.config },
+      field.config ?? registered.contribution.defaultConfig,
+    );
+    return typeof out === "string" ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Survey templates contributed by registered extensions, in registration order.
  * A contribution missing `id`/`label`/`build` is dropped. Cached (stable
  * reference) so it is safe as a useSyncExternalStore snapshot.
@@ -670,7 +845,11 @@ export function useExtensionFieldVisibilityProviders(): RegisteredFieldVisibilit
  *   export/print, filters toolbar slot, actions slot, thumbnail chart ref.
  * - FilterSelect — the shared multi-select filter dropdown.
  * - CardDetailSidePanel — the self-contained card-detail drawer reports open
- *   on node/row click ({cardId, open, onClose}).
+ *   on node/row click ({cardId, open, onClose}). Since SDK 1.37 an optional
+ *   plain-data `focus` ({field?, section?, relation?: {type, side?}}) opens
+ *   the card on that place, as the data-quality breakdown does on the card
+ *   page; a relation without `side` lands on the end the card's type is on
+ *   (see `CardPanelFocus` and `features/cards/cardFocus.ts`).
  *
  * ReportShell and CardDetailSidePanel are deliberately LAZY: ReportShell pulls
  * the export engine (xlsx / pptxgenjs / html-to-image) and the panel pulls the
@@ -689,6 +868,8 @@ export function ExtensionCardDetailSidePanel(props: {
   cardId: string | null;
   open: boolean;
   onClose: () => void;
+  /** SDK 1.37 — open the card on a field, a built-in section or a relation group. */
+  focus?: CardPanelFocus | null;
 }) {
   return (
     <React.Suspense fallback={null}>
@@ -736,6 +917,64 @@ export function ExtensionCreateCardDialog(props: {
 }
 
 /**
+ * SDK 1.48 — a card field, shown and edited the way the card page does it.
+ *
+ * `FieldValue` is the read-only rendering of one field's value (option pills
+ * in the option's colour and translated label, the Yes / No pill, the
+ * percentage bar, a cost in the workspace currency, links in free text);
+ * `FieldEditor` is the one control core offers for that field type (select
+ * with the field's options, date, number, cost, percentage, Yes / No / Not
+ * set, URL, text), with the field's translated label, its help icon, the
+ * required marker, and `error` / `hint` under it. Both render an installed
+ * extension's own `fieldTypes` display / editor for an `ext.*` type, and both
+ * take plain props and make no API call:
+ *
+ * - `field` is the `FieldDef` from the card type's `fields_schema`
+ *   (`sdk.useMetamodel()`); `value` is the stored attribute value.
+ * - `FieldEditor` is controlled: `onChange(next)` hands back the value to
+ *   store, `undefined` when the control was emptied.
+ * - `currencyFmt` (`FieldValue`) and `currencySymbol` (`FieldEditor`) are
+ *   `fmt` and `symbol` from `sdk.useCurrency()`.
+ * - `canViewCosts` (default true) is the caller's to supply: false shows a
+ *   cost field as restricted and does not offer its control. For one card it
+ *   is `effective.can_view_costs` on `GET /cards/{id}/my-permissions`.
+ *
+ * What the editor does NOT decide is whether a field may be written at all, or
+ * whether what was typed is acceptable — the caller asks the rules handed out
+ * beside it (`isWriteLockedField`, `requiredFieldState`, `isValidUrl`, …) and
+ * shows `FieldValue` instead of the editor for a locked field, as the card
+ * page does.
+ *
+ * LAZY for the cycle, not the weight: the pair lives in `cardDetailUtils`,
+ * which imports this module for the field-type registry. One dynamic import
+ * serves both, and Suspense is handled here, so a form renders nothing for the
+ * first field while the chunk arrives and every later field at once.
+ */
+const loadCardFieldControls = () => import("@/features/cards/sections/cardDetailUtils");
+const LazyFieldValue = React.lazy(() =>
+  loadCardFieldControls().then((m) => ({ default: m.FieldValue })),
+);
+const LazyFieldEditor = React.lazy(() =>
+  loadCardFieldControls().then((m) => ({ default: m.FieldEditor })),
+);
+
+export function ExtensionFieldValue(props: FieldValueProps) {
+  return (
+    <React.Suspense fallback={null}>
+      <LazyFieldValue {...props} />
+    </React.Suspense>
+  );
+}
+
+export function ExtensionFieldEditor(props: FieldEditorProps) {
+  return (
+    <React.Suspense fallback={null}>
+      <LazyFieldEditor {...props} />
+    </React.Suspense>
+  );
+}
+
+/**
  * SDK 1.6 — saved-report participation for extension reports.
  *
  * An extension report saves with `report_type: "ext:{key}:{routeId}"` (the
@@ -755,6 +994,15 @@ export function ExtensionCreateCardDialog(props: {
  * `persistConfig(config)` on every change to auto-save, and `resetAll()` clears
  * both localStorage and the URL saved report. See any core report
  * (`CostReport.tsx`) for the canonical usage.
+ *
+ * SDK 1.46 additionally returns `resetSavedReport()`: it removes
+ * `?saved_report_id` from the URL and clears `config` / `savedReportId` /
+ * `name`, returning the report to the viewer's own auto-saved state — the
+ * localStorage auto-save is left untouched. It is what `ReportShell`'s
+ * `onResetSavedReport` (the banner shown while a saved report is open) should
+ * receive, as in every core report. `resetAll()` differs in that it ALSO
+ * deletes the auto-save, so it belongs on a report's own reset control, not on
+ * the leave-saved-report banner.
  */
 export function useExtensionSavedReport(reportType: string): {
   config: Record<string, unknown> | null;
@@ -762,6 +1010,7 @@ export function useExtensionSavedReport(reportType: string): {
   name: string | null;
   consumeConfig: () => Record<string, unknown> | null;
   persistConfig: (config: Record<string, unknown>) => void;
+  resetSavedReport: () => void;
   resetAll: () => void;
 } {
   const saved = useCoreSavedReport(reportType);
@@ -771,6 +1020,7 @@ export function useExtensionSavedReport(reportType: string): {
     name: saved.savedReportName,
     consumeConfig: saved.consumeConfig,
     persistConfig: saved.persistConfig,
+    resetSavedReport: saved.resetSavedReport,
     resetAll: saved.resetAll,
   };
 }
@@ -1018,6 +1268,30 @@ export function initExtensionHost(): void {
       useFieldLabel,
       optionLabel,
       fieldLabel,
+      // SDK 1.45 — the metamodel, the other metamodel label resolvers, and
+      // the rule that decides whether a card or relation is in effect on a
+      // date (with the UTC "today" it is read on).
+      useMetamodel,
+      useTypeLabel,
+      typeLabel,
+      useRelationLabel,
+      relationLabel,
+      useSubtypeLabel,
+      subtypeLabel,
+      isAliveAtDate,
+      todayLifecycleMs,
+      isPpmCostField,
+      // SDK 1.48 — one card field, shown and edited as on the card page (lazy
+      // wrappers; see the doc block above ExtensionFieldValue), and the rules
+      // a form asks around the editor — core's own functions.
+      FieldValue: ExtensionFieldValue,
+      FieldEditor: ExtensionFieldEditor,
+      isWriteLockedField,
+      isEnforcedRequiredField,
+      isEmptyAttrValue,
+      requiredFieldState,
+      missingRequiredFields,
+      isValidUrl,
       // SDK 1.6 — saved-report participation (see useExtensionSavedReport).
       useSavedReport: useExtensionSavedReport,
       SaveReportDialog,
@@ -1070,7 +1344,20 @@ export function initExtensionHost(): void {
       // `sanitizeRichHtml` is the one sanitiser for stored rich text — it
       // autolinks bare URLs and stamps every anchor target/rel. An extension
       // that renders a description or a rich-text field must not rebuild
-      // either, or its links will behave differently from core's.
+      // either, or its links will behave differently from core's. Since SDK
+      // 1.35 it keeps an `<img>` only when it is a document picture (the
+      // internal `/api/v1/document-images/{adr|soaw}/{uuid}` route), reduced
+      // to `src alt title width height data-align`; any other picture is
+      // removed. Also since 1.35 it removes what the editor never writes:
+      // `<style>`, forms and
+      // their controls, `<dialog>`, `<template>`, media (`video`, `audio`,
+      // `source`, `track`, `picture`), image maps, SVG, MathML and
+      // `<marquee>`; every attribute that takes a URL or opens something
+      // (`background`, `bgcolor`, `srcset`, `poster`, `action`, `formaction`,
+      // `cite`, `usemap`, `popover*`, `command*`); and every inline `style`
+      // except a pixel `width` / `min-width` on `table` / `col` and a
+      // `text-align` on `td` / `th`. `colspan` / `rowspan` stay only as
+      // 1–1000. An extension that styled stored HTML inline must use classes.
       LinkifiedText,
       sanitizeRichHtml,
       // SDK 1.15 — the whole report-scoping kit, so an extension report gets
@@ -1099,9 +1386,22 @@ export function initExtensionHost(): void {
       // with editable cells offers the Inventory's Excel-style fill-down
       // under the same five invariants (write-then-reload through the page's
       // own per-cell primitive, one wrapper ref borrowed from
-      // `useColumnFreeze`, never a bulk endpoint). It rides the same chunk —
+      // `useColumnFreeze`, never a bulk endpoint). Since SDK 1.44 the fill
+      // skips a row whose cell is not editable for that row (a callable
+      // `editable` that is false for it) in the preview, the live count, the
+      // confirmation's count and the targets `onFill` receives, as it skips
+      // `suppressForRow` rows. It rides the same chunk —
       // MUI plus `import type` from ag-grid — so nothing joins the eager
       // bundle.
+      // Since SDK 1.43 it also resolves `displayColumns`, the one display-text
+      // rule core grids apply: a column's `valueFormatter` becomes what its
+      // header filter, quick filter and sort read (#1470), so an extension
+      // grid filters on the text its cells show, not on keys or ids.
+      // Since SDK 1.47 it also resolves `useColumnWidths` (a width the user
+      // sets survives every column-defs rebuild: `applyWidths` before
+      // `applyFrozen`, `onColumnResized` wired) and
+      // `TruncatedText` / `titleWhenTruncated` for a renderer cell's full text
+      // on hover; a plain cell gets it from `useColumnFreeze`'s wrapper.
       loadAgGrid: () =>
         Promise.all([
           import("ag-grid-react"),
@@ -1110,7 +1410,11 @@ export function initExtensionHost(): void {
           import("@/components/grid/useColumnOrder"),
           import("@/components/grid/useCellContextMenu"),
           import("@/components/grid/useDragFill"),
-        ]).then(([agReact, setup, freeze, order, cellMenu, dragFill]) => ({
+          import("@/components/grid/displayColumns"),
+          import("@/components/grid/useColumnWidths"),
+          import("@/components/grid/TruncatedText"),
+          import("@/components/grid/truncatedTitle"),
+        ]).then(([agReact, setup, freeze, order, cellMenu, dragFill, display, widths, truncated, title]) => ({
           AgGridReact: agReact.AgGridReact,
           gridThemeLight: setup.gridThemeLight,
           gridThemeDark: setup.gridThemeDark,
@@ -1118,6 +1422,10 @@ export function initExtensionHost(): void {
           useColumnOrder: order.useColumnOrder,
           useCellContextMenu: cellMenu.useCellContextMenu,
           useDragFill: dragFill.useDragFill,
+          displayColumns: display.displayColumns,
+          useColumnWidths: widths.useColumnWidths,
+          TruncatedText: truncated.default,
+          titleWhenTruncated: title.titleWhenTruncated,
         })),
       CreateCardDialog: ExtensionCreateCardDialog,
       // SDK 1.21 — timeline + dependency-view + filter-sidebar reuse.
@@ -1141,6 +1449,10 @@ export function initExtensionHost(): void {
           isVisibleAtDate: range.isVisibleAtDate,
           computeTimelineMilestones: range.computeTimelineMilestones,
           cardsChangingBetween: range.cardsChangingBetween,
+          // SDK 1.38 — a relation's own dates: which connections start or end
+          // at a mark, and whether a relation is drawn at a date.
+          computeConnectionChanges: range.computeConnectionChanges,
+          relationAtDate: range.relationAtDate,
         })),
       // `loadDependencyView` resolves the house dependency notation (the
       // Layered Dependency View) plus its layout engine from core's own
@@ -1161,9 +1473,16 @@ export function initExtensionHost(): void {
       // count chip, dense checkbox rows with semantic dots/icons and the
       // per-row freeze pin — so an extension grid page's sidebar is built
       // from the same anatomy as the Inventory's instead of a lookalike.
+      // Since 1.36 the header takes an optional `onClear`, shown as a
+      // per-section clear button while `count > 0`, and its toggle area is a
+      // keyboard-operable button (`role="button"`, `aria-expanded`).
       FilterSectionHeader,
       FilterCheckboxList,
       ColumnFreezeToggle,
+      // SDK 1.47 — the Columns tab's Reset: a menu offering Reset columns
+      // (`canResetColumns` / `onResetColumns`) and Reset widths
+      // (`useColumnWidths().hasCustomWidths` / its `resetWidths`).
+      ColumnsResetMenu,
       // `loadReportExport` resolves core's own XLSX/PPTX report exporters.
       // An extension that wants a deck must NOT bundle a presentation
       // library: the engine that renders a core report to PowerPoint is the

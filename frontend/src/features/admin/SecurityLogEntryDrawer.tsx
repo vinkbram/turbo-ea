@@ -38,7 +38,7 @@ import Typography from "@mui/material/Typography";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { useApiQuery } from "@/hooks/useApiQuery";
 import { useDateFormat } from "@/hooks/useDateFormat";
-import { LOCALE_LABELS, type SupportedLocale } from "@/i18n";
+import { localeLabel } from "@/i18n/customLocales";
 import { originColor } from "./AuditLogBatchDrawer";
 import {
   actionLabelKey,
@@ -48,6 +48,7 @@ import {
   type SecurityLogEntry,
 } from "./SecurityLogTypes";
 import {
+  changeKindContext,
   changeKindKey,
   classifyValue,
   describeDetails,
@@ -61,11 +62,12 @@ import {
   splitTranslationProperty,
   translationScopeKey,
   valueFieldFor,
-  valueLabelKey,
+  codeLabelKey,
   type ChangeItem,
   type ChangePair,
   type DescribedDetails,
 } from "./securityLogDetails";
+import { useReadableColor } from "@/hooks/useReadableColor";
 
 type AppPermissionSchema = Record<string, { permissions?: Record<string, string> }>;
 
@@ -129,12 +131,12 @@ export function useValueFormatter(
         case "permission":
           return permissions[value as string] ?? (value as string);
         case "locale":
-          return LOCALE_LABELS[value as SupportedLocale] ?? (value as string);
+          return localeLabel(value as string);
         case "list":
           return (value as unknown[]).map((v) => text(v, field)).join(", ");
         case "code":
           // Only a code this build labels is classified as one.
-          return t(`admin:${valueLabelKey(value as string)}`);
+          return t(codeLabelKey(value as string, field));
         default:
           return typeof value === "string" ? value : JSON.stringify(value);
       }
@@ -233,6 +235,7 @@ export function useItemSentence(fmt: ValueFormatter): (item: ChangeItem) => stri
         ...args,
         // `count` selects a plural form (`more`), so it is passed as the number.
         count: item.count as number | undefined,
+        context: changeKindContext(item),
         defaultValue: generic.length > 0 ? `${fallback}: ${generic.join(", ")}` : fallback,
       });
     },
@@ -368,6 +371,7 @@ export default function SecurityLogEntryDrawer({
 }) {
   const { t } = useTranslation("admin");
   const { formatDateTime } = useDateFormat();
+  const readable = useReadableColor();
 
   if (!entry) return null;
   const empty = t("auditLog.batch.emptyValue");
@@ -423,8 +427,8 @@ export default function SecurityLogEntryDrawer({
                 variant="outlined"
                 sx={{
                   mt: 0.5,
-                  borderColor: categoryColor(entry.category),
-                  color: categoryColor(entry.category),
+                  borderColor: readable(categoryColor(entry.category)),
+                  color: readable(categoryColor(entry.category)),
                 }}
               />
             </Meta>

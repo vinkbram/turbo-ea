@@ -11,6 +11,7 @@ import TextField from "@mui/material/TextField";
 import Button from "@mui/material/Button";
 import IconButton from "@mui/material/IconButton";
 import Alert from "@mui/material/Alert";
+import Tooltip from "@mui/material/Tooltip";
 import CircularProgress from "@mui/material/CircularProgress";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import CardPicker from "@/components/CardPicker";
@@ -20,6 +21,11 @@ import { useMetamodel } from "@/hooks/useMetamodel";
 import { hasTypePermission } from "@/components/RequirePermission";
 import { useAuthContext } from "@/hooks/AuthContext";
 import { useTypeLabel, useRelationLabel } from "@/hooks/useResolveLabel";
+import {
+  RelationLifecyclePopover,
+  RelationPhaseChip,
+} from "@/features/cards/sections/RelationLifecycleControls";
+import { hasLifecycleDates } from "@/lib/relationLifecycle";
 import type { Relation, RelationType } from "@/types";
 
 interface RelationCellPopoverProps {
@@ -28,12 +34,19 @@ interface RelationCellPopoverProps {
   cardId: string;
   cardName: string;
   /**
-   * Every relation type the grid column stands for. A column is keyed by the
-   * *related card type*, and the metamodel allows any number of relation types
-   * per ordered card-type pair — so this may hold more than one, each with its
-   * own verb, and each is edited in its own section.
+   * The relation types to edit, each in its own section. The inventory grid
+   * passes the one relation type behind the clicked column (a column is one
+   * relation-type side); several are still accepted — the metamodel allows any
+   * number of relation types per ordered card-type pair, each with its own verb.
    */
   relationTypes: RelationType[];
+  /**
+   * Which side of the relation type(s) to edit — the side the grid column
+   * stands for. A self-referencing type is two columns ("has site" / "is site
+   * of"), so its incoming column opens the incoming section only. Omitted,
+   * every side is offered.
+   */
+  isSource?: boolean;
   selectedType: string;
   onRelationsChanged: () => void;
 }
@@ -101,6 +114,11 @@ function RelationTypeSection({
   const [createMode, setCreateMode] = useState(false);
   const [createName, setCreateName] = useState("");
   const [createLoading, setCreateLoading] = useState(false);
+  // The clock's popover: which row's dates are being edited, and its anchor.
+  const [lifecycleEdit, setLifecycleEdit] = useState<{
+    relation: Relation;
+    anchor: HTMLElement;
+  } | null>(null);
 
   useEffect(() => {
     if (open) {
@@ -223,23 +241,73 @@ function RelationTypeSection({
               {t("relation.noRelationsYet")}
             </Typography>
           )}
+          {/* Every row, whatever its dates: this is where relations are
+              managed, so one that is planned or has ended is listed with its
+              phase — never hidden, or someone re-adds a relation that merely
+              ended. The grid cell behind it shows those in effect today. */}
           {sortedRelations.map((r) => {
             const other = otherEnd(r, cardId);
             return (
-              <Chip
+              <Box
                 key={r.id}
-                label={other?.name || t("relation.unknown")}
-                onDelete={() => handleDelete(r.id)}
-                icon={
-                  otherType ? (
-                    <MaterialSymbol icon={otherType.icon} size={16} color={otherType.color} />
-                  ) : undefined
-                }
-                sx={{ maxWidth: "100%" }}
-              />
+                data-testid={`relation-row-${r.id}`}
+                sx={{ display: "inline-flex", alignItems: "center", gap: 0.5, maxWidth: "100%" }}
+              >
+                <Chip
+                  label={other?.name || t("relation.unknown")}
+                  onDelete={() => handleDelete(r.id)}
+                  icon={
+                    otherType ? (
+                      <MaterialSymbol icon={otherType.icon} size={16} color={otherType.color} />
+                    ) : undefined
+                  }
+                  sx={{ maxWidth: "100%" }}
+                />
+                <RelationPhaseChip lifecycle={r.lifecycle} />
+                {/* The clock card detail offers, for a type that tracks
+                    lifecycle: whoever may edit relations here may date them. */}
+                {relationType.lifecycle_enabled && (
+                  <Tooltip
+                    title={
+                      hasLifecycleDates(r.lifecycle)
+                        ? t("cards:relations.lifecycle.editDates")
+                        : t("cards:relations.lifecycle.setDates")
+                    }
+                  >
+                    <IconButton
+                      size="small"
+                      aria-label={
+                        hasLifecycleDates(r.lifecycle)
+                          ? t("cards:relations.lifecycle.editDates")
+                          : t("cards:relations.lifecycle.setDates")
+                      }
+                      onClick={(e) => setLifecycleEdit({ relation: r, anchor: e.currentTarget })}
+                      sx={{
+                        p: 0.25,
+                        color: hasLifecycleDates(r.lifecycle) ? "primary.main" : "text.disabled",
+                      }}
+                    >
+                      <MaterialSymbol icon="schedule" size={18} />
+                    </IconButton>
+                  </Tooltip>
+                )}
+              </Box>
             );
           })}
         </Box>
+      )}
+
+      {lifecycleEdit && (
+        <RelationLifecyclePopover
+          anchorEl={lifecycleEdit.anchor}
+          open
+          onClose={() => setLifecycleEdit(null)}
+          relation={lifecycleEdit.relation}
+          // Nested in the dialog: focus must not jump back through it on close.
+          disableRestoreFocus
+          // Reloads the rows (the chip follows the new dates) and the grid cell.
+          onSaved={() => void onChanged()}
+        />
       )}
 
       {/* Add section */}
@@ -352,6 +420,7 @@ export default function RelationCellPopover({
   cardId,
   cardName,
   relationTypes,
+  isSource,
   selectedType,
   onRelationsChanged,
 }: RelationCellPopoverProps) {
@@ -368,7 +437,14 @@ export default function RelationCellPopover({
   const otherType = getType(targetTypeKey);
   // One section per SIDE: a self-referencing type contributes two ("has site"
   // and "is site of"), each with its own rows, verb and add path.
-  const sides = useMemo(() => expandSides(relationTypes, selectedType), [relationTypes, selectedType]);
+  // A column for one side narrows the dialog to that side.
+  const sides = useMemo(
+    () =>
+      expandSides(relationTypes, selectedType).filter(
+        (s) => isSource === undefined || s.isSource === isSource,
+      ),
+    [relationTypes, selectedType, isSource],
+  );
   const multi = sides.length > 1;
 
   // One un-typed round-trip for the card, partitioned client-side across the
@@ -416,7 +492,7 @@ export default function RelationCellPopover({
 
   if (!primary) return null;
 
-  const singleVerb = sides[0]?.isSource ? relLabel(primary) : relLabel(primary, true);
+  const singleVerb = sides[0] ? relLabel(sides[0].rt, !sides[0].isSource) : "";
 
   return (
     <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>

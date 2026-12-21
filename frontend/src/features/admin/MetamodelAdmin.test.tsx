@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor, fireEvent } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import MetamodelAdmin from "./MetamodelAdmin";
 
@@ -93,6 +93,18 @@ vi.mock("@/features/admin/CalculationsAdmin", () => ({
 
 vi.mock("@/features/admin/TagsAdmin", () => ({
   default: () => <div data-testid="tags-admin" />,
+}));
+
+vi.mock("@/features/admin/PrinciplesAdmin", () => ({
+  default: () => <div data-testid="principles-admin" />,
+}));
+
+vi.mock("@/features/admin/RegulationsAdmin", () => ({
+  default: () => <div data-testid="regulations-admin" />,
+}));
+
+vi.mock("@/features/admin/ResourceTypesAdmin", () => ({
+  default: () => <div data-testid="resource-types-admin" />,
 }));
 
 vi.mock("@/components/ColorPicker", () => ({
@@ -395,6 +407,85 @@ describe("MetamodelAdmin", () => {
     });
   });
 
+  it("lists the Lifecycle phases tab directly before the Metamodel Graph", () => {
+    renderMetamodel();
+    const names = screen.getAllByRole("tab").map((tab) => tab.textContent);
+    expect(names).toEqual([
+      "Card Types",
+      "Relations",
+      "Calculations",
+      "Tags",
+      "Lifecycle phases",
+      "Metamodel Graph",
+      "EA Principles",
+      "Regulations",
+      "Resources",
+    ]);
+  });
+
+  it("switches to the Lifecycle phases tab and renders its panel", async () => {
+    const help = { phases: { active: { en: "In productive use and fully supported." } } };
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.includes("/settings/lifecycle-phase-help")) return Promise.resolve(help);
+      if (path.includes("/metamodel/types")) return Promise.resolve(MOCK_TYPES);
+      if (path.includes("/metamodel/relation-types")) return Promise.resolve(MOCK_RELATION_TYPES);
+      return Promise.resolve({});
+    });
+    const user = userEvent.setup();
+    renderMetamodel();
+
+    await user.click(screen.getByRole("tab", { name: "Lifecycle phases" }));
+
+    expect(await screen.findByText("Lifecycle phase help")).toBeInTheDocument();
+    expect(
+      await screen.findByDisplayValue("In productive use and fully supported."),
+    ).toBeInTheDocument();
+    expect(api.get).toHaveBeenCalledWith(
+      "/settings/lifecycle-phase-help",
+      expect.anything(),
+    );
+    expect(screen.queryByTestId("metamodel-graph")).not.toBeInTheDocument();
+  });
+
+  const TAB_CONTENT = [
+    "calculations-admin",
+    "tags-admin",
+    "metamodel-graph",
+    "principles-admin",
+    "regulations-admin",
+    "resource-types-admin",
+  ];
+
+  function expectOnlyTabContent(testId: string | null) {
+    for (const id of TAB_CONTENT) {
+      if (id === testId) expect(screen.getByTestId(id)).toBeInTheDocument();
+      else expect(screen.queryByTestId(id)).not.toBeInTheDocument();
+    }
+    // The Lifecycle phases panel belongs to its own tab only.
+    expect(screen.queryByText("Lifecycle phase help")).not.toBeInTheDocument();
+  }
+
+  it("renders no other tab's content on the Card Types tab", async () => {
+    renderMetamodel();
+    await waitFor(() => expect(screen.getByText("Application")).toBeInTheDocument());
+    expectOnlyTabContent(null);
+  });
+
+  it.each([
+    ["Metamodel Graph", "metamodel-graph"],
+    ["EA Principles", "principles-admin"],
+    ["Regulations", "regulations-admin"],
+    ["Resources", "resource-types-admin"],
+  ])("renders only the %s tab's content when it is selected", async (name, testId) => {
+    const user = userEvent.setup();
+    renderMetamodel();
+
+    await user.click(screen.getByRole("tab", { name }));
+
+    await waitFor(() => expect(screen.getByTestId(testId)).toBeInTheDocument());
+    expectOnlyTabContent(testId);
+  });
+
   it("closes the type drawer and reloads the metamodel once a type was deleted", async () => {
     renderMetamodel();
     await waitFor(() => expect(screen.getByText("Application")).toBeInTheDocument());
@@ -564,5 +655,266 @@ describe("MetamodelAdmin — locale-aware relation verbs (#912)", () => {
     await waitFor(() => expect(api.patch).toHaveBeenCalledTimes(1));
     const body = vi.mocked(api.patch).mock.calls[0][1] as { translations: unknown };
     expect(body.translations).not.toBeNull();
+  });
+});
+
+/** Opens the Card Types bar's more-actions menu and picks one of its items. */
+async function chooseFromMoreMenu(user: ReturnType<typeof userEvent.setup>, item: string) {
+  await user.click(screen.getByRole("button", { name: "More actions" }));
+  // The item's name also carries its icon's ligature text.
+  await user.click(await screen.findByRole("menuitem", { name: new RegExp(`${item}$`) }));
+}
+
+describe("MetamodelAdmin — colour presets", () => {
+  const MAPPED = [
+    { ...MOCK_TYPES[0], archimate_element: "application-component", default_color: "#0f7eb5" },
+    { ...MOCK_TYPES[1], archimate_element: "goal", default_color: "#c7527d" },
+  ];
+
+  beforeEach(() => {
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.includes("/metamodel/types")) return Promise.resolve(MAPPED);
+      if (path.includes("/metamodel/relation-types")) return Promise.resolve(MOCK_RELATION_TYPES);
+      return Promise.resolve({});
+    });
+    vi.mocked(api.patch).mockResolvedValue({});
+  });
+
+  it("keeps the bar to Manage categories, New Type and a more-actions button", async () => {
+    renderMetamodel();
+    await screen.findByText("Objective");
+    const newType = screen.getByRole("button", { name: /new type/i });
+    const bar = newType.parentElement as HTMLElement;
+    expect(within(bar).getAllByRole("button").map((b) => b.getAttribute("aria-label") ?? b.textContent?.trim())).toEqual([
+      "layersManage categories",
+      "addNew Type",
+      "More actions",
+    ]);
+    expect(screen.queryByRole("button", { name: /Apply ArchiMate colours/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Restore default colours/ })).not.toBeInTheDocument();
+  });
+
+  it("lists exactly the two colour actions in the more-actions menu, each a direct menu item", async () => {
+    const user = userEvent.setup();
+    renderMetamodel();
+    await screen.findByText("Objective");
+    const more = screen.getByRole("button", { name: "More actions" });
+    expect(more).toHaveAttribute("aria-haspopup", "menu");
+    await user.click(more);
+    const menu = await screen.findByRole("menu");
+    expect(within(menu).getAllByRole("menuitem").map((i) => i.textContent)).toEqual([
+      "paletteApply ArchiMate colours",
+      "restart_altRestore default colours",
+    ]);
+    // A wrapper between the list and an item breaks the menu's keyboard focus.
+    expect([...menu.children].map((c) => c.tagName)).toEqual(["LI", "LI"]);
+    expect(screen.queryByTestId("type-detail-drawer")).not.toBeInTheDocument();
+  });
+
+  it("works from the keyboard and closes once an item is chosen", async () => {
+    const user = userEvent.setup();
+    renderMetamodel();
+    await screen.findByText("Objective");
+    screen.getByRole("button", { name: "More actions" }).focus();
+    await user.keyboard("{Enter}");
+    const items = await screen.findAllByRole("menuitem");
+    await waitFor(() => expect(items[0]).toHaveFocus());
+    await user.keyboard("{ArrowDown}");
+    expect(items[1]).toHaveFocus();
+    await user.keyboard("{Enter}");
+    const dialog = await screen.findByRole("dialog", { name: /Restore default colours$/ });
+    expect(dialog).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+  });
+
+  it("opens the ArchiMate palette dialog from its item and closes the menu", async () => {
+    const user = userEvent.setup();
+    renderMetamodel();
+    await screen.findByText("Objective");
+    await chooseFromMoreMenu(user, "Apply ArchiMate colours");
+    expect(await screen.findByRole("dialog", { name: /Apply ArchiMate colours$/ })).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+  });
+
+  it("applies the ArchiMate colours to the loaded types, then refreshes the metamodel", async () => {
+    const user = userEvent.setup();
+    renderMetamodel();
+    await screen.findByText("Objective");
+    const getsBefore = vi.mocked(api.get).mock.calls.length;
+    await chooseFromMoreMenu(user, "Apply ArchiMate colours");
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getAllByRole("listitem")).toHaveLength(2);
+
+    await user.click(within(dialog).getByRole("button", { name: "Apply to 2 types" }));
+    await waitFor(() => expect(api.patch).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(api.patch).mock.calls.map((c) => c[0])).toEqual([
+      "/metamodel/types/Application",
+      "/metamodel/types/Objective",
+    ]);
+    // The existing invalidation path: the shared cache, then the page's own read.
+    await waitFor(() =>
+      expect(vi.mocked(useMetamodel).mock.results[0].value.invalidateCache).toHaveBeenCalled(),
+    );
+    await waitFor(() => expect(vi.mocked(api.get).mock.calls.length).toBeGreaterThan(getsBefore));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+
+  it("opens Restore default colours, which says when nothing would change", async () => {
+    const user = userEvent.setup();
+    renderMetamodel();
+    await screen.findByText("Objective");
+    await chooseFromMoreMenu(user, "Restore default colours");
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByText("Nothing to change: every card type already has this colour."),
+    ).toBeInTheDocument();
+    expect(api.patch).not.toHaveBeenCalled();
+  });
+});
+
+describe("MetamodelAdmin — ArchiMate element of a type", () => {
+  const typesWith = (application: string | null) => [
+    { ...MOCK_TYPES[0], archimate_element: application },
+    { ...MOCK_TYPES[1], archimate_element: null },
+  ];
+
+  function serve(types: unknown[]) {
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.includes("/metamodel/types")) return Promise.resolve(types);
+      if (path.includes("/metamodel/relation-types")) return Promise.resolve(MOCK_RELATION_TYPES);
+      return Promise.resolve({});
+    });
+  }
+
+  beforeEach(() => serve(typesWith("application-component")));
+
+  it("posts the element chosen in the New type dialog", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.post).mockResolvedValueOnce({});
+    renderMetamodel();
+    await user.click(screen.getByRole("button", { name: /new type/i }));
+    const dialog = await screen.findByRole("dialog");
+    const picker = within(dialog).getByRole("combobox", { name: "ArchiMate element" });
+    await user.type(picker, "data obj");
+    await user.click(await screen.findByRole("option", { name: "Data Object" }));
+    await user.type(within(dialog).getByTestId("key-input"), "widget");
+    await user.type(within(dialog).getByRole("textbox", { name: "Name" }), "Widget");
+    await user.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(api.post).mock.calls[0][1]).toMatchObject({ key: "widget", archimate_element: "data-object" });
+  });
+
+  it("posts null when no element was chosen, and the next dialog starts empty", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.post).mockResolvedValue({});
+    renderMetamodel();
+    await user.click(screen.getByRole("button", { name: /new type/i }));
+    let dialog = await screen.findByRole("dialog");
+    await user.type(within(dialog).getByRole("combobox", { name: "ArchiMate element" }), "goal");
+    await user.click(await screen.findByRole("option", { name: "Goal" }));
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByText("Create Card Type")).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: /new type/i }));
+    dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByRole("combobox", { name: "ArchiMate element" })).toHaveValue("");
+    await user.type(within(dialog).getByTestId("key-input"), "widget");
+    await user.type(within(dialog).getByRole("textbox", { name: "Name" }), "Widget");
+    await user.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1));
+    const body = vi.mocked(api.post).mock.calls[0][1] as Record<string, unknown>;
+    expect(body).toHaveProperty("archimate_element", null);
+  });
+
+  it("shows nothing ArchiMate on a type's tile, mapped or not", async () => {
+    // Both types mapped: the element is assigned inside the card type, never on the list.
+    serve([
+      { ...MOCK_TYPES[0], archimate_element: "application-component" },
+      { ...MOCK_TYPES[1], archimate_element: "goal" },
+    ]);
+    renderMetamodel();
+    for (const name of ["Application", "Objective"]) {
+      const tile = (await screen.findByText(name)).closest(".MuiCard-root") as HTMLElement;
+      expect(tile).not.toBeNull();
+      expect(tile.querySelector("img")).toBeNull();
+      expect(tile.querySelector("[data-archimate-element]")).toBeNull();
+      expect(tile).not.toHaveTextContent(/Application Component|Goal|ArchiMate/);
+    }
+  });
+});
+
+describe("MetamodelAdmin — the more-actions menu", () => {
+  beforeEach(() => {
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.includes("/metamodel/types"))
+        return Promise.resolve([
+          // Drifted from its shipped colour: Restore has exactly one type to change.
+          { ...MOCK_TYPES[0], color: "#000000", default_color: "#0f7eb5" },
+          { ...MOCK_TYPES[1], default_color: "#c7527d" },
+        ]);
+      if (path.includes("/metamodel/relation-types")) return Promise.resolve(MOCK_RELATION_TYPES);
+      return Promise.resolve({});
+    });
+  });
+
+  it("explains its button on hover", async () => {
+    const user = userEvent.setup();
+    renderMetamodel();
+    await screen.findByText("Objective");
+    await user.hover(screen.getByRole("button", { name: "More actions" }));
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("More actions");
+  });
+
+  it("reports itself expanded while open, and closes on Escape", async () => {
+    const user = userEvent.setup();
+    renderMetamodel();
+    await screen.findByText("Objective");
+    const more = screen.getByRole("button", { name: "More actions" });
+    expect(more).not.toHaveAttribute("aria-expanded");
+    await user.click(more);
+    await screen.findByRole("menu");
+    expect(more).toHaveAttribute("aria-expanded", "true");
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+    expect(more).not.toHaveAttribute("aria-expanded");
+  });
+
+  it.each([
+    ["Apply ArchiMate colours"],
+    ["Restore default colours"],
+  ])("closes the menu behind the dialog once %s is chosen", async (item) => {
+    const user = userEvent.setup();
+    renderMetamodel();
+    await screen.findByText("Objective");
+    await chooseFromMoreMenu(user, item);
+    await screen.findByRole("dialog");
+    // The open dialog hides the page from the accessibility tree: look past that.
+    await waitFor(() => expect(screen.queryByRole("menu", { hidden: true })).toBeNull());
+    expect(screen.getByRole("button", { name: "More actions", hidden: true })).not.toHaveAttribute(
+      "aria-expanded",
+    );
+  });
+
+  it("opens Restore default colours on the drifted types", async () => {
+    const user = userEvent.setup();
+    renderMetamodel();
+    await screen.findByText("Objective");
+    await chooseFromMoreMenu(user, "Restore default colours");
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getAllByRole("listitem")).toHaveLength(1);
+    expect(within(dialog).getByRole("button", { name: "Restore 1 type" })).toBeEnabled();
+  });
+});
+
+describe("MetamodelAdmin — New type dialog's ArchiMate element", () => {
+  it("explains what the element is for and that it is optional", async () => {
+    const user = userEvent.setup();
+    renderMetamodel();
+    await user.click(screen.getByRole("button", { name: /new type/i }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByRole("combobox", { name: "ArchiMate element" })).toHaveAccessibleDescription(
+      "How cards of this type are drawn on ArchiMate diagrams. Optional: you can set it later on the type.",
+    );
   });
 });

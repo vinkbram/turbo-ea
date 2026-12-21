@@ -16,9 +16,11 @@ Reads only; never commits. The caller owns the permission check and passes its
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import date
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.models.card import Card
 from app.models.card_type import CardType
@@ -26,6 +28,7 @@ from app.models.relation import Relation
 from app.models.relation_type import RelationType
 from app.models.tag import CardTag, Tag, TagGroup
 from app.services.card_read_scope import CardReadScope
+from app.services.lifecycle import lifecycle_in_effect
 
 
 async def build_portfolio_payload(
@@ -107,27 +110,9 @@ async def build_portfolio_payload(
     for r in rels:
         sid, tid = str(r.source_id), str(r.target_id)
         if sid in app_id_set and tid in related_map:
-            app_relations[sid].append(
-                {
-                    "relation_type": r.type,
-                    "direction": "outgoing",
-                    "related_id": tid,
-                    "related_name": related_map[tid]["name"],
-                    "related_type": related_map[tid]["type"],
-                    "attributes": r.attributes or {},
-                }
-            )
+            app_relations[sid].append(_relation_entry(r, "outgoing", related_map[tid]))
         if tid in app_id_set and sid in related_map:
-            app_relations[tid].append(
-                {
-                    "relation_type": r.type,
-                    "direction": "incoming",
-                    "related_id": sid,
-                    "related_name": related_map[sid]["name"],
-                    "related_type": related_map[sid]["type"],
-                    "attributes": r.attributes or {},
-                }
-            )
+            app_relations[tid].append(_relation_entry(r, "incoming", related_map[sid]))
 
     # 4b. Ancestor closure for hierarchical related types: nested grouping needs
     # the full parent chain of every related member, including ancestors that
@@ -287,6 +272,44 @@ async def build_portfolio_payload(
     }
 
 
+def _relation_entry(r: Relation, direction: str, related: dict) -> dict:
+    """One side of one relation as a portfolio card sees it.
+
+    Carries the relation's own ``lifecycle`` only when it has dates — absent
+    means always in effect — so the time-travel reports can tell which related
+    card a card is linked to at the travelled date, and the current-state
+    surfaces built on this payload can keep only what is in effect today.
+    """
+    entry = {
+        "relation_type": r.type,
+        "direction": direction,
+        "related_id": related["id"],
+        "related_name": related["name"],
+        "related_type": related["type"],
+        "attributes": r.attributes or {},
+    }
+    if r.lifecycle:
+        entry["lifecycle"] = r.lifecycle
+    return entry
+
+
+def relations_in_effect_now(relations: Sequence[dict], *, today: date | None = None) -> list[dict]:
+    """A card's ``relations`` entries (``_relation_entry`` shape) as a
+    current-state surface needs them: only the relations in effect ``today``
+    (default: today, UTC) by their own dates, each without its ``lifecycle`` —
+    a surface with no time travel has nothing to spend the dates on.
+
+    Shared by every consumer of this payload that shows the landscape now (the
+    Lifecycle report's filters, the PPM board's filters); the time-travel
+    reports read the dates themselves and keep every entry.
+    """
+    return [
+        {k: v for k, v in rel.items() if k != "lifecycle"}
+        for rel in relations
+        if lifecycle_in_effect(rel.get("lifecycle"), on=today)
+    ]
+
+
 def has_timeline_dates(lifecycle: dict | None, attributes: dict | None) -> bool:
     """Whether a card has anything the Lifecycle report can draw: a lifecycle
     phase date, or a ``startDate`` / ``endDate`` attribute for the date-range
@@ -295,25 +318,157 @@ def has_timeline_dates(lifecycle: dict | None, attributes: dict | None) -> bool:
     return any((lifecycle or {}).values()) or bool(attrs.get("startDate") or attrs.get("endDate"))
 
 
-def roadmap_from_portfolio(payload: dict, type_key: str) -> dict:
+async def dated_relations_by_card(
+    db: AsyncSession, read_scope: CardReadScope, *, type_key: str | None
+) -> dict[str, list[dict]]:
+    """Every relation with its own lifecycle dates, listed on each card it
+    belongs to — the Lifecycle report's relation sub-rows.
+
+    All-time on purpose: the report draws planned and ended relations on its
+    time axis, so a relation not in effect today is listed like any other.
+    Both ends must be ACTIVE and inside the reader's scope (module mode), and
+    neither the relation type nor either card type may be hidden; a relation
+    whose far end the reader may not see does not exist for them. With
+    ``type_key``, only relations touching a card of that type, listed on
+    those cards.
+
+    Each entry is ``{relation_type, direction, related_id, related_name,
+    related_type, lifecycle}`` from the listing card's side. No
+    ``attributes``: a relation attribute may be a cost, and this list is not
+    redacted for cost. A self-referencing row lands on both of its cards,
+    once per side. Each card's list is sorted by the other card's name
+    (case-insensitive), then relation type, direction and id.
+    """
+    src = aliased(Card, name="dated_rel_source")
+    tgt = aliased(Card, name="dated_rel_target")
+    hidden_types = select(CardType.key).where(CardType.is_hidden.is_(True))
+    q = (
+        select(
+            Relation.type,
+            Relation.lifecycle,
+            src.id,
+            src.name,
+            src.type,
+            tgt.id,
+            tgt.name,
+            tgt.type,
+        )
+        .join(src, src.id == Relation.source_id)
+        .join(tgt, tgt.id == Relation.target_id)
+        .join(RelationType, RelationType.key == Relation.type)
+        .where(
+            Relation.lifecycle != {},
+            RelationType.is_hidden.is_(False),
+            src.status == "ACTIVE",
+            tgt.status == "ACTIVE",
+            src.type.not_in(hidden_types),
+            tgt.type.not_in(hidden_types),
+            *read_scope.where(src, mode="module"),
+            *read_scope.where(tgt, mode="module"),
+        )
+    )
+    if type_key is not None:
+        q = q.where(or_(src.type == type_key, tgt.type == type_key))
+    rows = (await db.execute(q)).all()
+
+    out: dict[str, list[dict]] = {}
+
+    def add(card_id, direction: str, rel_type: str, lifecycle: dict, oid, oname, otype) -> None:
+        out.setdefault(str(card_id), []).append(
+            {
+                "relation_type": rel_type,
+                "direction": direction,
+                "related_id": str(oid),
+                "related_name": oname,
+                "related_type": otype,
+                "lifecycle": lifecycle,
+            }
+        )
+
+    for rel_type, lifecycle, sid, sname, stype, tid, tname, ttype in rows:
+        if not any((lifecycle or {}).values()):
+            continue
+        if type_key is None or stype == type_key:
+            add(sid, "outgoing", rel_type, lifecycle, tid, tname, ttype)
+        if type_key is None or ttype == type_key:
+            add(tid, "incoming", rel_type, lifecycle, sid, sname, stype)
+    for entries in out.values():
+        entries.sort(
+            key=lambda e: (
+                e["related_name"].casefold(),
+                e["relation_type"],
+                e["direction"],
+                e["related_id"],
+            )
+        )
+    return out
+
+
+def roadmap_rows(
+    cards: Sequence[Card],
+    redact: dict,
+    relation_lifecycles: dict[str, list[dict]],
+) -> list[dict]:
+    """The type-less roadmap's rows (*All types*, or a type the reader cannot
+    use): every card the report can draw — its own dates, or dated relations
+    (``relation_lifecycles``, added only when non-empty) — with the cost
+    attributes ``redact`` names (``card_cost_redaction_map``) stripped."""
+    items = []
+    for card in cards:
+        lc = card.lifecycle or {}
+        attrs = card.attributes or {}
+        dated = relation_lifecycles.get(str(card.id), [])
+        if not (has_timeline_dates(lc, attrs) or dated):
+            continue
+        strip = redact.get(card.id)
+        if strip:
+            attrs = {k: v for k, v in attrs.items() if k not in strip}
+        row: dict = {
+            "id": str(card.id),
+            "name": card.name,
+            "type": card.type,
+            "subtype": card.subtype,
+            "lifecycle": lc,
+            "attributes": attrs,
+        }
+        if dated:
+            row["relation_lifecycles"] = dated
+        items.append(row)
+    return items
+
+
+def roadmap_from_portfolio(
+    payload: dict, type_key: str, relation_lifecycles: dict[str, list[dict]]
+) -> dict:
     """The Lifecycle report's view of a portfolio payload: only the cards it
     can draw, each stamped with its ``type`` like the type-less roadmap's rows,
     plus everything its filter section reads. ``organizations`` and per-card
-    ``org_ids`` are the portfolio's legacy organisation filter and stay out."""
-    items = [
-        {
+    ``org_ids`` are the portfolio's legacy organisation filter and stay out.
+
+    ``relation_lifecycles`` (``dated_relations_by_card``) adds each card's
+    dated relations as ``relation_lifecycles`` — only when it has any — and
+    keeps a card with no dates of its own when it has some, so its relations
+    can be drawn beneath it."""
+    items = []
+    for item in payload["items"]:
+        dated = relation_lifecycles.get(item["id"], [])
+        if not (has_timeline_dates(item["lifecycle"], item["attributes"]) or dated):
+            continue
+        row = {
             "id": item["id"],
             "name": item["name"],
             "type": type_key,
             "subtype": item["subtype"],
             "lifecycle": item["lifecycle"] or {},
             "attributes": item["attributes"] or {},
-            "relations": item["relations"],
+            # The Lifecycle report has no time travel: it filters the portfolio
+            # as it is today, so a relation matches only while it is in effect.
+            "relations": relations_in_effect_now(item["relations"]),
             "tag_ids": item["tag_ids"],
         }
-        for item in payload["items"]
-        if has_timeline_dates(item["lifecycle"], item["attributes"])
-    ]
+        if dated:
+            row["relation_lifecycles"] = dated
+        items.append(row)
     return {
         "items": items,
         "fields_schema": payload["fields_schema"],

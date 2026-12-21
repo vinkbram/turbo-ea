@@ -48,6 +48,13 @@ import {
   keepsFlag,
   measureGroup,
   secondDimensionOptions,
+  BUBBLE_COLOR_DIMENSIONS,
+  isBubbleColorDimension,
+  isSourceExcludedKind,
+  BENEATH_MAX,
+  decodeNamePath,
+  encodeNamePath,
+  locationFields,
   type ConfigDraft,
 } from "./widgetConfigModel";
 
@@ -67,6 +74,8 @@ const draft = (patch: Partial<ConfigDraft> = {}): ConfigDraft => ({
   format: "number",
   maxRows: "12",
   activityFilter: "all",
+  viewsFilter: "all",
+  viewsQueryOnly: false,
   rankBy: "average_quality",
   minCards: "3",
   leaderboardTypes: [],
@@ -76,6 +85,10 @@ const draft = (patch: Partial<ConfigDraft> = {}): ConfigDraft => ({
   relationPresence: { rt: null, has: true },
   sparkline: false,
   secondary: "",
+  yField: "",
+  sizeField: "",
+  locationField: "",
+  beneath: "",
   ...patch,
 });
 
@@ -90,6 +103,7 @@ describe("configKind", () => {
     expect(configKind(widget("chart"))).toBe("chart");
     expect(configKind(widget("recent_activity"))).toBe("activity");
     expect(configKind(widget("quality_leaderboard"))).toBe("leaderboard");
+    expect(configKind(widget("inventory_views"))).toBe("views");
     expect(configKind(widget("my_todos"))).toBeNull();
     expect(configKind(widget("browse_by_type"))).toBeNull();
   });
@@ -140,8 +154,21 @@ describe("metamodel helpers", () => {
       expect(dimensionOptions(APPLICATION_TYPE, RELATION_TYPES)).not.toContain(retired);
       expect(queryProblem({ group_by: retired })).toBeNull();
     }
-    // EOL coverage only where EOL data can exist.
+    // EOL coverage only where EOL data can exist: the type's End of Life
+    // section toggle, off by default outside Application / IT Component.
     expect(dimensionOptions(BUSINESS_CAPABILITY_TYPE)).not.toContain("eol_coverage");
+    const tracking = {
+      ...BUSINESS_CAPABILITY_TYPE,
+      section_config: { eol: { hidden: false } },
+    } as typeof BUSINESS_CAPABILITY_TYPE;
+    expect(dimensionOptions(tracking)).toContain("eol_coverage");
+    expect(flagOptions(tracking)).toContain("eol_missing");
+    const notTracking = {
+      ...APPLICATION_TYPE,
+      section_config: { eol: { hidden: true } },
+    } as typeof APPLICATION_TYPE;
+    expect(dimensionOptions(notTracking)).not.toContain("eol_coverage");
+    expect(flagOptions(notTracking)).not.toContain("eol_missing");
     expect(dimensionOptions(BUSINESS_CAPABILITY_TYPE, RELATION_TYPES)).toContain("related:relAppToBC");
     // A hidden relation type is not offered.
     expect(dimensionOptions(APPLICATION_TYPE, [{ ...REL_APP_TO_ITC, is_hidden: true }])).not.toContain(
@@ -187,8 +214,11 @@ describe("metamodel helpers", () => {
   it("drops sankey when there is no relation type to draw", () => {
     expect(availableChartKinds(true)).toContain("sankey");
     expect(availableChartKinds(false)).not.toContain("sankey");
-    expect(availableChartKinds(false)).toHaveLength(9);
+    expect(availableChartKinds(false)).toHaveLength(15);
     expect(availableChartKinds(false)).toContain("stacked_column");
+    for (const kind of ["radar", "stacked_bar", "area", "bubble"] as const) {
+      expect(availableChartKinds(false)).toContain(kind);
+    }
   });
 });
 
@@ -247,6 +277,22 @@ describe("draftFromWidget", () => {
       leaderboardRoles: ["responsible"],
       countingRolesOnly: false,
     });
+  });
+
+  it("reads an inventory views config, a refused value as its default", () => {
+    expect(draftFromWidget(widget("inventory_views", { filter: "shared", query_only: true }))).toMatchObject({
+      viewsFilter: "shared",
+      viewsQueryOnly: true,
+    });
+    expect(draftFromWidget(widget("inventory_views", { filter: "my" }))).toMatchObject({
+      viewsFilter: "my",
+      viewsQueryOnly: false,
+    });
+    expect(draftFromWidget(widget("inventory_views", { filter: "public", query_only: "yes" }))).toMatchObject({
+      viewsFilter: "all",
+      viewsQueryOnly: false,
+    });
+    expect(draftFromWidget(widget("inventory_views"))).toMatchObject({ viewsFilter: "all", viewsQueryOnly: false });
   });
 
   it("reads a leaderboard without a config as the catalogue default", () => {
@@ -395,6 +441,12 @@ describe("draftProblem", () => {
     expect(draftProblem("leaderboard", draft({ maxRows: "10", query: { group_by: "nope" } }))).toBeNull();
   });
 
+  it("accepts any inventory views draft but a long title", () => {
+    expect(draftProblem("views", draft({ viewsFilter: "shared", viewsQueryOnly: true, maxRows: "0" }))).toBeNull();
+    expect(draftProblem("views", draft({ query: { group_by: "nope" } }))).toBeNull();
+    expect(draftProblem("views", draft({ title: "x".repeat(121) }))).toBe("titleTooLong");
+  });
+
   it("needs a relation type for a sankey", () => {
     expect(draftProblem("chart", draft({ chart: "sankey", query: {} }))).toBe("relationTypeRequired");
     expect(draftProblem("chart", draft({ chart: "sankey", query: { relation_type: "r" } }))).toBeNull();
@@ -536,6 +588,19 @@ describe("widgetFromDraft", () => {
       counting_roles_only: true,
       max_rows: 10,
     });
+  });
+
+  it("saves exactly the inventory views keys, whatever the widget held", () => {
+    const out = widgetFromDraft(
+      widget("inventory_views", { filter: "all", query_only: false, stray: 1 }),
+      "views",
+      draft({ title: " Mine ", viewsFilter: "my", viewsQueryOnly: true }),
+    );
+    expect(out.title).toBe("Mine");
+    expect(out.config).toEqual({ filter: "my", query_only: true });
+    const plain = widgetFromDraft(widget("inventory_views"), "views", draft());
+    expect(plain.title).toBeNull();
+    expect(plain.config).toEqual({ filter: "all", query_only: false });
   });
 
   it("copies the leaderboard's key lists", () => {
@@ -1139,5 +1204,327 @@ describe("KPI presentation", () => {
       secondary: "base_count",
     });
     expect(draftFromWidget(widget("kpi", { query: {}, secondary: "odd" }))).toMatchObject({ sparkline: false, secondary: "" });
+  });
+});
+
+describe("radar, stacked bars, area, bubble and calendar", () => {
+  const BUBBLE_QUERY = { card_type: "Application", metric_field: "costTotalAnnual" };
+  const bubble = (patch: Partial<ConfigDraft> = {}) =>
+    draft({ chart: "bubble", query: BUBBLE_QUERY, yField: "@data_quality", ...patch });
+
+  it("keeps module series off the kinds that read two dimensions, a relation, cards or card updates", () => {
+    const keyed = sourceChartKinds("by_level");
+    for (const kind of ["stacked_bar", "bubble", "calendar"] as const) {
+      expect(keyed).not.toContain(kind);
+      expect(isSourceExcludedKind(kind)).toBe(true);
+    }
+    for (const kind of ["radar", "area", "bar", "donut"] as const) {
+      expect(keyed).toContain(kind);
+      expect(isSourceExcludedKind(kind)).toBe(false);
+    }
+    expect(isSourceExcludedKind("heatmap")).toBe(true);
+    expect(isSourceExcludedKind("sankey")).toBe(true);
+    const chart = widget("chart", { source: "risks_metrics", series: "by_level", chart: "donut" });
+    for (const kind of ["stacked_bar", "bubble", "calendar"] as const) {
+      expect(draftProblem("source", draft({ chart: kind }), ctx, chart), kind).toBe("sourceChartKind");
+    }
+    expect(draftProblem("source", draft({ chart: "radar" }), ctx, chart)).toBeNull();
+    expect(draftProblem("source", draft({ chart: "area" }), ctx, chart)).toBeNull();
+  });
+
+  it("never groups a radar or stacked bars by card, and colours a bubble only by a value each card has once", () => {
+    const dims = dimensionOptions(APPLICATION_TYPE, RELATION_TYPES);
+    expect(dims).toContain("card");
+    expect(chartDimensionOptions(dims, "radar")).not.toContain("card");
+    expect(chartDimensionOptions(dims, "stacked_bar")).not.toContain("card");
+    expect(chartDimensionOptions(dims, "radar")).toHaveLength(dims.length - 1);
+    expect(chartDimensionOptions(dims, "area")).toEqual(dims);
+    const colours = chartDimensionOptions(dims, "bubble");
+    expect(colours).toEqual(dims.filter((d) => isBubbleColorDimension(d)));
+    expect(colours).toEqual(expect.arrayContaining(["subtype", "approval_status", "lifecycle_phase", "data_quality_bucket"]));
+    expect(colours).toContain("field:businessCriticality");
+    for (const d of ["card", "type", "created_month", "phase_month:active"]) expect(colours).not.toContain(d);
+    expect(colours.some((d) => d.startsWith("related:"))).toBe(false);
+    expect(BUBBLE_COLOR_DIMENSIONS).toEqual([
+      "subtype",
+      "approval_status",
+      "lifecycle_phase",
+      "data_quality_bucket",
+      "eol_coverage",
+      "stakeholders",
+    ]);
+    expect(isBubbleColorDimension("eol_coverage")).toBe(true);
+    expect(isBubbleColorDimension("stakeholders")).toBe(true);
+    expect(isBubbleColorDimension("field:x")).toBe(true);
+    expect(isBubbleColorDimension("field:")).toBe(false);
+    expect(isBubbleColorDimension("related:r")).toBe(false);
+  });
+
+  it("cleans each kind's query", () => {
+    const q = { card_type: "Application", group_by: "type", group_by_2: "lifecycle_phase", relation_type: "r", metric: "count" as const };
+    expect(cleanQuery(q, "chart", "radar")).toEqual({ card_type: "Application", group_by: "type", group_by_2: "lifecycle_phase" });
+    expect(cleanQuery(q, "chart", "stacked_bar")).toEqual({ card_type: "Application", group_by: "type", group_by_2: "lifecycle_phase" });
+    expect(cleanQuery(q, "chart", "area")).toEqual({ card_type: "Application", group_by: "type" });
+    // A bubble is one point per card, its X measure the card's own value.
+    expect(
+      cleanQuery(
+        { card_type: "Application", group_by: "type", group_by_2: "subtype", metric: "avg", metric_field: "costTotalAnnual", relation_type: "r", approval_status: "" },
+        "chart",
+        "bubble",
+      ),
+    ).toEqual({ card_type: "Application", group_by: "card", group_by_2: "subtype", metric: "sum", metric_field: "costTotalAnnual" });
+    // A KPI never becomes a bubble's query.
+    expect(cleanQuery({ card_type: "A", metric: "count" }, "kpi", "bubble")).toEqual({ card_type: "A" });
+    // A calendar keeps its card type and nothing else.
+    expect(cleanQuery({ ...q, flags: "stale", approval_status: "DRAFT" }, "chart", "calendar")).toEqual({ card_type: "Application" });
+    expect(cleanQuery({ group_by: "type" }, "chart", "calendar")).toEqual({});
+    expect(cleanQuery({ card_type: "A", group_by: "type" }, "kpi", "calendar")).toEqual({ card_type: "A" });
+  });
+
+  it("asks stacked bars for their second grouping and lets a radar go without one", () => {
+    expect(draftProblem("chart", draft({ chart: "stacked_bar", query: { group_by: "type" } }), ctx)).toBe(
+      "stackedBarNeedsTwoDimensions",
+    );
+    expect(draftProblem("chart", draft({ chart: "stacked_bar", query: { group_by: "type", group_by_2: "lifecycle_phase" } }), ctx)).toBeNull();
+    expect(draftProblem("chart", draft({ chart: "stacked_column", query: { group_by: "type" } }), ctx)).toBe(
+      "stackedColumnNeedsTwoDimensions",
+    );
+    expect(draftProblem("chart", draft({ chart: "heatmap", query: { group_by: "type" } }), ctx)).toBe("secondDimensionRequired");
+    expect(draftProblem("chart", draft({ chart: "radar", query: { group_by: "type" } }), ctx)).toBeNull();
+    expect(draftProblem("chart", draft({ chart: "radar", query: {} }), ctx)).toBe("dimensionRequired");
+    expect(draftProblem("chart", draft({ chart: "radar", query: { group_by: "type", group_by_2: "type" } }), ctx)).toBe("sameDimension");
+    expect(draftProblem("chart", draft({ chart: "radar", query: { group_by: "type", group_by_2: "lifecycle_phase" } }), ctx)).toBeNull();
+    expect(draftProblem("chart", draft({ chart: "area", query: { group_by: "created_month" } }), ctx)).toBeNull();
+  });
+
+  it("asks a bubble for a card type, two measures and a single-valued colour", () => {
+    expect(draftProblem("chart", bubble(), ctx)).toBeNull();
+    expect(draftProblem("chart", bubble({ query: { metric_field: "costTotalAnnual" } }), ctx)).toBe("pointsNeedCardType");
+    expect(draftProblem("chart", bubble({ query: { card_type: "Application" } }), ctx)).toBe("bubbleNeedsTwoMeasures");
+    expect(draftProblem("chart", bubble({ yField: "" }), ctx)).toBe("bubbleNeedsTwoMeasures");
+    expect(draftProblem("chart", bubble({ yField: "  " }), ctx)).toBe("bubbleNeedsTwoMeasures");
+    expect(draftProblem("chart", bubble({ query: { ...BUBBLE_QUERY, group_by_2: "created_month" } }), ctx)).toBe(
+      "pointsColorDimension",
+    );
+    expect(draftProblem("chart", bubble({ query: { ...BUBBLE_QUERY, group_by_2: "lifecycle_phase" } }), ctx)).toBeNull();
+    // The query's own rules still hold after the bubble's.
+    expect(draftProblem("chart", bubble({ flags: ["with_stakeholders", "without_stakeholders"] }), ctx)).toBe("flagsConflict");
+    expect(draftProblem("chart", bubble({ max: "0" }), ctx)).toBe("maxPositive");
+    expect(draftProblem("chart", bubble({ max: "250" }), ctx)).toBeNull();
+  });
+
+  it("has nothing to refuse on a calendar", () => {
+    expect(draftProblem("chart", draft({ chart: "calendar", query: {} }), ctx)).toBeNull();
+    expect(draftProblem("chart", draft({ chart: "calendar", query: { card_type: "Application" }, max: "-1" }), ctx)).toBeNull();
+    // The title rule still holds.
+    expect(draftProblem("chart", draft({ chart: "calendar", title: "x".repeat(121) }), ctx)).toBe("titleTooLong");
+  });
+
+  it("reads and saves a bubble's measures beside its query", () => {
+    const stored = widget("chart", {
+      query: { card_type: "Application", group_by: "card", metric: "sum", metric_field: "costTotalAnnual" },
+      chart: "bubble",
+      y_field: "@data_quality",
+      size_field: "vendorScore",
+      max: 40,
+      drill: true,
+    });
+    const d = draftFromWidget(stored);
+    expect(d).toMatchObject({ chart: "bubble", yField: "@data_quality", sizeField: "vendorScore", max: "40" });
+    expect(draftFromWidget(widget("chart", { chart: "bar" }))).toMatchObject({ yField: "", sizeField: "" });
+    expect(widgetFromDraft(stored, "chart", d).config).toEqual({
+      query: { card_type: "Application", group_by: "card", metric: "sum", metric_field: "costTotalAnnual" },
+      chart: "bubble",
+      drill: true,
+      max: 40,
+      y_field: "@data_quality",
+      size_field: "vendorScore",
+    });
+    // No size measure, no size key; no measures at all on another kind.
+    expect(widgetFromDraft(stored, "chart", { ...d, sizeField: "" }).config).not.toHaveProperty("size_field");
+    const bar = widgetFromDraft(stored, "chart", { ...d, chart: "bar", query: { group_by: "type" } }).config;
+    expect(bar).not.toHaveProperty("y_field");
+    expect(bar).not.toHaveProperty("size_field");
+  });
+
+  it("saves a calendar as its query and kind alone, keeping a preset's name", () => {
+    const preset = widget("chart", { query: {}, chart: "calendar", title_key: "dashboard.preset.updateCalendar" });
+    const d = draftFromWidget(preset);
+    expect(widgetFromDraft(preset, "chart", { ...d, drill: true, max: "5", showValues: true }).config).toEqual({
+      query: {},
+      chart: "calendar",
+      title_key: "dashboard.preset.updateCalendar",
+    });
+    expect(
+      widgetFromDraft(preset, "chart", { ...d, query: { card_type: "Application", group_by: "type" } }).config,
+    ).toEqual({ query: { card_type: "Application" }, chart: "calendar" });
+  });
+
+  it("offers every new kind", () => {
+    for (const kind of ["radar", "stacked_bar", "area", "bubble", "calendar"] as const) {
+      expect(availableChartKinds(true)).toContain(kind);
+    }
+  });
+});
+
+describe("map", () => {
+  const ORG = makeCardType({
+    key: "Organization",
+    fields_schema: [
+      makeSection({
+        fields: [
+          makeField({ key: "location", type: "text" }),
+          makeField({ key: "notes", type: "multiline_text" }),
+          makeField({ key: "headCount", type: "number" }),
+        ],
+      }),
+    ],
+  });
+  const mapCtx = { types: [...CARD_TYPES, ORG], relationTypes: RELATION_TYPES };
+  const mapDraft = (patch: Partial<ConfigDraft> = {}) =>
+    draft({ chart: "map", query: { card_type: "Organization" }, locationField: "location", ...patch });
+
+  it("offers one-line text fields as locations", () => {
+    expect(locationFields(ORG).map((f) => f.key)).toEqual(["location"]);
+    expect(locationFields(undefined)).toEqual([]);
+  });
+
+  it("is never fed by a module series", () => {
+    expect(isSourceExcludedKind("map")).toBe(true);
+    expect(sourceChartKinds("count_by_status")).not.toContain("map");
+  });
+
+  it("cleans its query to one card type counted card by card", () => {
+    expect(
+      cleanQuery(
+        {
+          card_type: "Organization",
+          group_by: "type",
+          group_by_2: "subtype",
+          relation_type: "r",
+          metric: "sum",
+          metric_field: "headCount",
+          subtype: "division",
+          flags: "stale",
+        },
+        "chart",
+        "map",
+      ),
+    ).toEqual({ card_type: "Organization", group_by: "card", subtype: "division", flags: "stale" });
+  });
+
+  it("checks its own rules ahead of the query's", () => {
+    expect(draftProblem("chart", mapDraft({ query: {} }), mapCtx)).toBe("placesNeedCardType");
+    expect(draftProblem("chart", mapDraft({ locationField: " " }), mapCtx)).toBe("mapNeedsLocationField");
+    expect(draftProblem("chart", mapDraft({ locationField: "notes" }), mapCtx)).toBe("unknownLocationField");
+    expect(draftProblem("chart", mapDraft({ locationField: "headCount" }), mapCtx)).toBe("unknownLocationField");
+    // Without the metamodel the field is taken as given; an unknown type too.
+    expect(draftProblem("chart", mapDraft({ locationField: "notes" }))).toBeNull();
+    expect(draftProblem("chart", mapDraft({ query: { card_type: "Gone" } }), { types: [], relationTypes: [] })).toBeNull();
+    expect(draftProblem("chart", mapDraft({ beneath: "x".repeat(BENEATH_MAX) }), mapCtx)).toBeNull();
+    expect(draftProblem("chart", mapDraft({ beneath: "x".repeat(BENEATH_MAX + 1) }), mapCtx)).toBe(
+      "placesInvalidBeneath",
+    );
+    // A map has no limit to get wrong.
+    expect(draftProblem("chart", mapDraft({ max: "-3" }), mapCtx)).toBeNull();
+    expect(draftProblem("chart", mapDraft(), mapCtx)).toBeNull();
+  });
+
+  it("takes any one of a type's several text fields", () => {
+    const sites = makeCardType({
+      key: "Site",
+      fields_schema: [
+        makeSection({
+          fields: [makeField({ key: "address", type: "text" }), makeField({ key: "city", type: "text" })],
+        }),
+      ],
+    });
+    const ctx = { types: [sites], relationTypes: RELATION_TYPES };
+    const siteDraft = (locationField: string) => mapDraft({ query: { card_type: "Site" }, locationField });
+    expect(draftProblem("chart", siteDraft("city"), ctx)).toBeNull();
+    expect(draftProblem("chart", siteDraft("address"), ctx)).toBeNull();
+    expect(draftProblem("chart", siteDraft("zip"), ctx)).toBe("unknownLocationField");
+  });
+
+  it("leaves another widget kind alone when its draft still says map", () => {
+    // A KPI keeps its measure, and is not asked for a card type or a location.
+    const kpiQuery = { metric: "sum", metric_field: "field:headCount", card_type: "Organization" } as const;
+    expect(cleanQuery({ ...kpiQuery }, "kpi", "map")).toEqual(cleanQuery({ ...kpiQuery }, "kpi", "bar"));
+    expect(cleanQuery({ ...kpiQuery }, "kpi", "map")).toMatchObject({ metric: "sum" });
+    const kpiDraft = draft({ chart: "map", query: {}, locationField: "" });
+    expect(draftProblem("kpi", kpiDraft)).toBe(draftProblem("kpi", { ...kpiDraft, chart: "bar" }));
+    expect(draftProblem("kpi", kpiDraft)).not.toBe("placesNeedCardType");
+  });
+
+  it("still checks the query: a flag it does not know", () => {
+    expect(draftProblem("chart", mapDraft({ flags: ["bogus"] }), mapCtx)).not.toBeNull();
+  });
+
+  it("saves its location, size and subtree beside the query, and no limit", () => {
+    const saved = widgetFromDraft(
+      widget("chart", { chart: "bar", max: 5, show_values: true }),
+      "chart",
+      mapDraft({ sizeField: "headCount", beneath: "  Group / Sales  ", max: "5", showValues: true }),
+    );
+    expect(saved.config).toEqual({
+      query: { card_type: "Organization", group_by: "card" },
+      chart: "map",
+      drill: true,
+      location_field: "location",
+      size_field: "headCount",
+      beneath: "Group / Sales",
+    });
+    const plain = widgetFromDraft(widget("chart"), "chart", mapDraft({ drill: false, beneath: "   " }));
+    expect(plain.config).toEqual({
+      query: { card_type: "Organization", group_by: "card" },
+      chart: "map",
+      drill: false,
+      location_field: "location",
+    });
+  });
+
+  it("reads them back into the draft", () => {
+    const d = draftFromWidget(
+      widget("chart", {
+        chart: "map",
+        query: { card_type: "Organization", group_by: "card" },
+        location_field: "location",
+        size_field: "headCount",
+        beneath: "Group / Sales",
+      }),
+    );
+    expect(d).toMatchObject({ chart: "map", locationField: "location", sizeField: "headCount", beneath: "Group / Sales" });
+    expect(draftFromWidget(widget("chart", { chart: "bar" }))).toMatchObject({ locationField: "", beneath: "" });
+  });
+
+  it("keeps a preset's title while the map still shows what it says", () => {
+    const preset = widget("chart", {
+      chart: "map",
+      query: { card_type: "Organization", group_by: "card" },
+      location_field: "location",
+      title_key: "dashboard.preset.organizationMap",
+    });
+    const same = widgetFromDraft(preset, "chart", draftFromWidget(preset));
+    expect(same.config.title_key).toBe("dashboard.preset.organizationMap");
+  });
+});
+
+describe("name paths", () => {
+  it("joins names root first, escaping a slash or backslash inside a name", () => {
+    expect(encodeNamePath(["Group", " Sales "])).toBe("Group / Sales");
+    expect(encodeNamePath(["A/B", "C\\D"])).toBe("A\\/B / C\\\\D");
+    expect(encodeNamePath([])).toBe("");
+  });
+
+  it("reads a path back into its names, as the backend does", () => {
+    expect(decodeNamePath("Group / Sales")).toEqual(["Group", "Sales"]);
+    expect(decodeNamePath("A\\/B / C\\\\D")).toEqual(["A/B", "C\\D"]);
+    expect(decodeNamePath(" / Sales / ")).toEqual(["Sales"]);
+    // A trailing backslash escapes nothing and stays.
+    expect(decodeNamePath("Sales\\")).toEqual(["Sales\\"]);
+    expect(decodeNamePath("")).toEqual([]);
+    for (const names of [["Group", "R/D"], ["a\\b", "c/d/e"], ["Solo"]]) {
+      expect(decodeNamePath(encodeNamePath(names))).toEqual(names);
+    }
   });
 });

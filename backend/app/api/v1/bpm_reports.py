@@ -16,8 +16,11 @@ from app.models.process_flow_version import ProcessFlowVersion
 from app.models.relation import Relation
 from app.models.user import User
 from app.services import process_map_service
+from app.services.bpmn_parser import is_lane_type
 from app.services.card_read_scope import CardReadScope
+from app.services.lifecycle import lifecycle_in_effect_sql
 from app.services.permission_service import PermissionService
+from app.services.process_lane_orgs import inherited_organizations
 
 router = APIRouter(prefix="/reports/bpm", tags=["reports"])
 
@@ -110,7 +113,9 @@ async def capability_process_matrix(
     # an admin adds — but widening by endpoint card type is NOT safe here: the
     # BusinessProcess self-pair carries both relProcessDependency and
     # relProcessSuccessor, which mean different things. Widen per report, by name.
-    result = await db.execute(select(Relation).where(Relation.type == "relProcessToBC"))
+    result = await db.execute(
+        select(Relation).where(Relation.type == "relProcessToBC", lifecycle_in_effect_sql(Relation))
+    )
     rels = result.scalars().all()
 
     # Load the related cards
@@ -149,7 +154,11 @@ async def process_application_matrix(
     """Process × Application cross-reference grid (process-level + element-level links)."""
     await PermissionService.require_permission(db, user, "reports.bpm_dashboard")
     # Process-level relations
-    rel_result = await db.execute(select(Relation).where(Relation.type == "relProcessToApp"))
+    rel_result = await db.execute(
+        select(Relation).where(
+            Relation.type == "relProcessToApp", lifecycle_in_effect_sql(Relation)
+        )
+    )
     rels = rel_result.scalars().all()
 
     # Element-level application links
@@ -214,7 +223,11 @@ async def process_dependencies(
 ):
     """Dependency graph data: nodes + edges for force-directed visualization."""
     await PermissionService.require_permission(db, user, "reports.bpm_dashboard")
-    result = await db.execute(select(Relation).where(Relation.type == "relProcessDependency"))
+    result = await db.execute(
+        select(Relation).where(
+            Relation.type == "relProcessDependency", lifecycle_in_effect_sql(Relation)
+        )
+    )
     rels = result.scalars().all()
 
     node_ids = set()
@@ -274,7 +287,9 @@ async def capability_heatmap(
     capabilities = cap_result.scalars().all()
 
     # Load process→capability relations
-    rel_result = await db.execute(select(Relation).where(Relation.type == "relProcessToBC"))
+    rel_result = await db.execute(
+        select(Relation).where(Relation.type == "relProcessToBC", lifecycle_in_effect_sql(Relation))
+    )
     rels = rel_result.scalars().all()
     # A process the reader may not see is not counted.
     readable_processes = await read_scope.readable_card_ids(
@@ -342,10 +357,32 @@ async def process_organization_matrix(
     )
     links = result.all()
 
+    # Stored links per process: own links of the steps, and the links of the
+    # pools and lanes the steps inherit from.
+    orgs_of: dict[uuid.UUID, dict[str, list[uuid.UUID]]] = {}
+    for elem, org_id in links:
+        orgs_of.setdefault(elem.process_id, {}).setdefault(elem.bpmn_element_id, []).append(org_id)
+    lane_linked = {elem.process_id for elem, _ in links if is_lane_type(elem.element_type)}
+    rows_of: dict[uuid.UUID, list[ProcessElement]] = {}
+    if lane_linked:
+        all_rows = await db.execute(
+            select(ProcessElement)
+            .where(ProcessElement.process_id.in_(lane_linked))
+            .order_by(ProcessElement.process_id, ProcessElement.sequence_order)
+        )
+        for elem in all_rows.scalars().all():
+            rows_of.setdefault(elem.process_id, []).append(elem)
+
     process_ids: set = set()
     org_ids: set = set()
     steps_by_pair: dict[tuple, list[dict]] = {}
-    for elem, org_id in links:
+    listed: set[tuple] = set()
+
+    def _add(elem: ProcessElement, org_id: uuid.UUID, source: ProcessElement | None) -> None:
+        key = (elem.process_id, org_id, elem.id)
+        if key in listed:
+            return
+        listed.add(key)
         process_ids.add(elem.process_id)
         org_ids.add(org_id)
         steps_by_pair.setdefault((elem.process_id, org_id), []).append(
@@ -356,8 +393,38 @@ async def process_organization_matrix(
                 "event_definition_type": elem.event_definition_type,
                 "definition_name": elem.definition_name,
                 "lane_name": elem.lane_name,
+                # Linked through the pool or lane the step sits in, not on the
+                # step itself; `from_*` name that container.
+                "inherited": source is not None,
+                "from_name": source.name if source is not None else None,
+                "from_type": source.element_type if source is not None else None,
+                "_order": elem.sequence_order or 0,
             }
         )
+
+    # A pool or lane is never a step: its own links only feed inheritance.
+    for elem, org_id in links:
+        if not is_lane_type(elem.element_type):
+            _add(elem, org_id, None)
+
+    # Inherited entries, for NAMED steps only (an unnamed gateway or event
+    # would inflate every count). The container is chosen on the stored links;
+    # the read scope below then drops what the reader may not see.
+    for pid, rows in rows_of.items():
+        by_bpmn_id = {r.bpmn_element_id: r for r in rows}
+        inherited = inherited_organizations(
+            ((r.bpmn_element_id, r.element_type, r.lane_element_id) for r in rows),
+            orgs_of.get(pid, {}),
+        )
+        for r in rows:
+            found = inherited.get(r.bpmn_element_id)
+            if found is None or not (r.name or "").strip():
+                continue
+            for org_id in found.organizations:
+                _add(r, org_id, by_bpmn_id[found.from_element_id])
+
+    for steps in steps_by_pair.values():
+        steps.sort(key=lambda step: step.pop("_order"))
 
     all_ids = process_ids | org_ids
     if not all_ids:
@@ -580,6 +647,7 @@ async def value_stream_matrix(
                 ]
             ),
             (Relation.source_id.in_(proc_ids)) | (Relation.target_id.in_(proc_ids)),
+            lifecycle_in_effect_sql(Relation),
         )
     )
     rels = rels_result.scalars().all()

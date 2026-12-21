@@ -13,10 +13,15 @@ import ListItem from "@mui/material/ListItem";
 import ListItemText from "@mui/material/ListItemText";
 import MuiCard from "@mui/material/Card";
 import CardContent from "@mui/material/CardContent";
+import Divider from "@mui/material/Divider";
+import Chip from "@mui/material/Chip";
+import Tooltip from "@mui/material/Tooltip";
 import { useTranslation } from "react-i18next";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import StakeholderHoverCard from "@/components/StakeholderHoverCard";
-import { useResolveLabel } from "@/hooks/useResolveLabel";
+import HelpTip from "@/components/HelpTip";
+import LinkifiedText from "@/components/LinkifiedText";
+import { useTypeDescription, useTypeLabel } from "@/hooks/useResolveLabel";
 import { useAuth } from "@/hooks/useAuth";
 import { focusFirstControl, useEditRequest, type EditRequest } from "@/hooks/useEditRequest";
 import { api } from "@/api/client";
@@ -43,7 +48,8 @@ function StakeholdersTab({
   addOn?: EditRequest;
 }) {
   const { t } = useTranslation(["cards", "common"]);
-  const rl = useResolveLabel();
+  const roleLabel = useTypeLabel();
+  const roleDescription = useTypeDescription();
   const { user: currentUser } = useAuth();
 
   const [subs, setSubs] = useState<StakeholderRef[]>([]);
@@ -155,7 +161,7 @@ function StakeholdersTab({
       }>("/users", {
         email: inviteEmail,
         display_name: inviteDisplayName.trim(),
-        role: "member",
+        // No role: the server applies the admin-configured default role.
         send_email: inviteSendEmail,
       });
       await api.post(`/cards/${card.id}/stakeholders`, {
@@ -185,27 +191,22 @@ function StakeholdersTab({
     }
   };
 
-  // Group displayed stakeholders by role (same as before)
+  // Group displayed stakeholders by role, in the order the admin set. Passive
+  // roles (those not counting toward data quality: Observer by default) follow
+  // the owners under their own heading, so watching a card never reads as
+  // owning it (#1439).
   const grouped = roles.map((role) => ({
     role,
     items: subs.filter((s) => s.role === role.key),
   }));
+  const owning = grouped.filter(({ role }) => role.counts_for_quality !== false);
+  const following = grouped.filter(({ role }) => role.counts_for_quality === false);
 
-  return (
-    <Box>
-      {canManageStakeholders && (
-        <Box sx={{ display: "flex", justifyContent: "flex-end", mb: 2 }}>
-          <Button
-            size="small"
-            variant="outlined"
-            startIcon={<MaterialSymbol icon="person_add" size={16} />}
-            onClick={() => setAddOpen(true)}
-          >
-            {t("stakeholders.add")}
-          </Button>
-        </Box>
-      )}
-      {grouped.map(({ role, items }) => (
+  const renderRole = (
+    role: StakeholderRoleDef,
+    items: StakeholderRef[],
+    passive: boolean,
+  ) => (
         <MuiCard
           key={role.key}
           // `color` is null for a role with no definition row (the legacy
@@ -213,9 +214,14 @@ function StakeholdersTab({
           // accent is omitted rather than invented — matching how the survey
           // builder renders the same payload. Spread, not interpolated: a bare
           // `4px solid undefined` is invalid CSS.
-          sx={{ mb: 2, ...(role.color ? { borderLeft: `4px solid ${role.color}` } : {}) }}
+          variant={passive ? "outlined" : undefined}
+          data-testid={`stakeholder-role-${role.key}`}
+          sx={{
+            mb: passive ? 1 : 2,
+            ...(role.color ? { borderLeft: `4px solid ${role.color}` } : {}),
+          }}
         >
-          <CardContent>
+          <CardContent sx={passive ? { py: 1, "&:last-child": { pb: 1 } } : undefined}>
             <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: 0.5 }}>
               {role.color && (
                 <Box
@@ -230,15 +236,45 @@ function StakeholdersTab({
                 />
               )}
               <Typography variant="subtitle2" fontWeight={600}>
-                {rl(role.label, role.translations?.label)}
+                {roleLabel(role)}
+                {/* A required role (#1527) is marked like a required field. */}
+                {role.required && (
+                  <Tooltip title={t("common:labels.required")}>
+                    <Box
+                      component="span"
+                      data-testid={`stakeholder-role-required-${role.key}`}
+                      sx={{ color: "error.main", ml: 0.25 }}
+                    >
+                      *
+                    </Box>
+                  </Tooltip>
+                )}
+                <HelpTip text={roleDescription(role)} />
               </Typography>
             </Box>
             {items.length === 0 ? (
-              <Typography variant="body2" color="text.secondary">
-                {t("stakeholders.noneAssigned", {
-                  role: rl(role.label, role.translations?.label).toLowerCase(),
-                })}
-              </Typography>
+              // A passive role nobody holds is just its title: "No observer
+              // assigned" is not a gap to fill — unless the type requires it.
+              (!passive || role.required) && (
+              <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}>
+                <Typography variant="body2" color="text.secondary">
+                  {t("stakeholders.noneAssigned", {
+                    role: roleLabel(role).toLowerCase(),
+                  })}
+                </Typography>
+                {/* Missing, as an empty required field reads on the card. */}
+                {role.required && (
+                  <Chip
+                    size="small"
+                    color="warning"
+                    variant="outlined"
+                    data-testid={`stakeholder-role-missing-${role.key}`}
+                    label={t("common:labels.required")}
+                    sx={{ height: 20, fontSize: "0.65rem" }}
+                  />
+                )}
+              </Box>
+              )
             ) : (
               <List dense disablePadding>
                 {items.map((s) => (
@@ -278,7 +314,38 @@ function StakeholdersTab({
             )}
           </CardContent>
         </MuiCard>
-      ))}
+      );
+
+  return (
+    <Box>
+      {canManageStakeholders && (
+        <Box sx={{ display: "flex", justifyContent: "flex-end", mb: 2 }}>
+          <Button
+            size="small"
+            variant="outlined"
+            startIcon={<MaterialSymbol icon="person_add" size={16} />}
+            onClick={() => setAddOpen(true)}
+          >
+            {t("stakeholders.add")}
+          </Button>
+        </Box>
+      )}
+      {owning.map(({ role, items }) => renderRole(role, items, false))}
+      {following.length > 0 && (
+        <Box data-testid="stakeholders-following" sx={{ mt: owning.length ? 3 : 0 }}>
+          {owning.length > 0 && <Divider sx={{ mb: 1.5 }} />}
+          <Typography
+            variant="overline"
+            color="text.secondary"
+            component="h3"
+            sx={{ display: "flex", alignItems: "center", lineHeight: 2 }}
+          >
+            {t("stakeholders.followingHeading")}
+            <HelpTip text={t("stakeholders.followingHelp")} />
+          </Typography>
+          {following.map(({ role, items }) => renderRole(role, items, true))}
+        </Box>
+      )}
       {/* Add stakeholder inline */}
       {addOpen && (
         <MuiCard
@@ -306,8 +373,27 @@ function StakeholdersTab({
                   setInviteEmail("");
                   setInviteFeedback(null);
                 }}
-                getOptionLabel={(o) => rl(o.label, o.translations?.label)}
+                getOptionLabel={(o) => roleLabel(o)}
                 isOptionEqualToValue={(a, b) => a.key === b.key}
+                renderOption={(props, option) => {
+                  const description = roleDescription(option);
+                  return (
+                    <li {...props} key={option.key}>
+                      <Box sx={{ display: "flex", flexDirection: "column", py: 0.25 }}>
+                        <Typography variant="body2">{roleLabel(option)}</Typography>
+                        {description && (
+                          <Typography
+                            variant="caption"
+                            color="text.secondary"
+                            sx={{ whiteSpace: "pre-wrap" }}
+                          >
+                            <LinkifiedText text={description} />
+                          </Typography>
+                        )}
+                      </Box>
+                    </li>
+                  );
+                }}
                 renderInput={(params) => (
                   <TextField {...params} label={t("stakeholders.role")} />
                 )}

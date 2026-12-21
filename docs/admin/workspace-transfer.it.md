@@ -10,27 +10,35 @@ L'esportazione cattura il workspace completo come bundle `.zip` contenente una c
 
 - **Metamodello** — tipi di carta e tipi di relazione, inclusi tutti i campi personalizzati, sottotipi, sezioni e traduzioni.
 - **Configurazione** — ruoli, ruoli stakeholder per tipo, gruppi di tag e tag, campi calcolati, principi EA e regolamenti di compliance.
-- **Impostazioni** — valuta, formato data, feature flag, branding di login, locale abilitate e il resto delle impostazioni generali dell'applicazione.
+- **Impostazioni** — valuta, formato data, feature flag, branding di login, locale abilitate, periodi di conservazione, quali tipi di scheda offrono suggerimenti di IA e le altre preferenze dello spazio di lavoro. Non le impostazioni che collegano un'istanza all'esterno: vedere [Cosa non è mai incluso](#cosa-non-e-mai-incluso).
 - **Utenti** — email, nome visualizzato, ruolo e flag di attività (usati per ricollegare proprietà e assegnazioni sul target). Nessuna password né identità SSO.
 - **Inventario** — ogni carta (con la sua gerarchia, ciclo di vita e attributi), tag delle carte e relazioni.
 - **Contesto delle carte** — stakeholder, collegamenti a documenti, commenti, todo e allegati di file.
-- **Dati dei moduli** — BPM (diagrammi di processo, elementi, versioni di flusso, valutazioni), PPM (report di stato, costi, budget, rischi, attività, WBS, dipendenze), il registro dei rischi GRC (rischi, attività di mitigazione e relative occorrenze, collegamenti alle carte), le rilevazioni di conformità GRC (con le esecuzioni di analisi a cui fanno riferimento), decisioni architetturali e Statement of Architecture Work, diagrammi a mano libera, report salvati, segnalibri (viste salvate dell'inventario, incluse le loro condivisioni), portali web e sondaggi.
-- **Asset** — gli allegati binari, l'XML dei diagrammi e BPMN e il logo/favicon viaggiano come file separati all'interno della cartella `assets/` del bundle.
+- **Dati dei moduli** — BPM (diagrammi di processo, elementi, versioni di flusso, valutazioni), PPM (report di stato, costi, budget, rischi, attività, WBS, dipendenze), il registro dei rischi GRC (rischi, attività di mitigazione e relative occorrenze, collegamenti alle carte), le rilevazioni di conformità GRC (con le esecuzioni di analisi a cui fanno riferimento), decisioni architetturali (con i loro collegamenti ai diagrammi a mano libera) e Statement of Architecture Work (con le immagini nel loro testo), diagrammi a mano libera, report salvati, segnalibri (viste salvate dell'inventario, incluse le loro condivisioni), portali web e sondaggi.
+- **Asset** — gli allegati binari, le immagini nel testo di decisioni e SoAW, l'XML dei diagrammi e BPMN e il logo/favicon viaggiano come file separati all'interno della cartella `assets/` del bundle.
 
 ## Cosa non è mai incluso
 
-Per ragioni di sicurezza, **i segreti non vengono mai esportati**:
+**Il modo in cui un'istanza autentica gli utenti, raggiunge il proprio provider di IA e invia la posta appartiene a quell'istanza.** Nulla di tutto ciò viene scritto in un bundle, e un'importazione non lo modifica mai sul target:
 
-- Password SMTP
-- Client secret SSO
-- Chiave API del provider AI
-- Credenziali ServiceNow
+- **Single sign-on** — l'intera configurazione: provider, ID client, tenant o dominio, gli endpoint OIDC, se l'SSO è attivo e la mappatura dei ruoli della directory.
+- **Provider di IA** — se l'IA è attiva, il provider, il suo URL, il modello e la versione dell'API. (Quali tipi di scheda offrono suggerimenti e l'interruttore degli insight di portafoglio sono preferenze dello spazio di lavoro e vengono trasferiti.)
+- **E-mail** — l'intera configurazione: metodo di invio, host SMTP, porta, utente e mittente, tenant e client OAuth, e l'**URL di base pubblico** usato nei link inviati da Turbo EA.
+- **Interruttori di accesso** — l'autoregistrazione e l'interruttore dell'integrazione MCP.
+- **Ogni password e chiave** — la password SMTP, il client secret SSO, la chiave API del provider di IA, i segreti OAuth della posta e i segreti delle estensioni.
+- **ServiceNow** — connessioni, credenziali e mappature.
 
-Dovete reinserirli sull'istanza target dopo l'importazione. Questo è inevitabile per progettazione: i valori cifrati sono legati alla `SECRET_KEY` dell'istanza di origine e non possono essere decifrati altrove.
+Così un'istanza di produzione continua ad autenticarsi con il proprio identity provider e a inviare la posta tramite il proprio server dopo l'importazione di un bundle da un'istanza di test, e un bundle non dice nulla su dove la sorgente effettui l'accesso. Un nuovo target si configura a mano in **Admin → Impostazioni**; password e chiavi non potrebbero comunque essere trasferite, perché i valori cifrati sono legati alla `SECRET_KEY` dell'istanza di origine.
+
+!!! note "Bundle della versione 2.239.0 o precedente"
+    Un bundle esportato prima della 2.239.1 contiene ancora le impostazioni SSO, IA e e-mail della sorgente (senza password e chiavi). Importarlo sulla 2.239.1 o successiva le ignora. Per escluderle anche dal file stesso, esportate di nuovo da una sorgente aggiornata.
 
 Alcune altre cose restano indietro per progettazione:
 
+- **Stato degli avvisi** — ciò che l'istanza ha controllato e annunciato per ultimo riguardo agli aggiornamenti e alle nuove estensioni.
 - **I risultati delle analisi TurboLens** (analisi dei vendor, cluster di duplicati, valutazioni di modernizzazione, valutazioni di architettura salvate) e lo storico dei KPI della dashboard sono locali all'istanza — rieseguite le analisi sul target. Le rilevazioni di conformità sono l'eccezione e vengono trasferite.
+- **La cronologia delle versioni dei diagrammi.** Ogni diagramma viene trasferito com'è ora; le sue versioni precedenti restano sull'origine, perché renderebbero il bundle fino a venti volte più grande per ogni diagramma. Sulla destinazione la cronologia inizia con il successivo salvataggio del diagramma.
+- **Le estensioni installate e la licenza delle estensioni.** Ciò che un'estensione ha aggiunto al tuo workspace viaggia — i suoi campi e le sue sezioni sui tipi di scheda, i valori sulle schede e i suoi calcoli —, ma l'estensione installata in sé no. Installala di nuovo sulla destinazione da **Admin → Estensioni** e, per un'estensione a pagamento, incolla di nuovo la licenza; l'ID istanza viaggia con il bundle, quindi la licenza resta valida. L'anteprima dell'importazione e il suo risultato elencano ogni estensione usata dal workspace che non è installata sulla destinazione, con un collegamento a **Admin → Estensioni**.
 - **Lo stato locale del browser** non viene mai trasferito: l'ordinamento ad hoc delle colonne della griglia dell'inventario vive nel local storage del vostro browser, non nel database. Il layout delle colonne salvato **all'interno di una vista salvata** viene invece trasferito con la vista.
 
 ## Esportazione
@@ -58,8 +66,8 @@ L'importazione è **idempotente**: il metamodello e la configurazione sono abbin
 
 ## Dopo l'importazione
 
-- Reinserite le credenziali SMTP, SSO e AI nelle rispettive schede delle impostazioni.
-- Gli utenti sintetici referenziati dal bundle vengono creati **disattivati**; attivateli in **Amministrazione → Utenti** secondo necessità.
+- Su un target **nuovo**, configurate il single sign-on, il provider di IA e la posta nelle rispettive schede delle impostazioni e decidete se autoregistrazione e MCP sono attivi. Un target che li aveva già li mantiene; non c'è nulla da reinserire.
+- Gli utenti che la destinazione non ha ancora vengono creati **disattivati**, perché le password non vengono mai trasferite. L'anteprima e il risultato dell'importazione indicano quanti sono; attivateli in **Amministrazione → Utenti** secondo necessità.
 - **I dati di proprietà degli utenti seguono l'utente, abbinato per email.** Todo, viste salvate, preferiti e altri dati personali appartengono all'account la cui email corrisponde a quella nel bundle. Se accedete al target con un'email diversa da quella usata sull'origine, i vostri elementi personali sembreranno mancare — sono collegati all'account corrispondente (eventualmente disattivato). Accedete con la stessa email, oppure attivate l'account corrispondente in **Amministrazione → Utenti**.
 - Le viste salvate private sono visibili solo al loro proprietario; le viste condivise e pubbliche seguono le rispettive impostazioni di visibilità.
 

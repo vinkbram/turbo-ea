@@ -20,7 +20,15 @@ from app.models.user import (
     NOTIFICATION_TYPE_SPECS,
     User,
 )
-from app.services import audit_changes, audit_labels, audit_log
+from app.services import (
+    audit_changes,
+    audit_labels,
+    audit_log,
+    custom_locale_store,
+    directory_roles,
+    proxy_auth_service,
+    stakeholder_service,
+)
 from app.services.extensions import notification_channels, notification_types
 from app.services.permission_service import PermissionService
 from app.services.sso_service import get_sso_config
@@ -34,7 +42,9 @@ class UserCreate(BaseModel):
     email: EmailStr
     display_name: str
     password: str | None = None
-    role: str = "member"
+    # Omitted (or null) means "the default role" — the one flagged in
+    # Admin → Users & Roles → Roles, resolved in ``create_user`` (#1388).
+    role: str | None = None
     send_email: bool = False
     # Optional — when set, forces the auth provider on the new user.
     # When None, falls back to the legacy heuristic (local iff a password is
@@ -101,7 +111,12 @@ class UserBulkDelete(BaseModel):
     ids: list[str]
 
 
-def _user_response(u: User) -> dict:
+def _user_response(u: User, *, role_managed: bool) -> dict:
+    """The full user record, for the Users admin and the user's own profile.
+
+    ``role_managed`` is the request's ``_RoleLock`` answer for this account: the
+    role is set by the identity provider at every sign-in and cannot be edited.
+    """
     return {
         "id": str(u.id),
         "email": u.email,
@@ -120,7 +135,45 @@ def _user_response(u: User) -> dict:
         # payload: never in ``_user_response_lite``.
         "locked_until": u.locked_until.isoformat() if u.locked_until else None,
         "failed_login_attempts": u.failed_login_attempts or 0,
+        "role_managed_externally": role_managed,
     }
+
+
+class _RoleLock:
+    """Which accounts' roles a directory role map sets, for one request.
+
+    Reads the SSO settings once (``load``), never per row. A role is managed by
+    the identity provider when the account is federated and a native SSO map
+    (``directory_roles.native_role_map``) or the reverse-proxy map
+    (``proxy_auth_service.role_map_in_force``) is in force.
+    """
+
+    def __init__(self, *, native_active: bool, proxy_active: bool) -> None:
+        self.native_active = native_active
+        self.proxy_active = proxy_active
+
+    @classmethod
+    def from_sso(cls, sso: dict) -> _RoleLock:
+        """The lock for an SSO block the route has already read."""
+        return cls(
+            native_active=bool(directory_roles.native_role_map(sso)),
+            proxy_active=proxy_auth_service.role_map_in_force(),
+        )
+
+    @classmethod
+    async def load(cls, db: AsyncSession) -> _RoleLock:
+        return cls.from_sso(await get_sso_config(db))
+
+    def managed(self, auth_provider: str | None) -> bool:
+        return directory_roles.role_is_directory_managed(
+            auth_provider, native_active=self.native_active, proxy_active=self.proxy_active
+        )
+
+    def response(self, u: User) -> dict:
+        return _user_response(u, role_managed=self.managed(u.auth_provider))
+
+
+ROLE_MANAGED_DETAIL = "This user's role is managed by the identity provider"
 
 
 # The account fields whose old/new values an ``admin.user.updated`` row carries.
@@ -136,6 +189,21 @@ async def _role_label(db: AsyncSession, key: str | None) -> str | None:
     """A role named the way the Users screen names it, for an audit row; the key
     itself when no role (or label) answers to it, ``None`` for ``None``."""
     return (await audit_labels.role_labels(db, [key])).get(key, key) if key else key
+
+
+async def _another_admin_remains(db: AsyncSession, leaving: User) -> bool:
+    """Whether an administrator is left once ``leaving`` is deleted, demoted or deactivated.
+
+    An active admin must leave another *active* admin behind, or nobody can
+    administer the instance. A deactivated admin takes nothing away from who can
+    administer today, so only the last admin *row* is kept for it — the floor
+    bulk delete holds. Counting active admins for both refused every deactivated
+    admin while exactly one admin was active (issue #1543).
+    """
+    stmt = select(func.count(User.id)).where(User.role == "admin", User.id != leaving.id)
+    if leaving.is_active:
+        stmt = stmt.where(User.is_active.is_(True))
+    return ((await db.execute(stmt)).scalar() or 0) > 0
 
 
 def _labelled_role_change(change: dict, labels: dict[str, str]) -> dict:
@@ -203,8 +271,10 @@ async def list_users(
     # record; everyone else gets the lite payload the pickers need — never the
     # PII / attacker-surface metadata.
     is_admin = await PermissionService.has_app_permission(db, user, "admin.users")
-    serialize = _user_response if is_admin else _user_response_lite
-    return [serialize(u) for u in users]
+    if not is_admin:
+        return [_user_response_lite(u) for u in users]
+    lock = await _RoleLock.load(db)
+    return [lock.response(u) for u in users]
 
 
 @router.get("/invitations")
@@ -490,6 +560,20 @@ async def bulk_update_users(
                 "yourself first.",
             )
 
+    # A role a directory role map sets cannot be changed by hand: the next sign-in
+    # would revert it. Refused for the whole call, like the guards around it.
+    lock = await _RoleLock.load(db)
+    if "role" in data:
+        managed = sorted(
+            u.email for u in users if u.role != data["role"] and lock.managed(u.auth_provider)
+        )
+        if managed:
+            raise HTTPException(
+                400,
+                "The role of these users is managed by the identity provider: "
+                f"{', '.join(managed)}. Deselect them first.",
+            )
+
     # Guard against losing the last admin via bulk role change or deactivation.
     # We evaluate the *post-change* state and refuse if zero active admins
     # would remain.
@@ -564,7 +648,7 @@ async def bulk_update_users(
     await db.commit()
 
     refreshed = await db.execute(select(User).where(User.id.in_(target_uuids)))
-    return [_user_response(u) for u in refreshed.scalars().all()]
+    return [lock.response(u) for u in refreshed.scalars().all()]
 
 
 @router.post("/bulk-delete")
@@ -630,6 +714,9 @@ async def bulk_delete_users(
         ],
     )
 
+    # The stakeholder rows go first, explicitly, so their cards say who left
+    # and are re-scored (the FK cascade would drop them silently).
+    await stakeholder_service.remove_user_assignments(db, deletable, actor_id=current_user.id)
     deleted_count = 0
     for u in deletable:
         await db.execute(delete(SsoInvitation).where(SsoInvitation.email == u.email))
@@ -660,7 +747,9 @@ async def get_user(
     # everyone else gets the lite payload (mirrors list_users).
     is_admin = await PermissionService.has_app_permission(db, current_user, "admin.users")
     is_self = str(current_user.id) == user_id
-    return _user_response(u) if (is_admin or is_self) else _user_response_lite(u)
+    if not (is_admin or is_self):
+        return _user_response_lite(u)
+    return (await _RoleLock.load(db)).response(u)
 
 
 INVITE_ALLOWED_ROLES: set[str] = {"member", "viewer"}
@@ -682,18 +771,29 @@ async def create_user(
     if not can_invite:
         raise HTTPException(403, "Insufficient permissions")
 
+    # No role given means the admin-configured default role — the same one
+    # self-registration and SSO provisioning hand out (#1388). Imported here
+    # for the same reason as ``generate_setup_token`` below.
+    from app.api.v1.auth import _default_role_key
+
+    default_role = await _default_role_key(db)
+    role_key = body.role or default_role
+
     # Validate role key exists in roles table
-    role_result = await db.execute(select(Role).where(Role.key == body.role))
+    role_result = await db.execute(select(Role).where(Role.key == role_key))
     if not role_result.scalar_one_or_none():
-        raise HTTPException(400, f"Unknown role '{body.role}'")
+        raise HTTPException(400, f"Unknown role '{role_key}'")
 
     # Privilege-escalation guard: a users.invite holder without admin.users
-    # may only create users with non-privileged roles.
-    if not is_admin and body.role not in INVITE_ALLOWED_ROLES:
+    # may only create users with non-privileged roles. The default role counts
+    # as one: every self-registered or SSO-provisioned account already gets
+    # it, and a wildcard role can never be made the default (``roles.py``).
+    delegated_roles = INVITE_ALLOWED_ROLES | {default_role}
+    if not is_admin and role_key not in delegated_roles:
         raise HTTPException(
             403,
-            f"Inviting users with role '{body.role}' requires admin.users. "
-            f"Allowed delegated roles: {sorted(INVITE_ALLOWED_ROLES)}",
+            f"Inviting users with role '{role_key}' requires admin.users. "
+            f"Allowed delegated roles: {sorted(delegated_roles)}",
         )
 
     email = body.email.lower().strip()
@@ -754,7 +854,7 @@ async def create_user(
         email=email,
         display_name=body.display_name,
         password_hash=pw_hash,
-        role=body.role,
+        role=role_key,
         auth_provider=auth_provider,
         password_setup_token=setup_token,
     )
@@ -772,7 +872,7 @@ async def create_user(
     if body.send_email:
         sso_inv = SsoInvitation(
             email=email,
-            role=body.role,
+            role=role_key,
             invited_by=current_user.id,
         )
         db.add(sso_inv)
@@ -787,7 +887,7 @@ async def create_user(
         subject_email=email,
         target=_user_target(u),
         context={
-            "role": await _role_label(db, body.role),
+            "role": await _role_label(db, role_key),
             "auth_provider": auth_provider,
             "invited": body.send_email,
         },
@@ -799,7 +899,7 @@ async def create_user(
     # committed above, so we don't roll back on email failure — instead
     # we surface the SMTP error in the response so the admin can see it
     # and re-send (e.g. via the test-email endpoint after fixing creds).
-    response = _user_response(u)
+    response = _RoleLock.from_sso(sso_cfg).response(u)
     if body.send_email:
         from app.services.email_service import _get_app_title, send_notification_email
 
@@ -892,10 +992,18 @@ async def update_user(
         if not set(data.keys()).issubset(allowed):
             raise HTTPException(403, "Non-admin can only update display_name, password, and locale")
 
+    lock = await _RoleLock.load(db)
     if "role" in data:
         role_result = await db.execute(select(Role).where(Role.key == data["role"]))
         if not role_result.scalar_one_or_none():
             raise HTTPException(400, f"Unknown role '{data['role']}'")
+        # A role a directory role map sets is refused when it would change, judged
+        # on the account as this edit leaves it (the same PATCH may switch
+        # ``auth_provider``). The edit dialog re-sends the role unchanged, which
+        # stays allowed.
+        provider_after = data.get("auth_provider", u.auth_provider)
+        if data["role"] != u.role and lock.managed(provider_after):
+            raise HTTPException(400, ROLE_MANAGED_DETAIL)
         # Self-demotion guard, checked before the last-admin count so the more
         # specific message wins. An admin who drops their own role loses the
         # admin UI in the same request, and only another admin can give it back
@@ -909,12 +1017,12 @@ async def update_user(
                 "Ask another administrator to change it for you.",
             )
         # Prevent last admin from losing admin role
-        if u.role == "admin" and data["role"] != "admin":
-            admin_count = await db.execute(
-                select(func.count(User.id)).where(User.role == "admin", User.is_active == True)  # noqa: E712
-            )
-            if (admin_count.scalar() or 0) <= 1:
-                raise HTTPException(400, "Cannot remove the last admin role")
+        if (
+            u.role == "admin"
+            and data["role"] != "admin"
+            and not await _another_admin_remains(db, u)
+        ):
+            raise HTTPException(400, "Cannot remove the last admin role")
 
     # Deactivating yourself signs you out of administration exactly like a
     # self-demotion does, so it is refused on the same grounds. Role-independent
@@ -922,6 +1030,15 @@ async def update_user(
     # holders can reach this field at all (non-admin self-updates 403 above).
     if is_self and data.get("is_active") is False:
         raise HTTPException(400, "Cannot deactivate your own account.")
+    # The last active admin stays active: the floor the role change above and
+    # the delete below hold, and the one the bulk change holds.
+    if (
+        data.get("is_active") is False
+        and u.is_active
+        and u.role == "admin"
+        and not await _another_admin_remains(db, u)
+    ):
+        raise HTTPException(400, "Cannot deactivate the last active admin")
 
     if "email" in data:
         existing = await db.execute(
@@ -931,8 +1048,11 @@ async def update_user(
             raise HTTPException(409, "A user with this email already exists")
 
     if "locale" in data:
-        if data["locale"] not in SUPPORTED_LOCALES:
-            raise HTTPException(400, f"Unsupported locale '{data['locale']}'")
+        # A built-in locale, or a custom language an admin added and enabled.
+        locale = data["locale"]
+        built_in = locale in SUPPORTED_LOCALES
+        if not built_in and not await custom_locale_store.is_enabled_code(db, locale):
+            raise HTTPException(400, f"Unsupported locale '{locale}'")
 
     if "auth_provider" in data:
         new_provider = data.pop("auth_provider")
@@ -992,7 +1112,7 @@ async def update_user(
             changes=changes,
         )
     await db.commit()
-    return _user_response(u)
+    return lock.response(u)
 
 
 @router.post("/{user_id}/unlock")
@@ -1042,7 +1162,7 @@ async def unlock_user(
             changes=changes,
         )
     await db.commit()
-    return _user_response(u)
+    return (await _RoleLock.load(db)).response(u)
 
 
 @router.delete("/{user_id}", status_code=204)
@@ -1061,16 +1181,11 @@ async def delete_user(
     if not u:
         raise HTTPException(404, "User not found")
 
-    # Prevent removing the last active admin so the instance stays manageable.
-    if u.role == "admin":
-        admin_count = await db.execute(
-            select(func.count(User.id)).where(
-                User.role == "admin",
-                User.is_active == True,  # noqa: E712
-            )
-        )
-        if (admin_count.scalar() or 0) <= 1:
+    # Prevent removing the last admin so the instance stays manageable.
+    if u.role == "admin" and not await _another_admin_remains(db, u):
+        if u.is_active:
             raise HTTPException(400, "Cannot delete the last active admin")
+        raise HTTPException(400, "Cannot delete the last admin user")
 
     # Hard delete. Migration 070 added ON DELETE SET NULL on author / owner /
     # assignee FKs and ON DELETE CASCADE was already in place for the
@@ -1090,6 +1205,9 @@ async def delete_user(
             "display_name": u.display_name,
         },
     )
+    # Stakeholder rows go first, explicitly: an event on each card and a
+    # re-score, where the cascade would drop them and leave the score standing.
+    await stakeholder_service.remove_user_assignments(db, [u], actor_id=current_user.id)
     await db.execute(delete(SsoInvitation).where(SsoInvitation.email == u.email))
     await db.delete(u)
     await db.commit()

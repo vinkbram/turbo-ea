@@ -33,22 +33,32 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.dashboard import Dashboard
 from app.models.role import Role
 from app.services import audit_changes
+from app.services.dashboard_calendar import calendar_query_problem
 from app.services.dashboard_defaults import (
     CHART_KINDS,
     DEFAULT_DASHBOARDS,
     GRID_COLUMNS,
+    INVENTORY_VIEWS_DEFAULT_CONFIG,
+    INVENTORY_VIEWS_FILTERS,
     KPI_PRESETS,
     LEADERBOARD_DEFAULT_CONFIG,
     LEADERBOARD_MAX_ROWS,
     LEADERBOARD_MIN_CARDS,
     LEADERBOARD_RANKINGS,
     SERIES_SHAPES,
+    SOURCE_EXCLUDED_CHARTS,
     SOURCE_SERIES,
-    TWO_DIMENSION_CHARTS,
     WIDGET_TYPES,
     default_widgets,
 )
-from app.services.dashboard_query import DashboardQuery, query_problem
+from app.services.dashboard_places import places_problem
+from app.services.dashboard_points import points_problem
+from app.services.dashboard_query import (
+    DashboardQuery,
+    DashboardQueryError,
+    query_problem,
+    resolve_query,
+)
 
 MAX_WIDGETS = 60
 MAX_CONFIG_CHARS = 4000
@@ -64,6 +74,8 @@ KPI_FORMATS = ("number", "percent")
 # What a query KPI shows under its value: its share of the unnarrowed count,
 # or that count itself ("of 120") — both read ``base`` from ``/dashboards/kpi``.
 KPI_SECONDARY = ("share_of_total", "base_count")
+# A bubble's ``y_field`` / ``size_field``: a measure key, as ``metric_field``.
+MEASURE_KEY_MAX = 100
 
 
 class DashboardError(Exception):
@@ -198,6 +210,43 @@ def _show_values_problem(config: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _measure_key(value: Any) -> bool:
+    """A non-empty string a ``metric_field`` could hold."""
+    return isinstance(value, str) and 0 < len(value) <= MEASURE_KEY_MAX
+
+
+def _bubble_problem(config: Mapping[str, Any]) -> str | None:
+    """A bubble places cards on two measures: the query's own (``x``) and
+    ``y_field``, with an optional ``size_field`` — and its query must be one
+    ``/dashboards/points`` answers (``points_problem``). Called once the query
+    itself is valid."""
+    y = config.get("y_field")
+    if not _measure_key(y):
+        return "bubble_needs_two_measures"
+    size = config.get("size_field")
+    if size is not None and not _measure_key(size):
+        return "invalid_size_field"
+    return points_problem(DashboardQuery.model_validate(config["query"]), y, size)
+
+
+def _map_problem(config: Mapping[str, Any]) -> str | None:
+    """A map places cards by ``location_field`` (a text field), sized by the
+    optional ``size_field`` and kept to the cards ``beneath`` one parent,
+    named by name or path — never by id — and its query must be one
+    ``/dashboards/places`` answers (``places_problem``). Called once the
+    query itself is valid."""
+    location = config.get("location_field")
+    if not _measure_key(location):
+        return "map_needs_location_field"
+    size = config.get("size_field")
+    if size is not None and not _measure_key(size):
+        return "invalid_size_field"
+    beneath = config.get("beneath")
+    if beneath is not None and not isinstance(beneath, str):
+        return "places_invalid_beneath"
+    return places_problem(DashboardQuery.model_validate(config["query"]), location, size, beneath)
+
+
 def _chart_problem(config: Mapping[str, Any]) -> str | None:
     """A chart draws a ``query`` or a module ``source`` series — exactly one."""
     if ("query" in config) == ("source" in config):
@@ -206,7 +255,7 @@ def _chart_problem(config: Mapping[str, Any]) -> str | None:
     if "source" in config:
         if chart not in CHART_KINDS:
             return "unknown_chart"
-        if chart in TWO_DIMENSION_CHARTS:
+        if chart in SOURCE_EXCLUDED_CHARTS:
             return "source_chart_kind"
         problem = _source_problem(config, "single" if chart == "gauge" else "keyed")
         return (
@@ -221,6 +270,18 @@ def _chart_problem(config: Mapping[str, Any]) -> str | None:
     if chart not in CHART_KINDS:
         return "unknown_chart"
     query = config["query"]
+    if chart == "bubble":
+        problem = _bubble_problem(config)
+        if problem:
+            return problem
+    if chart == "calendar":
+        problem = calendar_query_problem(DashboardQuery.model_validate(query))
+        if problem:
+            return problem
+    if chart == "map":
+        problem = _map_problem(config)
+        if problem:
+            return problem
     if (chart == "sankey") != bool(query.get("relation_type")):
         return "sankey_needs_relation_type"
     two_dimensions = bool(query.get("group_by") and query.get("group_by_2"))
@@ -228,6 +289,8 @@ def _chart_problem(config: Mapping[str, Any]) -> str | None:
         return "heatmap_needs_two_dimensions"
     if chart == "stacked_column" and not two_dimensions:
         return "stacked_column_needs_two_dimensions"
+    if chart == "stacked_bar" and not two_dimensions:
+        return "stacked_bar_needs_two_dimensions"
     if "drill" in config and not isinstance(config["drill"], bool):
         return "invalid_drill"
     return _max_problem(config) or _gauge_problem(config) or _show_values_problem(config)
@@ -293,6 +356,20 @@ def _leaderboard_problem(config: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _inventory_views_problem(config: Mapping[str, Any]) -> str | None:
+    """The inventory views list takes ``filter`` (one of
+    ``INVENTORY_VIEWS_FILTERS``) and ``query_only`` (a bool), both optional,
+    and nothing else."""
+    defaults = INVENTORY_VIEWS_DEFAULT_CONFIG
+    if set(config) - set(defaults):
+        return "inventory_views_unknown_key"
+    if config.get("filter", defaults["filter"]) not in INVENTORY_VIEWS_FILTERS:
+        return "inventory_views_filter"
+    if not isinstance(config.get("query_only", defaults["query_only"]), bool):
+        return "inventory_views_query_only"
+    return None
+
+
 def widget_config_problem(widget_type: str, config: Any) -> str | None:
     """The first rule a widget's ``config`` breaks, or ``None``."""
     if widget_type not in WIDGET_TYPES:
@@ -311,6 +388,8 @@ def widget_config_problem(widget_type: str, config: Any) -> str | None:
         return _recent_activity_problem(config)
     if widget_type == "quality_leaderboard":
         return _leaderboard_problem(config)
+    if widget_type == "inventory_views":
+        return _inventory_views_problem(config)
     return None
 
 
@@ -416,16 +495,45 @@ async def seeded_access(db: AsyncSession, spec: Mapping[str, Any]) -> list[str]:
     permission = spec.get("access_permission")
     if not permission:
         return []
-    rows = (
+    rows: Sequence[Sequence[Any]] = (
         await db.execute(select(Role.key, Role.permissions, Role.is_archived, Role.sort_order))
     ).all()
     return roles_holding(permission, [tuple(r) for r in rows])
 
 
+async def query_resolves(db: AsyncSession, raw: Any) -> bool:
+    """Whether a stored widget ``query`` still resolves against the metamodel
+    (its card type, fields and relation types exist and are not hidden)."""
+    try:
+        await resolve_query(db, DashboardQuery.model_validate(raw))
+    except (ValidationError, DashboardQueryError):
+        return False
+    return True
+
+
+async def resolvable_widgets(
+    db: AsyncSession, widgets: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    """``widgets`` without the ones whose ``config.query`` no longer resolves —
+    a default naming a card type or field the install has hidden or removed
+    (the TIME model donut without Application's ``timeModel``) is left out
+    rather than seeded as a broken tile. A widget with no query is kept."""
+    kept: list[dict[str, Any]] = []
+    for widget in widgets:
+        query = (widget.get("config") or {}).get("query")
+        if isinstance(query, dict) and not await query_resolves(db, query):
+            continue
+        kept.append(dict(widget))
+    return kept
+
+
 async def seed_dashboards(db: AsyncSession) -> list[str]:
     """Insert the built-in dashboards the table lacks. Insert-only — a default
     already there keeps whatever an admin made of it — and keyed on ``key``.
-    Returns the keys inserted. Flushes, never commits."""
+    Returns the keys inserted. Flushes, never commits. A default widget whose
+    query does not resolve on this install is left out (``resolvable_widgets``):
+    ``seed_metamodel`` calls this after it has added and flushed the card
+    types, so the built-in metamodel is visible here."""
     from app.services.seed import DASHBOARD_NAMES
 
     existing = set((await db.execute(select(Dashboard.key))).scalars().all())
@@ -446,7 +554,7 @@ async def seed_dashboards(db: AsyncSession) -> list[str]:
                 is_hidden=False,
                 sort_order=spec["sort_order"],
                 allowed_roles=await seeded_access(db, spec),
-                widgets=default_widgets(key),
+                widgets=await resolvable_widgets(db, default_widgets(key) or []),
             )
         )
         inserted.append(key)

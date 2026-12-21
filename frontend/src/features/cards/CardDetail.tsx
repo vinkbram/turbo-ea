@@ -19,6 +19,7 @@ import TextField from "@mui/material/TextField";
 import Tooltip from "@mui/material/Tooltip";
 import useMediaQuery from "@mui/material/useMediaQuery";
 import { alpha, useTheme } from "@mui/material/styles";
+import type { SxProps, Theme } from "@mui/material/styles";
 import { useTranslation } from "react-i18next";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import CardLogoMenu from "@/components/CardLogoMenu";
@@ -26,14 +27,20 @@ import CardLogoAvatar from "@/components/CardLogoAvatar";
 import ApprovalStatusBadge from "@/components/ApprovalStatusBadge";
 import LifecycleBadge from "@/components/LifecycleBadge";
 import AiSuggestPanel, { type AiApplyPayload } from "@/components/AiSuggestPanel";
+import { applyAiSuggestion } from "@/features/cards/applyAiSuggestion";
+import { hiddenFieldKeys } from "@/features/cards/sectionConfig";
 import ArchiveDeleteDialog from "@/features/cards/ArchiveDeleteDialog";
 import RestoreDialog from "@/features/cards/RestoreDialog";
 import { useMetamodel } from "@/hooks/useMetamodel";
 import { usePageSubject } from "@/hooks/usePageTitle";
 import { useCardSubtypeLabel } from "@/hooks/useCardSubtypeLabel";
-import { useTypeLabel, useSubtypeLabel, useRelationLabel } from "@/hooks/useResolveLabel";
+import { useTypeLabel, useSubtypeLabel } from "@/hooks/useResolveLabel";
 import { useAiStatus, aiSuggestEnabledFor } from "@/hooks/useAiStatus";
 import { useArchiveRetentionDays } from "@/hooks/useArchiveRetentionDays";
+import { useApiQuery } from "@/hooks/useApiQuery";
+import { useReadableColor } from "@/hooks/useReadableColor";
+import { parseApprovalBlock } from "@/lib/approvalBlock";
+import { useApprovalReasons } from "@/features/cards/approvalReasons";
 import { api, ApiError } from "@/api/client";
 import { CardIdPill, DataQualityPill } from "@/features/cards/sections";
 import type { DataQualityJumpTarget } from "@/features/cards/dataQualityJump";
@@ -43,10 +50,15 @@ import {
   StickyScoreBar,
 } from "@/features/cards/gamification/StickyScoreBar";
 import { useHeaderOffscreen } from "@/features/cards/gamification/useHeaderOffscreen";
-import { useSaveOrigin, useScoreGain } from "@/features/cards/gamification/useScoreGain";
+import {
+  isLiveCardUpdate,
+  useSaveOrigin,
+  useScoreGain,
+} from "@/features/cards/gamification/useScoreGain";
 import { DataQualityBreakdownHost } from "@/features/cards/sections/DataQualityBreakdownHost";
 import { DATA_QUALITY_PANEL_WIDTH } from "@/features/cards/sections/DataQualityBreakdownPanel";
 import { useDataQualityPanelOpen } from "@/lib/dataQualityPanel";
+import { PPM_ACTUAL_FIELD, PPM_BUDGET_FIELD } from "@/lib/ppmCostFields";
 import {
   SECTION_SCROLL_MARGIN_TOP,
   SECTION_SCROLL_MARGIN_VAR,
@@ -56,11 +68,14 @@ import OriginChip from "@/components/OriginChip";
 import CardDetailContent from "@/features/cards/CardDetailContent";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 import type {
+  ApprovalBlockers,
+  ApprovalReadiness,
   Card,
   CardEffectivePermissions,
   AiSuggestResponse,
+  LiveCardUpdates,
 } from "@/types";
-import { brand, DASHBOARD_KPI_COLORS, SEVERITY_COLORS, WARNING_STRONG_COLOR } from "@/theme/tokens";
+import { FAVORITE_COLOR, SEVERITY_COLORS, WARNING_STRONG_COLOR } from "@/theme/tokens";
 
 // ── Default permissions (allow everything until loaded) ─────────
 const DEFAULT_PERMISSIONS: CardEffectivePermissions["effective"] = {
@@ -82,21 +97,34 @@ const DEFAULT_PERMISSIONS: CardEffectivePermissions["effective"] = {
   can_view_costs: true,
 };
 
+// Stryker disable all: static layout styles, jsdom has no layout
+const SX = {
+  skippedAlert: { mb: 2 },
+} satisfies Record<string, SxProps<Theme>>;
+// Stryker restore all
+
 // ── Main Detail Page ────────────────────────────────────────────
 export default function CardDetail() {
   const { t } = useTranslation(["cards", "common", "validation"]);
+  const { i18n } = useTranslation();
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const theme = useTheme();
+  const readable = useReadableColor();
   const isMobile = useMediaQuery(theme.breakpoints.down("sm"));
-  const { getType, relationTypes } = useMetamodel();
+  const { getType } = useMetamodel();
   const { archiveRetentionDays } = useArchiveRetentionDays();
   const typeLabel = useTypeLabel();
   const stLabel = useSubtypeLabel();
-  const relLabel = useRelationLabel();
   const resolveSubtypeLabel = useCardSubtypeLabel();
   const [card, setCard] = useState<Card | null>(null);
+  // The card content's live-update handle: every write of the card this page
+  // makes and stores goes through `ownWrite`, so a live re-read in flight can
+  // never land after it with the card as it was before.
+  const liveRef = useRef<LiveCardUpdates | null>(null);
+  const ownWrite = <T,>(write: () => Promise<T>): Promise<T> =>
+    liveRef.current ? liveRef.current.ownWrite(write) : write();
   // Browser tab title; falls back to the route's «Card» label while loading,
   // and follows an inline rename without a reload.
   usePageSubject(card?.name);
@@ -113,6 +141,11 @@ export default function CardDetail() {
     nonce: number;
   } | null>(null);
   const jumpNonce = useRef(0);
+  // Bumped on every switch to another card: an AI request that settles after
+  // the switch must not write that card's state over the new one. A counter,
+  // not an id comparison — the route may spell the UUID differently (upper
+  // case, no hyphens) from the canonical id the server returns.
+  const aiEpochRef = useRef(0);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [restoreDialogOpen, setRestoreDialogOpen] = useState(false);
   const [actionsMenuAnchor, setActionsMenuAnchor] = useState<HTMLElement | null>(null);
@@ -180,20 +213,48 @@ export default function CardDetail() {
   const [aiResponse, setAiResponse] = useState<AiSuggestResponse | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState("");
+  // The description of an applied suggestion was saved but the card type
+  // refused the other suggested values: the server's reason, shown once.
+  const [aiSkippedReason, setAiSkippedReason] = useState("");
   // Any other failed approve / reject / reset — the badge fires the action and
   // forgets it, so a failure nobody catches here would be shown to no one.
   const [approvalError, setApprovalError] = useState("");
-  const [approvalBlock, setApprovalBlock] = useState<{
-    missing_relations: { key: string; label: string; side: "source" | "target"; other_type_key: string }[];
-    missing_tag_groups: { id: string; name: string }[];
-  } | null>(null);
+  const [approvalBlock, setApprovalBlock] = useState<ApprovalBlockers | null>(null);
+  // What blocks approval before the click (#1494): asked afresh every time
+  // the approval menu opens, and tied to the card it was asked on, because
+  // this page stays mounted when the route moves to another card. Never on an
+  // approved card: it stays approved, and the requirements apply only at the
+  // moment of approving, so listing what it lacks would read as a doubt.
+  const [readinessAsk, setReadinessAsk] = useState<{ cardId: string; nonce: number } | null>(
+    null,
+  );
+  const readinessArmed =
+    !!card &&
+    card.approval_status !== "APPROVED" &&
+    readinessAsk?.cardId === card.id &&
+    perms.can_approval_status;
+  const readinessQuery = useApiQuery<ApprovalReadiness>(
+    readinessArmed ? `/cards/${card.id}/approval-readiness` : null,
+    { refetchKey: readinessAsk?.nonce, keepPreviousData: false },
+  );
+  // Only an answer for this card counts; while it loads, or if it failed,
+  // Approve stays enabled and the server decides.
+  const readiness = readinessArmed ? readinessQuery.data : undefined;
+  const approvalReasons = useApprovalReasons(card?.type);
 
   // Gamified data quality (admin toggle): the gain (or loss) each save plays,
   // flying between the section it came from and the score, and the sticky
   // score bar shown while the header row is scrolled away.
   const gamification = useGamificationEnabled();
   const [saveOrigin, reportSaveOrigin] = useSaveOrigin();
-  const scoreGain = useScoreGain(card?.id, card?.data_quality, gamification, saveOrigin);
+  // A live re-read (somebody else changed the card) moves the baseline silently.
+  const scoreGain = useScoreGain(
+    card?.id,
+    card?.data_quality,
+    gamification,
+    saveOrigin,
+    isLiveCardUpdate(card),
+  );
   const [headerEl, setHeaderEl] = useState<HTMLElement | null>(null);
   const headerOffscreen = useHeaderOffscreen(gamification ? headerEl : null);
   const barOpen = headerOffscreen;
@@ -253,6 +314,12 @@ export default function CardDetail() {
     setApprovalBlock(null);
     setSubtypeError("");
     setLogoError("");
+    // A suggestion, its failure or its warning belonged to the previous card.
+    aiEpochRef.current += 1;
+    setAiResponse(null);
+    setAiError("");
+    setAiLoading(false);
+    setAiSkippedReason("");
     // Read tab from URL search params: a tab key (?tab=resources) or, for
     // older links, an index (?tab=1&subtab=1). CardDetailContent resolves it.
     const urlTab = searchParams.get("tab");
@@ -336,8 +403,8 @@ export default function CardDetail() {
 
   const ppmAutoFieldKeys = useMemo(() => {
     const keys: string[] = [];
-    if (ppmHasBudget) keys.push("costBudget");
-    if (ppmHasCosts) keys.push("costActual");
+    if (ppmHasBudget) keys.push(PPM_BUDGET_FIELD);
+    if (ppmHasCosts) keys.push(PPM_ACTUAL_FIELD);
     return keys;
   }, [ppmHasBudget, ppmHasCosts]);
 
@@ -350,6 +417,9 @@ export default function CardDetail() {
     );
 
   const typeConfig = getType(card.type);
+  // The type colour written as text on the page: lifted in the dark theme,
+  // where a deep one (Business Capability navy) sinks into the paper.
+  const typeAccent = typeConfig?.color ? readable(typeConfig.color) : "text.secondary";
 
   const subtypeLabel = resolveSubtypeLabel(card.type, card.subtype);
   const hasSubtypes = !!(typeConfig?.subtypes && typeConfig.subtypes.length > 0);
@@ -359,32 +429,24 @@ export default function CardDetail() {
 
   const handleApprovalAction = async (action: "approve" | "reject" | "reset") => {
     try {
-      await api.post(`/cards/${card.id}/approval-status?action=${action}`);
+      await ownWrite(() => api.post(`/cards/${card.id}/approval-status?action=${action}`));
       const newStatus =
         action === "approve"
           ? "APPROVED"
           : action === "reject"
             ? "REJECTED"
             : "DRAFT";
-      setCard({ ...card, approval_status: newStatus });
+      // Functional: a live re-read may have replaced the card meanwhile.
+      setCard((prev) => (prev ? { ...prev, approval_status: newStatus } : prev));
       setApprovalBlock(null);
       setApprovalError("");
+      // The answer was for the status before; the next open asks again.
+      setReadinessAsk(null);
     } catch (err) {
-      if (
-        err instanceof ApiError &&
-        err.status === 400 &&
-        typeof err.detail === "object" &&
-        err.detail !== null &&
-        (err.detail as { code?: string }).code === "approval_blocked_mandatory_missing"
-      ) {
-        const detail = err.detail as {
-          missing_relations: { key: string; label: string; side: "source" | "target"; other_type_key: string }[];
-          missing_tag_groups: { id: string; name: string }[];
-        };
-        setApprovalBlock({
-          missing_relations: detail.missing_relations,
-          missing_tag_groups: detail.missing_tag_groups,
-        });
+      const blockers =
+        err instanceof ApiError && err.status === 400 ? parseApprovalBlock(err.detail) : null;
+      if (blockers) {
+        setApprovalBlock(blockers);
         setApprovalError("");
         return;
       }
@@ -433,10 +495,12 @@ export default function CardDetail() {
     setNameSaving(true);
     setNameError(null);
     try {
-      const updated = await api.patch<Card>(`/cards/${card.id}`, {
-        name: trimmed,
-        alias,
-      });
+      const updated = await ownWrite(() =>
+        api.patch<Card>(`/cards/${card.id}`, {
+          name: trimmed,
+          alias,
+        }),
+      );
       setCard(updated);
       setEditingName(false);
     } catch (err) {
@@ -456,9 +520,11 @@ export default function CardDetail() {
     setSubtypeSaving(true);
     setSubtypeError("");
     try {
-      const updated = await api.patch<Card>(`/cards/${card.id}`, {
-        subtype: next,
-      });
+      const updated = await ownWrite(() =>
+        api.patch<Card>(`/cards/${card.id}`, {
+          subtype: next,
+        }),
+      );
       setCard(updated);
     } catch (err) {
       setSubtypeError(err instanceof Error ? err.message : t("common:errors.generic"));
@@ -473,7 +539,7 @@ export default function CardDetail() {
     // The dialog already issued the API call; just refresh the card.
     setArchiveDialogOpen(false);
     try {
-      const refreshed = await api.get<Card>(`/cards/${card.id}`);
+      const refreshed = await ownWrite(() => api.get<Card>(`/cards/${card.id}`));
       setCard(refreshed);
     } catch {
       navigate("/inventory");
@@ -482,6 +548,8 @@ export default function CardDetail() {
 
   const handleRestoreConfirmed = (primary: Card) => {
     setRestoreDialogOpen(false);
+    // The dialog wrote it: a live re-read in flight read the card before.
+    liveRef.current?.supersede();
     setCard(primary);
   };
 
@@ -494,32 +562,34 @@ export default function CardDetail() {
   const aiEnabled = aiSuggestEnabledFor(aiStatus, card.type);
 
   const handleAiSuggest = async () => {
+    const epoch = aiEpochRef.current;
     setAiError("");
     setAiResponse(null);
+    setAiSkippedReason("");
     setAiLoading(true);
     try {
       const res = await api.post<AiSuggestResponse>("/ai/suggest", {
         type_key: card.type,
         subtype: card.subtype || undefined,
         name: card.name,
+        locale: i18n.language,
       });
-      setAiResponse(res);
+      if (aiEpochRef.current === epoch) setAiResponse(res);
     } catch (e: unknown) {
-      setAiError(e instanceof Error ? e.message : String(e));
+      if (aiEpochRef.current === epoch) setAiError(e instanceof Error ? e.message : String(e));
     } finally {
-      setAiLoading(false);
+      if (aiEpochRef.current === epoch) setAiLoading(false);
     }
   };
 
+  // A rejection propagates to the panel, which shows it and stays open.
   const handleAiApply = async (payload: AiApplyPayload) => {
-    const patch: Record<string, unknown> = {};
-    if (payload.description) patch.description = payload.description;
-    if (payload.fields) {
-      patch.attributes = { ...(card.attributes ?? {}), ...payload.fields };
-    }
-    const updated = await api.patch<Card>(`/cards/${card.id}`, patch);
-    setCard(updated);
+    const epoch = aiEpochRef.current;
+    const result = await ownWrite(() => applyAiSuggestion(card, payload));
+    if (aiEpochRef.current !== epoch) return;
+    setCard(result.card);
     setAiResponse(null);
+    setAiSkippedReason(result.skippedFields ? result.reason : "");
   };
 
   // archiveRetentionDays === 0 means "keep indefinitely" — no purge countdown.
@@ -536,6 +606,28 @@ export default function CardDetail() {
   // the breakdown panel and drawer.
   const jumpTo = (target: DataQualityJumpTarget) =>
     setFocusTarget({ cardId: card.id, target, nonce: ++jumpNonce.current });
+
+  // Approve is disabled, with its reasons in the menu, only on a definite
+  // "no" from the server for this card.
+  const blockedReasons =
+    readiness && !readiness.can_approve
+      ? approvalReasons(readiness.blockers).map((r) => {
+          const jump = r.jump;
+          return {
+            key: r.key,
+            label: r.label,
+            // The score shortfall opens the breakdown; a reason with nowhere to
+            // go (a mandatory Subtype, set from the header chip) only closes
+            // the menu.
+            onClick: jump
+              ? () => jumpTo(jump)
+              : r.key === "data_quality"
+                ? openBreakdown
+                : undefined,
+          };
+        })
+      : undefined;
+  const shownBlock = approvalBlock ? approvalReasons(approvalBlock) : [];
 
   return (
     // The frame keeps the docked breakdown panel's width free, so the page
@@ -707,7 +799,7 @@ export default function CardDetail() {
             <Box sx={{ display: "flex", alignItems: "center", gap: 0.75, flexWrap: "wrap", rowGap: 0.5 }}>
               <Typography
                 variant="body2"
-                sx={{ color: typeConfig?.color || "text.secondary" }}
+                sx={{ color: typeAccent }}
               >
                 {typeLabel(typeConfig) || card.type}
               </Typography>
@@ -716,7 +808,7 @@ export default function CardDetail() {
                   <Typography
                     variant="body2"
                     aria-hidden
-                    sx={{ color: typeConfig?.color || "text.secondary", opacity: 0.7 }}
+                    sx={{ color: typeAccent, opacity: 0.7 }}
                   >
                     ·
                   </Typography>
@@ -737,7 +829,7 @@ export default function CardDetail() {
                             cursor: "pointer",
                             p: 0,
                             font: "inherit",
-                            color: typeConfig?.color || "text.secondary",
+                            color: typeAccent,
                             "&:hover": { opacity: 0.8 },
                           }}
                         >
@@ -773,7 +865,7 @@ export default function CardDetail() {
                     subtypeLabel && (
                       <Typography
                         variant="body2"
-                        sx={{ color: typeConfig?.color || "text.secondary" }}
+                        sx={{ color: typeAccent }}
                       >
                         {subtypeLabel}
                       </Typography>
@@ -809,6 +901,13 @@ export default function CardDetail() {
               status={card.approval_status}
               canChange={perms.can_approval_status}
               onAction={handleApprovalAction}
+              onMenuOpen={() =>
+                // Stryker disable next-line ArithmeticOperator: the nonce only has to differ from the last one, so counting down re-runs the readiness query identically
+                setReadinessAsk((prev) => ({ cardId: card.id, nonce: (prev?.nonce ?? 0) + 1 }))
+              }
+              approveDisabled={!!blockedReasons}
+              blockedReasons={blockedReasons}
+              onMoreReasons={() => readiness && setApprovalBlock(readiness.blockers)}
             />
             <Tooltip title={t("detail.actions.moreActions")}>
               <IconButton
@@ -866,7 +965,7 @@ export default function CardDetail() {
                   <MaterialSymbol
                     icon="cards_star"
                     size={20}
-                    color={isFavorite ? DASHBOARD_KPI_COLORS.favorites : theme.palette.grey[400]}
+                    color={isFavorite ? FAVORITE_COLOR : theme.palette.grey[400]}
                   />
                 </ListItemIcon>
                 <ListItemText>
@@ -887,7 +986,7 @@ export default function CardDetail() {
                     <MaterialSymbol
                       icon={isObserver ? "visibility" : "visibility_off"}
                       size={20}
-                      color={isObserver ? brand.primary : theme.palette.grey[400]}
+                      color={isObserver ? theme.palette.primary.main : theme.palette.grey[400]}
                     />
                   </ListItemIcon>
                   <ListItemText>
@@ -956,6 +1055,7 @@ export default function CardDetail() {
           onClose={() => setLogoMenuAnchor(null)}
           onChanged={(_id, logoUpdatedAt) => {
             setLogoError("");
+            liveRef.current?.supersede();
             setCard((prev) => (prev ? { ...prev, logo_updated_at: logoUpdatedAt } : prev));
           }}
           onNotify={setSnack}
@@ -974,6 +1074,8 @@ export default function CardDetail() {
           key={card.id}
           card={card}
           perms={perms}
+          pauseLiveUpdates={editingName}
+          liveUpdatesRef={liveRef}
           onCardUpdate={setCard}
           onSaveOrigin={reportSaveOrigin}
           onDirtyChange={setSectionsDirty}
@@ -1039,8 +1141,8 @@ export default function CardDetail() {
                 </Alert>
               )}
 
-              {/* Approval blocked: missing mandatory items */}
-              {approvalBlock && (approvalBlock.missing_relations.length > 0 || approvalBlock.missing_tag_groups.length > 0) && (
+              {/* Approval blocked: what the server says stands in the way */}
+              {shownBlock.length > 0 && (
                 <Alert
                   severity="warning"
                   sx={{ mb: 2 }}
@@ -1050,26 +1152,17 @@ export default function CardDetail() {
                     {t("approval.blockedTitle")}
                   </Typography>
                   <Box component="ul" sx={{ m: 0, pl: 2 }}>
-                    {approvalBlock.missing_relations.map((r) => (
-                      <li key={`rel-${r.key}-${r.side}`}>
-                        {t("approval.missingRelation", {
-                          // The backend's verb is the untranslated label; the
-                          // metamodel's type says it in the user's language.
-                          label:
-                            relLabel(
-                              relationTypes.find((rt) => rt.key === r.key),
-                              r.side === "target",
-                            ) || r.label,
-                          otherType: typeLabel(getType(r.other_type_key)) || r.other_type_key,
-                        })}
-                      </li>
-                    ))}
-                    {approvalBlock.missing_tag_groups.map((g) => (
-                      <li key={`tag-${g.id}`}>
-                        {t("approval.missingTagGroup", { name: g.name })}
-                      </li>
+                    {shownBlock.map((r) => (
+                      <li key={r.key}>{r.label}</li>
                     ))}
                   </Box>
+                </Alert>
+              )}
+
+              {/* AI suggestion applied without the values the card type refused */}
+              {aiSkippedReason && (
+                <Alert severity="warning" sx={SX.skippedAlert} onClose={() => setAiSkippedReason("")}>
+                  {t("common:ai.fieldsSkipped", { reason: aiSkippedReason })}
                 </Alert>
               )}
 
@@ -1085,6 +1178,7 @@ export default function CardDetail() {
                     setAiError("");
                   }}
                   fieldsSchema={typeConfig?.fields_schema}
+                  hiddenFields={hiddenFieldKeys(typeConfig?.subtypes, card.subtype, {}, [])}
                 />
               )}
             </>

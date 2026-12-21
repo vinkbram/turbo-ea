@@ -50,14 +50,15 @@ La barra laterale sinistra rispecchia la griglia dell'Inventario. Filtri, ordina
 | **Schede archiviate** | **Tutte** (predefinito), solo **Attive** oppure solo **Archiviate** |
 | **Data di aggiunta** | Un intervallo da/a inclusivo |
 
-Il tab **Colonne** della barra laterale mostra e nasconde le colonne della griglia. I vostri filtri, la scelta delle colonne, la larghezza della barra laterale e la dimensione della pagina vengono ricordati nel browser.
+La scheda **Colonne** della barra laterale mostra e nasconde le colonne della griglia, e il suo **Ripristina** → **Reimposta larghezze** riporta alla larghezza predefinita ogni colonna ridimensionata. I vostri filtri, la scelta delle colonne, le larghezze delle colonne, la larghezza della barra laterale e la dimensione della pagina vengono ricordati nel browser, e una cella il cui testo è troncato lo mostra per intero al passaggio del mouse.
 
 !!! tip "Le schede archiviate sono incluse per impostazione predefinita"
     Archiviare una scheda non ne elimina le risorse, e i relativi file continuano a occupare spazio nel database. Per questo sono elencate per impostazione predefinita — altrimenti **Spazio utilizzato** sottostimerebbe il consumo reale. Le righe di una scheda archiviata riportano un chip **Archiviata**.
 
 ## Lavorare con le risorse
 
-- **Scaricare un file** — cliccate sul suo nome, oppure usate il pulsante di download nella colonna Azioni.
+- **Visualizzare l'anteprima di un file** — cliccate sul suo nome, oppure sul pulsante a forma di occhio nella colonna Azioni. Immagini, PDF, file di testo e fogli di calcolo si aprono in una finestra di dialogo; per i formati e i relativi limiti vedere [Anteprima dei file](../guide/card-details.md#file-preview).
+- **Scaricare un file** — usate il pulsante di download nella colonna Azioni, oppure **Scarica** nell'anteprima. Cliccando sul nome di un file che non può essere visualizzato in anteprima, questo viene scaricato.
 - **Aprire un collegamento** — cliccate sul suo nome per aprire l'URL in una nuova scheda del browser.
 - **Andare alla scheda** — cliccate sul nome della scheda per aprirla sul suo tab Risorse.
 - **Eliminare una risorsa** — il pulsante di eliminazione nella colonna Azioni, con una conferma.
@@ -73,14 +74,16 @@ La pagina riutilizza gli stessi permessi del tab Risorse di una scheda — non e
 | Azione | Richiede |
 |--------|----------|
 | Raggiungere il tab | `admin.settings` (si trova dentro Admin → Impostazioni) |
-| Visualizzare l'elenco e le statistiche, e scaricare | `documents.view` |
+| Visualizzare l'elenco, le statistiche, l'anteprima e scaricare | `documents.view` |
 | Eliminare, singolarmente o in blocco | `documents.manage`, **oppure** il permesso a livello di scheda `card.manage_documents` su quella specifica scheda |
 
 L'eliminazione in blocco viene verificata **riga per riga**. Se la vostra selezione include risorse su schede che non potete gestire, quelle righe vengono saltate anziché far fallire l'intera operazione, e un avviso elenca esattamente quali e perché.
 
-## Quando il caricamento di file è disabilitato
+## Quando il caricamento di file è disabilitato {: #when-file-uploads-are-disabled }
 
 Disattivare **Caricamento di file** in **Admin → Impostazioni → Generali** blocca soltanto i nuovi caricamenti. I file esistenti restano elencati qui e rimangono scaricabili ed eliminabili, così potete comunque fare audit e pulizia. Mentre l'interruttore è disattivato, sulla pagina compare un banner informativo.
+
+Lo stesso interruttore nasconde anche i comandi che inseriscono immagini nel testo delle [decisioni](../guide/grc.md#decision-pictures) e dei [SoAW](../guide/delivery.md#soaw-pictures). Le immagini già presenti in un documento restano visibili.
 
 ## Correlati
 

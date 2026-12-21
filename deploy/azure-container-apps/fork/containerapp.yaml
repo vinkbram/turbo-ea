@@ -16,6 +16,10 @@ properties:
   workloadProfileName: Consumption
   configuration:
     activeRevisionsMode: Single
+    # The images on ghcr.io/vinkbram/turbo-ea are public: no registry login,
+    # and no credential to keep. An empty list also removes the GHCR login the
+    # 1.x single-container app carried (its secret is not in the list below).
+    registries: []
     ingress:
       external: true
       targetPort: 8920
@@ -76,13 +80,16 @@ properties:
           - volumeName: data
             mountPath: /app/data
         probes:
-          # Migrations and seeding run before /api/health answers; 10 x 30 s.
+          # Migrations and seeding run before /api/health answers: 30 x 30 s,
+          # the deploy workflow's own 15-minute wait. A jump over many releases
+          # on the burstable Flexible Server (1.70.0 -> 2.247.1 is 70 migrations)
+          # must not be killed half way by its own probe.
           - type: Startup
             httpGet:
               path: /api/health
               port: 8000
             periodSeconds: 30
-            failureThreshold: 10
+            failureThreshold: 30
             timeoutSeconds: 5
           - type: Readiness
             httpGet:
@@ -137,12 +144,13 @@ properties:
           - name: NGINX_MCP_UPSTREAM
             value: http://127.0.0.1:8001
         probes:
+          # Answers once the backend does: the same 15 minutes.
           - type: Startup
             httpGet:
               path: /api/health
               port: 8920
             periodSeconds: 30
-            failureThreshold: 10
+            failureThreshold: 30
           - type: Readiness
             httpGet:
               path: /api/health

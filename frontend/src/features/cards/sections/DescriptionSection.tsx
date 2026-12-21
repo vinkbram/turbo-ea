@@ -20,7 +20,11 @@ import {
   getUrlErrorMsg,
   isEmptyAttrValue,
   isEnforcedRequiredField,
+  requiredFieldState,
+  isWriteLockedField,
+  useFieldHelp,
 } from "@/features/cards/sections/cardDetailUtils";
+import HelpTip from "@/components/HelpTip";
 import Chip from "@mui/material/Chip";
 import { useFieldLabel } from "@/hooks/useResolveLabel";
 import { useSyncedExpanded } from "@/hooks/useSyncedExpanded";
@@ -32,7 +36,6 @@ import {
 } from "@/features/cards/dataQualityJump";
 import { ApiError } from "@/api/client";
 import type { Card, FieldDef } from "@/types";
-import { brand } from "@/theme/tokens";
 
 // ── Section: Description ────────────────────────────────────────
 function DescriptionSection({
@@ -45,6 +48,7 @@ function DescriptionSection({
   onAiSuggest,
   aiBusy = false,
   onDirtyChange,
+  onEditingChange,
   calculatedFieldKeys = [],
   expandOn,
   editOn,
@@ -58,6 +62,13 @@ function DescriptionSection({
   onAiSuggest?: () => void;
   aiBusy?: boolean;
   onDirtyChange?: (dirty: boolean) => void;
+  /**
+   * Notified when edit mode opens (`true`) and closes (`false`), whether or
+   * not anything was typed. Card detail holds a live re-read while any
+   * section is editing: replacing the card under an untouched form would make
+   * its draft differ from the card and arm the leave guard.
+   */
+  onEditingChange?: (editing: boolean) => void;
   /**
    * Keys a calculation writes. Locked exactly as `AttributeSection` locks
    * them: value + "calculated" chip, never an editor, and never counted as a
@@ -73,6 +84,7 @@ function DescriptionSection({
 }) {
   const { t } = useTranslation(["cards", "common", "validation"]);
   const fieldLabel = useFieldLabel();
+  const fieldHelp = useFieldHelp();
   const [expanded, setExpanded] = useSyncedExpanded(initialExpanded, expandOn);
   const [editing, setEditing] = useState(false);
   const [description, setDescription] = useState(card.description || "");
@@ -115,10 +127,17 @@ function DescriptionSection({
     onDirtyChange?.(dirty);
     return () => onDirtyChange?.(false);
   }, [dirty, onDirtyChange]);
+  // Report edit mode (not dirtiness) so card detail can hold a live re-read.
+  useEffect(() => {
+    onEditingChange?.(editing);
+    return () => onEditingChange?.(false);
+  }, [editing, onEditingChange]);
 
   // Per-field validation for extra fields: URL format + the mandatory-field
-  // rule (a required field cannot be left empty when saving this section).
+  // rule (`requiredFieldState`, the API's own): emptying a required field that
+  // has a saved value blocks Save; one already empty only carries a hint (#1451).
   const fieldErrors: Record<string, string> = {};
+  const fieldHints: Record<string, string> = {};
   if (extraFields) {
     for (const f of extraFields) {
       if (f.type === "url") {
@@ -138,12 +157,10 @@ function DescriptionSection({
           }
         }
       }
-      if (
-        isEnforcedRequiredField(f) &&
-        !calculatedFieldKeys.includes(f.key) &&
-        isEmptyAttrValue(attrs[f.key])
-      ) {
-        fieldErrors[f.key] = t("validation:requiredEmpty");
+      if (!calculatedFieldKeys.includes(f.key)) {
+        const required = requiredFieldState(f, (card.attributes || {})[f.key], attrs[f.key]);
+        if (required === "cleared") fieldErrors[f.key] = t("validation:requiredCleared");
+        else if (required === "missing") fieldHints[f.key] = t("validation:requiredStillEmpty");
       }
     }
   }
@@ -196,7 +213,7 @@ function DescriptionSection({
                   e.stopPropagation();
                   onAiSuggest();
                 }}
-                sx={{ color: brand.primary }}
+                sx={{ color: "primary.main" }}
               >
                 <MaterialSymbol icon="auto_awesome" size={20} />
               </IconButton>
@@ -230,15 +247,28 @@ function DescriptionSection({
               sx={{ mb: 2 }}
             />
             {extraFields && extraFields.map((field) =>
-              field.readonly || calculatedFieldKeys.includes(field.key) ? (
+              isWriteLockedField(field) || calculatedFieldKeys.includes(field.key) ? (
                 <Box key={field.key} sx={{ mb: 2, display: "flex", alignItems: "center", gap: 1 }}>
-                  <Typography variant="body2" color="text.secondary" sx={{ minWidth: 160 }}>{fieldLabel(field)}</Typography>
+                  <Typography variant="body2" color="text.secondary" sx={{ minWidth: 160 }}>
+                    {fieldLabel(field)}
+                    <HelpTip text={fieldHelp(field)} />
+                  </Typography>
                   <FieldValue field={field} value={attrs[field.key]} currencyFmt={currencyFmt} />
-                  <Chip size="small" label={calculatedFieldKeys.includes(field.key) ? t("attributes.calculated") : t("attributes.auto")} sx={{ height: 18, fontSize: "0.6rem", ml: 0.5 }} />
+                  <Chip
+                    size="small"
+                    label={
+                      calculatedFieldKeys.includes(field.key)
+                        ? t("attributes.calculated")
+                        : field.readonly
+                          ? t("attributes.auto")
+                          : t("attributes.extLocked")
+                    }
+                    sx={{ height: 18, fontSize: "0.6rem", ml: 0.5 }}
+                  />
                 </Box>
               ) : (
                 <Box key={field.key} data-field-key={field.key} sx={{ mb: 2 }}>
-                  <FieldEditor field={field} value={attrs[field.key]} onChange={(v) => setAttrs((prev) => ({ ...prev, [field.key]: v }))} error={fieldErrors[field.key]} />
+                  <FieldEditor field={field} value={attrs[field.key]} onChange={(v) => setAttrs((prev) => ({ ...prev, [field.key]: v }))} error={fieldErrors[field.key]} hint={fieldHints[field.key]} />
                 </Box>
               ),
             )}
@@ -305,6 +335,7 @@ function DescriptionSection({
                       <Box key={field.key}>
                         <Typography variant="body2" color="text.secondary" sx={{ mb: 0.5 }}>
                           {fieldLabel(field)}
+                          <HelpTip text={fieldHelp(field)} />
                           {requiredMark}
                           {lockChip}
                         </Typography>
@@ -316,6 +347,7 @@ function DescriptionSection({
                     <Box key={field.key} sx={{ display: "grid", gridTemplateColumns: "1fr", columnGap: 2, "@container (min-width: 480px)": { gridTemplateColumns: "180px 1fr", alignItems: "center" } }}>
                       <Typography variant="body2" color="text.secondary">
                         {fieldLabel(field)}
+                        <HelpTip text={fieldHelp(field)} />
                         {requiredMark}
                         {lockChip}
                       </Typography>

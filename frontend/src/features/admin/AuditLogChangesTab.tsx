@@ -32,7 +32,12 @@ import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import { useColumnFreeze } from "@/components/grid/useColumnFreeze";
+import { displayColumns } from "@/components/grid/displayColumns";
 import { useColumnOrder } from "@/components/grid/useColumnOrder";
+import { useColumnWidths } from "@/components/grid/useColumnWidths";
+import { sanitizeWidths } from "@/components/grid/columnWidths";
+import type { ColumnWidths } from "@/components/grid/columnWidths";
+import TruncatedText from "@/components/grid/TruncatedText";
 import { colIdOf, isOrderableColumn } from "@/components/grid/columnOrder";
 import type { ColumnOrderItem } from "@/components/grid/ColumnOrderSection";
 import { useCellContextMenu } from "@/components/grid/useCellContextMenu";
@@ -76,6 +81,8 @@ interface AuditPrefs {
   /** colId order, owned by `useColumnOrder` (header drag + Columns tab). */
   columnOrder: string[];
   pageSize: number;
+  /** colId → px the user sized, owned by `useColumnWidths`. */
+  columnWidths: ColumnWidths;
 }
 
 function loadAuditPrefs(): AuditPrefs {
@@ -86,6 +93,7 @@ function loadAuditPrefs(): AuditPrefs {
     frozenColumns: [],
     columnOrder: [],
     pageSize: DEFAULT_PAGE_SIZE,
+    columnWidths: {},
   };
   try {
     const raw = localStorage.getItem(AUDIT_PREFS_STORAGE_KEY);
@@ -124,11 +132,23 @@ function loadAuditPrefs(): AuditPrefs {
         (PAGE_SIZE_OPTIONS as readonly number[]).includes(parsed.pageSize)
           ? parsed.pageSize
           : DEFAULT_PAGE_SIZE,
+      columnWidths: sanitizeWidths(parsed.columnWidths) ?? {},
     };
   } catch {
     return defaults;
   }
 }
+
+/**
+ * Newest first until the user sorts. In `initialState`, not on the colDef: a
+ * colDef `sort` is re-applied on every column rebuild (a resize is one), which
+ * would undo the user's own sort. `partialColumnState` keeps AG Grid from
+ * resetting the columns the state does not mention (their frozen pin).
+ */
+const AUDIT_INITIAL_STATE = {
+  sort: { sortModel: [{ colId: "created_at", sort: "desc" as const }] },
+  partialColumnState: true,
+};
 
 function saveAuditPrefs(p: AuditPrefs) {
   try {
@@ -143,7 +163,7 @@ function saveAuditPrefs(p: AuditPrefs) {
 // ──────────────────────────────────────────────────────────────────────────
 
 export default function AuditLogChangesTab() {
-  const { t } = useTranslation("admin");
+  const { t, i18n } = useTranslation("admin");
   const { mode } = useThemeMode();
   const isRtl = useIsRtl();
   const { formatDateTime } = useDateFormat();
@@ -182,6 +202,14 @@ export default function AuditLogChangesTab() {
     order: columnOrderIds,
     onOrderChange: setColumnOrderIds,
   });
+  // Column widths the user set, re-stamped on every column rebuild.
+  const [columnWidthMap, setColumnWidthMap] = useState<ColumnWidths>(
+    initialPrefs.columnWidths,
+  );
+  const columnWidths = useColumnWidths<AuditBatch>(gridRef, {
+    widths: columnWidthMap,
+    onWidthsChange: setColumnWidthMap,
+  });
   // One drag can move a column *and* pin it; capture both at drag end.
   const handleDragStopped = useCallback(() => {
     columnOrder.syncFromGrid();
@@ -205,6 +233,7 @@ export default function AuditLogChangesTab() {
       frozenColumns,
       columnOrder: columnOrderIds,
       pageSize,
+      columnWidths: columnWidthMap,
     });
   }, [
     sidebarCollapsed,
@@ -213,6 +242,7 @@ export default function AuditLogChangesTab() {
     frozenColumns,
     columnOrderIds,
     pageSize,
+    columnWidthMap,
   ]);
 
   const resetVisibleColumns = useCallback(() => {
@@ -341,14 +371,15 @@ export default function AuditLogChangesTab() {
     facetSync: facetSync.cellMenu,
   });
 
-  const columnDefs: ColDef<AuditBatch>[] = useMemo(
+  const rawColumnDefs: ColDef<AuditBatch>[] = useMemo(
     () => [
       {
         field: "created_at",
         colId: "created_at",
         headerName: t("auditLog.columns.when"),
         width: 180,
-        sort: "desc",
+        // The default newest-first sort is the grid's `initialState`, not a
+        // colDef `sort`, which every column rebuild (a resize) re-applies.
         // Custom comparator — the stock one can't parse ISO-string cells.
         ...dateColumnFilterDef,
         valueFormatter: (p) => (p.value ? formatDateTime(p.value as string) : ""),
@@ -361,7 +392,9 @@ export default function AuditLogChangesTab() {
         minWidth: 200,
         filter: "agTextColumnFilter",
         cellRenderer: (p: ICellRendererParams<AuditBatch, string>) => (
-          <code style={{ fontSize: 12 }}>{p.value}</code>
+          <TruncatedText text={p.value ?? ""}>
+            <code style={{ fontSize: 12 }}>{p.value}</code>
+          </TruncatedText>
         ),
       },
       {
@@ -369,7 +402,6 @@ export default function AuditLogChangesTab() {
         colId: "origin",
         headerName: t("auditLog.columns.origin"),
         width: 130,
-        filter: "agSetColumnFilter",
         cellRenderer: (p: ICellRendererParams<AuditBatch, string>) =>
           p.value ? (
             <Chip
@@ -393,7 +425,6 @@ export default function AuditLogChangesTab() {
         colId: "status_derived",
         headerName: t("auditLog.columns.status"),
         width: 150,
-        filter: "agSetColumnFilter",
         valueGetter: (p) => (p.data ? t(statusOf(p.data).labelKey) : ""),
         cellRenderer: (p: ICellRendererParams<AuditBatch>) => {
           if (!p.data) return null;
@@ -483,17 +514,24 @@ export default function AuditLogChangesTab() {
     [formatDateTime, t],
   );
 
+  // The widths the user set, stamped onto the defs ahead of the display-text,
+  // visibility, freeze and order passes below — none of them touches a width.
+  const columnDefs = useMemo(
+    () => columnWidths.applyWidths(rawColumnDefs),
+    [rawColumnDefs, columnWidths],
+  );
+
   const visibleColumnDefs = useMemo<ColDef<AuditBatch>[]>(
     () =>
       columnOrder.applyOrder(
         columnFreeze.applyFrozen(
-          columnDefs.map((c) => {
+          displayColumns(columnDefs, { locale: i18n.language }).map((c) => {
             const id = c.colId ?? c.field ?? "";
             return { ...c, hide: id ? !visibleColumns.has(id) : false };
           }),
         ),
       ),
-    [columnDefs, visibleColumns, columnFreeze, columnOrder],
+    [columnDefs, visibleColumns, columnFreeze, columnOrder, i18n.language],
   );
 
   // Feeds the Columns tab's "Column order" section: only the columns actually
@@ -556,6 +594,8 @@ export default function AuditLogChangesTab() {
           columnOrder={columnOrder.orderedIds}
           onColumnOrderChange={setColumnOrderIds}
           onResetColumnOrder={columnOrder.resetOrder}
+          hasCustomColumnWidths={columnWidths.hasCustomWidths}
+          onResetColumnWidths={columnWidths.resetWidths}
         />
 
         <Box
@@ -632,6 +672,8 @@ export default function AuditLogChangesTab() {
               loading={loading}
               animateRows
               getRowId={(p) => p.data.id}
+              initialState={AUDIT_INITIAL_STATE}
+              onColumnResized={columnWidths.onColumnResized}
               onDragStopped={handleDragStopped}
               onRowClicked={(e: RowClickedEvent<AuditBatch>) => {
                 if (e.data) setDrawerBatch(e.data);

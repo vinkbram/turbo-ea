@@ -108,6 +108,7 @@ vi.mock("@/components/StakeholderHoverCard", () => ({
 import i18n from "@/i18n";
 import { mockApi } from "@/test/apiMock";
 import { gridStub } from "@/test/agGridStub";
+import { expectDisplayTextContract } from "@/test/displayTextContract";
 import { hookState, withMetamodel } from "@/test/hooks";
 import { CARD_TYPES, USERS } from "@/test/fixtures/metamodel";
 import { renderWithProviders, userWith } from "@/test/render";
@@ -424,8 +425,13 @@ describe("RiskRegisterPage — column definitions", () => {
     const ids = gridStub.colDefs().map((c) => c.field ?? c.colId);
     expect(ids).toEqual(RISK_GRID_COLUMNS.map((c) => c.id));
     expect(gridStub.colDefs().every((c) => !c.hide)).toBe(true);
-    expect(gridStub.colDef("updated_at").sort).toBe("desc");
-    expect(gridStub.lastProps().initialState).toBeUndefined();
+    // The default sort rides in the initial state, never on a colDef: a
+    // colDef `sort` is re-applied on every column rebuild.
+    expect(gridStub.colDefs().every((c) => c.sort === undefined)).toBe(true);
+    expect(gridStub.lastProps().initialState).toEqual({
+      sort: { sortModel: [{ colId: "updated_at", sort: "desc" }] },
+      partialColumnState: true,
+    });
   });
 
   it("formats every cell through the translation and date helpers", async () => {
@@ -517,7 +523,15 @@ describe("RiskRegisterPage — column definitions", () => {
     expect(gridStub.colDef("source_type").cellRenderer({ value: null })).toBeNull();
 
     expect(cell("created_via", { value: "mcp" }).getByText("MCP")).toBeInTheDocument();
-    expect(cell("created_via", { value: "web" }).queryByText(/./)).toBeNull();
+    // The web UI is not a marked channel: no chip, but the cell shows the
+    // text the column filters on.
+    const web = render(<div>{gridStub.colDef("created_via").cellRenderer({ value: "web" })}</div>);
+    expect(within(web.container).getByText("Web UI")).toBeInTheDocument();
+    expect(web.container.querySelector("[data-origin]")).toBeNull();
+    expect(cell("created_via", { value: null }).queryByText(/./)).toBeNull();
+    // The label the renderer is handed is the formatter's text, blank for no origin.
+    expect(cell("created_via", { value: "api" }).getByText(tc("origin.api"))).toBeInTheDocument();
+    expect(cell("created_via", { value: "" }).queryByText(/./)).toBeNull();
 
     expect(cell("initial_level", { value: "critical" }).getByText(t("risks.level.critical"))).toBeInTheDocument();
     expect(gridStub.colDef("initial_level").cellRenderer({ value: null })).toBeNull();
@@ -540,6 +554,179 @@ describe("RiskRegisterPage — column definitions", () => {
       .map((el) => el.textContent);
     expect(chips).toEqual(["CRM", "ERP", "Postgres"]);
     expect(cell("cards", { data: RISKS[1] }).getByText("—")).toBeInTheDocument();
+  });
+});
+
+describe("RiskRegisterPage — display text (#1470)", () => {
+  // Every fixture risk predates channel tracking: sample a web and an MCP one.
+  const ORIGIN_ROWS = [
+    { ...RISKS[0], id: "r-web", created_via: "web" },
+    { ...RISKS[1], id: "r-mcp", created_via: "mcp" },
+  ];
+  const LABEL_COLUMNS = [
+    ["category", "risks.category.security"],
+    ["source_type", "risks.source.manual"],
+    ["created_via", "common:origin.web"],
+    ["initial_level", "risks.level.critical"],
+    ["residual_level", null],
+    ["status", "risks.status.identified"],
+  ] as const;
+
+  it("filters every column on the text its cell shows", async () => {
+    renderPage();
+    await waitForRows();
+    expectDisplayTextContract(gridStub.colDefs(), gridStub.rows(), { extraRows: ORIGIN_ROWS });
+  });
+
+  it.each(LABEL_COLUMNS)(
+    "filters %s as text on its label, never through an Enterprise filter",
+    async (id, labelKey) => {
+      renderPage();
+      await waitForRows();
+      const col = gridStub.colDef(id);
+      expect(col.filter).toBeUndefined();
+      const row = ORIGIN_ROWS[0];
+      // A blank residual level filters as blank (its cell shows a dash).
+      const label =
+        labelKey === null
+          ? null
+          : labelKey.startsWith("common:")
+            ? tc(labelKey.slice("common:".length))
+            : t(labelKey);
+      expect(col.filterValueGetter({ data: row })).toBe(label);
+      expect(label).not.toBe("");
+    },
+  );
+
+  it("reads the residual and origin labels of a row that has them", async () => {
+    renderPage();
+    await waitForRows();
+    expect(gridStub.colDef("residual_level").filterValueGetter({ data: RISKS[1] })).toBe(
+      t("risks.level.low"),
+    );
+    expect(gridStub.colDef("created_via").filterValueGetter({ data: ORIGIN_ROWS[1] })).toBe(
+      tc("origin.mcp"),
+    );
+    expect(gridStub.colDef("created_via").filterValueGetter({ data: RISKS[0] })).toBeUndefined();
+  });
+
+  it("keeps sorting the levels by severity, not by their labels", async () => {
+    renderPage();
+    await waitForRows();
+    // "Critical" < "Low" alphabetically too; "Medium" > "High" is the rank only.
+    expect(gridStub.colDef("initial_level").comparator("medium", "high")).toBe(1);
+    expect(gridStub.colDef("initial_level").comparator("high", "medium")).toBe(-1);
+    expect(gridStub.colDef("residual_level").comparator("medium", "high")).toBe(1);
+    expect(gridStub.colDef("residual_level").comparator(null, null)).toBe(0);
+  });
+});
+
+describe("RiskRegisterPage — Show matching", () => {
+  /** Right-click one cell, as AG Grid reports it, and pick a menu item. */
+  async function pickFromCellMenu(
+    user: ReturnType<typeof renderPage>["user"],
+    colId: string,
+    row: Risk,
+    item: string,
+  ) {
+    const props = gridStub.lastProps();
+    const def = { ...props.defaultColDef, ...gridStub.colDef(colId) };
+    const column = { getColId: () => colId, getColDef: () => def };
+    await act(async () => {
+      props.onCellContextMenu({ column, node: { data: row }, event: { clientX: 10, clientY: 10 } });
+    });
+    const menu = await screen.findByRole("menu");
+    await user.click(within(menu).getByText(item));
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+  }
+
+  it.each([
+    ["category", "category=security"],
+    ["status", "status=identified"],
+    ["source_type", "source_type=manual"],
+  ])(
+    "narrows by the %s facet alone: its cell shows a translated label, so no column filter",
+    async (colId, param) => {
+      const { user } = renderPage();
+      await waitForRows();
+      await pickFromCellMenu(user, colId, RISKS[0], tc("grid.showMatching"));
+      await waitFor(() =>
+        expect(listCalls().at(-1)!.path).toBe(`/risks?page=1&page_size=1000&${param}`),
+      );
+      await waitFor(() => expect(metricCalls().at(-1)!.path).toBe(`/risks/metrics?${param}`));
+      expect(gridStub.api().getFilterModel()).toEqual({});
+    },
+  );
+
+  it("clears a facet-only Show matching from the same menu", async () => {
+    const { user } = renderPage();
+    await waitForRows();
+    await pickFromCellMenu(user, "status", RISKS[0], tc("grid.showMatching"));
+    await waitFor(() =>
+      expect(listCalls().at(-1)!.path).toBe("/risks?page=1&page_size=1000&status=identified"),
+    );
+    await pickFromCellMenu(user, "status", RISKS[0], tc("grid.clearFilter"));
+    await waitFor(() => expect(listCalls().at(-1)!.path).toBe("/risks?page=1&page_size=1000"));
+    expect(gridStub.api().getFilterModel()).toEqual({});
+  });
+
+  it("mirrors an owner into the facet and a name filter: a name is not translated", async () => {
+    const { user } = renderPage();
+    await waitForRows();
+    await pickFromCellMenu(user, "owner_name", RISKS[0], tc("grid.showMatching"));
+    await waitFor(() =>
+      expect(listCalls().at(-1)!.path).toBe(
+        `/risks?page=1&page_size=1000&owner_id=${USERS[1].id}`,
+      ),
+    );
+    expect(gridStub.api().getFilterModel()).toEqual({
+      owner_name: { filterType: "text", type: "equals", filter: USERS[1].display_name },
+    });
+  });
+});
+
+describe("RiskRegisterPage — sort collation", () => {
+  it("sorts names in the UI language, re-collating when the language changes", async () => {
+    renderPage();
+    await waitForRows();
+    // Danish sorts "Å" after "Z"; German files it with "A".
+    try {
+      await act(async () => {
+        await i18n.changeLanguage("da");
+      });
+      expect(gridStub.colDef("owner_name").comparator("Åse", "Zed")).toBe(1);
+      await act(async () => {
+        await i18n.changeLanguage("de");
+      });
+      expect(gridStub.colDef("owner_name").comparator("Åse", "Zed")).toBe(-1);
+    } finally {
+      await act(async () => {
+        await i18n.changeLanguage("en");
+      });
+    }
+  });
+});
+
+describe("RiskRegisterPage — language change", () => {
+  it("relabels the column headers and cell labels in the new language", async () => {
+    renderPage();
+    await waitForRows();
+    const [r1] = RISKS;
+    expect(gridStub.colDef("category").headerName).toBe(t("risks.col.category"));
+    const deHeader = i18n.t("grc:risks.col.category", { lng: "de" });
+    const deCategory = i18n.t("grc:risks.category.security", { lng: "de" });
+    expect(deHeader).not.toBe(t("risks.col.category"));
+    try {
+      await act(async () => {
+        await i18n.changeLanguage("de");
+      });
+      await waitFor(() => expect(gridStub.colDef("category").headerName).toBe(deHeader));
+      expect(gridStub.cellValue("category", r1, { formatted: true })).toBe(deCategory);
+    } finally {
+      await act(async () => {
+        await i18n.changeLanguage("en");
+      });
+    }
   });
 });
 
@@ -573,6 +760,7 @@ describe("RiskRegisterPage — grid interactions", () => {
     expect(gridStub.colDef("updated_at").sort).toBeUndefined();
     expect(gridStub.lastProps().initialState).toEqual({
       sort: { sortModel: [{ colId: "title", sort: "asc" }] },
+      partialColumnState: true,
     });
 
     unmount();
@@ -581,6 +769,7 @@ describe("RiskRegisterPage — grid interactions", () => {
     await waitForRows();
     expect(gridStub.lastProps().initialState).toEqual({
       sort: { sortModel: [{ colId: "title", sort: "asc" }] },
+      partialColumnState: true,
     });
   });
 
@@ -794,6 +983,7 @@ describe("RiskRegisterPage — persisted preferences", () => {
     expect(gridStub.colDef("reference").pinned).toBeFalsy();
     expect(gridStub.lastProps().initialState).toEqual({
       sort: { sortModel: [{ colId: "status", sort: "desc" }] },
+      partialColumnState: true,
     });
   });
 
@@ -817,6 +1007,7 @@ describe("RiskRegisterPage — persisted preferences", () => {
     expect(gridStub.colDef("reference").hide).toBe(false);
 
     await user.click(button(t("risks.columns.reset")));
+    await user.click(await screen.findByRole("menuitem", { name: "Reset columns" }));
     await waitFor(() => expect(gridStub.colDef("owner_name").hide).toBe(false));
 
     // Collapse the sidebar: the rail replaces the panel and the pref is written.
@@ -829,5 +1020,161 @@ describe("RiskRegisterPage — persisted preferences", () => {
     await user.click(screen.getByText("chevron_right").closest("button")!);
     expect(await screen.findByRole("tab", { name: t("risks.columns.title") })).toBeInTheDocument();
     expect(JSON.parse(localStorage.getItem(PREFS_KEY)!).filtersCollapsed).toBe(false);
+  });
+});
+
+describe("RiskRegisterPage — column widths (#1514)", () => {
+  const stored = () => JSON.parse(localStorage.getItem(PREFS_KEY)!);
+  const resize = (source: string, colId: string, width: number) =>
+    act(() => {
+      gridStub.fire("columnResized", {
+        source,
+        finished: true,
+        columns: [{ getColId: () => colId, getActualWidth: () => width }],
+      });
+    });
+
+  it("stamps a user resize onto the colDef and stores it beside every other pref", async () => {
+    localStorage.setItem(
+      PREFS_KEY,
+      JSON.stringify({
+        filtersCollapsed: false,
+        visibleColumns: RISK_GRID_COLUMNS.map((c) => c.id).filter((id) => id !== "owner_name"),
+        frozenColumns: ["title"],
+        columnOrder: ["title", "reference"],
+        sortModel: [{ colId: "status", sort: "asc" }],
+        groupBy: null,
+      }),
+    );
+    renderPage();
+    await waitForRows();
+    // `title` flexes until the user sizes it.
+    expect(gridStub.colDef("title").flex).toBe(2);
+    const before = stored();
+
+    resize("uiColumnResized", "title", 260);
+    await waitFor(() => expect(gridStub.colDef("title").width).toBe(260));
+    expect(gridStub.colDef("title").flex).toBeNull();
+    expect(stored()).toEqual({ ...before, columnWidths: { title: 260 } });
+    // …and every other pref is the one that was there.
+    expect(stored()).toMatchObject({
+      filtersCollapsed: false,
+      frozenColumns: ["title"],
+      sortModel: [{ colId: "status", sort: "asc" }],
+      groupBy: null,
+    });
+    expect(stored().visibleColumns).not.toContain("owner_name");
+    expect(stored().columnOrder[0]).toBe("title");
+  });
+
+  it("records nothing for a flex reflow or an api resize", async () => {
+    renderPage();
+    await waitForRows();
+    resize("flex", "title", 300);
+    resize("api", "reference", 90);
+    await act(async () => {});
+    expect(stored().columnWidths).toEqual({});
+    expect(gridStub.colDef("title").flex).toBe(2);
+    expect(gridStub.colDef("reference").width).toBe(120);
+  });
+
+  it("applies a stored width on mount and keeps it across a remount", async () => {
+    localStorage.setItem(PREFS_KEY, JSON.stringify({ columnWidths: { status: 222, bogus: -1 } }));
+    const { unmount } = renderPage();
+    await waitForRows();
+    expect(gridStub.colDef("status").width).toBe(222);
+
+    resize("uiColumnResized", "reference", 150);
+    await waitFor(() => expect(stored().columnWidths).toEqual({ status: 222, reference: 150 }));
+
+    unmount();
+    gridStub.reset();
+    renderPage();
+    await waitForRows();
+    expect(gridStub.colDef("status").width).toBe(222);
+    expect(gridStub.colDef("reference").width).toBe(150);
+  });
+
+  it("keeps a stored width when another pref is written later", async () => {
+    const { user } = renderPage();
+    await waitForRows();
+    resize("uiColumnResized", "status", 240);
+    await waitFor(() => expect(stored().columnWidths).toEqual({ status: 240 }));
+
+    await user.click(screen.getByText("chevron_left").closest("button")!);
+    await waitFor(() => expect(stored().filtersCollapsed).toBe(true));
+    expect(stored().columnWidths).toEqual({ status: 240 });
+  });
+
+  // Every column, none pinned: what the grid reports once a frozen column has
+  // been dragged wide enough for AG Grid to unpin it.
+  const unpinAll = () =>
+    gridStub.api().applyColumnState({
+      state: gridStub.colDefs().map((c) => ({ colId: c.colId ?? c.field, pinned: null })),
+    });
+  const resizeNow = (colId: string, width: number) =>
+    gridStub.fire("columnResized", {
+      source: "uiColumnResized",
+      finished: true,
+      columns: [{ getColId: () => colId, getActualWidth: () => width }],
+    });
+
+  it("keeps a width when the drag-stop's frozen sync writes in the same tick", async () => {
+    localStorage.setItem(PREFS_KEY, JSON.stringify({ frozenColumns: ["title"] }));
+    renderPage();
+    await waitForRows();
+    // No re-render between the two writes: the second used to rebuild the
+    // prefs from the render-time closure and store `columnWidths: {}`.
+    act(() => {
+      resizeNow("title", 900);
+      unpinAll();
+      gridStub.fire("dragStopped");
+    });
+    expect(stored().columnWidths).toEqual({ title: 900 });
+    expect(stored().frozenColumns).toEqual([]);
+  });
+
+  it("keeps a frozen-set change when a width write follows in the same tick", async () => {
+    localStorage.setItem(PREFS_KEY, JSON.stringify({ frozenColumns: ["title"] }));
+    renderPage();
+    await waitForRows();
+    act(() => {
+      unpinAll();
+      gridStub.fire("dragStopped");
+      resizeNow("status", 260);
+    });
+    expect(stored().frozenColumns).toEqual([]);
+    expect(stored().columnWidths).toEqual({ status: 260 });
+  });
+
+  it("offers Reset widths once a column is sized, and it puts the colDefs back", async () => {
+    const { user } = renderPage();
+    await waitForRows();
+    await user.click(screen.getByRole("tab", { name: t("risks.columns.title") }));
+    expect(screen.queryByTestId("columns-reset-menu-button")).not.toBeInTheDocument();
+
+    resize("uiColumnResized", "status", 240);
+    // Columns at their defaults: Reset is there for the width alone.
+    await user.click(await screen.findByTestId("columns-reset-menu-button"));
+    expect(await screen.findByRole("menuitem", { name: "Reset columns" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    await user.click(screen.getByTestId("reset-column-widths"));
+    await waitFor(() => expect(gridStub.colDef("status").width).toBe(180));
+    expect(stored().columnWidths).toEqual({});
+    expect(screen.queryByTestId("columns-reset-menu-button")).not.toBeInTheDocument();
+  });
+
+  it("never puts a sort back on a colDef when a resize rebuilds the columns", async () => {
+    renderPage();
+    await waitForRows();
+    resize("uiColumnResized", "status", 240);
+    await waitFor(() => expect(gridStub.colDef("status").width).toBe(240));
+    expect(gridStub.colDefs().every((c) => c.sort === undefined)).toBe(true);
+    expect(gridStub.lastProps().initialState).toEqual({
+      sort: { sortModel: [{ colId: "updated_at", sort: "desc" }] },
+      partialColumnState: true,
+    });
   });
 });

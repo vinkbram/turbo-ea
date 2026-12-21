@@ -102,6 +102,11 @@ export const EVENT_META: Record<string, EventMeta> = {
     color: STATUS_COLORS.error,
   },
   "comment.created": { labelKey: "history.events.commentCreated", icon: "chat", color: brand.primary },
+  "comment.deleted": {
+    labelKey: "history.events.commentDeleted",
+    icon: "speaker_notes_off",
+    color: STATUS_COLORS.error,
+  },
   // Tagging rescores the card, which moves its Modified date — so it belongs
   // on the timeline like any other edit (#995).
   "tag.added": { labelKey: "history.events.tagAdded", icon: "label", color: brand.primary },
@@ -218,6 +223,12 @@ export interface ChangeLabels {
   attributes: Record<string, string>;
   /** Approval status enum → its label, as the approval badge shows it. */
   statuses: Record<string, string>;
+  /**
+   * The label of a `lifecycle` row when the lifecycle is NOT the card's — a
+   * relation event carries the relation's own dates, and a bare "Active"
+   * would read as the card going live. Given the phase's label.
+   */
+  ownedPhase?: (phaseLabel: string) => string;
 }
 
 function isDict(value: unknown): boolean {
@@ -228,6 +239,16 @@ function isDict(value: unknown): boolean {
  * One row per changed field. `attributes` and `lifecycle` expand into one row
  * per key whose value differs; an entry that is not `{old, new}` is skipped.
  */
+/** The localized phases of a stored `lifecycle_maintained` marker, or the
+ *  empty mark for none (or a marker this build cannot read). */
+export function maintainedPhasesText(marker: unknown, phaseLabels: Record<string, string>): string {
+  const phases =
+    marker && typeof marker === "object" ? (marker as Record<string, unknown>).phases : undefined;
+  if (!Array.isArray(phases)) return NO_VALUE;
+  const names = phases.filter((p): p is string => typeof p === "string").map((p) => phaseLabels[p] || p);
+  return names.length > 0 ? names.join(", ") : NO_VALUE;
+}
+
 export function parseChanges(changes: Record<string, unknown>, labels: ChangeLabels): ChangeRow[] {
   const rows: ChangeRow[] = [];
   const label = (key: string) =>
@@ -247,13 +268,23 @@ export function parseChanges(changes: Record<string, unknown>, labels: ChangeLab
             rows.push({ field: label(key), oldVal: fmt(oldD[key]), newVal: fmt(newD[key]) });
           }
         } else if (oldD[key] !== newD[key]) {
+          const phase = labels.phases[key] || key;
           rows.push({
-            field: labels.phases[key] || key,
+            field: labels.ownedPhase ? labels.ownedPhase(phase) : phase,
             oldVal: fmt(oldD[key]),
             newVal: fmt(newD[key]),
           });
         }
       }
+    } else if (field === "lifecycle_maintained") {
+      // The claim an extension holds on lifecycle phases: shown as the
+      // phases it covers, never as the raw `{ext, phases}` marker (the event
+      // carries the extension's key, not a name a person would know).
+      rows.push({
+        field: label(field),
+        oldVal: maintainedPhasesText(c.old, labels.phases),
+        newVal: maintainedPhasesText(c.new, labels.phases),
+      });
     } else if (field === "approval_status") {
       // A status this build has not heard of still renders as its raw value.
       rows.push({
@@ -266,6 +297,16 @@ export function parseChanges(changes: Record<string, unknown>, labels: ChangeLab
     }
   }
   return rows;
+}
+
+/**
+ * Whether the event's change rows describe something other than the card
+ * itself, so the detail line naming it must stay above them. A relation event
+ * carries the RELATION's attributes and dates; without the line, a relation's
+ * new end date would read as the card's own lifecycle.
+ */
+export function changesDescribeRelation(eventType: string): boolean {
+  return eventType.startsWith("relation.");
 }
 
 /**

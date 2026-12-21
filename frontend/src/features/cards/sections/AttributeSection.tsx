@@ -20,7 +20,11 @@ import {
   getUrlErrorMsg,
   isEmptyAttrValue,
   isEnforcedRequiredField,
+  requiredFieldState,
+  isWriteLockedField,
+  useFieldHelp,
 } from "@/features/cards/sections/cardDetailUtils";
+import HelpTip from "@/components/HelpTip";
 import Tooltip from "@mui/material/Tooltip";
 import { useCurrency } from "@/hooks/useCurrency";
 import { useResolveLabel, useFieldLabel } from "@/hooks/useResolveLabel";
@@ -43,6 +47,29 @@ const VENDOR_ELIGIBLE_TYPES = ["ITComponent", "Application"];
 // scrollIntoView({block:"start"}) lands the header just below the bar instead
 // of under it.
 
+/** Marks a field whose extension is not enabled or licensed: its value is
+ * shown, never editable (the backend refuses a change). */
+function ExtLockedChip({ compact = false }: { compact?: boolean }) {
+  const { t } = useTranslation("cards");
+  return (
+    <Tooltip title={t("attributes.extLockedTooltip")}>
+      <Chip
+        component="span"
+        size="small"
+        data-testid="ext-locked-chip"
+        icon={<MaterialSymbol icon="lock" size={compact ? 10 : 12} />}
+        label={t("attributes.extLocked")}
+        sx={{
+          height: compact ? 16 : 18,
+          fontSize: compact ? "0.55rem" : "0.6rem",
+          ml: 0.5,
+          verticalAlign: "middle",
+        }}
+      />
+    </Tooltip>
+  );
+}
+
 function AttributeSection({
   section,
   card,
@@ -54,6 +81,7 @@ function AttributeSection({
   hiddenFieldKeys,
   canViewCosts = true,
   onDirtyChange,
+  onEditingChange,
   expandOn,
   editOn,
 }: {
@@ -67,6 +95,13 @@ function AttributeSection({
   hiddenFieldKeys?: Set<string>;
   canViewCosts?: boolean;
   onDirtyChange?: (dirty: boolean) => void;
+  /**
+   * Notified when edit mode opens (`true`) and closes (`false`), whether or
+   * not anything was typed. Card detail holds a live re-read while any
+   * section is editing: replacing the card under an untouched form would make
+   * its draft differ from the card and arm the leave guard.
+   */
+  onEditingChange?: (editing: boolean) => void;
   /** A new value expands the section (a data-quality jump). */
   expandOn?: number;
   /** A data-quality jump: open in edit mode, focused on its field. */
@@ -76,6 +111,7 @@ function AttributeSection({
   const { fmt, symbol } = useCurrency();
   const rl = useResolveLabel();
   const fieldLabel = useFieldLabel();
+  const fieldHelp = useFieldHelp();
   const [editing, setEditing] = useState(false);
   const [attrs, setAttrs] = useState<Record<string, unknown>>(
     card.attributes || {}
@@ -99,6 +135,12 @@ function AttributeSection({
     return () => onDirtyChange?.(false);
   }, [dirty, onDirtyChange]);
 
+  // Report edit mode (not dirtiness) so card detail can hold a live re-read.
+  useEffect(() => {
+    onEditingChange?.(editing);
+    return () => onEditingChange?.(false);
+  }, [editing, onEditingChange]);
+
   // Filter out hidden fields for the active subtype
   const visibleFields = hiddenFieldKeys?.size
     ? section.fields.filter((f) => !hiddenFieldKeys.has(f.key))
@@ -120,13 +162,14 @@ function AttributeSection({
     : visibleFields;
 
   // Compute per-field validation errors for this section's draft: URL format
-  // plus the mandatory-field rule — a section cannot be saved while a required
-  // field in it is empty (whether just cleared or empty since creation). The
-  // draft equals the saved values on entering edit mode, so an incomplete
-  // section immediately shows what must be filled; Cancel always stays
-  // available. Calculated fields are excluded — their FieldEditor row is
-  // read-only, so an empty value would block Save with no way to type it in.
+  // plus the mandatory-field rule, the API's own (`requiredFieldState`):
+  // emptying a required field that has a saved value blocks Save, while one
+  // that was already empty may stay empty and only carries a hint — so an
+  // incomplete card is filled one field at a time (#1451). Calculated fields
+  // are excluded — their FieldEditor row is read-only, so a flag on an empty
+  // value would point at something the user cannot type in.
   const fieldErrors: Record<string, string> = {};
+  const fieldHints: Record<string, string> = {};
   for (const f of visibleFields) {
     if (f.type === "url") {
       const val = attrs[f.key];
@@ -145,12 +188,10 @@ function AttributeSection({
         }
       }
     }
-    if (
-      isEnforcedRequiredField(f) &&
-      !calculatedFieldKeys.includes(f.key) &&
-      isEmptyAttrValue(attrs[f.key])
-    ) {
-      fieldErrors[f.key] = t("validation:requiredEmpty");
+    if (!calculatedFieldKeys.includes(f.key)) {
+      const required = requiredFieldState(f, (card.attributes || {})[f.key], attrs[f.key]);
+      if (required === "cleared") fieldErrors[f.key] = t("validation:requiredCleared");
+      else if (required === "missing") fieldHints[f.key] = t("validation:requiredStillEmpty");
     }
   }
   const hasValidationErrors = Object.keys(fieldErrors).length > 0;
@@ -281,6 +322,7 @@ function AttributeSection({
         <Box key={field.key} sx={{ display: "contents" }}>
           <Typography variant="body2" color="text.secondary">
             {fieldLabel(field)}
+            <HelpTip text={fieldHelp(field)} />
             {isEnforcedRequiredField(field) && (
               <Tooltip title={t("common:labels.required")}>
                 <Box component="span" sx={{ color: "error.main", ml: 0.25 }} aria-hidden={false}>
@@ -292,6 +334,8 @@ function AttributeSection({
               <Chip component="span" size="small" label={t("attributes.calculated")} sx={{ height: 16, fontSize: "0.55rem", ml: 0.5, verticalAlign: "middle" }} />
             ) : field.readonly ? (
               <Chip component="span" size="small" label={t("attributes.auto")} sx={{ height: 16, fontSize: "0.55rem", ml: 0.5, verticalAlign: "middle" }} />
+            ) : field.ext_locked ? (
+              <ExtLockedChip compact />
             ) : null}
             {field.badge ? (
               <Chip component="span" size="small" color="primary" variant="outlined" label={rl(field.badge, field.badgeTranslations)} sx={{ height: 16, fontSize: "0.55rem", ml: 0.5, verticalAlign: "middle" }} />
@@ -320,11 +364,18 @@ function AttributeSection({
   const renderEditFields = (fields: FieldDef[]) => (
     <Box sx={{ display: "flex", flexDirection: "column", gap: 2.5 }}>
       {fields.map((field) =>
-        field.readonly || calculatedFieldKeys.includes(field.key) ? (
+        isWriteLockedField(field) || calculatedFieldKeys.includes(field.key) ? (
           <Box key={field.key} sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-            <Typography variant="body2" color="text.secondary" sx={{ minWidth: 160 }}>{fieldLabel(field)}</Typography>
+            <Typography variant="body2" color="text.secondary" sx={{ minWidth: 160 }}>
+              {fieldLabel(field)}
+              <HelpTip text={fieldHelp(field)} />
+            </Typography>
             <FieldValue field={field} value={attrs[field.key]} currencyFmt={fmt} canViewCosts={canViewCosts} />
-            <Chip size="small" label={calculatedFieldKeys.includes(field.key) ? t("attributes.calculated") : t("attributes.auto")} sx={{ height: 18, fontSize: "0.6rem", ml: 0.5 }} />
+            {!calculatedFieldKeys.includes(field.key) && !field.readonly ? (
+              <ExtLockedChip />
+            ) : (
+              <Chip size="small" label={calculatedFieldKeys.includes(field.key) ? t("attributes.calculated") : t("attributes.auto")} sx={{ height: 18, fontSize: "0.6rem", ml: 0.5 }} />
+            )}
             {field.badge ? (
               <Chip size="small" color="primary" variant="outlined" label={rl(field.badge, field.badgeTranslations)} sx={{ height: 18, fontSize: "0.6rem", ml: 0.5 }} />
             ) : null}
@@ -352,6 +403,7 @@ function AttributeSection({
               onChange={(v) => setAttr(field.key, v)}
               currencySymbol={symbol}
               error={fieldErrors[field.key]}
+              hint={fieldHints[field.key]}
               canViewCosts={canViewCosts}
             />
           </Box>

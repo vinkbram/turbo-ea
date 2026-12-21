@@ -4,6 +4,7 @@ import {
   relationValueSuffix,
   filterEndOfLifeNodes,
   filterHiddenTypes,
+  filterHiddenRelationTypes,
   resolveRevealIds,
   stripEdgeLabels,
   transposeRow,
@@ -668,6 +669,139 @@ describe("relationValueSuffix", () => {
       " [Owner · Leading]",
     );
   });
+
+  // #1285: the seeded relAppToDataObj is labelled "CRUD" and carries four
+  // yes/no flags; its lines must say which ones are ticked.
+  describe("yes/no flags", () => {
+    const crudRel = {
+      ...makeRel([
+        { key: "crudCreate", label: "Create", type: "boolean" },
+        { key: "crudRead", label: "Read", type: "boolean" },
+        { key: "crudUpdate", label: "Update", type: "boolean" },
+        { key: "crudDelete", label: "Delete", type: "boolean" },
+      ]),
+      key: "relAppToDataObj",
+      label: "CRUD",
+    } as RelationType;
+    const crudMap = new Map([[crudRel.key, crudRel]]);
+    const crud = (attributes: Record<string, unknown>): GEdge => ({
+      source: "a",
+      target: "b",
+      type: "relAppToDataObj",
+      attributes,
+    });
+
+    it("lists every ticked flag by its label, in schema order", () => {
+      expect(
+        relationValueSuffix(
+          crud({ crudCreate: true, crudRead: true, crudUpdate: true, crudDelete: true }),
+          crudMap,
+          resolve,
+        ),
+      ).toBe(" [Create · Read · Update · Delete]");
+    });
+
+    it("lists only the ticked ones when they are mixed", () => {
+      expect(
+        relationValueSuffix(
+          crud({ crudDelete: true, crudRead: true, crudCreate: false, crudUpdate: false }),
+          crudMap,
+          resolve,
+        ),
+      ).toBe(" [Read · Delete]");
+    });
+
+    it("adds nothing when no flag is ticked", () => {
+      expect(
+        relationValueSuffix(
+          crud({ crudCreate: false, crudRead: false, crudUpdate: false, crudDelete: false }),
+          crudMap,
+          resolve,
+        ),
+      ).toBeUndefined();
+      expect(relationValueSuffix(crud({}), crudMap, resolve)).toBeUndefined();
+    });
+
+    it("counts only a real true, not a truthy string", () => {
+      expect(
+        relationValueSuffix(crud({ crudRead: "true", crudCreate: 1 }), crudMap, resolve),
+      ).toBeUndefined();
+    });
+
+    it("resolves a flag through the field's own translations", () => {
+      const translated = {
+        ...crudRel,
+        attributes_schema: [
+          { key: "crudRead", label: "Read", type: "boolean", translations: { de: "Lesen" } },
+        ],
+      } as RelationType;
+      const seen: FieldOption[] = [];
+      const suffix = relationValueSuffix(
+        crud({ crudRead: true }),
+        new Map([[translated.key, translated]]),
+        (o) => {
+          seen.push(o);
+          return o.translations?.de ?? o.label;
+        },
+      );
+      expect(suffix).toBe(" [Lesen]");
+      expect(seen[0]).toMatchObject({ label: "Read", translations: { de: "Lesen" } });
+    });
+
+    it("mixes flags and single-select values in schema order", () => {
+      const mixed = makeRel([
+        {
+          key: "usageType",
+          label: "Usage Type",
+          type: "single_select",
+          options: [{ key: "owner", label: "Owner" }],
+        },
+        { key: "crudRead", label: "Read", type: "boolean" },
+        {
+          key: "flowDirection",
+          label: "Flow direction",
+          type: "single_select",
+          options: [{ key: "forward", label: "Source → Target" }],
+        },
+        { key: "crudUpdate", label: "Update", type: "boolean" },
+      ]);
+      const edge: GEdge = {
+        source: "a",
+        target: "b",
+        type: "relAppToBC",
+        attributes: {
+          usageType: "owner",
+          crudRead: true,
+          flowDirection: "forward",
+          crudUpdate: true,
+        },
+      };
+      expect(relationValueSuffix(edge, new Map([[mixed.key, mixed]]), resolve)).toBe(
+        " [Owner · Read · Update]",
+      );
+    });
+
+    it("reaches the edge label buildLdvFlow draws", () => {
+      const { edges } = buildLdvFlow(
+        [
+          { id: "a", name: "App", type: "Application" },
+          { id: "d", name: "Orders DB", type: "ITComponent" },
+        ],
+        [
+          {
+            source: "a",
+            target: "d",
+            type: "relAppToDataObj",
+            label: "CRUD",
+            attributes: { crudCreate: true, crudRead: true },
+          },
+        ],
+        TYPES,
+        (e) => relationValueSuffix(e, crudMap, resolve),
+      );
+      expect((edges[0].data as { relLabel: string }).relLabel).toBe("CRUD [Create · Read]");
+    });
+  });
 });
 
 describe("filterEndOfLifeNodes", () => {
@@ -1185,5 +1319,174 @@ describe("buildLdvFlow lanes from the category registry", () => {
       const result = buildLdvFlow([mixed[2]], [], types);
       expect(lanes(result)).toEqual([{ label: "Other", color: "#999999" }]);
     });
+  });
+});
+
+describe("filterHiddenRelationTypes", () => {
+  const n = (id: string, type = "Application"): GNode => ({ id, name: id, type });
+  const e = (source: string, target: string, type: string): GEdge => ({ source, target, type });
+  const ids = (r: { nodes: GNode[] }) => r.nodes.map((x) => x.id);
+  const types = (r: { edges: GEdge[] }) => r.edges.map((x) => `${x.source}-${x.type}-${x.target}`);
+
+  it("drops the lines of a hidden relation type and the cards only they reached", () => {
+    const nodes = [n("c"), n("a"), n("b", "ITComponent")];
+    const edges = [e("c", "a", "X"), e("c", "b", "Y")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(["X"]), "c");
+    expect(ids(r)).toEqual(["c", "b"]);
+    expect(types(r)).toEqual(["c-Y-b"]);
+  });
+
+  it("follows lines in either direction when deciding what still reaches the centre", () => {
+    // b points AT the centre; it is still connected.
+    const nodes = [n("c"), n("b"), n("d")];
+    const edges = [e("b", "c", "Y"), e("c", "d", "X")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(["X"]), "c");
+    expect(ids(r)).toEqual(["c", "b"]);
+    expect(types(r)).toEqual(["b-Y-c"]);
+  });
+
+  it("keeps a card whose kept line is stored pointing at the centre", () => {
+    // b is reached forwards (c —X→ b) before the filter; after hiding X only
+    // b —Y→ c is left, which reaches b from the centre against its direction.
+    const nodes = [n("c"), n("b")];
+    const edges = [e("c", "b", "X"), e("b", "c", "Y")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(["X"]), "c");
+    expect(r.nodes).toBe(nodes);
+    expect(types(r)).toEqual(["b-Y-c"]);
+  });
+
+  it("removes every card reached only through the hidden type, however many hops away", () => {
+    // centre —X→ B —Y→ C: hiding X strands both B and C, though B—C survives on its own.
+    const nodes = [n("c"), n("b"), n("cc")];
+    const edges = [e("c", "b", "X"), e("b", "cc", "Y")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(["X"]), "c");
+    expect(ids(r)).toEqual(["c"]);
+    expect(r.edges).toEqual([]);
+  });
+
+  it("keeps a card reached over several hops through visible types", () => {
+    const nodes = [n("c"), n("b"), n("cc"), n("z")];
+    const edges = [e("c", "b", "Y"), e("b", "cc", "Y"), e("c", "z", "X")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(["X"]), "c");
+    expect(ids(r)).toEqual(["c", "b", "cc"]);
+    expect(types(r)).toEqual(["c-Y-b", "b-Y-cc"]);
+  });
+
+  it("keeps a card linked through two relation types while one of them is visible", () => {
+    // Keyed by relation type, never by card pair.
+    const nodes = [n("c"), n("a")];
+    const edges = [e("c", "a", "owns"), e("c", "a", "uses")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(["owns"]), "c");
+    expect(ids(r)).toEqual(["c", "a"]);
+    expect(types(r)).toEqual(["c-uses-a"]);
+    const both = filterHiddenRelationTypes(nodes, edges, new Set(["owns", "uses"]), "c");
+    expect(ids(both)).toEqual(["c"]);
+    expect(both.edges).toEqual([]);
+  });
+
+  it("never drops the synthetic hierarchy line, even when 'hierarchy' is in the hidden set", () => {
+    const nodes = [n("c"), n("p"), n("a")];
+    const edges = [e("p", "c", "hierarchy"), e("c", "a", "X")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(["hierarchy", "X"]), "c");
+    expect(ids(r)).toEqual(["c", "p"]);
+    expect(types(r)).toEqual(["p-hierarchy-c"]);
+  });
+
+  it("returns the very same arrays when the hidden set holds only 'hierarchy'", () => {
+    const nodes = [n("c"), n("p")];
+    const edges = [e("p", "c", "hierarchy")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(["hierarchy"]), "c");
+    expect(r.nodes).toBe(nodes);
+    expect(r.edges).toBe(edges);
+  });
+
+  it("always keeps the centre, even when every line to it is hidden", () => {
+    const nodes = [n("a"), n("c")];
+    const edges = [e("c", "a", "X")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(["X"]), "c");
+    expect(ids(r)).toEqual(["c"]);
+  });
+
+  it("without a centre, drops only the cards the filter left with no line", () => {
+    // TurboLens passes no centre. "lone" never had a line and stays;
+    // "a" lost its only line and goes; "b" keeps one.
+    const nodes = [n("lone"), n("a"), n("b"), n("d")];
+    const edges = [e("a", "b", "X"), e("b", "d", "Y")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(["X"]));
+    expect(ids(r)).toEqual(["lone", "b", "d"]);
+    expect(types(r)).toEqual(["b-Y-d"]);
+  });
+
+  it("falls back to the no-centre rule when the centre is not on the view", () => {
+    const nodes = [n("a"), n("b"), n("d")];
+    const edges = [e("a", "b", "X"), e("b", "d", "Y")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(["X"]), "missing");
+    expect(ids(r)).toEqual(["b", "d"]);
+    expect(types(r)).toEqual(["b-Y-d"]);
+  });
+
+  it("leaves a card that had no path to the centre before the filter exactly as it was", () => {
+    // Stranded upstream (e.g. by the Card types filter): "x" and "y" share a
+    // line but neither reaches the centre. Hiding an unrelated type that
+    // strands "a" must not take them with it.
+    const nodes = [n("c"), n("a"), n("x"), n("y"), n("lone")];
+    const edges = [e("c", "a", "X"), e("x", "y", "Y")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(["X"]), "c");
+    expect(ids(r)).toEqual(["c", "x", "y", "lone"]);
+    expect(types(r)).toEqual(["x-Y-y"]);
+  });
+
+  it("keeps an unreachable card even when the hidden type is its own line", () => {
+    // "x"—X—"y" never reached the centre; hiding X removes the line only.
+    const nodes = [n("c"), n("b"), n("x"), n("y")];
+    const edges = [e("c", "b", "Y"), e("x", "y", "X")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(["X"]), "c");
+    expect(r.nodes).toBe(nodes);
+    expect(types(r)).toEqual(["c-Y-b"]);
+  });
+
+  it("keeps the nodes array itself when lines go but no card does", () => {
+    const nodes = [n("c"), n("a")];
+    const edges = [e("c", "a", "owns"), e("c", "a", "uses")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(["owns"]), "c");
+    expect(r.nodes).toBe(nodes);
+    expect(r.edges).not.toBe(edges);
+    expect(types(r)).toEqual(["c-uses-a"]);
+  });
+
+  it("keeps the nodes array itself when a hidden line ends at a card not on the view", () => {
+    // "ghost" is not among the nodes; losing its line must not look like a change.
+    const nodes = [n("c"), n("a")];
+    const edges = [e("c", "a", "Y"), e("c", "ghost", "X")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(["X"]), "c");
+    expect(r.nodes).toBe(nodes);
+    expect(types(r)).toEqual(["c-Y-a"]);
+    const noCentre = filterHiddenRelationTypes(nodes, edges, new Set(["X"]));
+    expect(noCentre.nodes).toBe(nodes);
+    expect(types(noCentre)).toEqual(["c-Y-a"]);
+  });
+
+  it("keeps the nodes array itself without a centre when no card is stranded", () => {
+    const nodes = [n("a"), n("b")];
+    const edges = [e("a", "b", "X"), e("a", "b", "Y")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(["X"]));
+    expect(r.nodes).toBe(nodes);
+    expect(types(r)).toEqual(["a-Y-b"]);
+  });
+
+  it("returns the very same arrays when nothing is hidden", () => {
+    const nodes = [n("c"), n("a")];
+    const edges = [e("c", "a", "X")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(), "c");
+    expect(r.nodes).toBe(nodes);
+    expect(r.edges).toBe(edges);
+  });
+
+  it("returns the very same arrays when the hidden types draw no line here", () => {
+    const nodes = [n("c"), n("a"), n("orphan")];
+    const edges = [e("c", "a", "X")];
+    const r = filterHiddenRelationTypes(nodes, edges, new Set(["Z"]), "c");
+    expect(r.nodes).toBe(nodes);
+    expect(r.edges).toBe(edges);
   });
 });

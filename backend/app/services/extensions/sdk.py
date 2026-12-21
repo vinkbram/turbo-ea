@@ -28,8 +28,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable, Sequence
-from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from contextlib import AbstractAsyncContextManager, AbstractContextManager
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
@@ -299,7 +299,103 @@ async def require_card_permission(
 #   grant (``core.surveys.write`` implies it); archived cards are left out,
 #   matching the data bridge's default.
 
-SDK_VERSION = "1.16"
+# 1.17: decision standing on ``ExtDecision``. Six trailing fields, all with
+#   defaults so a positional eight-argument construction still works:
+#   ``standing`` (``scheduled`` / ``in_force`` / ``amended`` / ``superseded`` /
+#   ``revoked`` / ``expired``, ``None`` while unsigned), ``is_current`` (the
+#   revision its chain counts as current — a revision now keeps its decision's
+#   reference, so a reference can name several rows), the ISO dates
+#   ``decided_on`` / ``effective_from`` / ``valid_until`` and ``recorded`` (a
+#   decision recorded as already decided rather than signed in the app).
+#   ``status`` keeps its three values. ``create_draft(related_decisions=)``
+#   is unchanged; its entries are now stored as ``relates`` links.
+
+# 1.18: agent tools. An extension may offer some of its OWN routes to AI
+#   assistants through the core MCP server: the optional ``get_agent_tools()``
+#   hook (duck-typed like ``get_event_handlers``, so older extensions load
+#   untouched) returns :class:`AgentTool` rows, unlocked by the manifest grant
+#   ``core.agent.tools``. Each row names a route on the extension's mounted
+#   router; core checks it against that router at startup and drops (and
+#   logs) any declaration it cannot vouch for — a configuration path, an
+#   ``ext.{key}.admin`` permission, a file download, a route that does not
+#   exist. ``GET /extensions/agent-tools`` lists the live tools filtered by the
+#   caller's permissions; the MCP server then calls the route itself with the
+#   user's token, so ``require_extension`` (installed, enabled, licensed) and
+#   the route's own permission check stay the authority.
+
+# 1.19: ``ctx.on_behalf_of(user)`` — a write an extension makes FOR a signed-in
+#   person is recorded under that person's name. Opt-in and synchronous:
+#   ``with ctx.on_behalf_of(user): await ctx.data.update_card(...)``, where
+#   ``user`` is what the route's ``get_current_user`` dependency returned (an
+#   active core user — an id, a dict, a deactivated user or ``None`` is refused
+#   with ``ExtensionDataError``). Inside the scope the data bridge (cards,
+#   relations, tags, stakeholders, archive), the risks bridge, the decisions
+#   bridge (``create_draft``'s author) and the surveys bridge name the person
+#   as actor / author; the extension stays on the record too (``data["ext"]``,
+#   origin ``ext``, the ``ext:{key}`` batch), so the own-write event filter is
+#   unchanged. NOT covered: todos (``created_by`` would make the todo the
+#   person's to edit and drop its extension origin), notifications (no actor
+#   by design) and the audit batch's own actor (it stays empty; the events in
+#   it name the person). Writes outside a scope — jobs, syncs, event handlers —
+#   are recorded exactly as before. Backed by a ContextVar: reset on exit (on
+#   an exception too), an inner scope replaces the outer one for its duration,
+#   and a task spawned inside inherits it. UNGATED, like the per-card
+#   permission helpers: it opens no data domain, it names who asked.
+
+# 1.20: relation lifecycle. A relation may carry the same five phase dates a
+#   card does (``plan`` / ``phaseIn`` / ``active`` / ``phaseOut`` /
+#   ``endOfLife`` → ``YYYY-MM-DD``); empty means always in effect.
+#   ``ExtRelation.lifecycle`` is a TRAILING field with a default, so a
+#   positional seven-argument construction still works.
+#   ``ctx.data.upsert_relation(..., lifecycle=)`` replaces the stored dates
+#   when provided (``{}`` clears them) and leaves them alone when omitted —
+#   the ``POST /relations`` semantics; an unknown phase or an unreadable date
+#   is refused with ``ExtensionDataError``. ``get_relations`` /
+#   ``get_relations_for`` return only the relations IN EFFECT today by default
+#   (started — ``active`` reached, or no ``plan`` / ``phaseIn`` date — and
+#   ``endOfLife`` not reached, the one definition in core's lifecycle
+#   service); ``include_inactive=True`` returns every row, as before. A
+#   relation written before 1.20 carries no dates, so the default changes
+#   nothing on upgrade. ``get_relation_types()`` rows carry
+#   ``lifecycle_enabled`` (whether the UI offers the date editor on that type).
+
+# 1.21: review outcomes. ``ExtDecision.outcome`` is a TRAILING field with a
+#   default: how a decision's review ended short of a signature —
+#   ``"changes_requested"`` (an editable draft again), ``"rejected"`` or
+#   ``"withdrawn"`` (closed: locked until reopened in the app) — or ``None``.
+#   ``status`` keeps its three values (a decision with an outcome is always a
+#   ``"draft"``). The bridge still creates drafts only, so an extension never
+#   sets an outcome; no new grant.
+
+# 1.22: maintained lifecycle phases. An extension holding the grant
+#   ``core.cards.maintain_lifecycle`` (plus ``core.cards.write``) may claim
+#   chosen phases of a card's lifecycle and keep them up to date:
+#   ``ctx.data.maintain_lifecycle(card_id, {"active": "2024-01-01",
+#   "endOfLife": None})`` sets those phases (``None`` removes one), clamps a
+#   hand-typed date of another phase that would break the chronological order
+#   against them, and records the claim on the card; while the extension stays
+#   enabled and licensed, nobody else can change those phases (REST, bulk
+#   edit, imports and the plain ``update_card`` — the owner's own included —
+#   are refused or skip them). ``ctx.data.release_lifecycle(card_id)`` drops
+#   the extension's own claim; the dates stay. A claim another extension
+#   holds effectively is refused; an ineffective one (its owner disabled,
+#   lapsed or gone) is taken over. Disabling, a lapse or an uninstall makes the
+#   phases editable again — values are never deleted. ``ExtCard`` gains a
+#   TRAILING, defaulted ``lifecycle_maintained`` (the raw claim
+#   ``{"ext", "phases"}`` or ``None``), so older constructions keep working.
+
+# 1.23: undoing what a sync wrote. ``ctx.data.restore_card(card_id)`` brings
+#   an archived card back to ACTIVE (the reverse of ``archive_card``; only the
+#   card itself — children archived with it stay archived until each is
+#   restored), and ``ctx.data.delete_relation(relation_id)`` removes one
+#   relation. Both share the REST routes' logic, run under the existing
+#   ``core.cards.write`` grant, land in the audited ``ext:{key}`` batch and
+#   are reversed by its rollback (re-archive; recreate the relation with its
+#   attributes, description and lifecycle). A missing card, a card that is not
+#   archived and an unknown relation id raise ``ExtensionDataError``. No new
+#   grant; still no hard card delete.
+
+SDK_VERSION = "1.23"
 
 
 @dataclass(frozen=True)
@@ -492,6 +588,9 @@ class ExtCard:
     data_quality: float
     created_at: str | None
     updated_at: str | None
+    #: SDK 1.22 — the raw lifecycle claim ``{"ext": key, "phases": [...]}`` or
+    #: ``None``. Trailing and defaulted so older constructions keep working.
+    lifecycle_maintained: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -516,6 +615,9 @@ class ExtRelation:
     attributes: dict[str, Any]
     description: str | None
     created_at: str | None
+    # SDK 1.20 — trailing and defaulted so older constructions keep working.
+    #: The relation's own phase dates; empty means always in effect.
+    lifecycle: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -544,7 +646,8 @@ class ExtStakeholder:
 class ExtEolStatus:
     """A card's resolved end-of-life status (SDK 1.10), exactly what the
     EOL report and the inventory's EOL column show. ``source`` is ``api``
-    when the card links an endoflife.date product + cycle and ``manual``
+    when the card links an endoflife.date product + cycle, ``custom`` when it
+    links one of the organisation's custom EOL products and ``manual``
     when only a hand-kept ``lifecycle.endOfLife`` date exists; ``status``
     is ``eol`` / ``approaching`` / ``supported`` / ``unknown``. Dates are
     ISO strings or ``None``."""
@@ -562,7 +665,19 @@ class ExtEolStatus:
 @dataclass(frozen=True)
 class ExtDecision:
     """Read model returned by the decisions bridge (SDK 1.8). Wire-shaped:
-    string ids, ISO timestamps, a plain ``attributes`` dict copy."""
+    string ids, ISO timestamps and dates, a plain ``attributes`` dict copy.
+
+    The trailing fields (SDK 1.17) are derived by core's decision register:
+    ``standing`` is ``None`` for a decision that is not signed; ``is_current``
+    is True for exactly one revision of each decision; ``recorded`` marks a
+    decision recorded as already decided instead of signed in the app.
+
+    ``outcome`` (SDK 1.21) is how a review ended short of a signature:
+    ``"changes_requested"`` (an editable draft), ``"rejected"`` or
+    ``"withdrawn"`` (closed until reopened in the app), else ``None``. A
+    decision with an outcome is always ``status="draft"``: ``status`` keeps
+    its three values.
+    """
 
     id: str
     reference_number: str
@@ -572,6 +687,13 @@ class ExtDecision:
     linked_card_ids: tuple[str, ...]
     attributes: dict[str, Any]
     created_at: str | None
+    standing: str | None = None
+    is_current: bool = True
+    decided_on: str | None = None
+    effective_from: str | None = None
+    valid_until: str | None = None
+    recorded: bool = False
+    outcome: str | None = None
 
 
 class DecisionsBridge(Protocol):
@@ -832,13 +954,23 @@ class DataBridge(Protocol):
         page_size: int = 50,
     ) -> ExtCardPage: ...
 
-    async def get_relations(self, card_id: str) -> list[ExtRelation]: ...
+    async def get_relations(
+        self, card_id: str, *, include_inactive: bool = False
+    ) -> list[ExtRelation]:
+        """Relations touching ``card_id``; only those in effect today unless
+        ``include_inactive`` (SDK 1.20)."""
+        ...
 
     async def get_cards(
         self, ids: Sequence[str], *, include_archived: bool = False
     ) -> list[ExtCard]: ...
 
-    async def get_relations_for(self, card_ids: Sequence[str]) -> list[ExtRelation]: ...
+    async def get_relations_for(
+        self, card_ids: Sequence[str], *, include_inactive: bool = False
+    ) -> list[ExtRelation]:
+        """Relations touching any of ``card_ids``; only those in effect today
+        unless ``include_inactive`` (SDK 1.20)."""
+        ...
 
     async def get_stakeholders_for(self, card_ids: Sequence[str]) -> list[ExtStakeholder]: ...
 
@@ -894,6 +1026,16 @@ class DataBridge(Protocol):
 
     async def archive_card(self, card_id: str, *, cascade_children: bool = False) -> None: ...
 
+    async def restore_card(self, card_id: str) -> None:
+        """Restore an archived card to ACTIVE (SDK 1.23). Only the card itself;
+        a missing or non-archived card raises ``ExtensionDataError``."""
+        ...
+
+    async def delete_relation(self, relation_id: str) -> None:
+        """Delete one relation by id (SDK 1.23); a rollback of the batch
+        recreates it. An unknown id raises ``ExtensionDataError``."""
+        ...
+
     async def upsert_relation(
         self,
         *,
@@ -903,6 +1045,7 @@ class DataBridge(Protocol):
         attributes: dict[str, Any] | None = None,
         description: str | None = None,
         dry_run: bool = False,
+        lifecycle: dict[str, str] | None = None,
     ) -> ExtRelation: ...
 
     async def set_card_tags(
@@ -932,6 +1075,27 @@ class DataBridge(Protocol):
         """Remove one assignment (SDK 1.9). ``False`` when there was none."""
         ...
 
+    async def maintain_lifecycle(
+        self, card_id: str, values: dict[str, str | None], *, dry_run: bool = False
+    ) -> ExtCard:
+        """Set and claim lifecycle phases of a card (SDK 1.22, grants
+        ``core.cards.maintain_lifecycle`` and ``core.cards.write``).
+
+        ``values`` maps phases (``plan`` / ``phaseIn`` / ``active`` /
+        ``phaseOut`` / ``endOfLife``) to a ``YYYY-MM-DD`` date or ``None``
+        (remove the phase). Those phases become the card's maintained set:
+        while the extension is enabled and licensed nobody else may change
+        them. A hand-typed date of another phase that would break the
+        chronological order against a maintained one is clamped to it.
+        Refused when another extension holds an effective claim on the card;
+        a call that changes nothing writes nothing."""
+        ...
+
+    async def release_lifecycle(self, card_id: str, *, dry_run: bool = False) -> ExtCard:
+        """Drop this extension's own lifecycle claim on a card (SDK 1.22); the
+        dates stay. A no-op when the card carries no claim of its own."""
+        ...
+
 
 @dataclass
 class ExtensionContext:
@@ -959,7 +1123,9 @@ class ExtensionContext:
     any extension holding a write grant; a scope that wrote nothing leaves
     no row. SDK 1.14 adds ``surveys`` — send a data-maintenance survey to
     the stakeholders of a set of cards (grants ``core.surveys.read`` /
-    ``core.surveys.write``; send only).
+    ``core.surveys.write``; send only). SDK 1.19 adds ``on_behalf_of`` —
+    ``with ctx.on_behalf_of(user):`` records the bridge writes made inside as
+    made for that signed-in person (no grant; see the 1.19 note above).
     """
 
     key: str
@@ -980,6 +1146,7 @@ class ExtensionContext:
     notify: NotifyBridge | None = None
     batch: Callable[[str], AbstractAsyncContextManager[ExtBatch]] | None = None
     surveys: SurveysBridge | None = None
+    on_behalf_of: Callable[[Any], AbstractContextManager[None]] | None = None
 
     def __post_init__(self) -> None:
         if not self.settings_namespace:
@@ -1076,6 +1243,64 @@ class SupportsNotificationChannels(Protocol):
     ``getattr``, so extensions without it keep loading."""
 
     def get_notification_channels(self) -> list[NotificationChannel]: ...
+
+
+AGENT_TOOL_KINDS = ("read", "write", "destructive")
+
+
+@dataclass(frozen=True)
+class AgentTool:
+    """One operation an extension offers to AI assistants (SDK 1.18).
+
+    It names a route on the extension's own router — ``path`` relative to it,
+    exactly as declared there (``"/scenarios/{scenario_id}"``) — and is offered
+    through the core MCP server only while the extension is enabled, licensed
+    and declares the ``core.agent.tools`` grant, and only to people holding
+    ``permission``. The MCP server calls the route with the person's own
+    token: this row describes an operation, it confers no authority.
+
+    - ``name``: ``^[a-z][a-z0-9_]{0,62}$``, unique within the extension.
+    - ``method``: the HTTP method of the route (``GET``, ``POST``, …).
+    - ``permission``: an ``ext.{key}.*`` key (never ``ext.{key}.admin``) or a
+      core permission key — the one the route itself checks.
+    - ``kind``: ``read`` (GET or POST, changes nothing), ``write`` or
+      ``destructive`` (removes or overwrites; refused by the MCP server unless
+      the operator opts in).
+    - ``input_schema``: a JSON-schema object for the arguments. Derived from
+      the route's pydantic body model when omitted; required when the route
+      takes a bare ``dict`` body.
+    - ``path_params``: must equal the route's path parameters.
+    - ``query_params``: arguments sent in the query string (everything else
+      goes in the JSON body; on a GET or DELETE everything is a query
+      parameter, so such a route takes no body).
+    - ``supports_dry_run``: the route accepts ``dry_run: true`` in its body and
+      then validates without storing anything — the MCP preview forwards it.
+
+    Configuration routes (settings, credentials, connection tests, demo data)
+    and file downloads are never accepted.
+    """
+
+    name: str
+    title: str
+    description: str
+    method: str
+    path: str
+    permission: str
+    kind: str
+    input_schema: dict[str, Any] | None = None
+    path_params: tuple[str, ...] = ()
+    query_params: tuple[str, ...] = ()
+    supports_dry_run: bool = False
+
+
+class SupportsAgentTools(Protocol):
+    """Typing helper for extensions that implement the OPTIONAL
+    ``get_agent_tools`` hook (SDK 1.18). Deliberately not
+    ``runtime_checkable`` and deliberately not part of
+    :class:`TurboExtension` — the loader discovers the hook via ``getattr``,
+    so extensions without it keep loading."""
+
+    def get_agent_tools(self) -> list[AgentTool]: ...
 
 
 class SupportsEventHandlers(Protocol):

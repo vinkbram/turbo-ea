@@ -15,7 +15,7 @@ comité budgétaire tient dans un rapport, plus dans une fouille de tableurs.
 
 | | |
 |---|---|
-| **Licence** | Commerciale — un droit signé est requis |
+| **Licence** | Aucune licence requise à partir de la version 1.12.0. Une version plus ancienne a besoin de sa licence jusqu'à sa mise à jour |
 | **Version minimale de Turbo EA** | 2.14.0 |
 | **Permissions** | `ext.value-savings.record`, `ext.value-savings.approve` |
 | **Autorisations d'accès aux données** | aucune |
@@ -179,7 +179,7 @@ colonnes.
 | Permission | Autorise |
 |---|---|
 | `adr.view` (cœur) | Voir les panneaux, les colonnes et le tableau de bord |
-| `adr.manage` (cœur) | Ajouter, modifier et supprimer des déclarations sur une décision non signée |
+| `adr.manage` (cœur) | Ajouter, modifier et supprimer des déclarations sur une décision à l'état de brouillon |
 | `ext.value-savings.record` | Enregistrer une réalisation sur une déclaration approuvée |
 | `ext.value-savings.approve` | Approuver ou rejeter une réalisation — **et** être la personne désignée comme approbateur |
 

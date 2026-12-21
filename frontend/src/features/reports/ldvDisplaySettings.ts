@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import type { CardLabelSettings } from "@/lib/cardDisplayFields";
+import type { DiagramNotation } from "@/types";
 import type { LdvEdgeLineStyle } from "./ldvLineStyle";
 import type { LdvAggregateBy } from "./ldvAggregate";
 
@@ -46,6 +47,14 @@ export interface LdvDisplaySettings {
    * the diagram, not one of its neighbours.
    */
   hiddenTypeKeys: string[];
+  /**
+   * Relation-type keys the reader has unticked in the Relation types menu.
+   * Their lines are taken off the view, and so is every card left with no way
+   * back to the centred card once they are gone. The centred card is always
+   * kept, and the synthetic parent/child line drawn by the Reveal tools is not
+   * a relation type, so it is never hidden.
+   */
+  hiddenRelationTypeKeys: string[];
   /** Show the verb on each relation edge ("supports", "uses", …). Off leaves
    *  the line and its arrowhead, which still carry the direction. */
   showRelationLabels: boolean;
@@ -61,6 +70,14 @@ export interface LdvDisplaySettings {
   edgeLineStyle: LdvEdgeLineStyle;
   extraFields: string[];
   background: LdvBackgroundStyle;
+  /**
+   * How the view draws what it shows. `"standard"` is the house notation;
+   * `"archimate"` draws every card and relation whose type has an ArchiMate
+   * mapping as that ArchiMate element or relationship, and leaves the rest
+   * exactly as the standard notation draws them. Same vocabulary as a
+   * diagram's own `data.notation`.
+   */
+  notation: DiagramNotation;
 }
 
 // Adding a *new* key needs no version bump: `read()` spreads the defaults over
@@ -76,12 +93,14 @@ export const LDV_DEFAULT_SETTINGS: LdvDisplaySettings = {
   showCardLogos: true,
   showEndOfLife: false,
   hiddenTypeKeys: [],
+  hiddenRelationTypeKeys: [],
   showRelationLabels: true,
   showRelationValues: true,
   aggregateBy: "none",
   edgeLineStyle: "dashed",
   extraFields: [],
   background: "dots",
+  notation: "standard",
 };
 
 let _cache: LdvDisplaySettings | null = null;

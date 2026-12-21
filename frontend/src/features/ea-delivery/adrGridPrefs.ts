@@ -11,6 +11,7 @@
 // `updateAdrGridPrefs` to keep one writer from clobbering the other's keys.
 
 import type { ColumnState } from "ag-grid-community";
+import type { ColumnWidths } from "@/components/grid/columnWidths";
 
 export const ADR_GRID_LS_KEY = "turboea_adr_grid";
 
@@ -34,7 +35,28 @@ export const ADR_COLUMN_DEFS: { key: string; tKey: string }[] = [
   { key: "lastModified", tKey: "adr.grid.lastModified" },
   { key: "signed", tKey: "adr.grid.signed" },
   { key: "signedBy", tKey: "adr.grid.signedBy" },
+  // Decision register (#1376): where a signed decision stands, its own dates
+  // and who took it. Headers reuse the editor's labels for the same facts.
+  { key: "standing", tKey: "adr.grid.standing" },
+  { key: "decidedOn", tKey: "adr.dates.decidedOn" },
+  { key: "effectiveFrom", tKey: "adr.dates.effectiveFrom" },
+  { key: "validUntil", tKey: "adr.dates.validUntil" },
+  { key: "decisionMakers", tKey: "adr.people.decisionMakers" },
 ];
+
+/** The axes the grid can group by. */
+export const ADR_GROUP_BY_KEYS = ["status", "standing"] as const;
+export type AdrGroupBy = (typeof ADR_GROUP_BY_KEYS)[number];
+
+/**
+ * A stored group-by value as one the grid knows, else null: a pref written
+ * by another version (or by hand) never selects an axis that is not there.
+ */
+export function adrGroupByOf(value: unknown): AdrGroupBy | null {
+  return (ADR_GROUP_BY_KEYS as readonly unknown[]).includes(value)
+    ? (value as AdrGroupBy)
+    : null;
+}
 
 export interface AdrGridPrefs {
   /** colIds the user unchecked in the column chooser. Absent = all visible. */
@@ -52,12 +74,24 @@ export interface AdrGridPrefs {
    * re-applying once the user first rearranges a column.
    */
   columnOrder?: string[];
-  /** AG Grid getColumnState() snapshot — width and sort. */
+  /**
+   * colId → px for the columns the user sized, owned by the panel (like
+   * `frozenColumns`) and stamped onto the colDefs by `useColumnWidths` in the
+   * grid. Absent in a pref written before widths had their own key: the panel
+   * then seeds it from the widths in `columnState`. Read it through
+   * `sanitizeWidths`.
+   */
+  columnWidths?: ColumnWidths;
+  /**
+   * AG Grid getColumnState() snapshot. Its restore owns sort only — width,
+   * flex, visibility, freeze and order each have their own pref.
+   */
   columnState?: ColumnState[];
   /** AG Grid getFilterModel() snapshot — active per-column filters. */
   columnFilterModel?: Record<string, unknown>;
-  /** Active group-by axis key (currently only "status"), or null. */
-  groupBy?: string | null;
+  /** Active group-by axis key ("status" or "standing"), or null. Read it
+   *  through `adrGroupByOf`. */
+  groupBy?: AdrGroupBy | null;
 }
 
 export function loadAdrGridPrefs(): AdrGridPrefs | null {

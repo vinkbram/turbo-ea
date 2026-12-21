@@ -41,6 +41,39 @@ async def users_env(db):
     return {"admin": admin, "member": member, "viewer": viewer}
 
 
+async def _ops_caller(db):
+    """A non-admin caller holding ``admin.users`` through a custom role.
+
+    Needed wherever the target must be the only admin (or the only active
+    admin): the ``admin`` caller would itself count as a remaining admin.
+    """
+    await create_role(
+        db,
+        key="ops",
+        label="Ops",
+        permissions={"admin.users": True},
+        is_system=False,
+    )
+    return await create_user(db, email="ops@test.com", role="ops")
+
+
+async def _deactivate(db, user):
+    user.is_active = False
+    await db.flush()
+
+
+async def _stored_user(db, user_id):
+    from sqlalchemy import select
+
+    from app.models.user import User
+
+    return (
+        await db.execute(
+            select(User).where(User.id == user_id).execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+
+
 # -------------------------------------------------------------------
 # GET /users  (list)
 # -------------------------------------------------------------------
@@ -310,6 +343,132 @@ class TestInviteUser:
             headers=auth_headers(viewer),
         )
         assert resp.status_code == 403
+
+
+# -------------------------------------------------------------------
+# POST /users  (default role when none is given, #1388)
+# -------------------------------------------------------------------
+
+
+class TestCreateUserDefaultRole:
+    """A user created without a role lands on the admin-configured default
+    role, the one self-registration and SSO provisioning already use."""
+
+    @staticmethod
+    def _payload(email, **extra):
+        return {"email": email, "display_name": "New", "password": "Pass1234", **extra}
+
+    async def test_omitted_role_gets_the_default_role(self, client, db, users_env):
+        await create_role(
+            db,
+            key="architect",
+            label="Architect",
+            permissions=MEMBER_PERMISSIONS,
+            is_default=True,
+        )
+        resp = await client.post(
+            "/api/v1/users",
+            json=self._payload("default1@test.com"),
+            headers=auth_headers(users_env["admin"]),
+        )
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["role"] == "architect"
+
+    async def test_null_role_gets_the_default_role(self, client, db, users_env):
+        await create_role(db, key="architect", label="Architect", permissions={}, is_default=True)
+        resp = await client.post(
+            "/api/v1/users",
+            json=self._payload("default2@test.com", role=None),
+            headers=auth_headers(users_env["admin"]),
+        )
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["role"] == "architect"
+
+    async def test_omitted_role_is_member_when_no_default_is_flagged(self, client, db, users_env):
+        resp = await client.post(
+            "/api/v1/users",
+            json=self._payload("default3@test.com"),
+            headers=auth_headers(users_env["admin"]),
+        )
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["role"] == "member"
+
+    async def test_explicit_role_wins_over_the_default(self, client, db, users_env):
+        await create_role(db, key="architect", label="Architect", permissions={}, is_default=True)
+        resp = await client.post(
+            "/api/v1/users",
+            json=self._payload("default4@test.com", role="viewer"),
+            headers=auth_headers(users_env["admin"]),
+        )
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["role"] == "viewer"
+
+    async def test_invited_user_carries_the_default_role_on_the_invitation(
+        self, client, db, users_env
+    ):
+        from sqlalchemy import select
+
+        from app.models.sso_invitation import SsoInvitation
+
+        await create_role(db, key="architect", label="Architect", permissions={}, is_default=True)
+        resp = await client.post(
+            "/api/v1/users",
+            json=self._payload("default5@test.com", send_email=True),
+            headers=auth_headers(users_env["admin"]),
+        )
+        assert resp.status_code == 201, resp.text
+        inv = (
+            await db.execute(
+                select(SsoInvitation).where(SsoInvitation.email == "default5@test.com")
+            )
+        ).scalar_one()
+        assert inv.role == "architect"
+
+    async def test_unknown_role_is_still_rejected(self, client, db, users_env):
+        resp = await client.post(
+            "/api/v1/users",
+            json=self._payload("default6@test.com", role="nope"),
+            headers=auth_headers(users_env["admin"]),
+        )
+        assert resp.status_code == 400
+        assert "nope" in resp.json()["detail"]
+
+    async def _inviter(self, db, email):
+        await create_role(
+            db,
+            key="inviter",
+            label="Inviter",
+            permissions={**MEMBER_PERMISSIONS, "users.invite": True},
+        )
+        return await create_user(db, email=email, role="inviter")
+
+    async def test_delegated_inviter_gets_a_custom_default_role(self, client, db, users_env):
+        """The stakeholder invite sends no role; a custom default must not 403."""
+        await create_role(db, key="architect", label="Architect", permissions={}, is_default=True)
+        inviter = await self._inviter(db, "inviter-d1@test.com")
+        resp = await client.post(
+            "/api/v1/users",
+            json=self._payload("default7@test.com"),
+            headers=auth_headers(inviter),
+        )
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["role"] == "architect"
+
+    async def test_delegated_inviter_still_blocked_from_other_custom_roles(
+        self, client, db, users_env
+    ):
+        await create_role(db, key="architect", label="Architect", permissions={}, is_default=True)
+        await create_role(db, key="lead", label="Lead", permissions={})
+        inviter = await self._inviter(db, "inviter-d2@test.com")
+        resp = await client.post(
+            "/api/v1/users",
+            json=self._payload("default8@test.com", role="lead"),
+            headers=auth_headers(inviter),
+        )
+        assert resp.status_code == 403
+        detail = resp.json()["detail"]
+        assert "'lead'" in detail
+        assert "['architect', 'member', 'viewer']" in detail
 
 
 # -------------------------------------------------------------------
@@ -908,6 +1067,156 @@ class TestUpdateUser:
         )
         assert resp.status_code == 422
 
+    async def test_demote_deactivated_admin_while_another_admin_is_active(
+        self, client, db, users_env
+    ):
+        """Regression for #1543: a deactivated admin can be demoted while one admin is active."""
+        admin = users_env["admin"]
+        old = await create_user(db, email="old-admin@test.com", role="admin")
+        await _deactivate(db, old)
+        resp = await client.patch(
+            f"/api/v1/users/{old.id}",
+            json={"role": "member"},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        assert (await _stored_user(db, old.id)).role == "member"
+
+    async def test_demote_sole_active_admin_refused(self, client, db, users_env):
+        admin = users_env["admin"]
+        ops = await _ops_caller(db)
+        resp = await client.patch(
+            f"/api/v1/users/{admin.id}",
+            json={"role": "member"},
+            headers=auth_headers(ops),
+        )
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Cannot remove the last admin role"
+        assert (await _stored_user(db, admin.id)).role == "admin"
+
+    async def test_demote_active_admin_whose_only_fellow_admin_is_deactivated_refused(
+        self, client, db, users_env
+    ):
+        """A deactivated fellow admin does not count as an admin left for an active one."""
+        admin = users_env["admin"]
+        ops = await _ops_caller(db)
+        other = await create_user(db, email="old-admin@test.com", role="admin")
+        await _deactivate(db, other)
+        resp = await client.patch(
+            f"/api/v1/users/{admin.id}",
+            json={"role": "member"},
+            headers=auth_headers(ops),
+        )
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Cannot remove the last admin role"
+        assert (await _stored_user(db, admin.id)).role == "admin"
+
+    async def test_demote_sole_deactivated_admin_row_refused(self, client, db, users_env):
+        """The last admin row is kept even when it is deactivated (#1543)."""
+        admin = users_env["admin"]
+        ops = await _ops_caller(db)
+        await _deactivate(db, admin)
+        resp = await client.patch(
+            f"/api/v1/users/{admin.id}",
+            json={"role": "member"},
+            headers=auth_headers(ops),
+        )
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Cannot remove the last admin role"
+        assert (await _stored_user(db, admin.id)).role == "admin"
+
+    async def test_deactivate_sole_active_admin_refused(self, client, db, users_env):
+        admin = users_env["admin"]
+        ops = await _ops_caller(db)
+        resp = await client.patch(
+            f"/api/v1/users/{admin.id}",
+            json={"is_active": False},
+            headers=auth_headers(ops),
+        )
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Cannot deactivate the last active admin"
+        assert (await _stored_user(db, admin.id)).is_active is True
+
+    async def test_deactivate_active_admin_whose_only_fellow_admin_is_deactivated_refused(
+        self, client, db, users_env
+    ):
+        """A deactivated fellow admin does not count as an active admin left."""
+        admin = users_env["admin"]
+        ops = await _ops_caller(db)
+        other = await create_user(db, email="old-admin@test.com", role="admin")
+        await _deactivate(db, other)
+        resp = await client.patch(
+            f"/api/v1/users/{admin.id}",
+            json={"is_active": False},
+            headers=auth_headers(ops),
+        )
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Cannot deactivate the last active admin"
+        assert (await _stored_user(db, admin.id)).is_active is True
+
+    async def test_admin_deactivates_another_active_admin(self, client, db, users_env):
+        admin = users_env["admin"]
+        other = await create_user(db, email="admin2@test.com", role="admin")
+        resp = await client.patch(
+            f"/api/v1/users/{other.id}",
+            json={"is_active": False},
+            headers=auth_headers(admin),
+        )
+        assert resp.status_code == 200
+        assert (await _stored_user(db, other.id)).is_active is False
+
+    async def test_edit_of_sole_deactivated_admin_row_with_is_active_false_allowed(
+        self, client, db, users_env
+    ):
+        """The last-active-admin floor concerns an active account only."""
+        admin = users_env["admin"]
+        ops = await _ops_caller(db)
+        await _deactivate(db, admin)
+        resp = await client.patch(
+            f"/api/v1/users/{admin.id}",
+            json={"display_name": "Renamed", "is_active": False},
+            headers=auth_headers(ops),
+        )
+        assert resp.status_code == 200
+        stored = await _stored_user(db, admin.id)
+        assert stored.display_name == "Renamed"
+        assert stored.is_active is False
+
+    async def test_rename_sole_active_admin_allowed(self, client, db, users_env):
+        admin = users_env["admin"]
+        ops = await _ops_caller(db)
+        resp = await client.patch(
+            f"/api/v1/users/{admin.id}",
+            json={"display_name": "Renamed"},
+            headers=auth_headers(ops),
+        )
+        assert resp.status_code == 200
+        stored = await _stored_user(db, admin.id)
+        assert stored.display_name == "Renamed"
+        assert stored.is_active is True
+
+    async def test_keep_sole_active_admin_active_allowed(self, client, db, users_env):
+        admin = users_env["admin"]
+        ops = await _ops_caller(db)
+        resp = await client.patch(
+            f"/api/v1/users/{admin.id}",
+            json={"is_active": True},
+            headers=auth_headers(ops),
+        )
+        assert resp.status_code == 200
+        assert (await _stored_user(db, admin.id)).is_active is True
+
+    async def test_deactivate_non_admin_beside_sole_active_admin(self, client, db, users_env):
+        member = users_env["member"]
+        ops = await _ops_caller(db)
+        resp = await client.patch(
+            f"/api/v1/users/{member.id}",
+            json={"is_active": False},
+            headers=auth_headers(ops),
+        )
+        assert resp.status_code == 200
+        assert (await _stored_user(db, member.id)).is_active is False
+
 
 # -------------------------------------------------------------------
 # DELETE /users/{id}  (hard delete — row is removed)
@@ -959,6 +1268,72 @@ class TestDeleteUser:
             headers=auth_headers(admin),
         )
         assert resp.status_code == 404
+
+    async def test_delete_deactivated_admin_while_another_admin_is_active(
+        self, client, db, users_env
+    ):
+        """Regression for #1543: a deactivated admin can be deleted while one admin is active."""
+        admin = users_env["admin"]
+        old = await create_user(db, email="old-admin@test.com", role="admin")
+        old_id = old.id
+        await _deactivate(db, old)
+        resp = await client.delete(f"/api/v1/users/{old_id}", headers=auth_headers(admin))
+        assert resp.status_code == 204
+        assert await _stored_user(db, old_id) is None
+
+    async def test_delete_sole_active_admin_refused(self, client, db, users_env):
+        admin = users_env["admin"]
+        ops = await _ops_caller(db)
+        resp = await client.delete(f"/api/v1/users/{admin.id}", headers=auth_headers(ops))
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Cannot delete the last active admin"
+        assert await _stored_user(db, admin.id) is not None
+
+    async def test_delete_active_admin_whose_only_fellow_admin_is_deactivated_refused(
+        self, client, db, users_env
+    ):
+        """A deactivated fellow admin does not count as an admin left for an active one."""
+        admin = users_env["admin"]
+        ops = await _ops_caller(db)
+        other = await create_user(db, email="old-admin@test.com", role="admin")
+        await _deactivate(db, other)
+        resp = await client.delete(f"/api/v1/users/{admin.id}", headers=auth_headers(ops))
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Cannot delete the last active admin"
+        assert await _stored_user(db, admin.id) is not None
+
+    async def test_delete_active_admin_beside_another_active_admin(self, client, db, users_env):
+        admin = users_env["admin"]
+        other = await create_user(db, email="admin2@test.com", role="admin")
+        other_id = other.id
+        resp = await client.delete(f"/api/v1/users/{other_id}", headers=auth_headers(admin))
+        assert resp.status_code == 204
+        assert await _stored_user(db, other_id) is None
+
+    async def test_delete_sole_deactivated_admin_row_refused(self, client, db, users_env):
+        """The last admin row is kept even when it is deactivated (#1543)."""
+        admin = users_env["admin"]
+        ops = await _ops_caller(db)
+        await _deactivate(db, admin)
+        resp = await client.delete(f"/api/v1/users/{admin.id}", headers=auth_headers(ops))
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Cannot delete the last admin user"
+        assert await _stored_user(db, admin.id) is not None
+
+    async def test_delete_deactivated_admin_beside_another_deactivated_admin(
+        self, client, db, users_env
+    ):
+        """With no active admin at all, a deactivated admin row still leaves another row (#1543)."""
+        admin = users_env["admin"]
+        ops = await _ops_caller(db)
+        other = await create_user(db, email="old-admin@test.com", role="admin")
+        other_id = other.id
+        await _deactivate(db, admin)
+        await _deactivate(db, other)
+        resp = await client.delete(f"/api/v1/users/{other_id}", headers=auth_headers(ops))
+        assert resp.status_code == 204
+        assert await _stored_user(db, other_id) is None
+        assert await _stored_user(db, admin.id) is not None
 
 
 # -------------------------------------------------------------------

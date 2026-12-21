@@ -50,14 +50,15 @@ The left sidebar mirrors the Inventory grid. All filtering, sorting, and paging 
 | **Archived cards** | **All** (default), **Active** only, or **Archived** only |
 | **Date added** | An inclusive from/to range |
 
-The **Columns** tab of the sidebar shows and hides grid columns. Your filters, column choices, sidebar width, and page size are remembered in your browser.
+The **Columns** tab of the sidebar shows and hides grid columns, and its **Reset** → **Reset widths** returns every column you resized to its default width. Your filters, column choices, column widths, sidebar width, and page size are remembered in your browser, and a cell whose text is cut off shows all of it when you hover it.
 
 !!! tip "Archived cards are included by default"
     Archiving a card does not delete its resources, and their files keep occupying database storage. They are therefore listed by default — otherwise **Storage used** would understate real consumption. Rows on an archived card carry an **Archived** chip.
 
 ## Working with resources
 
-- **Download a file** — click its name, or use the download button in the Actions column.
+- **Preview a file** — click its name, or the eye button in the Actions column. Pictures, PDFs, text files and spreadsheets open in a dialog; see [Previewing files](../guide/card-details.md#file-preview) for the formats and their limits.
+- **Download a file** — use the download button in the Actions column, or **Download** in the preview. Clicking the name of a file that cannot be previewed downloads it.
 - **Open a link** — click its name to open the URL in a new tab.
 - **Go to the card** — click the card name to open it on its Resources tab.
 - **Delete one resource** — the delete button in the Actions column, with a confirmation.
@@ -73,7 +74,7 @@ The page reuses the same permissions as a card's Resources tab — it exposes no
 | Action | Requires |
 |--------|----------|
 | Reach the tab | `admin.settings` (it lives inside Admin → Settings) |
-| View the list, statistics, and download | `documents.view` |
+| View the list, statistics, preview and download | `documents.view` |
 | Delete, single or bulk | `documents.manage`, **or** the card-level `card.manage_documents` on that particular card |
 
 Bulk delete is checked **per row**. If your selection includes resources on cards you may not manage, those rows are skipped rather than failing the whole operation, and a warning lists exactly which ones and why.
@@ -81,6 +82,8 @@ Bulk delete is checked **per row**. If your selection includes resources on card
 ## When file uploads are disabled
 
 Turning off **File uploads** in **Admin → Settings → General** only blocks new uploads. Existing files stay listed here and remain downloadable and deletable, so you can still audit and clean up. An information banner appears on the page while the toggle is off.
+
+The same toggle also hides the controls that insert pictures into the text of [decisions](../guide/grc.md#decision-pictures) and [SoAWs](../guide/delivery.md#soaw-pictures). Pictures already in a document stay visible.
 
 ## Related
 

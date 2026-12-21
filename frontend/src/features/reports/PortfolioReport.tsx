@@ -35,7 +35,7 @@ import MaterialSymbol from "@/components/MaterialSymbol";
 import {
   CHART_LABEL_ON_DARK,
   EOL_WARNING_COLOR,
-  PRINT_COLORS,
+  SCREEN_INK,
   STATUS_COLORS,
 } from "@/theme";
 import CardDetailSidePanel from "@/components/CardDetailSidePanel";
@@ -52,9 +52,18 @@ import {
 } from "@/components/cardColumns";
 import ReportCardListPanel, { type ReportCardListItem } from "./ReportCardListPanel";
 import CardFilterSection from "./CardFilterSection";
+import { useStakeholderFilterFacets, type StakeholderFilterFacet } from "./useStakeholderFilterFacets";
+import { appliedStakeholderFilters, sanitizeStakeholderFilters } from "@/lib/stakeholderFilters";
+import type {
+  StakeholderFilters,
+  StakeholderPerson,
+  StakeholderRoleDef,
+} from "@/lib/stakeholderFilters";
 import {
   buildRelationFilterOptions,
   buildRelSubtypes,
+  conditionLabelsFor,
+  conditionText,
   countActiveFilters,
   expandRelationFilters,
   hasActiveFilters,
@@ -62,7 +71,7 @@ import {
   type CardFilterValue,
 } from "./cardFilters";
 import { api, isAbortError } from "@/api/client";
-import { readableTextColor } from "@/lib/color";
+import { paletteInk, readableTextColor } from "@/lib/color";
 import { toIsoDate } from "@/lib/dates";
 import { useMetamodel } from "@/hooks/useMetamodel";
 import { useReadableCardTypes } from "@/hooks/useReadableCardTypes";
@@ -77,6 +86,7 @@ import {
   useRelationLabel,
   useFieldLabel,
   useOptionLabel,
+  useResolveLabel,
   useSubtypeLabel,
 } from "@/hooks/useResolveLabel";
 import { useAiStatus } from "@/hooks/useAiStatus";
@@ -89,6 +99,19 @@ import {
   resolveFacetField,
 } from "@/lib/fieldFacets";
 import {
+  appliedConditions,
+  buildFilterCatalog,
+  catalogFields,
+  catalogKinds,
+  describeCondition,
+  restoreAttrConditions,
+  restoreFilterFields,
+  withActiveFilterFields,
+} from "@/lib/fieldFilters";
+import type { AttrCondition, FilterCatalog } from "@/lib/fieldFilters";
+import { useOptionalAuthUser } from "@/hooks/AuthContext";
+import { usePermissions } from "@/hooks/usePermissions";
+import {
   appColorBucket,
   attributeLabel,
   buildColorLegend,
@@ -96,15 +119,18 @@ import {
   DEFAULT_APP_COLOR,
   getAppColor,
   getAppColorLabel,
+  groupingRelationLifecycles,
   isAppAliveAtDate,
   isRetiredByDate,
   matchesStaticFilters,
   pickSelectFields,
   relationMemberMatchesSubtypeFilters,
   relationOnSide,
+  relationsAtDate,
   REL_SUBTYPE_PREFIX,
   resolveColorBy,
   UNSET_COLOR,
+  type GroupByMode,
 } from "./portfolioHelpers";
 import {
   classifyTimelineChange,
@@ -154,7 +180,12 @@ interface ApiResponse {
   groupable_types: Record<string, GroupMember[]>;
   organizations: OrgRef[];
   tag_groups?: TagGroupDef[];
+  /** Absent for a reader who may not see who is assigned: no Stakeholders filter. */
+  stakeholder_roles?: StakeholderRoleDef[];
+  stakeholder_people?: StakeholderPerson[];
 }
+
+const NO_ITEMS: AppData[] = [];
 
 interface GroupData {
   key: string;
@@ -183,13 +214,6 @@ interface DrawerData {
 /* ------------------------------------------------------------------ */
 /*  Grouping logic                                                     */
 /* ------------------------------------------------------------------ */
-
-type GroupByMode =
-  | { kind: "attribute"; fieldKey: string }
-  /** `relTypeKey` narrows the axis to ONE relation type; without it the axis
-   *  means "related to `typeKey` at all", which is what every saved report
-   *  carrying a `rel:<cardType>` key has always meant. */
-  | { kind: "relation"; typeKey: string; relTypeKey?: string };
 
 function groupApps(
   apps: AppData[],
@@ -298,7 +322,7 @@ function AppChip({
         }}
         sx={{
           bgcolor: color,
-          color: light ? PRINT_COLORS.text : "common.white",
+          color: light ? SCREEN_INK.onLightFill : "common.white",
           fontWeight: 500,
           fontSize: "0.72rem",
           maxWidth: 180,
@@ -391,7 +415,7 @@ function GroupCard({
             bgcolor: count > 0
               ? (t) => alpha(t.palette.primary.main, 0.08)
               : "action.hover",
-            color: count > 0 ? "primary.dark" : "text.disabled",
+            color: count > 0 ? paletteInk("primary") : "text.secondary",
           }}
         />
       </Box>
@@ -519,7 +543,7 @@ function NestedGroupCard({
           fontSize: "0.72rem",
           fontWeight: 600,
           bgcolor: (t) => alpha(t.palette.primary.main, 0.08),
-          color: "primary.dark",
+          color: paletteInk("primary"),
         }}
       />
     </Box>
@@ -663,6 +687,7 @@ export default function PortfolioReport({
   const relLabel = useRelationLabel();
   const fieldLabel = useFieldLabel();
   const optLabel = useOptionLabel();
+  const rl = useResolveLabel();
   const subtypeLabel = useCardSubtypeLabel();
   const subtypeDefLabel = useSubtypeLabel();
   const saved = useSavedReport(savedReportKey);
@@ -708,6 +733,15 @@ export default function PortfolioReport({
   const [subtypeFilters, setSubtypeFilters] = useState<string[]>([]);
   // A related-card pick also covers the cards beneath it (#1305).
   const [includeDescendants, setIncludeDescendants] = useState(false);
+  // The fields added through "Add filter" (#1425): which rows show, not what
+  // matches. Kept by Clear all; a Reset or a type change empties it.
+  const [filterFields, setFilterFields] = useState<string[]>([]);
+  // Text / number / date conditions (#1425), applied only on a field in this
+  // reader's catalog. Values: cleared by Clear all, Reset and a type change.
+  const [attrConditions, setAttrConditions] = useState<Record<string, AttrCondition>>({});
+  // "Role X is held by one of these people" (#1481), applied only for a role
+  // the payload carried. Values: cleared by Clear all, Reset and a type change.
+  const [stakeholderFilters, setStakeholderFilters] = useState<StakeholderFilters>({});
   // Fold the (tall) filter block away. Expanded by default; persisted with
   // the rest of the report config, so a missing key means expanded.
   const [filtersCollapsed, setFiltersCollapsed] = useState(false);
@@ -735,6 +769,16 @@ export default function PortfolioReport({
         setRelSubtypeFilters(cfg.relSubtypeFilters as Record<string, string[]>);
       if (Array.isArray(cfg.subtypeFilters)) setSubtypeFilters(cfg.subtypeFilters as string[]);
       if (cfg.includeDescendants != null) setIncludeDescendants(!!cfg.includeDescendants);
+      // Every field holding a value gets a row of its own, so clearing a value
+      // restored without its added row does not unmount the control mid-edit.
+      const restoredFields = withActiveFilterFields({
+        attrFilters: (cfg.attrFilters as Record<string, string[]> | undefined) ?? {},
+        attrConditions: restoreAttrConditions(cfg.attrConditions),
+        filterFields: restoreFilterFields(cfg.filterFields),
+      });
+      setFilterFields(restoredFields.filterFields);
+      setAttrConditions(restoredFields.attrConditions);
+      setStakeholderFilters(sanitizeStakeholderFilters(cfg.stakeholderFilters));
       if (cfg.filtersCollapsed != null) setFiltersCollapsed(!!cfg.filtersCollapsed);
       if (cfg.nestedGroups != null) setNestedGroups(!!cfg.nestedGroups);
       if (cfg.groupDepth != null) setGroupDepth(cfg.groupDepth as number);
@@ -757,7 +801,7 @@ export default function PortfolioReport({
     }
   }, [saved.loadedConfig]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const getConfig = () => ({ cardType, view, groupByRaw, colorBy, search, attrFilters, relationFilters, relSubtypeFilters, subtypeFilters, tagFilterIds, includeDescendants, timelineDate: tl.persistValue, sortK, sortD, nestedGroups, groupDepth, columns, filtersCollapsed });
+  const getConfig = () => ({ cardType, view, groupByRaw, colorBy, search, attrFilters, relationFilters, relSubtypeFilters, subtypeFilters, tagFilterIds, includeDescendants, filterFields, attrConditions, stakeholderFilters, timelineDate: tl.persistValue, sortK, sortD, nestedGroups, groupDepth, columns, filtersCollapsed });
 
   // Auto-persist config to localStorage. Skip the very first run so that on
   // mount we don't overwrite a previously-saved config with the initial
@@ -774,7 +818,7 @@ export default function PortfolioReport({
     }
     if (dataCardType !== cardType) return;
     saved.persistConfig(getConfig());
-  }, [cardType, dataCardType, view, groupByRaw, colorBy, search, attrFilters, relationFilters, relSubtypeFilters, subtypeFilters, tagFilterIds, includeDescendants, tl.timelineDate, sortK, sortD, nestedGroups, groupDepth, columns, filtersCollapsed]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [cardType, dataCardType, view, groupByRaw, colorBy, search, attrFilters, relationFilters, relSubtypeFilters, subtypeFilters, tagFilterIds, includeDescendants, filterFields, attrConditions, stakeholderFilters, tl.timelineDate, sortK, sortD, nestedGroups, groupDepth, columns, filtersCollapsed]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Reset all parameters to defaults
   const handleReset = useCallback(() => {
@@ -790,6 +834,9 @@ export default function PortfolioReport({
     setSubtypeFilters([]);
     setTagFilterIds([]);
     setIncludeDescendants(false);
+    setFilterFields([]);
+    setAttrConditions({});
+    setStakeholderFilters({});
     setFiltersCollapsed(false);
     tl.reset();
     setSortK("name");
@@ -842,6 +889,9 @@ export default function PortfolioReport({
     setRelSubtypeFilters({});
     setSubtypeFilters([]);
     setTagFilterIds([]);
+    setFilterFields([]);
+    setAttrConditions({});
+    setStakeholderFilters({});
     setNestedGroups(false);
     setGroupDepth(2);
     setDefaultsApplied(false);
@@ -868,6 +918,29 @@ export default function PortfolioReport({
       ),
     );
   }, [data, fieldLabel, optLabel, t]);
+
+  // A cost field is offered, and a condition on one applies, only to a reader
+  // who may see costs.
+  const { canViewCostsGlobally: canViewCosts } = usePermissions(useOptionalAuthUser());
+  // The filter catalog, from the same payload schema: which fields the Fields
+  // row shows by default and which "Add filter" offers. `selectFields` stays
+  // every facet field, because colour, grouping and matching read them all.
+  const fieldCatalog = useMemo<FilterCatalog<FieldDef>>(() => {
+    if (!data) return [];
+    const yesNo = { yes: t("common:labels.yes"), no: t("common:labels.no") };
+    return buildFilterCatalog(data.fields_schema, {
+      canViewCosts,
+      sectionLabel: (section) => rl(section.section, section.translations),
+      descriptionLabel: t("common:labels.description"),
+      resolveField: (f) =>
+        resolveFacetField(
+          { ...f, label: fieldLabel(f), options: f.options?.map((o) => ({ ...o, label: optLabel(o) })) },
+          yesNo,
+        ),
+    });
+  }, [data, canViewCosts, fieldLabel, optLabel, rl, t]);
+  // What decides whether a condition applies (and counts) for this reader.
+  const conditionKinds = useMemo(() => catalogKinds(fieldCatalog), [fieldCatalog]);
 
   // Relation subtypes — single_select attributes on relation types touching
   // the current card type (e.g. "is used by · Usage Type"), tagged with the
@@ -1035,7 +1108,13 @@ export default function PortfolioReport({
 
   // Timeline range
   const { dateRange, yearMarks, hasLifecycleData } = useMemo(
-    () => computeTimelineRange(data?.items.map((a) => a.lifecycle) ?? [], tl.todayMs),
+    () =>
+      computeTimelineRange(
+        data?.items.map((a) => a.lifecycle) ?? [],
+        tl.todayMs,
+        // A relation starting or ending moves a card between groups.
+        (data?.items ?? []).flatMap((a) => a.relations.map((r) => r.lifecycle)),
+      ),
     [data, tl.todayMs],
   );
 
@@ -1048,6 +1127,15 @@ export default function PortfolioReport({
   // Bare keys plus, for a self-referencing type, its two side keys — the
   // matcher tells a relation-type facet from a card-type one by this set.
   const allRelTypeKeys = useMemo(() => relationTypeKeys(data?.relation_types || []), [data]);
+
+  // The Stakeholders row: only for roles the payload carried. Stakeholders are
+  // today's assignments, also when the report is time-travelled.
+  const { facets: stakeholderFacets, roleKeys: stakeholderRoles } = useStakeholderFilterFacets({
+    roles: data?.stakeholder_roles,
+    people: data?.stakeholder_people,
+    items: data?.items ?? NO_ITEMS,
+    picks: stakeholderFilters,
+  });
 
   // With sub-cards included, a pick is widened to itself plus everything
   // beneath it before matching, so the matcher's own rules are unchanged.
@@ -1063,6 +1151,8 @@ export default function PortfolioReport({
     () => ({
       attributeFilters: attrFilters,
       facetFields: selectFields,
+      attrConditions,
+      conditionKinds,
       relationFilters: matchedRelationFilters,
       relTypeKeys: allRelTypeKeys,
       relSubtypeFilters,
@@ -1070,15 +1160,21 @@ export default function PortfolioReport({
       subtypeFilters,
       tagFilterIds,
       tagGroups: data?.tag_groups || [],
+      stakeholderFilters,
+      stakeholderRoles,
       search,
     }),
-    [attrFilters, selectFields, matchedRelationFilters, allRelTypeKeys, relSubtypeFilters, relSubtypes, subtypeFilters, tagFilterIds, data, search],
+    [attrFilters, selectFields, attrConditions, conditionKinds, matchedRelationFilters, allRelTypeKeys, relSubtypeFilters, relSubtypes, subtypeFilters, tagFilterIds, stakeholderFilters, stakeholderRoles, data, search],
   );
 
   // Resolve the active Color By into a descriptor + shared bucket labels.
+  // With nothing to colour by, a card wears the report's own card type's
+  // colour as the admin configured it (the default palette until the
+  // metamodel loads).
+  const cardTypeColor = metamodelTypes.find((tp) => tp.key === cardType)?.color;
   const colorRes = useMemo<ColorResolution>(
-    () => resolveColorBy(colorBy, selectFields, relSubtypes),
-    [colorBy, selectFields, relSubtypes],
+    () => resolveColorBy(colorBy, selectFields, relSubtypes, cardTypeColor),
+    [colorBy, selectFields, relSubtypes, cardTypeColor],
   );
   const colorLabels = useMemo<ColorLabels>(
     () => ({
@@ -1101,9 +1197,16 @@ export default function PortfolioReport({
     () => (data ? data.items.filter((a) => matchesStaticFilters(a, staticFilters)) : []),
     [data, staticFilters],
   );
+  // While grouped by a related card, the relations behind the groups mark the
+  // track too: one starting or ending moves a card between groups. Counted as
+  // relations, never as cards, so the pills keep naming cards.
   const milestones = useMemo(
-    () => computeTimelineMilestones(milestoneScope.map((a) => a.lifecycle)),
-    [milestoneScope],
+    () =>
+      computeTimelineMilestones(
+        milestoneScope.map((a) => a.lifecycle),
+        groupingRelationLifecycles(milestoneScope, groupByMode),
+      ),
+    [milestoneScope, groupByMode],
   );
 
   // Pill accents reuse the report's own colour-by, so the pill row matches
@@ -1148,11 +1251,16 @@ export default function PortfolioReport({
   // at; the reveal ends with the pulse).
   const filteredApps = useMemo(() => {
     if (!data) return [];
-    return data.items.filter(
-      (a) =>
-        matchesStaticFilters(a, staticFilters) &&
-        (isAppAliveAtDate(a, tl.timelineDate) || revealedForPulse.has(a.id)),
-    );
+    // Each card with the relations in effect at the travelled date only, so
+    // grouping, relation filters, colour and the table all read the landscape
+    // of that date (`relationsAtDate`).
+    return data.items
+      .map((a) => relationsAtDate(a, tl.timelineDate))
+      .filter(
+        (a) =>
+          matchesStaticFilters(a, staticFilters) &&
+          (isAppAliveAtDate(a, tl.timelineDate) || revealedForPulse.has(a.id)),
+      );
   }, [data, staticFilters, tl.timelineDate, revealedForPulse]);
 
   // When grouping by a related type, honour active relation-subtype filters
@@ -1216,24 +1324,29 @@ export default function PortfolioReport({
 
   // The shared filter section edits these as one value.
   const cardFilters = useMemo<CardFilterValue>(
-    () => ({ attrFilters, relationFilters, relSubtypeFilters, subtypeFilters, tagFilterIds, includeDescendants }),
-    [attrFilters, relationFilters, relSubtypeFilters, subtypeFilters, tagFilterIds, includeDescendants],
+    () => ({ attrFilters, attrConditions, relationFilters, relSubtypeFilters, subtypeFilters, tagFilterIds, includeDescendants, filterFields, stakeholderFilters }),
+    [attrFilters, attrConditions, relationFilters, relSubtypeFilters, subtypeFilters, tagFilterIds, includeDescendants, filterFields, stakeholderFilters],
   );
   const setCardFilters = useCallback((next: CardFilterValue) => {
     setAttrFilters(next.attrFilters);
+    setAttrConditions(next.attrConditions);
     setRelationFilters(next.relationFilters);
     setRelSubtypeFilters(next.relSubtypeFilters);
     setSubtypeFilters(next.subtypeFilters);
     setTagFilterIds(next.tagFilterIds);
     setIncludeDescendants(next.includeDescendants);
+    setFilterFields(next.filterFields);
+    setStakeholderFilters(next.stakeholderFilters);
   }, []);
 
   const clearFilters = useCallback(() => {
     setAttrFilters({});
+    setAttrConditions({});
     setRelationFilters({});
     setRelSubtypeFilters({});
     setSubtypeFilters([]);
     setTagFilterIds([]);
+    setStakeholderFilters({});
     setSearch("");
     tl.reset();
   }, [tl]);
@@ -1304,6 +1417,24 @@ export default function PortfolioReport({
           activeFilterDescs.push(`${field?.label || key}: ${vals.join(", ")}`);
         }
       }
+      // A condition, worded as the print header words it, when it applies.
+      const conditionWords = conditionLabelsFor(t);
+      for (const { key, condition } of appliedConditions(attrConditions, conditionKinds)) {
+        const field = catalogFields(fieldCatalog).find((e) => e.field.key === key)?.field;
+        activeFilterDescs.push(`${field?.label || key}: ${conditionText(describeCondition(condition), conditionWords)}`);
+      }
+      // Stakeholders, by role and names, for the roles that apply. Every
+      // applied role has a facet (both come from the payload's roles), and a
+      // facet offers every person picked for it, so both lookups always hit.
+      for (const [role, ids] of appliedStakeholderFilters(stakeholderFilters, stakeholderRoles)) {
+        const facet = stakeholderFacets.find((f) => f.roleKey === role) as StakeholderFilterFacet;
+        const names = ids.map((id) =>
+          id === EMPTY_FILTER_KEY
+            ? t("common:labels.empty")
+            : (facet.options.find((o) => o.key === id) as { label: string }).label,
+        );
+        activeFilterDescs.push(`${facet.label}: ${names.join(", ")}`);
+      }
       if (tl.isTimeTraveling)
         activeFilterDescs.push(`Timeline date: ${toIsoDate(new Date(tl.timelineDate))}`);
 
@@ -1322,7 +1453,7 @@ export default function PortfolioReport({
     } finally {
       setAiLoading(false);
     }
-  }, [data, filteredApps, groups, selectFields, colorBy, colorRes, colorLabels, groupByRaw, attrFilters, search, tl.timelineDate, tl.isTimeTraveling, t]);
+  }, [data, filteredApps, groups, selectFields, colorBy, colorRes, colorLabels, groupByRaw, attrFilters, attrConditions, conditionKinds, fieldCatalog, stakeholderFilters, stakeholderRoles, stakeholderFacets, search, tl.timelineDate, tl.isTimeTraveling, t]);
 
   const handleGroupClick = useCallback((g: GroupData) => {
     // g.key is the related card id for relation groups — keep it so the drawer
@@ -1347,10 +1478,14 @@ export default function PortfolioReport({
     });
   }, []);
 
-  // Report filters the "View in inventory" deep-link carries over. Relation
-  // filters are translated member-id → name (the inventory's relation filter
-  // is name-based); relation-subtype filters and the timeline date have no
-  // inventory equivalent and are deliberately dropped.
+  // Report filters the "View in inventory" deep-link carries over: the search,
+  // subtypes, select-field picks, related cards, tags and the stakeholder
+  // picks on the roles the payload carried. Relation filters are translated
+  // member-id → name (the inventory's relation filter is name-based).
+  // Relation-subtype filters, text / number / date conditions
+  // (`attrConditions`), a stakeholder pick on a role the payload did not
+  // carry and the timeline date have no inventory equivalent here and are
+  // deliberately dropped.
   const carriedLinkFilters = useMemo<InventorySliceFilters>(() => {
     const relations: Record<string, string[]> = {};
     if (data) {
@@ -1374,8 +1509,14 @@ export default function PortfolioReport({
       attributes: attrFilters,
       relations,
       tagIds: tagFilterIds,
+      // Only the roles the payload carried (a reader without the right to see
+      // who is assigned carries none), read by the inventory as
+      // `stakeholder_<roleKey>=<userId>`.
+      stakeholders: Object.fromEntries(
+        appliedStakeholderFilters(stakeholderFilters, stakeholderRoles),
+      ),
     };
-  }, [data, search, subtypeFilters, attrFilters, relationFilters, tagFilterIds]);
+  }, [data, search, subtypeFilters, attrFilters, relationFilters, tagFilterIds, stakeholderFilters, stakeholderRoles]);
 
   // "Related by" facets, from the related cards in the payload
   const relationFilterOptions = useMemo(() => {
@@ -1425,8 +1566,8 @@ export default function PortfolioReport({
     groupByOptions.find((o) => o.key === groupByKey)?.label || t("common.group");
 
   const colorByLabel = colorByOptions.find((o) => o.key === colorBy)?.label || "";
-  const activeFilterCount = countActiveFilters(cardFilters);
-  const anyFilterActive = hasActiveFilters(cardFilters, search);
+  const activeFilterCount = countActiveFilters(cardFilters, conditionKinds, stakeholderRoles);
+  const anyFilterActive = hasActiveFilters(cardFilters, search, conditionKinds, stakeholderRoles);
   // A sub-card pick is a subtree the inventory's relation filter cannot
   // express; "(empty)" is never widened, so it keeps the link.
   const relationPicksWidened =
@@ -1813,8 +1954,9 @@ export default function PortfolioReport({
             relationOptions={relationFilterOptions}
             tagGroups={data?.tag_groups || []}
             subtypeOptions={subtypeOptions}
-            fields={selectFields}
+            catalog={fieldCatalog}
             relSubtypes={relSubtypes}
+            stakeholderFacets={stakeholderFacets}
             search={search}
             onClearAll={clearFilters}
           />
@@ -1968,7 +2110,7 @@ export default function PortfolioReport({
                     {si.recommendation && (
                       <Box sx={{ display: "flex", alignItems: "flex-start", gap: 0.5, mt: 0.5 }}>
                         <MaterialSymbol icon="subdirectory_arrow_right" size={16} color={theme.palette.primary.main} style={{ marginTop: 2 }} />
-                        <Typography variant="body2" color="primary.dark" fontWeight={500}>
+                        <Typography variant="body2" fontWeight={500} sx={{ color: paletteInk("primary") }}>
                           {si.recommendation}
                         </Typography>
                       </Box>
@@ -2102,7 +2244,7 @@ export default function PortfolioReport({
                         height: 22,
                         fontSize: "0.72rem",
                         bgcolor: (t) => alpha(t.palette.warning.main, 0.12),
-                        color: "warning.dark",
+                        color: paletteInk("warning"),
                         fontWeight: 600,
                       }}
                     />

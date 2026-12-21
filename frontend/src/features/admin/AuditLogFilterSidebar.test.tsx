@@ -267,6 +267,7 @@ describe("columns tab", () => {
       visibleColumns: visible,
     });
     await user.click(screen.getByRole("button", { name: "Reset" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Reset columns" }));
     expect(onResetColumns).toHaveBeenCalledTimes(1);
   });
 
@@ -286,6 +287,82 @@ describe("columns tab", () => {
   });
 });
 
+describe("Reset menu: Reset widths", () => {
+  async function openColumns(over: Partial<Props> = {}) {
+    const s = setup(over);
+    await s.user.click(screen.getByRole("tab", { name: "Columns" }));
+    return s;
+  }
+  const ONE_HIDDEN = () => new Set([...ALL_COLUMNS].filter((c) => c !== "origin"));
+
+  it("Reset is absent while neither the columns nor a width changed", async () => {
+    await openColumns({ hasCustomColumnWidths: false, onResetColumnWidths: vi.fn() });
+    expect(screen.queryByTestId("columns-reset-menu-button")).not.toBeInTheDocument();
+  });
+
+  it("defaults to no custom width when the page passes no flag", async () => {
+    await openColumns({ onResetColumnWidths: vi.fn() });
+    expect(screen.queryByTestId("columns-reset-menu-button")).not.toBeInTheDocument();
+  });
+
+  it("is absent without a width handler, even with a custom width", async () => {
+    await openColumns({ hasCustomColumnWidths: true });
+    expect(screen.queryByTestId("columns-reset-menu-button")).not.toBeInTheDocument();
+  });
+
+  it("shows Reset while only a width is customised; Reset columns is disabled", async () => {
+    const { user, onResetColumns } = await openColumns({
+      hasCustomColumnWidths: true,
+      onResetColumnWidths: vi.fn(),
+    });
+    await user.click(screen.getByRole("button", { name: "Reset" }));
+    const columns = await screen.findByRole("menuitem", { name: "Reset columns" });
+    expect(columns).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByTestId("reset-column-widths")).not.toHaveAttribute("aria-disabled");
+    fireEvent.click(columns);
+    expect(onResetColumns).not.toHaveBeenCalled();
+  });
+
+  it("styles Reset as the caption row's text button: unshouted, 12px", async () => {
+    await openColumns({ hasCustomColumnWidths: true, onResetColumnWidths: vi.fn() });
+    // MUI's default Button is uppercase at 13px; the sidebar's sx overrides both.
+    expect(screen.getByTestId("columns-reset-menu-button")).toHaveStyle({
+      textTransform: "none",
+      fontSize: "12px",
+    });
+  });
+
+  it("Reset widths calls the width reset alone, from the caption row's one Reset", async () => {
+    const onResetColumnWidths = vi.fn();
+    const { user, onResetColumns } = await openColumns({
+      visibleColumns: ONE_HIDDEN(),
+      hasCustomColumnWidths: true,
+      onResetColumnWidths,
+    });
+    const reset = screen.getByRole("button", { name: "Reset" });
+    expect(reset.parentElement).toHaveTextContent("Toggle columns to show or hide.");
+    expect(reset.parentElement!.querySelectorAll("button")).toHaveLength(1);
+    await user.click(reset);
+    await user.click(await screen.findByRole("menuitem", { name: "Reset widths" }));
+    expect(onResetColumnWidths).toHaveBeenCalledTimes(1);
+    expect(onResetColumns).not.toHaveBeenCalled();
+  });
+
+  it("Reset widths is disabled while no width is customised", async () => {
+    const onResetColumnWidths = vi.fn();
+    const { user } = await openColumns({
+      visibleColumns: ONE_HIDDEN(),
+      hasCustomColumnWidths: false,
+      onResetColumnWidths,
+    });
+    await user.click(screen.getByRole("button", { name: "Reset" }));
+    const widths = await screen.findByTestId("reset-column-widths");
+    expect(widths).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(widths);
+    expect(onResetColumnWidths).not.toHaveBeenCalled();
+  });
+});
+
 describe("resize handle", () => {
   it("drags the width within 220–480px and stops on release", () => {
     const { view, onWidthChange } = setup();
@@ -301,5 +378,58 @@ describe("resize handle", () => {
     onWidthChange.mockClear();
     fireEvent.mouseMove(document, { clientX: 160 });
     expect(onWidthChange).not.toHaveBeenCalled();
+  });
+});
+
+describe("per-section clear", () => {
+  it("gives every section header a glyph and a count", () => {
+    setup({}, { origins: ["mcp", "web"], statuses: ["committed"], toolName: "x" });
+    const icons = [...document.querySelectorAll("[data-section-icon]")].map((el) =>
+      el.getAttribute("data-section-icon"),
+    );
+    expect(icons).toEqual(["search", "hub", "rule", "build", "event"]);
+    const counts = screen.getAllByTestId("section-count").map((el) => el.textContent);
+    expect(counts).toEqual(["2", "1", "1"]);
+  });
+
+  it("clears one section's filters and leaves every other section alone", async () => {
+    const { user, onFiltersChange } = setup(
+      {},
+      { search: "q", origins: ["mcp", "web"], statuses: ["open"], dateFrom: "2026-01-01" },
+    );
+    await user.click(screen.getByRole("button", { name: "Clear Origin filters" }));
+    expect(lastFilters(onFiltersChange)).toEqual({
+      ...EMPTY_AUDIT_FILTERS,
+      search: "q",
+      statuses: ["open"],
+      dateFrom: "2026-01-01",
+    });
+    expect(screen.queryByRole("button", { name: "Clear Origin filters" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Clear Status filters" })).toBeInTheDocument();
+  });
+});
+
+describe("per-section clear, every section", () => {
+  /** Every section holds a filter, so a clear that touches too much shows. */
+  const FULL: AuditLogFilters = {
+    search: "q",
+    origins: ["mcp", "web"],
+    statuses: ["open"],
+    toolName: "sync",
+    dateFrom: "2026-01-01",
+    dateTo: "2026-02-01",
+  };
+
+  it.each<[string, Partial<AuditLogFilters>]>([
+    ["Search", { search: "" }],
+    ["Origin", { origins: [] }],
+    ["Status", { statuses: [] }],
+    ["Tool name", { toolName: "" }],
+    ["Date range", { dateFrom: "", dateTo: "" }],
+  ])("the %s clear resets exactly that section", async (section, reset) => {
+    const { user, onFiltersChange } = setup({}, FULL);
+    await user.click(screen.getByRole("button", { name: `Clear ${section} filters` }));
+    expect(onFiltersChange).toHaveBeenCalledTimes(1);
+    expect(onFiltersChange.mock.calls[0][0]).toStrictEqual({ ...FULL, ...reset });
   });
 });

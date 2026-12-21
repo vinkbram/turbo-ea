@@ -48,6 +48,16 @@ export interface CostTreemapItem {
   name: string;
   cost: number;
   index: number;
+  /** How many of its sources are shared with other tiles (Full attribution); absent or 0 for none. */
+  shared?: number;
+  /**
+   * The all-years total of an Initiative's PPM lines when `cost` is only the
+   * current fiscal year's part of it; absent when `cost` is the whole. In a
+   * Split drill, this tile's share of it.
+   */
+  lifetime?: number;
+  /** Whether `cost` is an all-years figure typed on the card (no PPM lines). */
+  typedTotal?: boolean;
 }
 
 export interface CostTreemapOptions {
@@ -67,6 +77,12 @@ export interface CostTreemapOptions {
    * while the chart cannot say, and then the tile prints its name and cost.
    */
   tileRect?: (dataIndex: number) => { width: number; height: number } | undefined;
+  /** The tooltip line for a tile with `n` (> 0) shared sources; absent, nothing is said. */
+  sharedNote?: (n: number) => string;
+  /** The tooltip line for a tile counting one fiscal year of `lifetime`; absent, nothing is said. */
+  fiscalSliceNote?: (lifetime: number) => string;
+  /** The tooltip line for a tile whose cost is an all-years figure typed on the card. */
+  typedTotalNote?: string;
 }
 
 /**
@@ -161,13 +177,25 @@ export interface CostTreemapDatum {
   value: number;
   id?: string;
   index: number;
+  shared?: number;
+  lifetime?: number;
+  typedTotal?: boolean;
   itemStyle: { color: string };
 }
 
-/** The hover tooltip of one tile: its name, its cost and, against a non-zero total, its share. */
+/**
+ * The hover tooltip of one tile: its name, its cost and, against a non-zero
+ * total, its share — then, for a tile whose sources are shared with other
+ * tiles, how many are, for a tile counting one fiscal year of a larger
+ * all-years figure, that figure, and for one whose cost is an all-years figure
+ * typed on the card, that it is.
+ */
 export function costTooltipHtml(
-  d: { name: string; cost: number },
-  o: Pick<CostTreemapOptions, "format" | "panelTotal" | "percentOfTotal">,
+  d: { name: string; cost: number; shared?: number; lifetime?: number; typedTotal?: boolean },
+  o: Pick<
+    CostTreemapOptions,
+    "format" | "panelTotal" | "percentOfTotal" | "sharedNote" | "fiscalSliceNote" | "typedTotalNote"
+  >,
 ): string {
   let html =
     `<div style="font-weight:700">${escapeHtml(d.name)}</div>` +
@@ -175,6 +203,15 @@ export function costTooltipHtml(
   if (o.panelTotal > 0) {
     const pct = ((d.cost / o.panelTotal) * 100).toFixed(1);
     html += `<div style="font-size:12px;opacity:.7">${escapeHtml(o.percentOfTotal(pct))}</div>`;
+  }
+  if (o.sharedNote && d.shared && d.shared > 0) {
+    html += `<div style="font-size:12px;opacity:.7">${escapeHtml(o.sharedNote(d.shared))}</div>`;
+  }
+  if (o.fiscalSliceNote && d.lifetime != null) {
+    html += `<div style="font-size:12px;opacity:.7">${escapeHtml(o.fiscalSliceNote(d.lifetime))}</div>`;
+  }
+  if (o.typedTotalNote && d.typedTotal) {
+    html += `<div style="font-size:12px;opacity:.7">${escapeHtml(o.typedTotalNote)}</div>`;
   }
   return html;
 }
@@ -188,6 +225,9 @@ export function buildCostTreemapOption(items: CostTreemapItem[], o: CostTreemapO
     value: d.cost,
     id: d.id,
     index: d.index,
+    ...(d.shared ? { shared: d.shared } : {}),
+    ...(d.lifetime != null ? { lifetime: d.lifetime } : {}),
+    ...(d.typedTotal ? { typedTotal: true } : {}),
     itemStyle: { color: treemapColor(d.index) },
   }));
   return {
@@ -196,7 +236,16 @@ export function buildCostTreemapOption(items: CostTreemapItem[], o: CostTreemapO
       trigger: "item",
       formatter: (p: { data?: CostTreemapDatum } | undefined) => {
         const d = p?.data;
-        return d ? costTooltipHtml({ name: d.name, cost: d.value }, o) : "";
+        return d ? costTooltipHtml(
+              {
+                name: d.name,
+                cost: d.value,
+                shared: d.shared,
+                lifetime: d.lifetime,
+                typedTotal: d.typedTotal,
+              },
+              o,
+            ) : "";
       },
     }),
     series: [

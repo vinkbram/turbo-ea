@@ -29,7 +29,7 @@ export interface RoutePermission {
 
 export const ROUTE_PERMISSIONS: RoutePermission[] = [
   // --- Inventory ----------------------------------------------------------
-  // Per-card access (stakeholder roles, `GET /cards/{id}/effective-permissions`)
+  // Per-card access (stakeholder roles, `GET /cards/{id}/my-permissions`)
   // is enforced by the backend and by CardDetail itself; the route gate is the
   // app-level permission only.
   { path: "/inventory", permission: "inventory.view" },
@@ -53,8 +53,10 @@ export const ROUTE_PERMISSIONS: RoutePermission[] = [
   { path: "/reports/saved", permission: "reports.ea_dashboard" },
 
   // --- EA Delivery --------------------------------------------------------
-  { path: "/ea-delivery", permission: "soaw.view" },
-  { path: "/reports/ea-delivery", permission: "soaw.view" },
+  // The page lists SoAWs and decisions, each behind its own permission, so a
+  // reader of either opens it and sees only that kind (`deliveryAccess`).
+  { path: "/ea-delivery", permission: ["soaw.view", "adr.view"] },
+  { path: "/reports/ea-delivery", permission: ["soaw.view", "adr.view"] },
   { path: "/ea-delivery/soaw/new", permission: "soaw.manage" },
   { path: "/ea-delivery/soaw/:id/preview", permission: "soaw.view" },
   // The editor opens read-only for a viewer, so `soaw.view` is the right gate.
@@ -71,6 +73,7 @@ export const ROUTE_PERMISSIONS: RoutePermission[] = [
   { path: "/bpm/processes/:id/flow", permission: "bpm.view" },
   { path: "/ppm", permission: "ppm.view" },
   { path: "/ppm/:id", permission: "ppm.view" },
+  { path: "/ppm/:id/report", permission: "ppm.view" },
   { path: "/grc", permission: "grc.view" },
   { path: "/grc/risks/:id", permission: "risks.view" },
   { path: "/turbolens", permission: "turbolens.view" },

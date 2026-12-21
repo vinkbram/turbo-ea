@@ -36,12 +36,27 @@ Resultatet vises til brugeren med:
 | **Ollama** | Selvhostet | Udbyder-URL (f.eks. `http://ollama:11434`) + modelnavn |
 | **OpenAI** | Kommerciel | API-nøgle + modelnavn (f.eks. `gpt-4o`) |
 | **Google Gemini** | Kommerciel | API-nøgle + modelnavn |
-| **Azure OpenAI** | Kommerciel | API-nøgle + deployment-URL |
+| **Azure OpenAI** | Kommerciel | API-nøgle + Azure-endpoint + deployment-navn + API-version (standard `2025-01-01`; bruges ikke med et endpoint, der slutter på `/openai/v1/`) |
 | **OpenRouter** | Kommerciel | API-nøgle + modelnavn |
 | **Anthropic Claude** | Kommerciel | API-nøgle + modelnavn |
 | **Amazon Bedrock** | Din AWS-konto | AWS-region + model- eller inferensprofil-ID; IAM-rolle, eller en valgfri adgangsnøgle |
 
 Kommercielle udbydere kræver en API-nøgle, som gemmes krypteret i databasen ved hjælp af Fernet symmetrisk kryptering. Amazon Bedrock er undtagelsen: den godkendes som standard med containerens IAM-rolle, så der er ingen nøgle at gemme eller rotere.
+
+### Endpoints til Azure Hosted OpenAI
+
+Azure viser to forskellige endpoints afhængigt af den side, du kopierer fra, og **Udbyder-URL** accepterer begge:
+
+- **Ressourcens endpoint**, f.eks. `https://your-resource.openai.azure.com`. Turbo EA kalder dit deployment med den **API-version**, du angiver. Det er versionen af Azure OpenAI API'et, f.eks. `2024-10-21`, ikke modellens version (f.eks. `2025-08-07` for GPT-5).
+- **v1-endpointet**, der slutter på `/openai/v1/`. Det tager ingen API-version, så feltet **API-version** er slået fra. Azure AI Foundry viser kun dette endpoint for et deployment og ingen API-version noget sted: indsæt det, som det er.
+
+I begge tilfælde er **Model** navnet på dit deployment.
+
+### OpenAI-kompatible servere og gateways
+
+Udbydertypen **OpenAI** virker også med enhver server, der taler OpenAI Chat Completions API — LM Studio, vLLM eller en gateway foran dem — ved at angive serverens adresse som **Udbyder-URL**.
+
+Turbo EA beder alle sådanne udbydere om et JSON-svar (`response_format`) ved en lav `temperature`. Ikke alle servere eller modeller accepterer begge dele. Når en udbyder afviser en af dem, sender Turbo EA forespørgslen igen uden den og læser svaret fra modellens tekst i stedet, så der er intet at konfigurere. **Test forbindelse** sender samme forespørgsel som et forslag og fortæller, hvilken parameter udbyderen eventuelt afviste.
 
 ---
 
@@ -172,6 +187,8 @@ For Ollama viser admin-UI'et alle modeller, der i øjeblikket er downloadet på 
 
 Når det er konfigureret af en admin, vil brugere med tilladelsen `ai.suggest` (tildelt Admin-, BPM Admin- og Member-roller som standard) se en sparkle-knap på kortdetaljesider og i opret-kort-dialogen.
 
+Beskrivelsen skrives på det sprog, som brugeren har valgt til Turbo EA. Navne på produkter, leverandører og teknologier bevares uændret.
+
 ### På et eksisterende kort
 
 1. Åbn et kortdetaljevisning.
@@ -180,6 +197,8 @@ Når det er konfigureret af en admin, vil brugere med tilladelsen `ai.suggest` (
 4. Gennemgå forslaget: læs den genererede beskrivelse, tjek confidence-scoren og verificér kildelinksene.
 5. **Rediger** teksten, hvis det er nødvendigt — forslaget er fuldt redigerbart før anvendelse.
 6. Klik på **Anvend** for at indstille beskrivelsen, eller **Afvis** for at kassere den.
+
+Hvis lagringen afvises, forbliver panelet åbent med årsagen og din redigerede tekst, så du kan prøve igen. Hvis AI'en intet finder at foreslå, siger panelet det; luk det for at prøve igen.
 
 ### Når du opretter et nyt kort
 
@@ -192,12 +211,18 @@ Når det er konfigureret af en admin, vil brugere med tilladelsen `ai.suggest` (
 For **Application**-kort kan AI'en også foreslå yderligere felter, når den finder bevis i websøgeresultater:
 
 - **Kommerciel applikation** — slået til, hvis prisfastsættelse, licensinformation eller salgskontaktsider findes
-- **Hostingtype** — foreslået som On-Premise, Cloud (SaaS), Cloud (PaaS), Cloud (IaaS) eller Hybrid baseret på produktets deployment-model
+- **Hostingtype** — foreslås ud fra indstillingerne for Hosting-type på din korttype Applikation (som standard On-Premise, Cloud (SaaS), Cloud (PaaS), Cloud (IaaS) eller Hybrid), baseret på produktets implementeringsmodel
 
 Disse felter foreslås kun, når AI'en finder klart bevis — de spekuleres ikke. Brugeren kan gennemgå og justere værdierne før anvendelse.
 
+Forslagene følger din metamodel. Valgmulighederne for Hosting-type gives til AI'en sammen med deres etiketter, og forslaget er altid en af deres nøgler. Hvis en administrator har fjernet et af disse felter, ændret dets type, gjort det beregnet eller fjernet en indstilling, eller hvis kortets undertype skjuler feltet, springes det forslag over, og beskrivelsen tilbydes stadig. Hvis en foreslået værdi afvises ved anvendelse, gemmes beskrivelsen alene, og en besked angiver, hvilken værdi der ikke kunne gemmes.
+
 !!! note
     Bortset fra Application-specifikke felter genererer AI-forslag primært **beskrivelsesfeltet**. Brugerdefinerede felter for andre korttyper er endnu ikke dækket.
+
+### Brugerdefinerede EOL-produkter
+
+Den samme knap vises i dialogerne **Opret et brugerdefineret EOL-produkt** og **Rediger brugerdefineret EOL-produkt** ([EOL-administration](eol.md)), når produktet har et navn. Forslaget udarbejdes ud fra produktnavnet og dets leverandørlink, med en søgning efter produktets supportlivscyklus. Et brugerdefineret produkt er ikke en korttype, så kontakten pr. type ovenfor gælder ikke: Funktionen kræver blot, at AI-forslag er aktiveret og konfigureret, samt tilladelsen `ai.suggest`.
 
 ---
 
@@ -263,7 +288,11 @@ Brugerdefinerede roller kan tildeles disse tilladelser gennem Roller-administrat
 | Model vises ikke i dropdown | For Ollama: sørg for, at modellen er downloadet (`ollama pull model-name`). For kommercielle udbydere: indtast modelnavnet manuelt. |
 | Langsomme forslag | LLM-inferenshastighed afhænger af hardware (for Ollama) eller netværkslatens (for kommercielle udbydere). Mindre modeller som `gemma3:4b` er hurtigere end større. |
 | Lave confidence-scores | LLM'en kan muligvis ikke finde nok relevant information via websøgning. Prøv et mere specifikt kortnavn, eller overvej at bruge Google Custom Search for bedre resultater. |
+| Anvend gemmer beskrivelsen, men siger, at de andre værdier ikke kunne gemmes | Korttypen accepterer ikke længere en af de foreslåede værdier, for eksempel fordi en indstilling for Hosting-type er fjernet i metamodellen. Beskrivelsen er gemt; angiv de andre felter manuelt. |
 | Forbindelsestest mislykkes | Bekræft, at udbyder-URL'en er tilgængelig fra backend-containeren. For Docker-opsætninger skal du sikre dig, at begge containere er på samme netværk. |
+| Test forbindelse siger, at udbyderen ikke accepterer `response_format` eller `temperature` | Intet at rette: udbyderen fungerer. Turbo EA udelader den parameter i alle forespørgsler til den. Uden `response_format` afhænger svaret af, at modellen følger instruktionen om at svare i JSON; hvis forslag kommer tilbage tomme, så prøv en mere kapabel model. |
+| Azure-forbindelsestest svarer 404 | Azure svarer 404 ved tre forskellige fejl. «Deployment not found» betyder, at feltet **Model** ikke matcher et deployment-navn. Ellers nævner meddelelsen den sti, der blev kaldt: kontrollér, at **Udbyder-URL** er din ressources endpoint eller slutter på `/openai/v1/`, og at **API-version** indeholder en Azure OpenAI API-version og ikke modellens version. Hvis din portal ikke viser nogen API-version, så brug endpointet, der slutter på `/openai/v1/`, som ikke har brug for nogen. |
+| «AI-udbyderen afviste anmodningen» | Udbyderen blev kontaktet, men afviste anmodningen, og meddelelsen angiver årsagen (ved 401 eller 403 skal du kontrollere API-nøglen og modeladgangen). Ret det modelnavn eller den udbyderindstilling, der nævnes, og klik derefter på Test forbindelse: den sender samme anmodning som et forslag og fejler eller lykkes derfor nu på samme måde. |
 | Bedrock returnerer «AccessDeniedException» | To mulige årsager: IAM-rollen mangler rettigheden `bedrock:InvokeModel`, eller modeladgang er ikke aktiveret for den model i Bedrock-konsollen. Tjek begge. |
 | Bedrock siger, at on-demand-gennemløb ikke understøttes | Modellen kan kun nås via en regional inferensprofil. Kør forbindelsestesten, og vælg et ID med præfikset `eu.`, `us.` eller `apac.`. |
 | OpenAI afviser en model med 403 | Nøglen er gyldig, men OpenAI-projektet må ikke kalde den model. Forbindelsestesten sender en kort forespørgsel til den konfigurerede model og viser OpenAIs egen begrundelse. Giv projektet adgang til modellen (eller gennemfør organisationsverificeringen) i OpenAI-dashboardet, eller vælg en anden model. |

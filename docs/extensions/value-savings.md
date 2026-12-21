@@ -16,7 +16,7 @@ through spreadsheets.
 
 | | |
 |---|---|
-| **Licence** | Commercial — a signed entitlement is required |
+| **Licence** | No licence needed from version 1.12.0. An older version needs its licence until you update it |
 | **Minimum Turbo EA version** | 2.14.0 |
 | **Permissions** | `ext.value-savings.record`, `ext.value-savings.approve` |
 | **Data access grants** | None |
@@ -167,7 +167,7 @@ they can be hidden or frozen from the column chooser.
 | Permission | Grants |
 |---|---|
 | `adr.view` (core) | See the panels, the grid columns and the dashboard |
-| `adr.manage` (core) | Add, edit and delete claims on an unsigned decision |
+| `adr.manage` (core) | Add, edit and delete claims on a draft decision |
 | `ext.value-savings.record` | Record a realization against an approved claim |
 | `ext.value-savings.approve` | Approve or reject a realization — **and** be the person named as its approver |
 

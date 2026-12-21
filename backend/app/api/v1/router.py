@@ -15,15 +15,21 @@ from app.api.v1 import (
     card_logos,
     cards,
     comments,
+    custom_locales,
     dashboards,
     diagram_groups,
     diagrams,
+    document_comments,
+    document_history,
+    document_images,
     documents,
     eol,
     events,
     extensions,
     favorites,
     file_attachments,
+    mcp_sessions,
+    mentions,
     metamodel,
     migration,
     mutation_batches,
@@ -74,6 +80,7 @@ api_router.include_router(soaw.router)
 api_router.include_router(eol.router)
 api_router.include_router(events.router)
 api_router.include_router(mutation_batches.router)
+api_router.include_router(mcp_sessions.router)
 api_router.include_router(audit_log.router)
 api_router.include_router(users.router)
 api_router.include_router(notifications.router)
@@ -101,6 +108,10 @@ api_router.include_router(ai_suggest.router)
 api_router.include_router(ppm.router)
 api_router.include_router(ppm_reports.router)
 api_router.include_router(adr.router)
+api_router.include_router(document_comments.router)
+api_router.include_router(document_history.router)
+api_router.include_router(document_images.router)
+api_router.include_router(mentions.router)
 api_router.include_router(risks.router)
 api_router.include_router(risks.cards_risks_router)
 api_router.include_router(risk_mitigation_tasks.risks_router)
@@ -114,3 +125,4 @@ api_router.include_router(process_catalogue.router)
 api_router.include_router(value_stream_catalogue.router)
 api_router.include_router(principles_catalogue.router)
 api_router.include_router(ops.router)
+api_router.include_router(custom_locales.router)

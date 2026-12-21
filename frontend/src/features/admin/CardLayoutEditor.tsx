@@ -4,7 +4,6 @@ import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import CircularProgress from "@mui/material/CircularProgress";
 import Typography from "@mui/material/Typography";
-import Chip from "@mui/material/Chip";
 import IconButton from "@mui/material/IconButton";
 import Button from "@mui/material/Button";
 import Switch from "@mui/material/Switch";
@@ -23,6 +22,9 @@ import ListItemIcon from "@mui/material/ListItemIcon";
 import ListItemText from "@mui/material/ListItemText";
 import ListSubheader from "@mui/material/ListSubheader";
 import { WeightBadge } from "./metamodel/ImportanceSlider";
+import FieldCard from "./FieldCard";
+import BuiltinAttributeRow from "./metamodel/BuiltinAttributeRow";
+import type { EditableBuiltin } from "./metamodel/builtinAttributes";
 import {
   DndContext,
   closestCenter,
@@ -50,7 +52,8 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 
 import type { CardType, SectionDef, FieldDef, SectionConfig, TranslationMap } from "@/types";
-import { useResolveLabel, useFieldLabel } from "@/hooks/useResolveLabel";
+import { requiredBuiltinsOf } from "@/lib/requiredBuiltins";
+import { useResolveLabel } from "@/hooks/useResolveLabel";
 import {
   buildSectionOrder,
   customSectionsOf,
@@ -59,8 +62,13 @@ import {
 import { LOCALE_LABELS, SUPPORTED_LOCALES } from "@/i18n";
 import { api } from "@/api/client";
 import MaterialSymbol from "@/components/MaterialSymbol";
-import { FIELD_TYPE_COLORS, brand, STATUS_COLORS } from "@/theme/tokens";
-import { useTheme } from "@mui/material/styles";
+import { STATUS_COLORS } from "@/theme/tokens";
+import { EOL_SECTION_KEY, typeTracksEol } from "@/lib/eol";
+import { filterKindOf } from "@/lib/fieldFilters";
+import { alpha, useTheme, type Theme } from "@mui/material/styles";
+
+/** The wash of a drop target or a dragged row: the theme's primary, so it shows in both themes. */
+const dropWash = (theme: Theme) => alpha(theme.palette.primary.main, 0.08);
 
 // ── Constants ────────────────────────────────────────────────────
 
@@ -90,11 +98,6 @@ function getSectionInfo(key: string, customSections: SectionDef[], type: CardTyp
   if (!builtin) return null;
   if (builtin.onlyIf && !builtin.onlyIf(type)) return null;
   return { labelKey: builtin.labelKey, label: builtin.labelKey, icon: builtin.icon, isCustom: false, idx: -1, section: null };
-}
-
-function fieldTypeColor(type: string): string {
-  const map: Record<string, string> = FIELD_TYPE_COLORS;
-  return map[type] || FIELD_TYPE_COLORS.other;
 }
 
 // ── Container ↔ Fields conversion ────────────────────────────────
@@ -184,7 +187,7 @@ export function moveFieldBetweenSections(
   return next;
 }
 
-// ── FieldCard (display component, used by sortable wrapper + overlay) ──
+// ── Saving ───────────────────────────────────────────────────────
 
 /**
  * Every change in this editor is written the moment it is made — there is no
@@ -222,60 +225,6 @@ const LayoutSaveContext = createContext<{ save: typeof patchLayout; saving: bool
   save: patchLayout,
   saving: false,
 });
-
-function FieldCard({
-  field,
-  isCalc,
-  isProtected,
-  onEdit,
-  onDelete,
-  onMove,
-  isDragging,
-}: {
-  field: FieldDef;
-  isCalc?: boolean;
-  isProtected?: boolean;
-  onEdit?: () => void;
-  onDelete?: () => void;
-  onMove?: (e: React.MouseEvent<HTMLElement>) => void;
-  isDragging?: boolean;
-}) {
-  const { t } = useTranslation(["admin"]);
-  const fieldLabel = useFieldLabel();
-  return (
-    <Box
-      sx={{
-        display: "flex", alignItems: "center", gap: 0.75,
-        px: 1.25, py: 0.75,
-        bgcolor: isDragging ? "primary.50" : "background.paper",
-        border: 1, borderColor: isDragging ? "primary.main" : "grey.200",
-        borderRadius: 1,
-        "&:hover .field-actions": { opacity: 1 },
-      }}
-    >
-      {field.required && (
-        <Box sx={{ width: 7, height: 7, borderRadius: "50%", bgcolor: brand.primary, flexShrink: 0 }} />
-      )}
-      <Typography variant="body2" fontWeight={500} sx={{ flex: 1 }} noWrap>
-        {isProtected ? field.label : fieldLabel(field)}
-        {isCalc && <Chip component="span" size="small" label="calc" color="info" sx={{ ml: 0.5, height: 16, fontSize: "0.6rem" }} />}
-      </Typography>
-      <WeightBadge weight={field.weight} />
-      <Chip size="small" label={field.type.replace("_", " ")} sx={{ bgcolor: fieldTypeColor(field.type), color: "common.white", height: 18, fontSize: "0.6rem" }} />
-      {(!isProtected && (onEdit || onDelete || onMove)) && (
-        <Box className="field-actions" sx={{ display: "flex", gap: 0.25, opacity: 0, transition: "opacity 0.15s" }}>
-          {onMove && (
-            <Tooltip title={t("cardLayout.moveFieldTooltip")}>
-              <IconButton size="small" onClick={onMove} sx={{ p: 0.25 }}><MaterialSymbol icon="drive_file_move" size={16} /></IconButton>
-            </Tooltip>
-          )}
-          {onEdit && <IconButton size="small" onClick={onEdit} sx={{ p: 0.25 }}><MaterialSymbol icon="edit" size={16} /></IconButton>}
-          {onDelete && <IconButton size="small" onClick={onDelete} sx={{ p: 0.25 }}><MaterialSymbol icon="delete" size={16} /></IconButton>}
-        </Box>
-      )}
-    </Box>
-  );
-}
 
 // ── SortableFieldCard ────────────────────────────────────────────
 
@@ -398,7 +347,7 @@ function SortableGroupCard({
         sx={{
           border: 2, borderColor: isOver ? "primary.main" : "divider",
           borderRadius: 1.5, borderStyle: "dashed",
-          bgcolor: isOver ? "primary.50" : "action.hover",
+          bgcolor: isOver ? dropWash : "action.hover",
           transition: "border-color 0.2s, background-color 0.2s",
         }}
       >
@@ -505,7 +454,7 @@ function UngroupedDropZone({ colKey }: { colKey: string }) {
         mt: 0.75, py: 1.25, px: 1,
         border: 2, borderStyle: "dashed", borderRadius: 1.5,
         borderColor: isOver ? "primary.main" : "divider",
-        bgcolor: isOver ? "primary.50" : "transparent",
+        bgcolor: isOver ? dropWash : "transparent",
         display: "flex", alignItems: "center", justifyContent: "center", gap: 0.75,
         color: "text.disabled",
         transition: "border-color 0.2s, background-color 0.2s",
@@ -532,9 +481,9 @@ function DroppableColumn({ id, label, children, isEmpty }: {
       ref={setNodeRef}
       sx={{
         flex: 1, minHeight: 80, p: 1.5,
-        border: 2, borderColor: isOver ? "primary.main" : "grey.300",
+        border: 2, borderColor: isOver ? "primary.main" : "divider",
         borderStyle: "dashed", borderRadius: 2,
-        bgcolor: isOver ? "primary.50" : "transparent",
+        bgcolor: isOver ? dropWash : "transparent",
         transition: "border-color 0.2s, background-color 0.2s",
       }}
     >
@@ -1028,7 +977,7 @@ function VisualFieldLayout({
         <DragOverlay dropAnimation={null}>
           {activeField && <FieldCard field={activeField} isDragging />}
           {activeGroup && (
-            <Box sx={{ border: 2, borderColor: "primary.main", borderStyle: "dashed", borderRadius: 1, p: 1, bgcolor: "primary.50", minWidth: 120 }}>
+            <Box sx={{ border: 2, borderColor: "primary.main", borderStyle: "dashed", borderRadius: 1, p: 1, bgcolor: dropWash, minWidth: 120 }}>
               <Typography variant="caption" fontWeight={600}>{activeGroup}</Typography>
             </Box>
           )}
@@ -1071,10 +1020,12 @@ function VisualFieldLayout({
 // ── DescriptionFieldsPanel ───────────────────────────────────────
 
 function DescriptionFieldsPanel({
-  typeKey, fieldsSchema, calculatedFieldKeys,
+  typeKey, fieldsSchema, calculatedFieldKeys, descriptionRow,
   onRefresh, onSaveError, openAddField, openEditField, promptDeleteField,
 }: {
   typeKey: string; fieldsSchema: SectionDef[]; calculatedFieldKeys: string[];
+  /** The built-in Description row, with its edit button (#1527). */
+  descriptionRow: React.ReactNode;
   onRefresh: () => void;
   onSaveError: () => void;
   openAddField: (si: number) => void;
@@ -1115,18 +1066,14 @@ function DescriptionFieldsPanel({
     }
   };
 
-  const builtinFields: FieldDef[] = [
-    { key: "__name", label: t("common:labels.name"), type: "text", required: true, weight: 0 },
-    { key: "__description", label: t("common:labels.description"), type: "text", required: false, weight: 1 },
-  ];
+  const nameField: FieldDef = { key: "__name", label: t("common:labels.name"), type: "text", required: true, weight: 0 };
 
   return (
     <Box sx={{ pb: 1.5, px: 1.5 }}>
-      {builtinFields.map((f) => (
-        <Box key={f.key} sx={{ mb: 0.75 }}>
-          <FieldCard field={f} isProtected />
-        </Box>
-      ))}
+      <Box sx={{ mb: 0.75 }}>
+        <FieldCard field={nameField} isProtected />
+      </Box>
+      <Box sx={{ mb: 0.75 }}>{descriptionRow}</Box>
       {customFields.length > 0 && (
         <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleFieldDragEnd}>
           <SortableContext items={customFields.map((_, i) => `desc-field-${i}`)} strategy={verticalListSortingStrategy}>
@@ -1150,9 +1097,29 @@ function DescriptionFieldsPanel({
 
 // ── SortableSectionItem ──────────────────────────────────────────
 
+/** Why a section cannot be deleted here, or `null` when it can.
+ *  `"owned"`: an active extension contributed it (the server puts it back on
+ *  save). `"holds"`: an admin section holding a field an active extension
+ *  contributed — the field must be moved out first. Both read the transient
+ *  `ext_protected` flag, never the raw stamp, so what an uninstalled
+ *  extension left behind stays deletable. */
+export function sectionDeleteBlock(
+  section: SectionDef | null | undefined,
+): "owned" | "holds" | null {
+  if (!section) return null;
+  if (section.ext_protected) return "owned";
+  return (section.fields || []).some((f) => !!f.ext_protected) ? "holds" : null;
+}
+
+const DELETE_BLOCK_KEYS = {
+  owned: "cardLayout.extensionOwned",
+  holds: "cardLayout.extensionFieldInside",
+} as const;
+
 function SortableSectionItem({
   id, sectionKey, info, cfg, expanded, onToggleExpand,
-  onToggleCollapsed, onToggleHidden, onDelete, children, dqWeight,
+  onToggleCollapsed, onToggleHidden, hiddenInFilters, onToggleHiddenInFilters, onDelete, children, dqWeight, note,
+  hasBody, bodyWhenHidden,
 }: {
   id: string; sectionKey: string;
   info: { label: string; icon: string; isCustom: boolean; labelKey?: string; section?: SectionDef | null };
@@ -1160,20 +1127,33 @@ function SortableSectionItem({
   onToggleExpand: () => void;
   onToggleCollapsed: () => void;
   onToggleHidden: () => void;
+  /** The section's "Hidden from filters" state (`SectionDef.hideInFilters`). */
+  hiddenInFilters?: boolean;
+  /** Offered only on a section whose fields can be filtered on (#1425). */
+  onToggleHiddenInFilters?: () => void;
   onDelete?: () => void;
   children?: React.ReactNode;
   dqWeight?: number;
+  /** A line under the header saying what the section's switches reach. */
+  note?: string;
+  /** A built-in section with a body of its own (Description, Lifecycle). */
+  hasBody?: boolean;
+  /** The body (`children`) still shows while the section is hidden: a built-in
+   * attribute row stays reachable there, so a requirement stored on it can be
+   * switched off. */
+  bodyWhenHidden?: boolean;
 }) {
   const theme = useTheme();
   const { t } = useTranslation(["admin"]);
   const rl = useResolveLabel();
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id });
   const style = { transform: CSS.Transform.toString(transform), transition, opacity: isDragging ? 0.5 : 1 };
-  const canExpand = (info.isCustom || sectionKey === "description") && !cfg.hidden;
+  const canExpand = (info.isCustom || !!hasBody) && (!cfg.hidden || !!bodyWhenHidden);
+  const deleteBlock = sectionDeleteBlock(info.section);
 
   return (
     <Box ref={setNodeRef} style={style} sx={{ border: 1, borderColor: cfg.hidden ? "action.disabled" : "divider", borderRadius: 1.5, mb: 1, bgcolor: cfg.hidden ? "action.disabledBackground" : "background.paper" }}>
-      <Box sx={{ display: "flex", alignItems: "center", px: 1.5, py: 0.75, gap: 0.75 }}>
+      <Box sx={{ display: "flex", alignItems: "center", flexWrap: "wrap", rowGap: 0.25, px: 1.5, py: 0.75, gap: 0.75 }}>
         <Box {...attributes} {...listeners} sx={{ cursor: "grab", display: "flex", mr: 0.5, "&:active": { cursor: "grabbing" } }}>
           <MaterialSymbol icon="drag_indicator" size={20} color={STATUS_COLORS.neutral} />
         </Box>
@@ -1196,20 +1176,47 @@ function SortableSectionItem({
             sx={{ mr: 0, ml: 0 }}
           />
         </Tooltip>
-        {onDelete && (
+        {onToggleHiddenInFilters && (
+          <Tooltip title={t("cardLayout.hiddenFromFiltersTooltip")} describeChild>
+            <FormControlLabel
+              control={<Switch size="small" checked={!!hiddenInFilters} onChange={onToggleHiddenInFilters} />}
+              label={<Typography variant="caption" color="text.secondary">{t("cardLayout.hiddenFromFilters")}</Typography>}
+              sx={{ mr: 0, ml: 0 }}
+            />
+          </Tooltip>
+        )}
+        {onDelete && (deleteBlock ? (
+          <Tooltip title={t(DELETE_BLOCK_KEYS[deleteBlock])}>
+            <span>
+              <IconButton size="small" disabled aria-label={t(DELETE_BLOCK_KEYS[deleteBlock])}>
+                <MaterialSymbol icon="delete" size={18} color={STATUS_COLORS.neutral} />
+              </IconButton>
+            </span>
+          </Tooltip>
+        ) : (
           <Tooltip title={t("cardLayout.deleteSection")}>
             <IconButton size="small" onClick={onDelete}>
               <MaterialSymbol icon="delete" size={18} color={STATUS_COLORS.neutral} />
             </IconButton>
           </Tooltip>
-        )}
+        ))}
         {canExpand && (
           <IconButton size="small" onClick={onToggleExpand}>
             <MaterialSymbol icon={expanded ? "expand_less" : "expand_more"} size={20} />
           </IconButton>
         )}
       </Box>
-      {expanded && !cfg.hidden && children}
+      {note && (
+        <Typography
+          variant="caption"
+          color="text.secondary"
+          component="div"
+          sx={{ px: 1.5, pb: 0.75, mt: -0.25 }}
+        >
+          {note}
+        </Typography>
+      )}
+      {expanded && (!cfg.hidden || bodyWhenHidden) && children}
     </Box>
   );
 }
@@ -1223,11 +1230,14 @@ interface CardLayoutEditorProps {
   openEditField: (si: number, fi: number) => void;
   promptDeleteField: (si: number, fi: number) => void;
   promptDeleteSection?: (si: number) => void;
+  /** Opens the drawer's dialog for a built-in attribute (#1527): Description
+   * and Lifecycle have their row here. */
+  openEditBuiltin?: (attribute: EditableBuiltin) => void;
   calculatedFieldKeys: string[];
 }
 
 export default function CardLayoutEditor({
-  cardType, onRefresh, openAddField, openEditField, promptDeleteField, promptDeleteSection, calculatedFieldKeys,
+  cardType, onRefresh, openAddField, openEditField, promptDeleteField, promptDeleteSection, openEditBuiltin, calculatedFieldKeys,
 }: CardLayoutEditorProps) {
   const { t } = useTranslation(["admin", "common"]);
   const secCfg = (cardType.section_config || {}) as Record<string, SectionConfig> & { __order?: string[]; __dataQuality?: Record<string, number> };
@@ -1243,6 +1253,7 @@ export default function CardLayoutEditor({
   const [expandedSections, setExpandedSections] = useState<Set<string>>(() => {
     const initial = new Set<string>();
     initial.add("description");
+    initial.add("lifecycle");
     customSections.forEach((_, i) => initial.add(`custom:${i}`));
     return initial;
   });
@@ -1299,6 +1310,19 @@ export default function CardLayoutEditor({
   }, []);
   const saveState = useMemo(() => ({ save: saveLayout, saving }), [saveLayout, saving]);
 
+  // The built-in attributes with a row in this editor. The edit button is
+  // locked while a layout save is in flight, so the dialog never opens on a
+  // section config about to change.
+  const requiredBuiltins = requiredBuiltinsOf(cardType.section_config);
+  const builtinRow = (attribute: "description" | "lifecycle") => (
+    <BuiltinAttributeRow
+      attribute={attribute}
+      required={requiredBuiltins.includes(attribute)}
+      onEdit={openEditBuiltin ? () => openEditBuiltin(attribute) : undefined}
+      disabled={saving}
+    />
+  );
+
   const persistSectionConfig = useCallback(async (patch: Record<string, unknown>) => {
     const updated = { ...secCfg, ...patch };
     await saveLayout(cardType.key, { section_config: updated }, refreshAfterSave, reportSaveError);
@@ -1306,6 +1330,18 @@ export default function CardLayoutEditor({
 
   const updateSectionProp = async (sectionKey: string, prop: Partial<SectionConfig>) => {
     await persistSectionConfig({ [sectionKey]: { ...(secCfg[sectionKey] || {}), ...prop } });
+  };
+
+  // "Hidden from filters" lives on the section dict in `fields_schema` (never
+  // in `section_config`, which addresses custom sections by position): set it
+  // when switched off, and drop the key when switched back on.
+  const descSchemaIdx = cardType.fields_schema.findIndex((s) => s.section === "__description");
+  const descHasFields = descSchemaIdx >= 0 && cardType.fields_schema[descSchemaIdx].fields.length > 0;
+  const toggleHiddenInFilters = async (schemaIdx: number) => {
+    const schema = [...cardType.fields_schema];
+    const { hideInFilters, ...rest } = schema[schemaIdx];
+    schema[schemaIdx] = hideInFilters ? rest : { ...rest, hideInFilters: true };
+    await saveLayout(cardType.key, { fields_schema: schema }, refreshAfterSave, reportSaveError);
   };
 
   const customToSchemaIdx = (customIdx: number) => {
@@ -1384,10 +1420,27 @@ export default function CardLayoutEditor({
               {sectionOrder.map((key) => {
                 const info = getSectionInfo(key, customSections, cardType);
                 if (!info) return null;
-                const cfgForSection = key.startsWith("custom:")
+                const storedCfg = key.startsWith("custom:")
                   ? (secCfg[key] || secCfg[info.label] || {})
                   : (secCfg[key] || {});
+                // End of Life is on by default for Application and IT Component
+                // only, so its switch shows the effective state — the rule the
+                // card and every EOL report read — not the bare stored flag.
+                const cfgForSection =
+                  key === EOL_SECTION_KEY
+                    ? { ...(typeof storedCfg === "object" ? storedCfg : {}), hidden: !typeTracksEol(cardType) }
+                    : storedCfg;
                 const schemaIdx = info.isCustom ? customToSchemaIdx(info.idx) : -1;
+                // The custom section itself, or the Description section once it holds fields.
+                const sectionIdx = schemaIdx >= 0 ? schemaIdx : key === "description" && descHasFields ? descSchemaIdx : -1;
+                // Offered only where a field can be filtered on — but always while the
+                // flag is set, so a stored flag can be switched back off.
+                const filterSection = sectionIdx >= 0 ? cardType.fields_schema[sectionIdx] : undefined;
+                const filterIdx =
+                  filterSection &&
+                  (filterSection.hideInFilters === true || filterSection.fields.some((f) => filterKindOf(f) !== null))
+                    ? sectionIdx
+                    : -1;
 
                 return (
                   <SortableSectionItem
@@ -1399,8 +1452,13 @@ export default function CardLayoutEditor({
                     // was never configured, depends on that section's own default.
                     onToggleCollapsed={() => updateSectionProp(key, { defaultExpanded: isSectionCollapsedByDefault(cfgForSection, key) })}
                     onToggleHidden={() => updateSectionProp(key, { hidden: !cfgForSection.hidden })}
+                    hiddenInFilters={filterIdx >= 0 && cardType.fields_schema[filterIdx].hideInFilters === true}
+                    onToggleHiddenInFilters={filterIdx >= 0 ? () => toggleHiddenInFilters(filterIdx) : undefined}
                     onDelete={info.isCustom && promptDeleteSection && schemaIdx >= 0 ? () => promptDeleteSection(schemaIdx) : undefined}
                     dqWeight={DQ_SECTION_KEYS.has(key) ? (dqConfig[key] ?? 1) : undefined}
+                    note={key === EOL_SECTION_KEY ? t("cardLayout.eolNote") : undefined}
+                    hasBody={key === "description" || key === "lifecycle"}
+                    bodyWhenHidden={key === "description" || key === "lifecycle"}
                   >
                     {info.isCustom && info.section && schemaIdx >= 0 && (
                       <VisualFieldLayout
@@ -1416,11 +1474,16 @@ export default function CardLayoutEditor({
                         promptDeleteField={promptDeleteField}
                       />
                     )}
-                    {key === "description" && (
+                    {key === "description" && cfgForSection.hidden && (
+                      <Box sx={{ pb: 1.5, px: 1.5 }}>{builtinRow("description")}</Box>
+                    )}
+                    {key === "lifecycle" && <Box sx={{ pb: 1.5, px: 1.5 }}>{builtinRow("lifecycle")}</Box>}
+                    {key === "description" && !cfgForSection.hidden && (
                       <DescriptionFieldsPanel
                         typeKey={cardType.key}
                         fieldsSchema={cardType.fields_schema}
                         calculatedFieldKeys={calculatedFieldKeys}
+                        descriptionRow={builtinRow("description")}
                         onRefresh={refreshAfterSave}
                         onSaveError={reportSaveError}
                         openAddField={openAddField}

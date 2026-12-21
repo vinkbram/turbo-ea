@@ -31,6 +31,7 @@ from app.schemas.ppm import (
     PpmCostLineUpdate,
     PpmDependencyCreate,
     PpmDependencyOut,
+    PpmGanttMove,
     PpmRiskCreate,
     PpmRiskOut,
     PpmRiskUpdate,
@@ -56,9 +57,39 @@ from app.services.card_write_service import recalculate_and_rescore
 from app.services.event_bus import event_bus
 from app.services.permission_service import PermissionService
 from app.services.ppm_ancestors import active_initiative_ancestors
+from app.services.ppm_external_ref import merge_external_reference
+from app.services.ppm_gantt_move import (
+    apply_gantt_move,
+    assert_no_wbs_cycle,
+    next_sort_order,
+    parse_uuid,
+    wbs_of_initiative,
+)
 from app.services.ppm_portfolio_service import build_initiative_rollup
 
 router = APIRouter(prefix="/ppm", tags=["ppm"])
+
+
+_TASK_WBS_NOT_FOUND = "Work package not found in this initiative"
+_PARENT_WBS_NOT_FOUND = "Parent WBS item not found in this initiative"
+
+
+async def _require_user(db: AsyncSession, user_id: str | None, detail: str) -> None:
+    """400 with ``detail`` when ``user_id`` is given but names no user.
+
+    An assignee or owner column is a foreign key to ``users``: without this
+    check an unknown id surfaced as a database error (500). ``None`` clears
+    the field and is always accepted.
+    """
+    if user_id is None:
+        return
+    user_uuid = parse_uuid(user_id)
+    if user_uuid is None or await db.get(User, user_uuid) is None:
+        raise HTTPException(status_code=400, detail=detail)
+
+
+def _id_str(value: uuid.UUID | None) -> str | None:
+    return str(value) if value is not None else None
 
 
 async def _get_initiative_or_404(db: AsyncSession, initiative_id: str, user: User) -> Card:
@@ -638,6 +669,7 @@ async def create_risk(
 ):
     await PermissionService.require_permission(db, user, "ppm.manage")
     await _get_initiative_or_404(db, initiative_id, user)
+    await _require_user(db, body.owner_id, "Risk owner not found")
     risk = PpmRisk(
         id=uuid.uuid4(),
         initiative_id=initiative_id,
@@ -671,6 +703,7 @@ async def update_risk(
         raise HTTPException(status_code=404, detail="Risk not found")
     await _ensure_initiative_readable(db, user, risk.initiative_id)
     data = body.model_dump(exclude_unset=True)
+    await _require_user(db, data.get("owner_id"), "Risk owner not found")
     for key, val in data.items():
         setattr(risk, key, val)
     # Recompute risk_score if probability or impact changed
@@ -740,6 +773,19 @@ async def _sync_task_todo(
         )
 
 
+def _merge_external_reference(data: dict, row: PpmTask | PpmWbs) -> None:
+    """The external-reference pairing rule on a PATCH, judged on the row's
+    resulting state (``services/ppm_external_ref.merge_external_reference``):
+    a display name sent alone is fine while the row keeps its URL; clearing
+    the URL without also sending a display name clears the stored name too,
+    so the reference goes as a whole; a display name sent with an empty
+    resulting URL is 422, as on create."""
+    try:
+        merge_external_reference(data, row.external_url, row.external_ref)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 async def _task_to_out(db: AsyncSession, task: PpmTask) -> PpmTaskOut:
     assignee_name = None
     if task.assignee_id:
@@ -765,6 +811,8 @@ async def _task_to_out(db: AsyncSession, task: PpmTask) -> PpmTaskOut:
         sort_order=task.sort_order,
         tags=task.tags or [],
         wbs_id=str(task.wbs_id) if task.wbs_id else None,
+        external_url=task.external_url,
+        external_ref=task.external_ref,
         comment_count=comment_count,
         created_at=task.created_at,
         updated_at=task.updated_at,
@@ -782,7 +830,7 @@ async def list_tasks(
     result = await db.execute(
         select(PpmTask)
         .where(PpmTask.initiative_id == initiative_id)
-        .order_by(PpmTask.sort_order, PpmTask.created_at)
+        .order_by(PpmTask.sort_order, PpmTask.created_at, PpmTask.id)
     )
     return [await _task_to_out(db, t) for t in result.scalars().all()]
 
@@ -796,6 +844,9 @@ async def create_task(
 ):
     await PermissionService.require_permission(db, user, "ppm.manage")
     card = await _get_initiative_or_404(db, initiative_id, user)
+    if body.wbs_id is not None:
+        await wbs_of_initiative(db, card.id, body.wbs_id, detail=_TASK_WBS_NOT_FOUND)
+    await _require_user(db, body.assignee_id, "Assignee not found")
     task = PpmTask(
         id=uuid.uuid4(),
         initiative_id=initiative_id,
@@ -806,9 +857,15 @@ async def create_task(
         assignee_id=body.assignee_id,
         start_date=body.start_date,
         due_date=body.due_date,
-        sort_order=body.sort_order,
+        sort_order=(
+            body.sort_order
+            if "sort_order" in body.model_fields_set
+            else await next_sort_order(db, "task", initiative_id, body.wbs_id)
+        ),
         tags=body.tags,
         wbs_id=body.wbs_id,
+        external_url=body.external_url,
+        external_ref=body.external_ref,
     )
     db.add(task)
     await db.flush()
@@ -852,6 +909,15 @@ async def update_task(
     await _ensure_initiative_readable(db, user, task.initiative_id)
     old_assignee_id = str(task.assignee_id) if task.assignee_id else None
     data = body.model_dump(exclude_unset=True)
+    _merge_external_reference(data, task)
+    # Checked only when the work package changes, so a task saved by the
+    # dialog (which always re-sends its package) is never refused for the
+    # package it already sits in.
+    if data.get("wbs_id") is not None and data["wbs_id"] != _id_str(task.wbs_id):
+        await wbs_of_initiative(db, task.initiative_id, data["wbs_id"], detail=_TASK_WBS_NOT_FOUND)
+    await _require_user(db, data.get("assignee_id"), "Assignee not found")
+    if "wbs_id" in data and "sort_order" not in data and data["wbs_id"] != _id_str(task.wbs_id):
+        data["sort_order"] = await next_sort_order(db, "task", task.initiative_id, data["wbs_id"])
     for key, val in data.items():
         setattr(task, key, val)
     card = await _get_initiative_or_404(db, str(task.initiative_id), user)
@@ -1049,6 +1115,8 @@ async def _wbs_to_out(db: AsyncSession, wbs: PpmWbs) -> PpmWbsOut:
         assignee_name=assignee_name,
         progress=progress,
         task_count=total,
+        external_url=wbs.external_url,
+        external_ref=wbs.external_ref,
         created_at=wbs.created_at,
         updated_at=wbs.updated_at,
     )
@@ -1137,7 +1205,7 @@ async def _rollup_completion(db: AsyncSession, initiative_id: str) -> None:
     result = await db.execute(
         select(PpmWbs)
         .where(PpmWbs.initiative_id == initiative_id)
-        .order_by(PpmWbs.sort_order, PpmWbs.created_at)
+        .order_by(PpmWbs.sort_order, PpmWbs.created_at, PpmWbs.id)
     )
     all_wbs = result.scalars().all()
     by_id: dict[str, PpmWbs] = {str(w.id): w for w in all_wbs}
@@ -1238,7 +1306,7 @@ async def list_wbs(
     result = await db.execute(
         select(PpmWbs)
         .where(PpmWbs.initiative_id == initiative_id)
-        .order_by(PpmWbs.sort_order, PpmWbs.created_at)
+        .order_by(PpmWbs.sort_order, PpmWbs.created_at, PpmWbs.id)
     )
     return [await _wbs_to_out(db, w) for w in result.scalars().all()]
 
@@ -1251,19 +1319,12 @@ async def create_wbs(
     user: User = Depends(get_current_user),
 ):
     await PermissionService.require_permission(db, user, "ppm.manage")
-    await _get_initiative_or_404(db, initiative_id, user)
-    if body.parent_id:
-        parent_result = await db.execute(
-            select(PpmWbs).where(
-                PpmWbs.id == body.parent_id,
-                PpmWbs.initiative_id == initiative_id,
-            )
-        )
-        if not parent_result.scalar_one_or_none():
-            raise HTTPException(
-                status_code=400,
-                detail="Parent WBS item not found in this initiative",
-            )
+    card = await _get_initiative_or_404(db, initiative_id, user)
+    # ``is not None``, not truthiness: ``""`` must reach the check (400), not
+    # ``next_sort_order`` and the UUID column (500). ``null`` is "no parent".
+    if body.parent_id is not None:
+        await wbs_of_initiative(db, card.id, body.parent_id, detail=_PARENT_WBS_NOT_FOUND)
+    await _require_user(db, body.assignee_id, "Assignee not found")
     wbs = PpmWbs(
         id=uuid.uuid4(),
         initiative_id=initiative_id,
@@ -1272,10 +1333,16 @@ async def create_wbs(
         description=body.description,
         start_date=body.start_date,
         end_date=body.end_date,
-        sort_order=body.sort_order,
+        sort_order=(
+            body.sort_order
+            if "sort_order" in body.model_fields_set
+            else await next_sort_order(db, "wbs", initiative_id, body.parent_id)
+        ),
         is_milestone=body.is_milestone,
         completion=body.completion,
         assignee_id=body.assignee_id,
+        external_url=body.external_url,
+        external_ref=body.external_ref,
     )
     db.add(wbs)
     await db.commit()
@@ -1298,33 +1365,22 @@ async def update_wbs(
         raise HTTPException(status_code=404, detail="WBS item not found")
     await _ensure_initiative_readable(db, user, wbs.initiative_id)
     data = body.model_dump(exclude_unset=True)
-    # Validate parent_id to prevent cycles
-    if "parent_id" in data and data["parent_id"]:
+    _merge_external_reference(data, wbs)
+    # Validate parent_id to prevent cycles. ``null`` moves the package to the
+    # root; ``""`` is checked (and refused), never treated as "no parent".
+    if data.get("parent_id") is not None:
         new_parent_id = data["parent_id"]
         if new_parent_id == wbs_id:
             raise HTTPException(status_code=400, detail="WBS item cannot be its own parent")
-        parent_result = await db.execute(
-            select(PpmWbs).where(
-                PpmWbs.id == new_parent_id,
-                PpmWbs.initiative_id == wbs.initiative_id,
-            )
-        )
-        if not parent_result.scalar_one_or_none():
-            raise HTTPException(
-                status_code=400,
-                detail="Parent WBS item not found in this initiative",
-            )
-        # Walk ancestors to detect cycle
-        cursor = new_parent_id
-        while cursor:
-            if cursor == wbs_id:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Circular parent reference detected",
-                )
-            anc = await db.execute(select(PpmWbs.parent_id).where(PpmWbs.id == cursor))
-            row = anc.first()
-            cursor = str(row[0]) if row and row[0] else None
+        await wbs_of_initiative(db, wbs.initiative_id, new_parent_id, detail=_PARENT_WBS_NOT_FOUND)
+        await assert_no_wbs_cycle(db, wbs_id, new_parent_id)
+    await _require_user(db, data.get("assignee_id"), "Assignee not found")
+    if (
+        "parent_id" in data
+        and "sort_order" not in data
+        and data["parent_id"] != _id_str(wbs.parent_id)
+    ):
+        data["sort_order"] = await next_sort_order(db, "wbs", wbs.initiative_id, data["parent_id"])
     for key, val in data.items():
         setattr(wbs, key, val)
     # Rollup completion to parents if completion changed
@@ -1334,6 +1390,31 @@ async def update_wbs(
     await _refresh_initiative_derived(db, wbs.initiative_id, user.id)
     await db.refresh(wbs)
     return await _wbs_to_out(db, wbs)
+
+
+@router.post("/initiatives/{initiative_id}/gantt/move", status_code=204)
+async def move_gantt_row(
+    initiative_id: str,
+    body: PpmGanttMove,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Save a row dragged in the Gantt task list: its parent work package and
+    its place among the siblings of its kind.
+
+    A change of parent re-runs the completion and date roll-ups, as a change
+    of ``wbs_id`` through ``PATCH /tasks`` does: the new parent counts the
+    moved row, and the old one is recomputed from what it still holds (a work
+    package left with no tasks keeps the values it had).
+    """
+    await PermissionService.require_permission(db, user, "ppm.manage")
+    card = await _get_initiative_or_404(db, initiative_id, user)
+    if await apply_gantt_move(db, card.id, body):
+        await db.flush()
+        await _rollup_wbs_from_tasks(db, initiative_id)
+        await _rollup_wbs_dates_from_tasks(db, initiative_id)
+    await db.commit()
+    await _refresh_initiative_derived(db, card.id, user.id)
 
 
 @router.delete("/wbs/{wbs_id}", status_code=204)

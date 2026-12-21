@@ -13,8 +13,8 @@
  *    `maintainColumnOrder` on a grid using this hook: it makes AG Grid ignore
  *    a new `columnDefs` order outright, which would make the preference
  *    invisible. If the page also persists a `getColumnState()` snapshot,
- *    restore it with `applyOrder: false` — that snapshot owns width and sort
- *    only, the same way it already stopped owning `hide` and `pinned`.
+ *    restore it with `applyOrder: false` — that snapshot owns sort only, the
+ *    same way it stopped owning `hide`, `pinned` and width (`useColumnWidths`).
  *  - **Wire `syncFromGrid` to `onDragStopped`**, next to
  *    `columnFreeze.syncFrozenFromGrid`. That is what keeps a header drag and
  *    the sidebar's Columns tab agreeing, and what makes the drag survive a
@@ -22,12 +22,15 @@
  *
  * The stored order is self-healing: `applyOrder` folds whatever columns are
  * currently present into it (`mergeOrder`) and publishes the result back
- * through `onOrderChange` from an effect. That is what lets the inventory's
+ * through `onOrderChange` from a layout effect — inside the commit, never a
+ * passive effect: an order set between a commit and its passive effects (a
+ * view applied as the metamodel lands) would be overwritten by the fold that
+ * React flushes first (`useColumnOrder.test.tsx`). That is what lets the inventory's
  * attribute and relation columns — which only exist once the metamodel has
  * loaded, and change again on every card-type switch — take their place
  * without the page having to sequence anything.
  */
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
 import type { RefObject } from "react";
 import type { ColDef } from "ag-grid-community";
 import {
@@ -101,7 +104,7 @@ export function useColumnOrder<TData = unknown>(
   // Publish the reconciliation. In an effect, never during render — and only
   // when it actually differs, so this converges in one extra render instead of
   // looping. `publishedRef` guards the window before the state round-trips.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const merged = mergedRef.current;
     if (sameOrder(merged, orderedIds)) return;
     const key = JSON.stringify(merged);

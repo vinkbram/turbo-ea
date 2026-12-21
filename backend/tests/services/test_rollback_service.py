@@ -26,7 +26,7 @@ from app.models.todo import Todo
 from app.services import adr_service, risk_service, stakeholder_service, tag_service
 from app.services.event_bus import event_bus, request_batch_id
 from app.services.rollback_service import execute_rollback, plan_rollback
-from tests.conftest import create_card, create_user
+from tests.conftest import create_budget_line, create_card, create_card_type, create_user
 
 
 async def _open_batch(db, actor) -> MutationBatch:
@@ -345,6 +345,31 @@ class TestDecisionRollback:
         remaining = (await db.execute(select(ArchitectureDecision.id))).scalars().all()
         assert remaining == [signed.id]
 
+    async def test_a_created_revision_is_deleted_like_a_draft(self, db, actor):
+        from app.services import decision_standing as ds
+
+        source = await adr_service.create_decision(db, title="Signed", publish=False)
+        source.status = "signed"
+        await db.flush()
+        batch = await _open_batch(db, actor)
+        with _InBatch(batch):
+            revision = await adr_service.create_revision(
+                db, source, created_by=actor.id, register=await ds.load_register(db)
+            )
+        revision_id = revision.id
+        [event] = await _events(db, batch, "adr.created")
+        assert event.data["revision_of"] == str(source.id)
+
+        plan = await plan_rollback(db, batch)
+        assert plan["unsupported_events"] == []
+        assert [(o["op"], o["adr_id"], o["detail"]) for o in plan["operations"]] == [
+            ("delete_adr", str(revision_id), f"{source.reference_number} · Rev 2")
+        ]
+        result = await execute_rollback(db, batch, actor.id)
+        assert _ops(result, "delete_adr")[0]["status"] == "ok"
+        remaining = (await db.execute(select(ArchitectureDecision.id))).scalars().all()
+        assert remaining == [source.id]
+
 
 class TestDiagramRollback:
     async def test_created_diagram_is_deleted_and_a_published_one_is_left(self, db, actor):
@@ -428,6 +453,63 @@ class TestMixedBatch:
             await db.execute(select(Card).where(Card.id == card_id))
         ).scalar_one_or_none() is None
         assert (await db.execute(select(Risk))).scalars().all() == []
+
+
+class TestPpmRollupRollback:
+    async def test_ppm_rollup_is_declined_and_the_edit_beside_it_reversed(self, db, actor):
+        """An Initiative's costBudget is calculated from its PPM budget lines;
+        rolling back the batch that moved it must leave it following those
+        lines (which a rollback does not touch), while a plain edit of the
+        same card in the same batch is still reversed."""
+        from app.api.v1 import ppm
+
+        await create_card_type(db, key="Initiative", label="Initiative")
+        card = await create_card(
+            db, card_type="Initiative", name="Before", attributes={"costBudget": 100.0}
+        )
+        await create_budget_line(db, initiative_id=card.id, amount=250.0)
+        batch = await _open_batch(db, actor)
+        with _InBatch(batch):
+            card.name = "After"
+            await event_bus.publish(
+                "card.updated",
+                {"id": str(card.id), "changes": {"name": {"old": "Before", "new": "After"}}},
+                db=db,
+                card_id=card.id,
+            )
+            await ppm._sync_initiative_costs(db, str(card.id), actor.id)
+        card_id = card.id
+        [edit, rollup] = sorted(
+            await _events(db, batch, "card.updated"), key=lambda e: e.data.get("source") or ""
+        )
+        assert rollup.data["source"] == "ppm_cost_rollup"
+        assert rollup.data["changes"]["attributes"]["new"]["costBudget"] == 250.0
+
+        plan = await plan_rollback(db, batch)
+        assert plan["unsupported_events"] == [
+            {
+                "event_id": str(rollup.id),
+                "op": "unsupported",
+                "event_type": "card.updated",
+                "reason": (
+                    "card.updated is not reversed: the change was calculated from the "
+                    "project's PPM work packages, tasks, budgets and costs, which a "
+                    "rollback leaves in place; the card keeps following them."
+                ),
+            }
+        ]
+        assert [(o["op"], o["event_id"]) for o in plan["operations"]] == [
+            ("restore_card_fields", str(edit.id))
+        ]
+
+        result = await execute_rollback(db, batch, actor.id)
+        assert [r["status"] for r in _ops(result, "restore_card_fields")] == ["ok"]
+        from app.models.card import Card
+
+        restored = (await db.execute(select(Card).where(Card.id == card_id))).scalar_one()
+        await db.refresh(restored)
+        assert restored.name == "Before"
+        assert restored.attributes["costBudget"] == 250.0
 
 
 class TestExtensionTodoRollback:
@@ -543,6 +625,56 @@ class TestConflicts:
         forced = await execute_rollback(db, batch, actor.id, force=True)
         assert forced["forced"] is True
 
+    async def test_a_later_review_of_a_batch_created_decision_conflicts(self, client, db, actor):
+        """The review events are stored (2.200.0), each in its request's
+        auto-batch: asking for and giving a signature on a decision an MCP
+        batch created is later work on that decision, so rolling the batch
+        back reports both requests as conflicts instead of silently deleting
+        a decision people have started to sign."""
+        from datetime import timedelta
+
+        from fastapi import HTTPException
+
+        from tests.conftest import auth_headers, create_role
+
+        await create_role(db, key="admin", label="Admin", permissions={"*": True})
+        batch = await _open_batch(db, actor)
+        with _InBatch(batch):
+            adr = await adr_service.create_decision(db, title="Batch ADR", created_by=actor.id)
+        adr_id = str(adr.id)
+
+        asked = await client.post(
+            f"/api/v1/adr/{adr_id}/request-signatures",
+            json={"user_ids": [str(actor.id)]},
+            headers=auth_headers(actor),
+        )
+        assert asked.status_code == 200, asked.text
+        signed = await client.post(f"/api/v1/adr/{adr_id}/sign", headers=auth_headers(actor))
+        assert signed.status_code == 200, signed.text
+
+        later = {}
+        for event_type in ("adr.signatures_requested", "adr.signed"):
+            (event,) = (
+                (await db.execute(select(Event).where(Event.event_type == event_type)))
+                .scalars()
+                .all()
+            )
+            assert event.data["id"] == adr_id
+            later[event_type] = await db.get(MutationBatch, event.batch_id)
+        # ``created_at`` is transaction-constant in a test: order them by hand.
+        for offset, other in enumerate(later.values(), start=1):
+            other.created_at = batch.created_at + timedelta(seconds=offset)
+        await db.flush()
+
+        with pytest.raises(HTTPException) as exc:
+            await execute_rollback(db, batch, actor.id)
+        assert exc.value.status_code == 409
+        conflicts = sorted(exc.value.detail["conflicting_batches"], key=lambda c: c["created_at"])
+        assert [(c["batch_id"], c["touched_entities"]) for c in conflicts] == [
+            (str(later["adr.signatures_requested"].id), [adr_id]),
+            (str(later["adr.signed"].id), [adr_id]),
+        ]
+
 
 class TestSurveyRollback:
     """``survey.sent`` (one event per surveyed card) reverses as ONE close:
@@ -620,3 +752,558 @@ class TestSurveyRollback:
         (op,) = _ops(result, "close_survey")
         assert op["status"] == "skipped" and op["reason"] == "already_closed"
         assert len(await self._responses(db, survey.id)) == 2
+
+
+class TestMaintainedLifecycleRollback:
+    """A phase an installed, licensed extension maintains keeps its current
+    date when someone else's change is rolled back; the rest is restored."""
+
+    @pytest.fixture(autouse=True)
+    def _maintainer(self):
+        from app.services.extensions.registry import extension_registry
+        from tests.lifecycle_lock_helpers import load_maintainer
+
+        load_maintainer()
+        yield
+        extension_registry.clear()
+
+    async def _edited(self, db, actor):
+        from app.services.card_write_service import WriteActor, update_card
+
+        card = await create_card(
+            db, name="Dated", lifecycle={"plan": "2019-01-01", "active": "2020-01-01"}
+        )
+        batch = await _open_batch(db, actor)
+        with _InBatch(batch):
+            await update_card(
+                db,
+                WriteActor.from_user(actor),
+                card,
+                {"lifecycle": {"plan": "2018-01-01", "active": "2021-01-01"}},
+            )
+        return card, batch
+
+    async def test_a_maintained_phase_is_kept_and_reported(self, db, actor):
+        card, batch = await self._edited(db, actor)
+        # The extension claimed Active after the edit.
+        card.lifecycle_maintained = {"ext": "acme-sync", "phases": ["active"]}
+        await db.flush()
+        result = await execute_rollback(db, batch, actor.id)
+        (restore,) = _ops(result, "restore_card_fields")
+        assert restore["status"] == "ok"
+        assert restore["locked_phases"] == ["active"]
+        await db.refresh(card)
+        assert card.lifecycle == {"plan": "2019-01-01", "active": "2021-01-01"}
+        assert card.lifecycle_maintained == {"ext": "acme-sync", "phases": ["active"]}
+
+    async def test_an_ineffective_claim_restores_everything(self, db, actor):
+        from app.services.extensions.registry import extension_registry
+
+        card, batch = await self._edited(db, actor)
+        card.lifecycle_maintained = {"ext": "acme-sync", "phases": ["active"]}
+        await db.flush()
+        extension_registry.clear()
+        result = await execute_rollback(db, batch, actor.id)
+        (restore,) = _ops(result, "restore_card_fields")
+        assert "locked_phases" not in restore
+        await db.refresh(card)
+        assert card.lifecycle == {"plan": "2019-01-01", "active": "2020-01-01"}
+
+
+class TestMaintainedLifecycleRollbackOwnership:
+    """Which rollbacks may touch a maintained lifecycle and its claim.
+
+    Only a maintain / release write of the data bridge bypasses the claim, and
+    only while no OTHER extension's claim is in force; every other write —
+    the owner's own plain ``update_card`` included — is restored like a
+    foreign one, and a live claim of another extension is never replaced.
+    """
+
+    A = "acme-sync"
+    B = "beta-sync"
+
+    @pytest.fixture(autouse=True)
+    def _registry(self):
+        from app.services.extensions.registry import extension_registry
+
+        yield
+        extension_registry.clear()
+
+    def _load(self, *, a_enabled: bool = True) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        from app.services.extensions.license import Entitlement, LicenseDocument
+        from app.services.extensions.registry import ExtensionInfo, extension_registry
+        from tests.lifecycle_lock_helpers import MAINTAIN_GRANTS
+
+        def info(key: str, name: str, enabled: bool) -> ExtensionInfo:
+            return ExtensionInfo(
+                key=key,
+                name=name,
+                version="1.0.0",
+                status="installed",
+                enabled=enabled,
+                manifest={"grants": MAINTAIN_GRANTS},
+            )
+
+        extension_registry.clear()
+        extension_registry.load_installed(
+            [info(self.A, "Acme Sync", a_enabled), info(self.B, "Beta Sync", True)]
+        )
+        extension_registry.set_license(
+            LicenseDocument(
+                licensee="ACME",
+                customer_id="cus_1",
+                issued_at=datetime.now(timezone.utc) - timedelta(days=1),
+                grace_days=30,
+                entitlements=[
+                    Entitlement(extension_key=self.A, expires_at=None),
+                    Entitlement(extension_key=self.B, expires_at=None),
+                ],
+            )
+        )
+
+    @staticmethod
+    def _ext(key: str):
+        from app.services.card_write_service import WriteActor
+
+        return WriteActor(user_id=None, display_name=key, ext_key=key)
+
+    async def _maintain(self, db, actor, card, key: str, lifecycle: dict, phases: list[str]):
+        """A maintain write as the bridge makes it, in a batch of its own."""
+        from app.services.card_write_service import update_card
+
+        batch = await _open_batch(db, actor)
+        with _InBatch(batch):
+            await update_card(
+                db,
+                self._ext(key),
+                card,
+                {"lifecycle": lifecycle, "lifecycle_maintained": {"ext": key, "phases": phases}},
+                lifecycle_maintainer=key,
+            )
+        await db.flush()
+        return batch
+
+    async def test_rolling_back_a_maintain_write_restores_dates_and_claim(self, db, actor):
+        self._load()
+        card = await create_card(db, name="Owned", lifecycle={"plan": "2019-01-01"})
+        batch = await self._maintain(
+            db, actor, card, self.A, {"plan": "2019-01-01", "active": "2020-01-01"}, ["active"]
+        )
+        result = await execute_rollback(db, batch, actor.id)
+        (restore,) = _ops(result, "restore_card_fields")
+        assert restore["status"] == "ok"
+        assert restore["maintainer"] == self.A
+        assert "locked_phases" not in restore and "lifecycle_claim_kept" not in restore
+        await db.refresh(card)
+        assert card.lifecycle == {"plan": "2019-01-01"}
+        assert card.lifecycle_maintained is None
+
+    async def test_rolling_back_a_date_move_of_an_existing_claim_restores_the_date(self, db, actor):
+        # The claim was already in place: the event carries only `lifecycle`,
+        # and the stamped maintainer is what lets the rollback through.
+        self._load()
+        card = await create_card(
+            db,
+            name="Moved",
+            lifecycle={"active": "2020-01-01"},
+            lifecycle_maintained={"ext": self.A, "phases": ["active"]},
+        )
+        batch = await self._maintain(db, actor, card, self.A, {"active": "2021-01-01"}, ["active"])
+        (event,) = await _events(db, batch, "card.updated")
+        assert "lifecycle_maintained" not in event.data["changes"]
+        assert event.data["lifecycle_maintainer"] == self.A
+        result = await execute_rollback(db, batch, actor.id)
+        (restore,) = _ops(result, "restore_card_fields")
+        assert "locked_phases" not in restore
+        await db.refresh(card)
+        assert card.lifecycle == {"active": "2020-01-01"}
+        assert card.lifecycle_maintained == {"ext": self.A, "phases": ["active"]}
+
+    async def test_rolling_back_the_owners_plain_update_keeps_the_maintained_phases(
+        self, db, actor
+    ):
+        from app.services.card_write_service import update_card
+
+        self._load()
+        card = await create_card(
+            db,
+            name="Plain",
+            lifecycle={"plan": "2019-01-01", "active": "2020-01-01"},
+            lifecycle_maintained={"ext": self.A, "phases": ["active"]},
+        )
+        # The owner's plain update_card (an on_behalf_of edit, say): it may
+        # move a manual phase; its event snapshots the whole lifecycle dict.
+        plain = await _open_batch(db, actor)
+        with _InBatch(plain):
+            await update_card(
+                db,
+                self._ext(self.A),
+                card,
+                {"lifecycle": {"plan": "2018-01-01", "active": "2020-01-01"}},
+            )
+        await db.flush()
+        # Later the extension re-derives Active.
+        await self._maintain(
+            db, actor, card, self.A, {"plan": "2018-01-01", "active": "2021-01-01"}, ["active"]
+        )
+        result = await execute_rollback(db, plain, actor.id)
+        (restore,) = _ops(result, "restore_card_fields")
+        assert "maintainer" not in restore
+        assert restore["locked_phases"] == ["active"]
+        await db.refresh(card)
+        assert card.lifecycle == {"plan": "2019-01-01", "active": "2021-01-01"}
+        assert card.lifecycle_maintained == {"ext": self.A, "phases": ["active"]}
+
+    async def test_rolling_back_an_old_claim_never_touches_another_extensions_live_claim(
+        self, db, actor
+    ):
+        self._load()
+        card = await create_card(db, name="Taken over", lifecycle={"plan": "2019-01-01"})
+        # A claims Active (marker None -> A).
+        a_batch = await self._maintain(
+            db, actor, card, self.A, {"plan": "2019-01-01", "active": "2020-01-01"}, ["active"]
+        )
+        # A is disabled; B takes the claim over and moves the date.
+        self._load(a_enabled=False)
+        await self._maintain(
+            db, actor, card, self.B, {"plan": "2019-01-01", "active": "2022-01-01"}, ["active"]
+        )
+        result = await execute_rollback(db, a_batch, actor.id, force=True)
+        (restore,) = _ops(result, "restore_card_fields")
+        assert restore["status"] == "ok"
+        assert restore["lifecycle_claim_kept"] == "Beta Sync"
+        assert restore["locked_phases"] == ["active"]
+        await db.refresh(card)
+        assert card.lifecycle_maintained == {"ext": self.B, "phases": ["active"]}
+        assert card.lifecycle == {"plan": "2019-01-01", "active": "2022-01-01"}
+
+    async def test_a_kept_foreign_claim_still_restores_the_fields_after_it(self, db, actor):
+        from app.services.rollback_service import _apply_restore_card_fields
+
+        self._load()
+        card = await create_card(
+            db,
+            name="Renamed",
+            lifecycle={"active": "2022-01-01"},
+            lifecycle_maintained={"ext": self.B, "phases": ["active"]},
+        )
+        # The claim comes first in the snapshot; the name after it still goes back.
+        op = {
+            "op": "restore_card_fields",
+            "card_id": str(card.id),
+            "maintainer": self.A,
+            "fields": {"lifecycle_maintained": None, "name": "Original"},
+        }
+        result = await _apply_restore_card_fields(db, op)
+        assert result["status"] == "ok"
+        assert result["lifecycle_claim_kept"] == "Beta Sync"
+        assert "locked_phases" not in result
+        assert card.name == "Original"
+        assert card.lifecycle_maintained == {"ext": self.B, "phases": ["active"]}
+
+    async def test_an_own_claim_is_restored_to_its_earlier_value_before_the_dates(self, db, actor):
+        from app.services.rollback_service import _apply_restore_card_fields
+
+        self._load()
+        card = await create_card(
+            db,
+            name="Widened",
+            lifecycle={"active": "2021-01-01", "endOfLife": "2030-01-01"},
+            lifecycle_maintained={"ext": self.A, "phases": ["active", "endOfLife"]},
+        )
+        # The owner's maintain write widened the claim and moved the dates;
+        # undoing it puts back the narrower claim (not None) and then the dates.
+        op = {
+            "op": "restore_card_fields",
+            "card_id": str(card.id),
+            "maintainer": self.A,
+            "fields": {
+                "lifecycle_maintained": {"ext": self.A, "phases": ["active"]},
+                "lifecycle": {"active": "2020-01-01"},
+            },
+        }
+        result = await _apply_restore_card_fields(db, op)
+        assert result == {**op, "status": "ok"}
+        assert card.lifecycle_maintained == {"ext": self.A, "phases": ["active"]}
+        assert card.lifecycle == {"active": "2020-01-01"}
+
+    def test_the_plan_names_the_maintainer_of_a_maintain_write_only(self):
+        from app.services.rollback_service import _plan_card_updated
+
+        event = Event(event_type="card.updated", card_id=uuid.uuid4(), data={})
+        lc = {"lifecycle": {"old": {}, "new": {}}}
+        stamped = {"id": "c", "ext": self.A, "lifecycle_maintainer": self.A, "changes": lc}
+        assert _plan_card_updated(event, stamped)["maintainer"] == self.A
+        # A plain bridge write carries `ext` but is no maintain write.
+        assert "maintainer" not in _plan_card_updated(
+            event, {"id": "c", "ext": self.A, "changes": lc}
+        )
+        # The claim column in the changes means a maintain / release write.
+        claim = {**lc, "lifecycle_maintained": {"old": None, "new": {"ext": self.A}}}
+        planned = _plan_card_updated(event, {"id": "c", "ext": self.A, "changes": claim})
+        assert planned["maintainer"] == self.A
+        assert "maintainer" not in _plan_card_updated(event, {"id": "c", "changes": claim})
+
+
+class TestRelationDeleteRollback:
+    """``relation.deleted`` with a snapshot (2.231.0) is reversed by
+    recreating the row; one without a snapshot stays unsupported."""
+
+    @pytest.fixture
+    async def ends(self, db):
+        from tests.conftest import create_relation_type
+
+        await create_card_type(db, key="Application", label="Application")
+        await create_card_type(db, key="ITComponent", label="IT Component")
+        await create_relation_type(db, key="app_to_itc")
+        app = await create_card(db, card_type="Application", name="App")
+        itc = await create_card(db, card_type="ITComponent", name="ITC")
+        return app, itc
+
+    def _op(self, app, itc, **over) -> dict:
+        return {
+            "op": "recreate_relation",
+            "relation_id": str(uuid.uuid4()),
+            "type": "app_to_itc",
+            "source_id": str(app.id),
+            "target_id": str(itc.id),
+            "relation_snapshot": {
+                "attributes": {"a": 1},
+                "description": "d",
+                "lifecycle": {"active": "2024-01-01"},
+            },
+            **over,
+        }
+
+    async def _rows(self, db):
+        from app.models.relation import Relation
+
+        return list((await db.execute(select(Relation))).scalars().all())
+
+    async def test_the_route_delete_is_reversed(self, db, actor, ends):
+        from app.services import card_write_service
+        from tests.conftest import create_relation
+
+        app, itc = ends
+        rel = await create_relation(
+            db, source_id=app.id, target_id=itc.id, attributes={"note": "x"}
+        )
+        rel.description = "kept"
+        rel_id = rel.id
+        batch = await _open_batch(db, actor)
+        with _InBatch(batch):
+            await card_write_service.delete_relation(
+                db, card_write_service.WriteActor.from_user(actor), rel
+            )
+        assert await self._rows(db) == []
+        plan = await plan_rollback(db, batch)
+        assert plan["unsupported_events"] == []
+        (op,) = plan["operations"]
+        assert {k: op[k] for k in ("op", "relation_id", "type", "source_id", "target_id")} == {
+            "op": "recreate_relation",
+            "relation_id": str(rel_id),
+            "type": "app_to_itc",
+            "source_id": str(app.id),
+            "target_id": str(itc.id),
+        }
+        assert op["detail"] == "Application to IT Component"
+        result = await execute_rollback(db, batch, actor.id)
+        assert [r["status"] for r in _ops(result, "recreate_relation")] == ["ok"]
+        (back,) = await self._rows(db)
+        assert (back.id, back.attributes, back.description, back.lifecycle) == (
+            rel_id,
+            {"note": "x"},
+            "kept",
+            {},
+        )
+        (published,) = [
+            e
+            for e in await _events(
+                db, await _rollback_batch(db, batch), "rollback.recreate_relation"
+            )
+        ]
+        assert published.data["outcome"] == "ok"
+
+    async def test_a_scrubbed_read_does_not_change_what_rollback_recreates(self, db, actor, ends):
+        """History hides a relation's cost values from a reader without cost
+        access — all of them once its relation type is gone — but the stored
+        event keeps them, so the rollback puts them back."""
+        from app.models.relation_type import RelationType
+        from app.services import card_write_service
+        from app.services.event_cost_scrub import scrub_event_costs
+        from app.services.permission_service import PermissionService
+        from tests.conftest import create_relation, create_relation_type, create_role
+
+        app, itc = ends
+        await create_relation_type(
+            db,
+            key="costed",
+            attributes_schema=[{"key": "costShare", "type": "cost"}],
+        )
+        await create_role(db, key="reader", label="Reader", permissions={"inventory.view": True})
+        reader = await create_user(db, email="reader@test.com", role="reader")
+        PermissionService.invalidate_role_cache()
+        rel = await create_relation(
+            db,
+            type_key="costed",
+            source_id=app.id,
+            target_id=itc.id,
+            attributes={"costShare": 9, "note": "n"},
+        )
+        rel_id = rel.id
+        batch = await _open_batch(db, actor)
+        with _InBatch(batch):
+            await card_write_service.delete_relation(
+                db, card_write_service.WriteActor.from_user(actor), rel
+            )
+        events = await _events(db, batch, "relation.deleted")
+        read = await scrub_event_costs(db, reader, [(e.card_id, e.data) for e in events])
+        assert [r["relation_snapshot"]["attributes"] for r in read] == [{"note": "n"}] * 2
+
+        rt = (
+            await db.execute(select(RelationType).where(RelationType.key == "costed"))
+        ).scalar_one()
+        await db.delete(rt)
+        await db.flush()
+        read = await scrub_event_costs(db, reader, [(e.card_id, e.data) for e in events])
+        assert [r["relation_snapshot"]["attributes"] for r in read] == [{}, {}]
+
+        await create_relation_type(
+            db, key="costed", attributes_schema=[{"key": "costShare", "type": "cost"}]
+        )
+        result = await execute_rollback(db, batch, actor.id)
+        assert [r["status"] for r in _ops(result, "recreate_relation")] == ["ok"]
+        (back,) = await self._rows(db)
+        assert (back.id, back.attributes) == (rel_id, {"costShare": 9, "note": "n"})
+
+    async def test_a_delete_without_snapshot_is_not_reversed(self, db, actor, ends):
+        app, itc = ends
+        batch = await _open_batch(db, actor)
+        with _InBatch(batch):
+            await event_bus.publish(
+                "relation.deleted",
+                {"id": str(uuid.uuid4()), "type": "app_to_itc"},
+                db=db,
+                card_id=app.id,
+            )
+        plan = await plan_rollback(db, batch)
+        assert plan["operations"] == []
+        (unsupported,) = plan["unsupported_events"]
+        assert unsupported["event_type"] == "relation.deleted"
+        assert unsupported["reason"] == (
+            "relation.deleted carries no snapshot of the relation (a delete recorded "
+            "before 2.231.0, in bulk or by a survey apply)."
+        )
+
+    async def test_recreates_in_the_relation_types_direction(self, db, ends):
+        from app.services.rollback_service import _apply_recreate_relation
+
+        app, itc = ends
+        op = self._op(app, itc, source_id=str(itc.id), target_id=str(app.id))
+        out = await _apply_recreate_relation(db, op)
+        assert out["status"] == "ok"
+        (row,) = await self._rows(db)
+        assert (row.source_id, row.target_id) == (app.id, itc.id)
+        assert (row.attributes, row.description, row.lifecycle) == (
+            {"a": 1},
+            "d",
+            {"active": "2024-01-01"},
+        )
+
+    async def test_an_existing_row_on_the_same_triple_is_left(self, db, ends):
+        from app.services.rollback_service import _apply_recreate_relation
+        from tests.conftest import create_relation
+
+        app, itc = ends
+        await create_relation(db, source_id=app.id, target_id=itc.id)
+        out = await _apply_recreate_relation(db, self._op(app, itc))
+        assert (out["status"], out["reason"]) == ("skipped", "already_exists")
+        assert len(await self._rows(db)) == 1
+
+    async def test_the_same_id_already_back_is_left(self, db, ends):
+        from app.services.rollback_service import _apply_recreate_relation
+        from tests.conftest import create_relation
+
+        app, itc = ends
+        rel = await create_relation(db, source_id=app.id, target_id=itc.id)
+        other = await create_card(db, card_type="ITComponent", name="Other")
+        op = self._op(app, other, relation_id=str(rel.id))
+        out = await _apply_recreate_relation(db, op)
+        assert (out["status"], out["reason"]) == ("skipped", "already_exists")
+        assert len(await self._rows(db)) == 1
+
+    @pytest.mark.parametrize(
+        "over",
+        [
+            {"relation_id": None},
+            {"source_id": "nope"},
+            {"target_id": None},
+            {"type": ""},
+            {"relation_snapshot": None},
+        ],
+    )
+    async def test_an_incomplete_op_is_skipped(self, db, ends, over):
+        from app.services.rollback_service import _apply_recreate_relation
+
+        app, itc = ends
+        out = await _apply_recreate_relation(db, self._op(app, itc, **over))
+        assert (out["status"], out["reason"]) == ("skipped", "missing_target")
+        assert await self._rows(db) == []
+
+    async def test_a_gone_relation_type_is_skipped(self, db, ends):
+        from app.services.rollback_service import _apply_recreate_relation
+
+        app, itc = ends
+        out = await _apply_recreate_relation(db, self._op(app, itc, type="gone"))
+        assert (out["status"], out["reason"]) == ("skipped", "relation_type_not_found")
+        assert await self._rows(db) == []
+
+    @pytest.mark.parametrize("gone", ["source_id", "target_id"])
+    async def test_a_gone_card_is_skipped(self, db, ends, gone):
+        from app.services.rollback_service import _apply_recreate_relation
+
+        app, itc = ends
+        out = await _apply_recreate_relation(db, self._op(app, itc, **{gone: str(uuid.uuid4())}))
+        assert (out["status"], out["reason"]) == ("skipped", "card_not_found")
+        assert await self._rows(db) == []
+
+    async def test_both_end_events_plan_one_recreate(self, db, ends):
+        from app.services.rollback_service import plan_ops
+
+        app, itc = ends
+        snapshot = {"attributes": {}, "description": None, "lifecycle": {}}
+        data = {"id": "r-1", "type": "app_to_itc", "relation_snapshot": snapshot}
+        events = [
+            Event(id=uuid.uuid4(), event_type="relation.deleted", card_id=c.id, data=data)
+            for c in (app, itc)
+        ]
+        ops = plan_ops(events)
+        assert [o["op"] for o in ops] == ["recreate_relation"]
+        assert ops[0]["relation_snapshot"] == snapshot
+        assert ops[0]["detail"] == "app_to_itc"
+
+    async def test_a_plan_without_label_or_type_has_an_empty_detail(self, db, ends):
+        from app.services.rollback_service import plan_ops
+
+        app, _ = ends
+        data = {"id": "r-2", "relation_snapshot": {}}
+        (op,) = plan_ops(
+            [Event(id=uuid.uuid4(), event_type="relation.deleted", card_id=app.id, data=data)]
+        )
+        assert op["op"] == "recreate_relation"
+        assert op["detail"] == ""
+        assert op["type"] is None
+
+
+async def _rollback_batch(db, reversed_batch: MutationBatch) -> MutationBatch:
+    rows = await db.execute(
+        select(MutationBatch).where(MutationBatch.tool_name == "rollback_batch")
+    )
+    (row,) = [
+        b
+        for b in rows.scalars().all()
+        if b.summary.get("reverses_batch_id") == str(reversed_batch.id)
+    ]
+    return row

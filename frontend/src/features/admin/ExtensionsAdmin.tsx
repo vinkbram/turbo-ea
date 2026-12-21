@@ -12,7 +12,6 @@ import {
   DialogContentText,
   DialogTitle,
   LinearProgress,
-  Link,
   Stack,
   Switch,
   Tab,
@@ -54,10 +53,21 @@ function readStoredTab(): TabKey | null {
 }
 import { ExtensionBoundary, useExtensionUI } from "@/lib/extensionHost";
 import EntitlementChip from "./extensions/EntitlementChip";
+import OriginChip from "./extensions/OriginChip";
 import ExtensionLogo from "./extensions/ExtensionLogo";
 import StoreCheckStatusLine from "./extensions/StoreCheckStatusLine";
 import StoreDetailDialog from "./extensions/StoreDetailDialog";
 import StoreTile from "./extensions/StoreTile";
+import { droppedEntitlements } from "./extensions/licenseErrors";
+import CommunitySection from "./extensions/CommunitySection";
+import { refusalMessage } from "./extensions/communityRules";
+import RevokedNotice from "./extensions/RevokedNotice";
+import {
+  canBuy,
+  licensingRelevant,
+  showFreeLabel,
+  storeFilterTags,
+} from "./extensions/storeActionRules";
 import { groupStoreItems } from "./extensions/storeCategories";
 import ExtensionChangelog from "@/components/ExtensionChangelog";
 import type { BuyPlan, StoreActionHandlers } from "./extensions/StoreActions";
@@ -90,7 +100,7 @@ function makeClaimToken(): string {
 }
 
 /**
- * The "Install from file…" trigger. Bespoke and air-gapped installs go through
+ * The "Install from file…" trigger. File and air-gapped installs go through
  * the same pipeline as a store install, and on an offline instance this is the
  * only way in at all.
  *
@@ -126,7 +136,7 @@ function InstallFromFileButton({
     <Tooltip
       title={t(
         "extensions.store.installFromFileHint",
-        "For bespoke extensions and air-gapped installs: upload a signed .teax bundle you received from the vendor.",
+        "For air-gapped installs and self-built extensions: upload a signed .teax bundle, whether you received it from the vendor or built and signed it yourself.",
       )}
     >
       {/* A disabled button swallows the pointer events the Tooltip listens
@@ -196,24 +206,40 @@ export default function ExtensionsAdmin() {
   const [extensions, setExtensions] = useState<ExtensionInfo[]>([]);
   const [license, setLicense] = useState<LicenseInfo | null>(null);
   const [catalog, setCatalog] = useState<StoreCatalog | null>(null);
+  // Store extensions are free: licence and purchase prompts show only where a
+  // licence exists, an installed extension needs one, or something is for sale.
+  // The "Free" label follows the same verdict — beside nothing that is not
+  // free it says nothing — on the Installed rows, the tiles, the detail dialog
+  // and the tag filter alike.
+  const licensing = licensingRelevant(license, extensions, catalog);
+  const showFree = showFreeLabel(licensing);
   // Multi-select AND filter over the catalogue's category tags. Empty = All.
   const [activeTags, setActiveTags] = useState<string[]>([]);
   const allTags = useMemo(() => {
     const union = new Set(
       (catalog?.items ?? []).flatMap((item) => item.tags ?? []),
     );
-    return [
-      ...MODEL_TAGS.filter((tag) => union.has(tag)),
-      ...[...union].filter((tag) => !MODEL_TAGS.includes(tag)).sort(),
-    ];
-  }, [catalog]);
+    return storeFilterTags(
+      [
+        ...MODEL_TAGS.filter((tag) => union.has(tag)),
+        ...[...union].filter((tag) => !MODEL_TAGS.includes(tag)).sort(),
+      ],
+      licensing,
+    );
+  }, [catalog, licensing]);
+  // A hidden pill is never applied either: a `free` tag picked while it was
+  // offered stops filtering once its pill is gone.
+  const appliedTags = useMemo(
+    () => storeFilterTags(activeTags, licensing),
+    [activeTags, licensing],
+  );
   const filteredItems = useMemo(() => {
     const items = catalog?.items ?? [];
-    if (activeTags.length === 0) return items;
+    if (appliedTags.length === 0) return items;
     return items.filter((item) =>
-      activeTags.every((tag) => (item.tags ?? []).includes(tag)),
+      appliedTags.every((tag) => (item.tags ?? []).includes(tag)),
     );
-  }, [catalog, activeTags]);
+  }, [catalog, appliedTags]);
   const toggleTag = (tag: string) =>
     setActiveTags((current) =>
       current.includes(tag)
@@ -276,11 +302,13 @@ export default function ExtensionsAdmin() {
   const [licenseBusy, setLicenseBusy] = useState(false);
   const [licenseError, setLicenseError] = useState<string | null>(null);
   const licenseFileRef = useRef<HTMLInputElement>(null);
-  // Set when a paste was refused with 409 entitlement_downgrade: the new
-  // license drops entitlements the current one still covers, so the admin
-  // must confirm before the replace lapses them.
+  // Set when a license was refused with 409 entitlement_downgrade: it drops
+  // entitlements the current one still covers, so the admin must confirm
+  // before the replace lapses them. Exactly one source: `text` for a pasted
+  // license, `claim` for one a purchase brought back from the store.
   const [downgrade, setDowngrade] = useState<{
-    text: string;
+    text?: string;
+    claim?: { token: string; itemKey: string };
     dropped: string[];
   } | null>(null);
 
@@ -294,6 +322,9 @@ export default function ExtensionsAdmin() {
 
   // Bundle install pipeline (shared by store install + manual upload).
   const [install, setInstall] = useState<ExtensionInstall | null>(null);
+  // Bumped when an install or uninstall lands, so the Community section
+  // re-reads its installed / update-available state (it loads on its own).
+  const [communityRev, setCommunityRev] = useState(0);
   const [installBusy, setInstallBusy] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
   const bundleFileRef = useRef<HTMLInputElement>(null);
@@ -501,6 +532,7 @@ export default function ExtensionsAdmin() {
               // a full page reload.
               invalidateExtensionCapabilities();
               void loadAll();
+              setCommunityRev((n) => n + 1);
             } else if (next.status === "previewed" && autoApplyRef.current) {
               // One-click store install: apply automatically unless the
               // dry-run flagged failures (then fall back to manual review) or
@@ -532,16 +564,19 @@ export default function ExtensionsAdmin() {
     [clearPoll, pollRequest, loadAll, applyInstall, openUpdateConfirm],
   );
 
-  const startStoreInstall = useCallback(
-    async (itemKey: string) => {
+  // One pipeline start for both catalogues. A store install is one-click
+  // (auto-applies through the preview); a community install stops on the
+  // preview so the admin reviews what an unreviewed extension adds or runs.
+  const startCatalogInstall = useCallback(
+    async (itemKey: string, source: "store" | "community") => {
       setStoreBusyKey(itemKey);
       setActiveStoreKey(itemKey);
       setInstallError(null);
       setInstall(null);
-      autoApplyRef.current = true; // one-click through to installed
+      autoApplyRef.current = source === "store";
       try {
         const created = await api.post<ExtensionInstall>(
-          "/admin/extensions/store/install",
+          `/admin/extensions/${source}/install`,
           {
             key: itemKey,
           },
@@ -551,12 +586,26 @@ export default function ExtensionsAdmin() {
       } catch (err) {
         autoApplyRef.current = false;
         setActiveStoreKey(null);
-        setInstallError(err instanceof Error ? err.message : String(err));
+        setInstallError(
+          refusalMessage(err, (code) =>
+            t("extensions.community.refusedCode", "The install was refused ({{code}}).", {
+              code,
+            }),
+          ),
+        );
       } finally {
         setStoreBusyKey(null);
       }
     },
-    [poll],
+    [poll, t],
+  );
+  const startStoreInstall = useCallback(
+    (itemKey: string) => startCatalogInstall(itemKey, "store"),
+    [startCatalogInstall],
+  );
+  const startCommunityInstall = useCallback(
+    (itemKey: string) => void startCatalogInstall(itemKey, "community"),
+    [startCatalogInstall],
   );
 
   // Every opening starts from an empty paste and no error.
@@ -599,16 +648,9 @@ export default function ExtensionsAdmin() {
       if (continueApplyId) void applyInstall(continueApplyId);
       else if (continueKey) void startStoreInstall(continueKey);
     } catch (e) {
-      const detail =
-        e instanceof ApiError
-          ? (e.detail as { code?: string; dropped?: string[] } | null)
-          : null;
-      if (
-        e instanceof ApiError &&
-        e.status === 409 &&
-        detail?.code === "entitlement_downgrade"
-      ) {
-        setDowngrade({ text, dropped: detail.dropped ?? [] });
+      const dropped = droppedEntitlements(e);
+      if (dropped) {
+        setDowngrade({ text, dropped });
       } else {
         setLicenseError(e instanceof Error ? e.message : String(e));
       }
@@ -625,6 +667,28 @@ export default function ExtensionsAdmin() {
     await submitLicense(text);
   };
 
+  // A purchase's license is in effect: close what was waiting on it and
+  // resume whatever the license was needed for, as a pasted one does — the
+  // uploaded file waiting to be applied, or a store install.
+  const finishClaim = useCallback(async () => {
+    setClaiming(null);
+    setNotice(
+      t("extensions.store.purchaseApplied", "Purchase confirmed — license applied."),
+    );
+    await loadAll();
+    const continueKey = pendingInstallRef.current;
+    const continueApplyId = pendingApplyRef.current;
+    setLicenseDialogOpen(false);
+    setGateItem(null);
+    setLicenseText("");
+    setLicenseError(null);
+    setApplyGate(false);
+    pendingInstallRef.current = null;
+    pendingApplyRef.current = null;
+    if (continueApplyId) void applyInstall(continueApplyId);
+    else if (continueKey) void startStoreInstall(continueKey);
+  }, [loadAll, startStoreInstall, applyInstall, t]);
+
   const pollClaim = useCallback(
     (token: string, itemKey: string) => {
       clearClaimPoll();
@@ -635,30 +699,20 @@ export default function ExtensionsAdmin() {
             { token },
           );
           if (res.status === "applied") {
-            setClaiming(null);
-            setNotice(
-              t(
-                "extensions.store.purchaseApplied",
-                "Purchase confirmed — license applied.",
-              ),
-            );
-            await loadAll();
-            const continueKey = pendingInstallRef.current;
-            const continueApplyId = pendingApplyRef.current;
-            setLicenseDialogOpen(false);
-            setGateItem(null);
-            setLicenseText("");
-            setLicenseError(null);
-            setApplyGate(false);
-            pendingInstallRef.current = null;
-            pendingApplyRef.current = null;
-            // Resume whatever the license was needed for, as a pasted one
-            // does: the uploaded file waiting to be applied, or a store install.
-            if (continueApplyId) void applyInstall(continueApplyId);
-            else if (continueKey) void startStoreInstall(continueKey);
+            await finishClaim();
             return;
           }
-        } catch {
+        } catch (e) {
+          const dropped = droppedEntitlements(e);
+          if (dropped) {
+            // The payment landed, but the purchased license would replace one
+            // that still covers other extensions. Polling on would only end
+            // in "no payment confirmation" for a checkout that did complete —
+            // stop and ask, as a pasted license does. `claiming` stays set so
+            // nothing offers the same purchase again meanwhile.
+            setDowngrade({ claim: { token, itemKey }, dropped });
+            return;
+          }
           /* transient — keep polling */
         }
         claimCountRef.current += 1;
@@ -675,8 +729,51 @@ export default function ExtensionsAdmin() {
         pollClaim(token, itemKey);
       }, CLAIM_POLL_MS);
     },
-    [clearClaimPoll, loadAll, startStoreInstall, applyInstall, t],
+    [clearClaimPoll, finishClaim, t],
   );
+
+  // A paid-for license that was not applied must not look like nothing
+  // happened: say where it is.
+  const leaveClaimUnapplied = () => {
+    setClaiming(null);
+    setNotice(
+      t(
+        "extensions.store.claimNotApplied",
+        "Your purchase is confirmed, but its license was not applied. Paste the license from your confirmation email when you are ready.",
+      ),
+    );
+  };
+
+  // The admin confirmed that a purchased license may drop the entitlements
+  // it does not carry: claim it again, this time saying so.
+  const confirmClaim = async (token: string) => {
+    setLicenseBusy(true);
+    try {
+      const res = await api.post<ClaimResult>("/admin/extensions/store/claim", {
+        token,
+        confirm: true,
+      });
+      if (res.status === "applied") {
+        await finishClaim();
+      } else {
+        // The store answers a claim for a day; past that, the license is the
+        // one in the confirmation email.
+        leaveClaimUnapplied();
+      }
+    } catch (e) {
+      setClaiming(null);
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLicenseBusy(false);
+    }
+  };
+
+  // Close the downgrade confirmation without applying anything.
+  const dismissDowngrade = () => {
+    const pending = downgrade;
+    setDowngrade(null);
+    if (pending?.claim) leaveClaimUnapplied();
+  };
 
   // Open a Stripe checkout link (paid subscription or no-card trial) and
   // start polling the store's claim endpoint. The claim flow is mechanism-
@@ -851,6 +948,7 @@ export default function ExtensionsAdmin() {
       await api.delete(`/admin/extensions/${uninstallKey}`);
       invalidateExtensionCapabilities();
       await loadAll();
+      setCommunityRev((n) => n + 1);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -879,7 +977,7 @@ export default function ExtensionsAdmin() {
     }
   };
 
-  const handleRenew = async () => {
+  const handleRenew = async (key: string) => {
     setRenewBusy(true);
     try {
       const res = await api.post<{ refreshed: boolean }>(
@@ -898,7 +996,12 @@ export default function ExtensionsAdmin() {
             "The store has no newer license — check your subscription, or paste a license file.",
           ),
         );
-        openLicenseDialog(null);
+        // No subscription renews this one: the dialog then also offers to
+        // buy it, which a lapsed hand-issued license otherwise never could.
+        const item = (catalog?.items ?? []).find((i) => i.key === key);
+        openLicenseDialog(
+          item && canBuy(item, claiming?.itemKey ?? null) ? item : null,
+        );
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -1123,10 +1226,17 @@ export default function ExtensionsAdmin() {
         </Typography>
         {instanceId && (
           <Tooltip
-            title={t(
-              "extensions.instanceIdHint",
-              "This instance's licensing identity. Quote it when purchasing or requesting a license — checkout asks for it.",
-            )}
+            title={
+              licensing
+                ? t(
+                    "extensions.instanceIdHint",
+                    "This instance's licensing identity. Quote it when purchasing or requesting a license — checkout asks for it.",
+                  )
+                : t(
+                    "extensions.instanceIdHintNeutral",
+                    "Identifies this instance. You only need it if you are ever issued a license for it.",
+                  )
+            }
           >
             <Chip
               variant="outlined"
@@ -1159,19 +1269,11 @@ export default function ExtensionsAdmin() {
         {t("extensions.intro")}
       </Typography>
 
-      <Alert severity="info" icon={<MaterialSymbol icon="handshake" />}>
+      <Alert severity="info" icon={<MaterialSymbol icon="verified" />}>
         {t(
-          "extensions.consulting",
-          "Extensions are built and signed by Turbo EA — they aren't self-built or open to third parties. We can build and tailor one to address your specific business needs.",
-        )}{" "}
-        <Link
-          href="https://www.turbo-ea.org/consulting"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          {t("extensions.consultingLink", "More info here")}
-        </Link>
-        .
+          "extensions.signingNote",
+          "Store extensions are built and signed by Turbo EA. You can also build and sign your own for this instance, at your own risk — they are marked Self-built.",
+        )}
       </Alert>
 
       {error && <Alert severity="error">{error}</Alert>}
@@ -1264,8 +1366,8 @@ export default function ExtensionsAdmin() {
                     <Chip
                       size="small"
                       label={t("extensions.store.allTags", "All")}
-                      color={activeTags.length === 0 ? "primary" : "default"}
-                      variant={activeTags.length === 0 ? "filled" : "outlined"}
+                      color={appliedTags.length === 0 ? "primary" : "default"}
+                      variant={appliedTags.length === 0 ? "filled" : "outlined"}
                       onClick={() => setActiveTags([])}
                     />
                     {allTags.map((tag) => (
@@ -1326,19 +1428,28 @@ export default function ExtensionsAdmin() {
                         bundleLogoUrl={installedLogos[item.key]}
                         handlers={storeHandlers}
                         onOpen={setDetailKey}
+                        showFree={showFree}
                       />
                     ))}
                   </Box>
                 </Box>
               ))}
-              <Typography variant="caption" color="text.secondary">
-                {t(
-                  "extensions.store.afterPurchase",
-                  "Payment opens in a new tab and your license applies automatically once the payment is confirmed (a copy also arrives by email). Bundles are verified against the vendor signature before anything is applied.",
-                )}
-              </Typography>
+              {licensing && (
+                <Typography variant="caption" color="text.secondary">
+                  {t(
+                    "extensions.store.afterPurchase",
+                    "Payment opens in a new tab and your license applies automatically once the payment is confirmed (a copy also arrives by email). Bundles are verified against the vendor signature before anything is applied.",
+                  )}
+                </Typography>
+              )}
             </>
           )}
+          <CommunitySection
+            onInstall={startCommunityInstall}
+            busyKey={busyKey}
+            isWorking={pipelineBusy}
+            refreshKey={communityRev}
+          />
         </>
       )}
 
@@ -1384,7 +1495,7 @@ export default function ExtensionsAdmin() {
               </Button>
             </Stack>
           )}
-          {!license && (
+          {!license && licensing && (
             <Alert
               severity="info"
               action={
@@ -1402,6 +1513,15 @@ export default function ExtensionsAdmin() {
                 "No license installed. Paste the license text you received (or upload the license file) to activate extensions.",
               )}
             </Alert>
+          )}
+          {/* Nothing here needs a licence: no notice, but manual and
+              enterprise licences still exist, so the way in stays. */}
+          {!license && !licensing && (
+            <Box sx={{ display: "flex", justifyContent: "flex-end" }}>
+              <Button size="small" onClick={() => openLicenseDialog(null)}>
+                {t("extensions.rows.enterLicense", "Enter license…")}
+              </Button>
+            </Box>
           )}
 
           <Card variant="outlined">
@@ -1496,6 +1616,9 @@ export default function ExtensionsAdmin() {
                                 />
                               </Tooltip>
                             )}
+                            {ext.revoked && (
+                              <RevokedNotice reason={ext.revoked.reason} />
+                            )}
                           </TableCell>
                           <TableCell>
                             {ext.version}
@@ -1540,7 +1663,26 @@ export default function ExtensionsAdmin() {
                             />
                           </TableCell>
                           <TableCell>
-                            <EntitlementChip ent={ext.entitlement} />
+                            {/* A flex row with a gap, not a margin on the
+                                second chip: the Free chip can be absent, and
+                                the Self-built chip must not then start on a
+                                stray margin. */}
+                            <Stack
+                              direction="row"
+                              spacing={1}
+                              useFlexGap
+                              flexWrap="wrap"
+                              alignItems="center"
+                            >
+                              <EntitlementChip
+                                ent={ext.entitlement}
+                                showFree={showFree}
+                              />
+                              <OriginChip
+                                origin={ext.origin}
+                                publisher={ext.publisher}
+                              />
+                            </Stack>
                           </TableCell>
                           <TableCell align="center">
                             <Switch
@@ -1562,7 +1704,7 @@ export default function ExtensionsAdmin() {
                             ) && (
                               <Button
                                 size="small"
-                                onClick={() => void handleRenew()}
+                                onClick={() => void handleRenew(ext.key)}
                                 disabled={renewBusy}
                                 startIcon={
                                   renewBusy ? (
@@ -1844,7 +1986,7 @@ export default function ExtensionsAdmin() {
           the 409 from the backend routes here instead of applying silently. */}
       <Dialog
         open={downgrade !== null}
-        onClose={() => setDowngrade(null)}
+        onClose={dismissDowngrade}
         fullWidth
         maxWidth="sm"
         disableRestoreFocus
@@ -1880,7 +2022,7 @@ export default function ExtensionsAdmin() {
           </DialogContentText>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setDowngrade(null)}>
+          <Button onClick={dismissDowngrade}>
             {t("extensions.uninstall.cancel", "Cancel")}
           </Button>
           <Button
@@ -1890,9 +2032,10 @@ export default function ExtensionsAdmin() {
             disabled={licenseBusy || downgrade === null}
             onClick={() => {
               if (!downgrade) return;
-              const text = downgrade.text;
+              const { text, claim } = downgrade;
               setDowngrade(null);
-              void submitLicense(text, true);
+              if (claim) void confirmClaim(claim.token);
+              else if (text !== undefined) void submitLicense(text, true);
             }}
             startIcon={<MaterialSymbol icon="warning" size={18} />}
           >
@@ -1907,6 +2050,7 @@ export default function ExtensionsAdmin() {
         handlers={storeHandlers}
         onClose={() => setDetailKey(null)}
         onToggleTag={toggleTag}
+        showFree={showFree}
       />
 
       <Dialog

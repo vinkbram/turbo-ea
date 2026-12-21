@@ -1,6 +1,6 @@
 import { useEffect, useState, useMemo, useCallback } from "react";
 import { useTranslation } from "react-i18next";
-import { alpha } from "@mui/material/styles";
+import { alpha, useTheme, type PaletteMode } from "@mui/material/styles";
 import Box from "@mui/material/Box";
 import TextField from "@mui/material/TextField";
 import MenuItem from "@mui/material/MenuItem";
@@ -35,6 +35,7 @@ import {
 import ReportCardListPanel, { type ReportCardListItem } from "./ReportCardListPanel";
 import ReportFilterSection from "./ReportFilterSection";
 import { isAliveAtDate, isRetiredByDate } from "./portfolioHelpers";
+import { appRelationsAtDate, capabilityIdsAtDate, capabilityLinkInEffect } from "./capabilityLinks";
 import {
   classifyTimelineChange,
   computeTimelineMilestones,
@@ -52,7 +53,7 @@ import {
 } from "./portfolioInventoryLink";
 import { api, isAbortError } from "@/api/client";
 import { useAbortableEffect } from "@/hooks/useLatestRequest";
-import { readableTextColor } from "@/lib/color";
+import { isHexColor, readableTextColor } from "@/lib/color";
 import {
   MULTIPLE_KEY,
   facetBucket,
@@ -65,13 +66,28 @@ import {
   type FacetLabels,
 } from "@/lib/fieldFacets";
 import {
+  buildFilterCatalog,
+  catalogKinds,
+  countActiveConditions,
+  matchesConditions,
+  restoreAttrConditions,
+  restoreFilterFields,
+  withActiveFilterFields,
+} from "@/lib/fieldFilters";
+import type { AttrCondition, FilterKind } from "@/lib/fieldFilters";
+import { useOptionalAuthUser } from "@/hooks/AuthContext";
+import { usePermissions } from "@/hooks/usePermissions";
+import type { FieldFilterState, FilterCatalog } from "@/lib/fieldFilters";
+import FieldFilters from "@/components/filters/FieldFilters";
+import {
   CARD_TYPE_COLORS,
   CHART_LABEL_ON_DARK,
   EOL_WARNING_COLOR,
-  PRINT_COLORS,
+  SCREEN_INK,
   STATUS_COLORS,
 } from "@/theme";
-import { HEAT_EMPTY, heatShade } from "./heatScale";
+import { HEAT_EMPTY, heatInk, heatShade } from "./heatScale";
+import { isAttribution, splitShare, type Attribution } from "./costAttribution";
 import { useCurrency } from "@/hooks/useCurrency";
 import { useDateFormat } from "@/hooks/useDateFormat";
 import { useMetamodel } from "@/hooks/useMetamodel";
@@ -79,7 +95,13 @@ import { useSavedReport } from "@/hooks/useSavedReport";
 import { useThumbnailCapture } from "@/hooks/useThumbnailCapture";
 import { useTimeline } from "@/hooks/useTimeline";
 import { applyScope, useCardScope } from "@/hooks/useCardScope";
-import { useTypeLabel, useFieldLabel, useOptionLabel, useRelationLabel } from "@/hooks/useResolveLabel";
+import {
+  useTypeLabel,
+  useFieldLabel,
+  useOptionLabel,
+  useRelationLabel,
+  useResolveLabel,
+} from "@/hooks/useResolveLabel";
 
 /* ------------------------------------------------------------------ */
 /*  Types                                                              */
@@ -103,6 +125,8 @@ interface FieldDef {
 interface SectionDef {
   section: string;
   fields: FieldDef[];
+  translations?: Record<string, string>;
+  hideInFilters?: boolean;
 }
 
 interface AppData {
@@ -118,7 +142,13 @@ interface AppData {
   /** The same, keyed by RELATION type, so "owned by" filters apart from
    *  "used by" when several relation types reach one card type. */
   related_by_rel_type?: Record<string, string[]>;
+  /** The dates of the dated entries of `related_by_rel_type`
+   *  (`appRelationsAtDate`, `capabilityLinks.ts`). Absent = always in effect. */
+  related_link_lifecycles?: Record<string, Record<string, Record<string, string>[]>>;
   tag_ids?: string[];
+  /** Every readable capability this app links to, landscape-wide — the
+   *  denominator of a split cost share. */
+  capability_ids?: string[];
 }
 
 interface TagGroupDef {
@@ -154,6 +184,9 @@ interface CapItem {
   risk_count: number;
   attributes?: Record<string, unknown>;
   apps: AppData[];
+  /** Per application whose every link here is a dated relation: those
+   *  relations' lifecycles (`capabilityLinks.ts`). Absent for an undated link. */
+  app_link_lifecycles?: Record<string, Record<string, string>[]>;
 }
 
 // Removed OrgRef — now using filterable_types from the API
@@ -215,9 +248,15 @@ function heatRatio(value: number, min: number, max: number): number {
   return (value - min) / (max - min);
 }
 
-function heatColor(value: number, min: number, max: number, metric: Metric): string {
+function heatColor(
+  value: number,
+  min: number,
+  max: number,
+  metric: Metric,
+  mode: PaletteMode,
+): string {
   if (max === min) return HEAT_EMPTY;
-  return heatShade(metric === "risk_count" ? "risk" : "amount", heatRatio(value, min, max));
+  return heatShade(metric === "risk_count" ? "risk" : "amount", heatRatio(value, min, max), mode);
 }
 
 function getAppColor(
@@ -247,6 +286,12 @@ function getAppColorLabel(
   return bucket.kind === "unset" ? null : bucket.label;
 }
 
+/** The text / number / date conditions an app is matched against. */
+interface AppConditions {
+  values: Record<string, AttrCondition>;
+  kinds: ReadonlyMap<string, FilterKind>;
+}
+
 /**
  * Filter an app based on active attribute, relation and tag filters. The
  * timeline date is deliberately NOT part of this matcher: the milestone
@@ -266,9 +311,13 @@ function matchesFilters(
   /** The card's own facet fields: a filter on one of them goes through the
    *  shared facet rule (Yes / No for a boolean, any-of for a multi-select). */
   fields: FieldDef[] = [],
+  /** Text / number / date conditions and the reader's catalog kinds: a
+   *  condition applies only on a field in the catalog (`lib/fieldFilters.ts`). */
+  conditions?: AppConditions,
 ): boolean {
   // Attribute filters
   const attrs = app.attributes || {};
+  if (!matchesConditions(attrs, conditions?.values, conditions?.kinds)) return false;
   for (const [key, vals] of Object.entries(attrFilters)) {
     if (vals.length === 0) continue;
     const facet = fields.find((f) => f.key === key);
@@ -350,13 +399,22 @@ function buildTree(
   revealedForPulse: Set<string>,
   relTypeKeys?: ReadonlySet<string>,
   fields: FieldDef[] = [],
+  /** "full": an app's whole cost counts on every branch it supports.
+   *  "split": only the share of its capabilities inside the branch. */
+  attribution: Attribution = "full",
+  conditions?: AppConditions,
 ): CapNode[] {
   const nodeMap = new Map<string, CapNode>();
+  const itemById = new Map(items.map((i) => [i.id, i]));
   for (const item of items) {
+    // An application sits under the capability while it is alive AND the
+    // relation linking the two is in effect at the date; a relation filter
+    // matches through the relations in effect at the date only.
     const filteredApps = item.apps.filter(
       (a) =>
-        matchesFilters(a, attrFilters, relationFilters, tagFilterIds, tagGroups, relTypeKeys, fields) &&
-        (isAliveAtDate(a.lifecycle, timelineDate) || revealedForPulse.has(a.id)),
+        matchesFilters(appRelationsAtDate(a, timelineDate), attrFilters, relationFilters, tagFilterIds, tagGroups, relTypeKeys, fields, conditions) &&
+        (isAliveAtDate(a.lifecycle, timelineDate) || revealedForPulse.has(a.id)) &&
+        capabilityLinkInEffect(item, a.id, timelineDate),
     );
     nodeMap.set(item.id, {
       ...item,
@@ -405,12 +463,17 @@ function buildTree(
   setLevel(macroRoots, 0);
   setLevel(nonMacroRoots, 1);
 
-  // Propagate unique apps upward (bottom-up) and compute deep metrics.
-  function propagate(n: CapNode): Map<string, AppData> {
+  // Propagate unique apps upward (bottom-up) and compute deep metrics. Each
+  // call also returns the capability ids of its subtree (the node and every
+  // descendant), which a split cost share is measured against.
+  function propagate(n: CapNode): { apps: Map<string, AppData>; caps: Set<string> } {
     const map = new Map<string, AppData>();
+    const subtree = new Set<string>([n.id]);
     for (const a of n.filteredApps) map.set(a.id, a);
     for (const ch of n.children) {
-      for (const [id, a] of propagate(ch)) map.set(id, a);
+      const sub = propagate(ch);
+      for (const [id, a] of sub.apps) map.set(id, a);
+      for (const id of sub.caps) subtree.add(id);
     }
     n.deepUniqueApps = map;
     n.deepAppCount = map.size;
@@ -418,12 +481,19 @@ function buildTree(
     n.deepRiskCount = 0;
     for (const app of map.values()) {
       const attrs = app.attributes || {};
+      let cost = 0;
       for (const ck of costFieldKeys) {
-        n.deepCost += (attrs[ck] as number) || 0;
+        cost += (attrs[ck] as number) || 0;
       }
+      if (attribution === "split" && app.capability_ids) {
+        // Shared only between the capabilities it is linked to at the date.
+        const caps = capabilityIdsAtDate(app.capability_ids, app.id, itemById, timelineDate);
+        cost = splitShare(cost, caps.filter((id) => subtree.has(id)).length, caps.length);
+      }
+      n.deepCost += cost;
       if (app.lifecycle?.endOfLife) n.deepRiskCount++;
     }
-    return map;
+    return { apps: map, caps: subtree };
   }
   for (const r of roots) propagate(r);
 
@@ -490,6 +560,10 @@ function AppChip({
   const colorLabel = getAppColorLabel(app, colorBy, selectFields, labels);
   // `readableTextColor` answers white for a dark fill, so anything else is a light one.
   const light = readableTextColor(color) !== CHART_LABEL_ON_DARK;
+  // The "no value" colour is a wash, not a fill: the card's paper shows through
+  // it, so the theme owns its text (UI_GUIDELINES §3.18). White on it was 1.2:1
+  // in the light theme.
+  const ink = !isHexColor(color) ? "text.primary" : light ? SCREEN_INK.onLightFill : "common.white";
   const tip = colorLabel ? `${app.name} \u2014 ${colorLabel}` : app.name;
 
   return (
@@ -503,7 +577,7 @@ function AppChip({
         }}
         sx={{
           bgcolor: color,
-          color: light ? PRINT_COLORS.text : "common.white",
+          color: ink,
           fontWeight: 500,
           fontSize: "0.7rem",
           maxWidth: 160,
@@ -564,6 +638,10 @@ function CapabilityCard({
 }) {
   const { t } = useTranslation(["reports"]);
   const val = nodeMetric(node, metric);
+  // The header's shade decides the ink of everything on it (UI_GUIDELINES §3.18).
+  const theme = useTheme();
+  const headerFill = heatColor(val, minVal, maxVal, metric, theme.palette.mode);
+  const { ink, chip: chipWash } = heatInk(headerFill, theme);
   const fmtVal = (v: number) =>
     metric === "total_cost" ? fmtCost(v) : String(v);
 
@@ -603,7 +681,7 @@ function CapabilityCard({
         <Box
           sx={{
             p: 1.5,
-            bgcolor: heatColor(val, minVal, maxVal, metric),
+            bgcolor: headerFill,
             borderBottom:
               showApps && visibleApps.length > 0 ? 1 : "none",
             borderColor: "divider",
@@ -619,10 +697,7 @@ function CapabilityCard({
               fontWeight: 700,
               flex: 1,
               minWidth: CARD_TITLE_MIN_WIDTH,
-              color: (theme) =>
-                heatRatio(val, minVal, maxVal) > 0.7
-                  ? theme.palette.common.white
-                  : theme.palette.grey[900],
+              color: ink,
             }}
             noWrap
           >
@@ -631,7 +706,7 @@ function CapabilityCard({
           <Chip
             size="small"
             label={fmtVal(val)}
-            sx={{ height: 20, fontSize: "0.7rem", bgcolor: (th) => alpha(th.palette.common.white, 0.7), color: PRINT_COLORS.text }}
+            sx={{ height: 20, fontSize: "0.7rem", bgcolor: chipWash, color: ink }}
           />
           {node.deepRiskCount > 0 && metric !== "risk_count" && (
             <Tooltip title={t("capabilityMap.eolRisk", { count: node.deepRiskCount })}>
@@ -680,7 +755,7 @@ function CapabilityCard({
       <Box
         sx={{
           p: 1.5,
-          bgcolor: heatColor(val, minVal, maxVal, metric),
+          bgcolor: headerFill,
           borderBottom: 1,
           borderColor: "divider",
           display: "flex",
@@ -698,10 +773,7 @@ function CapabilityCard({
             fontWeight: 700,
             flex: 1,
             minWidth: CARD_TITLE_MIN_WIDTH,
-            color: (theme) =>
-              heatRatio(val, minVal, maxVal) > 0.7
-                ? theme.palette.common.white
-                : theme.palette.grey[900],
+            color: ink,
           }}
           noWrap
         >
@@ -710,7 +782,7 @@ function CapabilityCard({
         <Chip
           size="small"
           label={t("capabilityMap.apps", { count: node.deepAppCount })}
-          sx={{ height: 20, fontSize: "0.7rem", bgcolor: (th) => alpha(th.palette.common.white, 0.7), color: PRINT_COLORS.text }}
+          sx={{ height: 20, fontSize: "0.7rem", bgcolor: chipWash, color: ink }}
         />
         {node.deepRiskCount > 0 && metric !== "risk_count" && (
           <Tooltip title={t("capabilityMap.eolRisk", { count: node.deepRiskCount })}>
@@ -775,6 +847,7 @@ function CapabilityCard({
 
 export default function CapabilityMapReport() {
   const { t } = useTranslation(["reports", "common"]);
+  const theme = useTheme();
   const { fmtShort } = useCurrency();
   const { formatDate } = useDateFormat();
   const { types: metamodelTypes } = useMetamodel();
@@ -782,6 +855,7 @@ export default function CapabilityMapReport() {
   const relLabel = useRelationLabel();
   const fieldLabel = useFieldLabel();
   const optLabel = useOptionLabel();
+  const rl = useResolveLabel();
   const saved = useSavedReport("capability-map");
   const { chartRef, thumbnail, captureAndSave } = useThumbnailCapture(() => saved.setSaveDialogOpen(true));
 
@@ -807,6 +881,8 @@ export default function CapabilityMapReport() {
 
   // Controls
   const [metric, setMetric] = useState<Metric>("app_count");
+  // How the Total Cost metric credits an app linked to several capabilities.
+  const [attribution, setAttribution] = useState<Attribution>("full");
   const [displayLevel, setDisplayLevel] = useState(2);
   const [columns, setColumns] = useState<ColumnCount>(DEFAULT_COLUMNS);
   const [showApps, setShowApps] = useState(false);
@@ -818,6 +894,12 @@ export default function CapabilityMapReport() {
   const [attrFilters, setAttrFilters] = useState<Record<string, string[]>>({});
   const [relationFilters, setRelationFilters] = useState<Record<string, string[]>>({});
   const [tagFilterIds, setTagFilterIds] = useState<string[]>([]);
+  // The fields added through "Add filter" (#1425): which rows show, not what
+  // matches. Kept by Clear all; Reset empties it.
+  const [filterFields, setFilterFields] = useState<string[]>([]);
+  // Text / number / date conditions (#1425): values, so Clear all and Reset
+  // clear them; applied only on a field in this reader's catalog.
+  const [attrConditions, setAttrConditions] = useState<Record<string, AttrCondition>>({});
   const [tagGroupsData, setTagGroupsData] = useState<TagGroupDef[]>([]);
   const [showAllRelFilters, setShowAllRelFilters] = useState(false);
   // Fold the filter block away. Expanded by default; persisted with the rest
@@ -836,6 +918,7 @@ export default function CapabilityMapReport() {
     tl.restore(cfg?.timelineDate as number | undefined);
     if (cfg) {
       if (isMetric(cfg.metric)) setMetric(cfg.metric);
+      setAttribution(isAttribution(cfg.attribution) ? cfg.attribution : "full");
       if (cfg.displayLevel != null) setDisplayLevel(cfg.displayLevel as number);
       if (isColumnCount(cfg.columns)) setColumns(cfg.columns);
       if (cfg.showApps != null) setShowApps(cfg.showApps as boolean);
@@ -845,6 +928,15 @@ export default function CapabilityMapReport() {
       }
       if (cfg.attrFilters) setAttrFilters(cfg.attrFilters as Record<string, string[]>);
       if (cfg.relationFilters) setRelationFilters(cfg.relationFilters as Record<string, string[]>);
+      // Every field holding a value gets a row of its own, so clearing a value
+      // restored without its added row does not unmount the control mid-edit.
+      const restoredFields = withActiveFilterFields({
+        attrFilters: (cfg.attrFilters as Record<string, string[]> | undefined) ?? {},
+        attrConditions: restoreAttrConditions(cfg.attrConditions),
+        filterFields: restoreFilterFields(cfg.filterFields),
+      });
+      setFilterFields(restoredFields.filterFields);
+      setAttrConditions(restoredFields.attrConditions);
       if (cfg.filtersCollapsed != null) setFiltersCollapsed(!!cfg.filtersCollapsed);
       // Migrate prior `{groupId: tagIds[]}` shape to a flat `string[]`
       if (cfg.tagFilterIds) {
@@ -861,17 +953,18 @@ export default function CapabilityMapReport() {
     }
   }, [saved.loadedConfig]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const getConfig = () => ({ metric, displayLevel, columns, showApps, colorBy, timelineDate: tl.persistValue, attrFilters, relationFilters, tagFilterIds, scopeIds, filtersCollapsed });
+  const getConfig = () => ({ metric, attribution, displayLevel, columns, showApps, colorBy, timelineDate: tl.persistValue, attrFilters, relationFilters, tagFilterIds, filterFields, attrConditions, scopeIds, filtersCollapsed });
 
   // Auto-persist config to localStorage
   useEffect(() => {
     saved.persistConfig(getConfig());
-  }, [metric, displayLevel, columns, showApps, colorBy, tl.timelineDate, attrFilters, relationFilters, tagFilterIds, scopeIds, filtersCollapsed]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [metric, attribution, displayLevel, columns, showApps, colorBy, tl.timelineDate, attrFilters, relationFilters, tagFilterIds, filterFields, attrConditions, scopeIds, filtersCollapsed]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Reset all parameters to defaults
   const handleReset = useCallback(() => {
     saved.resetAll();
     setMetric("app_count");
+    setAttribution("full");
     setDisplayLevel(2);
     setColumns(DEFAULT_COLUMNS);
     setShowApps(false);
@@ -881,6 +974,8 @@ export default function CapabilityMapReport() {
     setAttrFilters({});
     setRelationFilters({});
     setTagFilterIds([]);
+    setFilterFields([]);
+    setAttrConditions({});
     setShowAllRelFilters(false);
     setFiltersCollapsed(false);
   }, [saved]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -905,6 +1000,39 @@ export default function CapabilityMapReport() {
       ),
     );
   }, [fieldsSchema, fieldLabel, optLabel, colorLabels]);
+
+  // The Fields row's catalog (shared with the other reports through
+  // `FieldFilters`): which fields show by default and which "Add filter"
+  // offers. `selectFields` stays every facet field — colour and matching read them all.
+  const { canViewCostsGlobally: canViewCosts } = usePermissions(useOptionalAuthUser());
+  const fieldCatalog = useMemo<FilterCatalog<FieldDef>>(
+    () =>
+      buildFilterCatalog(fieldsSchema, {
+        canViewCosts,
+        sectionLabel: (section) => rl(section.section, section.translations),
+        descriptionLabel: t("common:labels.description"),
+        resolveField: (f) =>
+          resolveFacetField(
+            { ...f, label: fieldLabel(f), options: f.options?.map((o) => ({ ...o, label: optLabel(o) })) },
+            colorLabels,
+          ),
+      }),
+    [fieldsSchema, canViewCosts, fieldLabel, optLabel, colorLabels, rl, t],
+  );
+  const conditionKinds = useMemo(() => catalogKinds(fieldCatalog), [fieldCatalog]);
+  const appConditions = useMemo<AppConditions>(
+    () => ({ values: attrConditions, kinds: conditionKinds }),
+    [attrConditions, conditionKinds],
+  );
+  const fieldFilterValue = useMemo<FieldFilterState>(
+    () => ({ attrFilters, attrConditions, filterFields }),
+    [attrFilters, attrConditions, filterFields],
+  );
+  const handleFieldFiltersChange = useCallback((patch: Partial<FieldFilterState>) => {
+    if (patch.attrFilters) setAttrFilters(patch.attrFilters);
+    if (patch.attrConditions) setAttrConditions(patch.attrConditions);
+    if (patch.filterFields) setFilterFields(patch.filterFields);
+  }, []);
 
   // The field the apps are coloured by, or "" — the picker's no-colour value,
   // which no field key can collide with.
@@ -946,6 +1074,9 @@ export default function CapabilityMapReport() {
         tag_groups?: TagGroupDef[];
       };
       try {
+        // No `attribution` here: the split is computed client-side from each
+        // application's `capability_ids` (`buildTree`), so a toggle never
+        // re-fetches.
         r = await api.get(`/reports/capability-heatmap?metric=${metric}`, { signal });
       } catch (err) {
         if (isAbortError(err) || !isCurrent()) return;
@@ -970,12 +1101,24 @@ export default function CapabilityMapReport() {
       computeTimelineRange(
         (data ?? []).flatMap((cap) => cap.apps.map((app) => app.lifecycle)),
         tl.todayMs,
+        // A link starting or ending moves an application between capabilities,
+        // and one to a related card changes what a relation filter matches.
+        (data ?? []).flatMap((cap) => [
+          ...Object.values(cap.app_link_lifecycles ?? {}).flat(),
+          ...cap.apps.flatMap((app) =>
+            Object.values(app.related_link_lifecycles ?? {}).flatMap((byId) =>
+              Object.values(byId).flat(),
+            ),
+          ),
+        ]),
       ),
     [data, tl.todayMs],
   );
 
+  const activeConditionCount = countActiveConditions(attrConditions, conditionKinds);
   const hasActiveFilters =
     Object.values(attrFilters).some((v) => v.length > 0) ||
+    activeConditionCount > 0 ||
     Object.values(relationFilters).some((v) => v.length > 0) ||
     tagFilterIds.length > 0;
 
@@ -1077,19 +1220,28 @@ export default function CapabilityMapReport() {
         if (
           matchesFilters(
             app, attrFilters, relationFilters, tagFilterIds, tagGroupsData, allRelTypeKeys,
-            selectFields,
+            selectFields, appConditions,
           )
         )
           byId.set(app.id, app);
       }
     }
     return [...byId.values()];
-  }, [scopedData, attrFilters, relationFilters, tagFilterIds, tagGroupsData, allRelTypeKeys, selectFields]);
+  }, [scopedData, attrFilters, relationFilters, tagFilterIds, tagGroupsData, allRelTypeKeys, selectFields, appConditions]);
 
-  const milestones = useMemo(
-    () => computeTimelineMilestones(milestoneScope.map((a) => a.lifecycle)),
-    [milestoneScope],
-  );
+  // The dated capability links of the scoped applications mark the track too,
+  // on their own dates — counted as relations, never as cards.
+  const milestones = useMemo(() => {
+    const inScope = new Set(milestoneScope.map((a) => a.id));
+    return computeTimelineMilestones(
+      milestoneScope.map((a) => a.lifecycle),
+      (scopedData ?? []).flatMap((cap) =>
+        Object.entries(cap.app_link_lifecycles ?? {})
+          .filter(([appId]) => inScope.has(appId))
+          .flatMap(([, lcs]) => lcs),
+      ),
+    );
+  }, [milestoneScope, scopedData]);
 
   // Pill accents reuse the report's own colour-by, so the pill row matches
   // the chips it spotlights.
@@ -1139,8 +1291,8 @@ export default function CapabilityMapReport() {
   }, [milestoneScope, tl.timelineDate, tl.todayMs]);
 
   const tree = useMemo(
-    () => (scopedData ? buildTree(scopedData, attrFilters, relationFilters, tagFilterIds, tagGroupsData, tl.timelineDate, costFieldKeys, revealedForPulse, allRelTypeKeys, selectFields) : []),
-    [scopedData, attrFilters, relationFilters, tagFilterIds, tagGroupsData, tl.timelineDate, costFieldKeys, revealedForPulse, allRelTypeKeys, selectFields],
+    () => (scopedData ? buildTree(scopedData, attrFilters, relationFilters, tagFilterIds, tagGroupsData, tl.timelineDate, costFieldKeys, revealedForPulse, allRelTypeKeys, selectFields, attribution, appConditions) : []),
+    [scopedData, attrFilters, relationFilters, tagFilterIds, tagGroupsData, tl.timelineDate, costFieldKeys, revealedForPulse, allRelTypeKeys, selectFields, attribution, appConditions],
   );
   const maxLvl = useMemo(() => getMaxLevel(tree), [tree]);
 
@@ -1266,12 +1418,22 @@ export default function CapabilityMapReport() {
     return facetLegend(fd, colorLabels, anyMultiple).map(({ label, color }) => ({ label, color }));
   }, [colorKey, selectFields, colorLabels, milestoneScope]);
 
-  const activeFilterCount = Object.values(attrFilters).flat().length + Object.values(relationFilters).flat().length + tagFilterIds.length;
+  const activeFilterCount =
+    Object.values(attrFilters).flat().length +
+    activeConditionCount +
+    Object.values(relationFilters).flat().length +
+    tagFilterIds.length;
   const printParams = useMemo(() => {
     const params: { label: string; value: string }[] = [];
     const mo = METRIC_OPTIONS.find((o) => o.key === metric);
     const metricLabel = mo ? t(mo.labelKey) : metric;
     params.push({ label: t("common.metric"), value: metricLabel });
+    if (metric === "total_cost") {
+      params.push({
+        label: t("cost.attribution"),
+        value: t(attribution === "split" ? "cost.attributionSplit" : "cost.attributionFull"),
+      });
+    }
     const depthLabel = levelOptions.find((o) => o.value === displayLevel)?.label || "";
     params.push({ label: t("common.depth"), value: depthLabel });
     params.push({ label: t("common:cardColumns.label"), value: String(columns) });
@@ -1294,7 +1456,7 @@ export default function CapabilityMapReport() {
       });
     if (activeFilterCount > 0) params.push({ label: t("common.filters"), value: t("common.filtersActive", { count: activeFilterCount }) });
     return params;
-  }, [metric, displayLevel, columns, showApps, colorKey, colorByOptions, levelOptions, tl.printParam, timelineDelta, activeFilterCount, effectiveScopeIds, t]);
+  }, [metric, attribution, displayLevel, columns, showApps, colorKey, colorByOptions, levelOptions, tl.printParam, timelineDelta, activeFilterCount, effectiveScopeIds, t]);
 
   if (data === null)
     return loadError ? (
@@ -1340,6 +1502,26 @@ export default function CapabilityMapReport() {
               </MenuItem>
             ))}
           </TextField>
+
+          {metric === "total_cost" && (
+            <Tooltip title={t("cost.attributionHelp")} placement="top">
+              <TextField
+                select
+                size="small"
+                label={t("cost.attribution")}
+                value={attribution}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (isAttribution(v)) setAttribution(v);
+                }}
+                sx={{ minWidth: 150 }}
+                data-testid="capability-attribution"
+              >
+                <MenuItem value="full">{t("cost.attributionFull")}</MenuItem>
+                <MenuItem value="split">{t("cost.attributionSplit")}</MenuItem>
+              </TextField>
+            </Tooltip>
+          )}
 
           <TextField
             select
@@ -1435,6 +1617,7 @@ export default function CapabilityMapReport() {
                 hasActiveFilters
                   ? () => {
                       setAttrFilters({});
+                      setAttrConditions({});
                       setRelationFilters({});
                       setTagFilterIds([]);
                     }
@@ -1543,7 +1726,7 @@ export default function CapabilityMapReport() {
               )}
 
               {/* Own Fields section */}
-              {selectFields.length > 0 && (
+              {fieldCatalog.length > 0 && (
                 <Box
                   sx={{
                     display: "flex",
@@ -1562,21 +1745,11 @@ export default function CapabilityMapReport() {
                   >
                     {t("capabilityMap.fields")}
                   </Typography>
-                  {selectFields.map((f) => (
-                    <FilterSelect
-                      key={f.key}
-                      label={f.label}
-                      options={(f.options || []).map((o) => ({
-                        key: o.key,
-                        label: o.label,
-                        color: o.color,
-                      }))}
-                      value={attrFilters[f.key] || []}
-                      onChange={(v) =>
-                        setAttrFilters((prev) => ({ ...prev, [f.key]: v }))
-                      }
-                    />
-                  ))}
+                  <FieldFilters
+                    catalog={fieldCatalog}
+                    value={fieldFilterValue}
+                    onChange={handleFieldFiltersChange}
+                  />
                 </Box>
               )}
             </ReportFilterSection>
@@ -1597,7 +1770,13 @@ export default function CapabilityMapReport() {
                   sx={{
                     width: 28,
                     height: 12,
-                    bgcolor: heatColor(minVal + r * (maxVal - minVal), minVal, maxVal, metric),
+                    bgcolor: heatColor(
+                      minVal + r * (maxVal - minVal),
+                      minVal,
+                      maxVal,
+                      metric,
+                      theme.palette.mode,
+                    ),
                   }}
                 />
               ))}

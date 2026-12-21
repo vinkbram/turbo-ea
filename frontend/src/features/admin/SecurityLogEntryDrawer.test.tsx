@@ -7,6 +7,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import i18n from "@/i18n";
+import { registerCustomLocale } from "@/i18n/customLocaleRegistry";
 import { mockApi } from "@/test/apiMock";
 import { renderWithProviders } from "@/test/render";
 
@@ -592,6 +593,66 @@ describe("SecurityLogEntryDrawer — change items", () => {
   });
 });
 
+describe("SecurityLogEntryDrawer — mandatory built-in attributes (#1527)", () => {
+  it("says which built-in became required or stopped being required", () => {
+    renderDrawer(
+      entry({
+        category: "admin",
+        action: "admin.card_type.updated",
+        target_type: "card_type",
+        target_label: "Application",
+        details: {
+          items: [
+            { kind: "builtin_required.changed", attribute: "description", old: false, new: true },
+            { kind: "builtin_required.changed", attribute: "lifecycle", old: false, new: true },
+            { kind: "builtin_required.changed", attribute: "stakeholders", old: true, new: false },
+            { kind: "builtin_required.changed", attribute: "subtype", old: true, new: false },
+            // A value that is not a boolean falls back to the plain template.
+            { kind: "builtin_required.changed", attribute: "subtype", old: null, new: "x" },
+          ],
+        },
+      }),
+    );
+    expect(items()).toEqual([
+      "Description is now required",
+      "Lifecycle is now required",
+      "Stakeholders is no longer required",
+      "Subtype is no longer required",
+      `Subtype required: ${t("auditLog.batch.emptyValue")} → x`,
+    ]);
+  });
+});
+
+describe("SecurityLogEntryDrawer — ArchiMate mapping", () => {
+  it("names ArchiMate elements and relationships by their ArchiMate names", () => {
+    renderDrawer(
+      entry({
+        category: "admin",
+        action: "admin.card_type.updated",
+        outcome: "success",
+        target_type: "card_type",
+        target_label: "Application",
+        details: {
+          changes: {
+            archimate_element: { old: "application-component", new: "application-collaboration" },
+            archimate_relationship: { old: "serving", new: "association-directed" },
+          },
+          items: [
+            { kind: "subtype.changed", label: "SaaS", property: "archimate_element", old: null, new: "technology-service" },
+          ],
+        },
+      }),
+    );
+    const table = screen.getByTestId("security-details-diff");
+    for (const name of ["Application Component", "Application Collaboration", "Serving"]) {
+      expect(within(table).getByText(name)).toBeInTheDocument();
+    }
+    expect(within(table).queryByText("application-component")).not.toBeInTheDocument();
+    expect(within(table).queryByText("association-directed")).not.toBeInTheDocument();
+    expect(items()[0]).toContain("Technology Service");
+  });
+});
+
 describe("SecurityLogEntryDrawer — formatted cells", () => {
   it("renders a nested value inside a change as JSON", () => {
     renderDrawer(entry({ details: { config: { old: { a: 1 }, new: null } } }));
@@ -627,6 +688,15 @@ describe("SecurityLogEntryDrawer — formatted cells", () => {
     expect(within(ctx).getByText("image/png")).toBeInTheDocument();
     expect(within(ctx).getByText('{"a":1}')).toBeInTheDocument();
     expect(mockApi.calls).toHaveLength(0);
+  });
+});
+
+describe("SecurityLogEntryDrawer — custom languages", () => {
+  it("names a custom language by its native name and an unknown code as sent", () => {
+    registerCustomLocale({ code: "he", name: "עברית", rtl: true, hash: "" });
+    renderDrawer(entry({ details: { context: { locales: ["he", "xq", "de"] } } }));
+    const ctx = screen.getByTestId("security-details-context");
+    expect(within(ctx).getByText("עברית, xq, Deutsch")).toBeInTheDocument();
   });
 });
 

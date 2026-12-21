@@ -14,7 +14,7 @@ L'elenco utenti è un **AG Grid** (lo stesso layout Quartz utilizzato nella pagi
 | **Email** | Indirizzo email (utilizzato per il login) |
 | **Ruolo** | Ruolo assegnato (selezionabile in linea tramite menu a tendina) |
 | **Autenticazione** | Metodo di autenticazione: "Locale", "SSO", "SSO + Password" o "In attesa di configurazione" |
-| **Ultimo accesso** | Data e ora dell'ultimo accesso dell'utente. Mostra "—" se l'utente non ha mai effettuato il login |
+| **Ultimo accesso** | Data e ora dell'ultimo accesso dell'utente o dell'ultimo utilizzo di una sessione attiva (una sessione lasciata aperta nel browser si rinnova da sola ogni pochi minuti). Mostra "—" se l'utente non ha mai effettuato l'accesso. |
 | **Stato** | Attivo o Disabilitato |
 | **Azioni** | Modifica, attiva/disattiva o elimina l'utente |
 
@@ -29,7 +29,7 @@ Una barra laterale a due schede (**Filtri** e **Colonne**) si trova a sinistra d
 - **Solo configurazione password in attesa** — switch rapido per trovare utenti invitati che non hanno ancora completato l'onboarding.
 - Scheda **Colonne** — mostra/nascondi singole colonne.
 
-Lo stato dei filtri, le colonne visibili, la larghezza della barra laterale e il suo stato compresso sono persistiti **per utente** in `localStorage` sotto la chiave `turboea_usersAdmin` — sopravvivono ai logout e ai ricaricamenti di pagina.
+Lo stato dei filtri, le colonne visibili, le larghezze delle colonne, la larghezza della barra laterale e il suo stato compresso sono persistiti **per utente** in `localStorage` sotto la chiave `turboea_usersAdmin` — sopravvivono ai logout e ai ricaricamenti di pagina. **Ripristina** → **Reimposta larghezze** nella scheda **Colonne** riporta ogni colonna alla larghezza predefinita, e una cella il cui testo è troncato lo mostra per intero al passaggio del mouse.
 
 #### Creazione di un utente
 
@@ -38,7 +38,7 @@ Lo stato dei filtri, le colonne visibili, la larghezza della barra laterale e il
    - **Nome visualizzato** (obbligatorio): Il nome completo dell'utente
    - **Email** (obbligatorio): L'indirizzo email che utilizzeranno per il login
    - **Password** (opzionale): Lasciala vuota per consentire all'utente di scegliere la propria password al primo accesso. Se SSO è abilitato, un utente senza password può accedere tramite il proprio provider SSO
-   - **Ruolo**: Selezionate il ruolo da assegnare (Admin, Member, Viewer o qualsiasi ruolo personalizzato)
+   - **Ruolo**: Selezionate il ruolo da assegnare (Admin, Member, Viewer o qualsiasi ruolo personalizzato). Il ruolo contrassegnato come **Predefinito** nella scheda **Ruoli** è preselezionato.
    - **Invia email di invito**: Spuntate per inviare una notifica email all'utente con le istruzioni per il login
 3. Cliccate su **Crea utente** per creare l'account.
 
@@ -78,6 +78,8 @@ Usa le caselle di selezione delle righe nella tabella utenti per selezionare pi�
 - **Elimina** — elimina definitivamente gli utenti selezionati (vengono rimossi solo gli utenti disattivati; gli utenti attivi nella selezione vengono saltati con una spiegazione)
 
 Si applica la protezione «ultimo amministratore»: le modifiche di ruolo in blocco che lascerebbero zero amministratori attivi vengono rifiutate. Lo stesso vale per la disattivazione o l'eliminazione dell'ultimo amministratore. Per lo stesso motivo il tuo account viene ignorato dalle modifiche di ruolo e dalle disattivazioni in blocco.
+
+Eliminare un utente, singolarmente o in blocco, lo rimuove anche da ogni card su cui ricopre un ruolo stakeholder. Ogni rimozione viene registrata nella scheda **Cronologia** di quella card, e il punteggio di qualità dei dati della card viene ricalcolato subito — a una card il cui unico titolare di un [ruolo stakeholder obbligatorio](metamodel.md#required-stakeholder-roles) è stato eliminato manca quindi quel ruolo.
 
 #### Importazione utenti da un foglio di calcolo
 
@@ -121,6 +123,10 @@ La scheda **Ruoli** consente di gestire i ruoli a livello di applicazione. Ogni 
 | **Viewer** | Accesso di sola lettura in tutte le aree |
 
 I ruoli personalizzati possono essere creati con controllo granulare dei permessi su inventario, relazioni, stakeholder, commenti, documenti, diagrammi, BPM, report e altro.
+
+Un ruolo può essere contrassegnato come ruolo **predefinito**. Ogni nuovo account parte da esso: gli utenti che si registrano o accedono per la prima volta tramite SSO, gli utenti invitati dalla scheda **Stakeholder** di una card e il ruolo preselezionato nella finestra **Crea utente**. Un ruolo con accesso amministrativo completo non può essere quello predefinito.
+
+**Commentare le decisioni architetturali** (`adr.comment`) e **Commentare i documenti SoAW** (`soaw.comment`) consentono a un ruolo di avviare, rispondere, risolvere e riaprire thread nella discussione di una decisione o di uno Statement of Architecture Work. Entrambi sono attivi per i ruoli Admin, BPM Admin e Member e disattivati per Viewer; in un'installazione aggiornata, ogni ruolo esistente che poteva già modificare o firmare questi documenti li ha ricevuti. I firmatari di un documento possono sempre commentarlo, qualunque sia il loro ruolo. Vedere [Discussione](../guide/grc.md#decision-discussion).
 
 Il permesso **Gestisci le dashboard della home page** (`admin.dashboards`, concesso per impostazione predefinita al ruolo Admin) consente a un ruolo di personalizzare la home page: modificare i widget e il layout di ogni dashboard, creare, duplicare, nascondere, riordinare, ripristinare ed eliminare dashboard e scegliere quali ruoli vedono ciascuna. Vedere una dashboard non richiede alcun permesso speciale: ogni widget al suo interno richiede comunque il proprio (per esempio `reports.ea_dashboard` per i grafici della Panoramica). Vedi [Personalizzare le dashboard](../guide/dashboard.md#customizing-dashboards).
 

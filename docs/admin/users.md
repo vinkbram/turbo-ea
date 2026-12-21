@@ -14,7 +14,7 @@ The user list is an **AG Grid** (the same Quartz layout used on the [Inventory](
 | **Email** | Email address (used for login) |
 | **Role** | Assigned role (selectable inline via dropdown) |
 | **Auth** | Authentication method: "Local", "SSO", "SSO + Password", or "Pending Setup" |
-| **Last Login** | Date and time of the user's most recent login. Shows "—" if the user has never logged in |
+| **Last Login** | Date and time the user last signed in or used a signed-in session (a session left open in the browser renews itself every few minutes). Shows "—" if the user has never signed in. |
 | **Status** | Active or Disabled |
 | **Actions** | Edit, activate/deactivate, or delete the user |
 
@@ -29,7 +29,7 @@ A two-tab sidebar (**Filters** and **Columns**) sits on the left of the grid:
 - **Pending password setup only** — quick toggle for finding invited users who haven't completed onboarding yet.
 - **Columns** tab — show/hide individual columns.
 
-Filter state, visible columns, the sidebar width and its collapsed state are persisted **per user** in `localStorage` under the `turboea_usersAdmin` key — they survive logouts and page reloads.
+Filter state, visible columns, column widths, the sidebar width and its collapsed state are persisted **per user** in `localStorage` under the `turboea_usersAdmin` key — they survive logouts and page reloads. **Reset** → **Reset widths** in the **Columns** tab returns every column to its default width, and a cell whose text is cut off shows all of it when you hover it.
 
 #### Creating a User
 
@@ -38,7 +38,7 @@ Filter state, visible columns, the sidebar width and its collapsed state are per
    - **Display Name** (required): The user's full name
    - **Email** (required): The email address they will use to log in
    - **Password** (optional): Leave it blank to let the user choose their own password on first login. If SSO is enabled, a password-less user can sign in via their SSO provider instead
-   - **Role**: Select the role to assign (Admin, Member, Viewer, or any custom role)
+   - **Role**: Select the role to assign (Admin, Member, Viewer, or any custom role). The role marked as **Default** on the **Roles** tab is pre-selected
    - **Send invitation email**: Check this to email the user their set-password link. When left unchecked, no email is sent — the account is still created, and the user sets their password on first login via the **Forgot password** link on the login page
 3. Click **Create user** to create the account.
 
@@ -78,6 +78,8 @@ Use the row checkboxes in the user grid to select multiple users at once. A bulk
 - **Delete** — permanently delete the selected users (only deactivated users are removed; active users in the selection are skipped with an explanation)
 
 The "last admin" guard applies: bulk role changes that would leave zero active admins are refused, and the same applies to deactivating or deleting the final admin. Your own account is skipped by bulk role changes and bulk deactivation for the same reason.
+
+Deleting a user, alone or in bulk, also removes them from every card they hold a stakeholder role on. Each removal is recorded on that card's **History** tab, and the card's data quality score is recalculated straight away — a card whose only holder of a [required stakeholder role](metamodel.md#required-stakeholder-roles) was deleted is then missing that role.
 
 #### Importing Users from a Spreadsheet
 
@@ -121,6 +123,10 @@ The **Roles** tab allows managing application-level roles. Each role defines a s
 | **Viewer** | Read-only access across all areas |
 
 Custom roles can be created with granular permission control over inventory, relations, stakeholders, comments, documents, diagrams, BPM, reports, and more.
+
+One role can be marked as the **Default** role. Every new account starts on it: users who register or first sign in through SSO, users invited from a card's **Stakeholders** tab, and the pre-selected role in the **Create user** dialog. A role with full administrative access cannot be the default.
+
+**Comment on architecture decisions** (`adr.comment`) and **Comment on SoAW documents** (`soaw.comment`) let a role post, reply, resolve and reopen threads in the discussion of a decision or a Statement of Architecture Work. Both are on for the Admin, BPM Admin and Member roles and off for Viewer; on an upgraded install, every existing role that could already edit or sign those documents received them. A document's signatories can always comment on it, whatever their role. See [Discussion](../guide/grc.md#decision-discussion).
 
 The **Manage homepage dashboards** permission (`admin.dashboards`, granted to the Admin role by default) lets a role customize the homepage: edit the widgets and layout of every dashboard, create, duplicate, hide, reorder, reset and delete dashboards, and choose which roles see each one. Seeing a dashboard needs no special permission — each widget on it still requires its own (for example `reports.ea_dashboard` for the Overview charts). See [Customizing dashboards](../guide/dashboard.md#customizing-dashboards).
 

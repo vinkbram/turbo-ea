@@ -1,6 +1,7 @@
 /**
  * The PPM portfolio board's model, as plain functions: which initiatives a
- * search and a subtype leave on the board and how they group, where each
+ * search, a subtype and the Filters section leave on the board, what the KPI
+ * tiles then count, and how they group, where each
  * Gantt bar sits in the board's rolling window and what colour it takes, what
  * a cost bar shows, which group totals exist, how a group nests by parent or
  * splits by subtype, which filters belong in the URL, which quarter labels
@@ -18,8 +19,11 @@ import type { InlineEntityLike } from "@/hooks/useResolveLabel";
 import { buildChildIndex } from "@/lib/cardTree";
 import { toLocalDate } from "@/lib/dates";
 import type {
+  PpmHealthCounts,
+  PpmPortfolioDashboard,
   PpmPortfolioGroupOption,
   PpmPortfolioItem,
+  PpmGroupRef,
   PpmPortfolioPerson,
   PpmRollup,
 } from "@/types";
@@ -323,26 +327,75 @@ export const subtypeKeys = (items: PpmPortfolioItem[]): string[] => [
 ];
 
 /**
- * Initiatives whose name contains the search, in any case, and — when a
- * subtype is picked — of that subtype. Both apply to the rows; a group's
- * anchor is kept when a row of its group is, or when neither filter is set,
- * so a filtered board never shows a header over nothing.
+ * Whether a row passes the board's filters on its own: its name contains the
+ * search, in any case; it is of the picked subtype, when one is picked; and it
+ * is among `ids`, the initiatives the Filters section keeps (null = that
+ * section narrows nothing).
+ */
+export function matchesBoard(
+  i: PpmPortfolioItem,
+  search: string,
+  subtype: string,
+  ids: ReadonlySet<string> | null,
+): boolean {
+  return (
+    i.name.toLowerCase().includes(search.toLowerCase()) &&
+    (!subtype || i.subtype === subtype) &&
+    (ids === null || ids.has(i.id))
+  );
+}
+
+/**
+ * The rows `matchesBoard` keeps. The filters apply to the rows; a group's
+ * anchor is kept when a row of its group is, or when no filter is set, so a
+ * filtered board never shows a header over nothing.
  */
 export function filterItems(
   items: PpmPortfolioItem[],
   search: string,
   subtype: string,
+  ids: ReadonlySet<string> | null,
 ): PpmPortfolioItem[] {
-  const s = search.toLowerCase();
-  const matches = (i: PpmPortfolioItem) =>
-    i.name.toLowerCase().includes(s) && (!subtype || i.subtype === subtype);
-  const unfiltered = !s && !subtype;
+  const matches = (i: PpmPortfolioItem) => matchesBoard(i, search, subtype, ids);
+  const unfiltered = !search && !subtype && ids === null;
+  // Anchors exist only under a subtype grouping, where every row is in one
+  // group, so `group_id` is all of it there.
   const keptGroups = new Set(
     items.filter((i) => !i.group_anchor && matches(i)).map((i) => i.group_id),
   );
   return items.filter((i) =>
     i.group_anchor ? unfiltered || keptGroups.has(i.group_id) : matches(i),
   );
+}
+
+/**
+ * The KPI tiles' figures for what the board shows. `rows` null means the board
+ * is not narrowed, and the server's own figures stand. Otherwise the count, the
+ * planned budget and the schedule health are recounted over `rows`; a budget
+ * the server withheld (a portal hiding costs) stays withheld.
+ */
+export function shownDashboard(
+  d: PpmPortfolioDashboard,
+  rows: PpmPortfolioItem[] | null,
+): PpmPortfolioDashboard {
+  if (rows === null) return d;
+  const health: PpmHealthCounts = { onTrack: 0, atRisk: 0, offTrack: 0, noReport: 0 };
+  for (const r of rows) {
+    const key = r.latest_report ? r.latest_report.schedule_health : "noReport";
+    // An own-property check, so a value spelled like `toString` counts nowhere.
+    if (Object.prototype.hasOwnProperty.call(health, key)) {
+      health[key as keyof PpmHealthCounts] += 1;
+    }
+  }
+  return {
+    ...d,
+    total_initiatives: rows.length,
+    total_budget:
+      d.total_budget == null
+        ? d.total_budget
+        : rows.reduce((sum, r) => sum + money(r.capex_planned) + money(r.opex_planned), 0),
+    health_schedule: health,
+  };
 }
 
 export interface PortfolioGroup {
@@ -359,11 +412,22 @@ export interface PortfolioGroup {
 export const UNGROUPED_ID = "__ungrouped";
 
 /**
- * Initiatives grouped by their related card, groups sorted by name, with the
- * ungrouped ones last under `noGroupLabel`. An initiative needs both a group
- * id and a name to join a group. A `group_anchor` initiative becomes its
- * group's `anchor` rather than one of its items, so a group may hold an
- * anchor and no rows (a program with nothing beneath it still shows).
+ * Every group an initiative belongs to: its `groups`, or — from a payload that
+ * carries none — its single `group_id` / `group_name`, which needs both an id
+ * and a name to make a group.
+ */
+export function itemGroups(item: PpmPortfolioItem): PpmGroupRef[] {
+  if (item.groups?.length) return item.groups;
+  return item.group_id && item.group_name ? [{ id: item.group_id, name: item.group_name }] : [];
+}
+
+/**
+ * Initiatives grouped by their related cards, groups sorted by name, with the
+ * ungrouped ones last under `noGroupLabel`. An initiative related to several
+ * cards of the grouping type is a row of each of their groups (#1452). A
+ * `group_anchor` initiative becomes its group's `anchor` rather than one of
+ * its items, so a group may hold an anchor and no rows (a program with
+ * nothing beneath it still shows).
  */
 export function groupItems(
   items: PpmPortfolioItem[],
@@ -372,13 +436,13 @@ export function groupItems(
   const map = new Map<string, PortfolioGroup>();
   const ungrouped: PpmPortfolioItem[] = [];
   for (const item of items) {
-    if (item.group_id && item.group_name) {
-      const group = map.get(item.group_id) ?? { name: item.group_name, items: [], anchor: null };
+    const memberOf = itemGroups(item);
+    if (!memberOf.length) ungrouped.push(item);
+    for (const ref of memberOf) {
+      const group = map.get(ref.id) ?? { name: ref.name, items: [], anchor: null };
       if (item.group_anchor) group.anchor = item;
       else group.items.push(item);
-      map.set(item.group_id, group);
-    } else {
-      ungrouped.push(item);
+      map.set(ref.id, group);
     }
   }
   const result = [...map.entries()].sort((a, b) => a[1].name.localeCompare(b[1].name));
@@ -386,6 +450,24 @@ export function groupItems(
     result.push([UNGROUPED_ID, { name: noGroupLabel, items: ungrouped, anchor: null }]);
   }
   return result;
+}
+
+/**
+ * The collapse id of a tree row's subtree inside one group. An initiative in
+ * two groups is two rows, each folding on its own; the `>` keeps the id
+ * distinct from every group id and every `subGroupId`.
+ */
+export const rowCollapseId = (groupId: string, itemId: string): string =>
+  `${groupId}>${itemId}`;
+
+/** The ids of the initiatives whose subtree is folded inside the group `groupId`. */
+export function collapsedRowsIn(collapsed: ReadonlySet<string>, groupId: string): Set<string> {
+  const prefix = rowCollapseId(groupId, "");
+  const out = new Set<string>();
+  for (const id of collapsed) {
+    if (id.startsWith(prefix)) out.add(id.slice(prefix.length));
+  }
+  return out;
 }
 
 /** Collapse a group that is open, or open one that is collapsed. */
@@ -582,6 +664,8 @@ export interface FilterState {
   /** Levels shown while the hierarchy is on; `ALL_LEVELS` for every level. */
   depth?: number;
   bySubtype?: boolean;
+  /** The Filters section's selection, encoded; "" when it selects nothing. */
+  filters: string;
 }
 
 /**
@@ -603,6 +687,7 @@ export function filterSearchParams(prev: URLSearchParams, s: FilterState): URLSe
   put("depth", s.hierarchy && s.depth && s.depth !== ALL_LEVELS ? String(s.depth) : "");
   // The two are exclusive, and the hierarchy wins.
   put("bySubtype", s.bySubtype && !s.hierarchy ? "1" : "");
+  put("filters", s.filters);
   return next;
 }
 

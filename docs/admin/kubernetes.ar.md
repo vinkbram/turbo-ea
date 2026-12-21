@@ -96,6 +96,7 @@ kubectl get ingress -n turbo-ea           # انتظر ظهور عنوان ثم 
 | `backend.persistence.*` | وحدة التخزين `/app/data`: `size` و`storageClass`، أو `existingClaim` لإحضار وحدتك. تُحفَظ عند `helm uninstall`. |
 | `backend.extraEnv` / `extraEnvFrom` | أي متغير للخلفية من إعداد Compose — `SMTP_*` و`TURBO_EA_PROXY_AUTH_*` و`NVD_API_KEY` و`EXTENSION_*`. |
 | `ai.providerUrl` / `ai.model` | نقطة نهاية LLM خارجية لاقتراحات الذكاء الاصطناعي. |
+| `customLanguages.catalogueUrl` | مكتبة لغات المجتمع المدرجة ضمن [اللغات المخصصة](custom-languages.md#installing-a-language-from-the-community-library). تؤدي القيمة `""` إلى إيقافها، كما في عنقود بلا اتصال بالإنترنت. |
 | `mcp.enabled` | نشر خادم MCP على `<publicUrl>/mcp`. |
 | `ingress.*` | الفئة والتعليقات التوضيحية وTLS. المضيفون افتراضيًا هم مضيف `publicUrl` بالمسار `/`. |
 | `frontend.replicaCount` / `nginx.replicaCount` و`autoscaling` و`pdb` | توسيع الطبقات عديمة الحالة. |
@@ -141,6 +142,8 @@ kubectl create secret generic turbo-ea-credentials -n turbo-ea \
 
 2 غيغابايت هو ما يقبله nginx الطرفي؛ وقد يفرض موازن تحميل أو جدار حماية تطبيقات أمامه حدًا أقل للطلب، كما يحتاج الخلفية إلى نحو ضعف حجم الحزمة من المساحة المؤقتة (يُكتب الرفع إلى `/tmp` ثم إلى `data/workspace_transfers/`). اختبر عملية استيراد بحجم حزمتك الفعلي قبل الاعتماد على ذلك.
 
+ترويسات الطلب هي حدٌّ ثالث. يرسل Turbo EA قوائم من معرّفات البطاقات في عنوان URL، لذا فإن أطول سطر طلب لديه أقل بقليل من 8 كيلوبايت، ويضيف وكيل تسجيل الدخول فوق ذلك ملفات تعريف الارتباط وترويسات الرموز. ويقبل nginx الطرفي الاثنين معًا. تكفي القيمة الافتراضية في ingress-nginx ما دام لا يوجد وكيل من هذا النوع؛ وعندها اضبط `large-client-header-buffers: "4 16k"` في ConfigMap الخاصة بالمتحكم — وهو إعداد على مستوى المتحكم كله، وليس تعليقًا توضيحيًا على Ingress.
+
 من أجل TLS، إما كتلة `tls:` من cert-manager على الـ Ingress، أو الشهادة المُدارة للسحابة (ACM، أو ManagedCertificate في GKE) مع إنهاء TLS على موازن الحمل. داخل العنقود، حركة المرور نحو nginx هي HTTP عادي؛ وما يجعل ملف تعريف الارتباط `secure` هو أن يبدأ `publicUrl` بـ `https://`.
 
 **أبقِ Ingress خاصًا.** لا يحتاج Turbo EA إلى أن يكون قابلًا للوصول من الإنترنت (راجع [التعرّض للشبكة](../getting-started/setup.md)). على **EKS**، اضبط `alb.ingress.kubernetes.io/scheme: internal` كما يفعل مثال AWS أدناه؛ عندها يضع المتحكم موازن ALB في الشبكات الفرعية الموسومة بـ `kubernetes.io/role/internal-elb`. على **GKE**، استخدم فئة Ingress المسماة `gce-internal`، التي تنشئ Application Load Balancer داخليًا وتتطلب شبكة فرعية مخصصة للوكيل فقط (proxy-only) في المنطقة. مع **توجيه التطبيقات في AKS**، أنشئ `NginxIngressController` تضبط `loadBalancerAnnotations` الخاصة به القيمة `service.beta.kubernetes.io/azure-load-balancer-internal: "true"`، ووجّه Ingress إلى فئته. يصل المستخدمون بعد ذلك إلى اسم المضيف عبر شبكة VPN أو بوابة الوصول بنموذج انعدام الثقة لديك.
@@ -156,7 +159,7 @@ helm upgrade turbo-ea oci://ghcr.io/vincentmakes/turbo-ea/charts/turbo-ea \
 
 ## التحصين
 
-يعمل كل حاوٍ بمعرّف المستخدم 1000 مع نظام ملفات جذر للقراءة فقط، وبلا قدرات (capabilities)، وبلا تصعيد للامتيازات، وبملف تعريف seccomp من نوع `RuntimeDefault`؛ ولا يُحمَّل رمز ServiceAccount. هذا يستوفي معيار أمان الـ Pod *restricted* مباشرة. يضيف `networkPolicy.enabled: true` سياسات رفض افتراضي بين الطبقات (اضبط `networkPolicy.ingressController` على تسمية مساحة أسماء متحكمك)؛ وقواعد الخروج اختيارية لأن الخلفية تتواصل أيضًا مع متجر الامتدادات وendoflife.date وNVD وخادم SMTP لديك ونقطة نهاية LLM. يمكن لمتحكمات القبول التي تتحقق من التواقيع تثبيت الصور والمخطط على هوية cosign المذكورة أعلاه.
+يعمل كل حاوٍ بمعرّف المستخدم 1000 مع نظام ملفات جذر للقراءة فقط، وبلا قدرات (capabilities)، وبلا تصعيد للامتيازات، وبملف تعريف seccomp من نوع `RuntimeDefault`؛ ولا يُحمَّل رمز ServiceAccount. هذا يستوفي معيار أمان الـ Pod *restricted* مباشرة. يضيف `networkPolicy.enabled: true` سياسات رفض افتراضي بين الطبقات (اضبط `networkPolicy.ingressController` على تسمية مساحة أسماء متحكمك)؛ وقواعد الخروج اختيارية لأن الخلفية تتواصل أيضًا مع متجر الامتدادات وendoflife.date وNVD ومكتبة لغات المجتمع (raw.githubusercontent.com) وخادم SMTP لديك ونقطة نهاية LLM. يمكن لمتحكمات القبول التي تتحقق من التواقيع تثبيت الصور والمخطط على هوية cosign المذكورة أعلاه.
 
 ## AWS (EKS)
 
@@ -284,3 +287,4 @@ extraObjects:
 | يفشل استيراد مساحة العمل عند بضعة ميغابايتات | إنه حد حجم الجسم لدى متحكم ingress وليس لدى nginx — انظر الجدول تحت *Ingress وTLS*. |
 | تتوقف التحديثات الفورية بعد فاصل زمني ثابت | تُغلق مهلة الخمول أو الطلب في موازن الحمل تدفق الأحداث؛ ارفعها وفق الجدول نفسه. يعيد المتصفح الاتصال ولا يُفقد شيء، لكن فاصل إعادة الاتصال يبدو كتأخير. |
 | تختفي الامتدادات بعد إعادة التشغيل | `backend.persistence.enabled` تساوي `false`، أو حُذف الـ PVC. |
+| يفشل تصدير المخزون برسالة *Bad Request* / *HTTP 400*، أو يعرض تبويب الشبكة في المتصفح `400 Request Header Or Cookie Too Large` أو `414` | رفض وكيلٌ ترويسات الطلب: قائمة طويلة من معرّفات البطاقات في عنوان URL بالإضافة إلى ملفات تعريف الارتباط وترويسات الرموز الخاصة بوكيل تسجيل الدخول. حدّث إلى الإصدار 2.217.1 أو أحدث، فـ nginx الطرفي فيه يقبل الاثنين معًا؛ وإذا جاء الرد من متحكم ingress فارفع مخازن الترويسات لديه — راجع *Ingress وTLS*. |

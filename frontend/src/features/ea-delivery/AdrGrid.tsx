@@ -20,7 +20,11 @@ import ListItemText from "@mui/material/ListItemText";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import OriginChip from "@/components/OriginChip";
 import { useColumnFreeze } from "@/components/grid/useColumnFreeze";
+import { compareSortKeys, displayColumns } from "@/components/grid/displayColumns";
 import { useColumnOrder } from "@/components/grid/useColumnOrder";
+import { useColumnWidths } from "@/components/grid/useColumnWidths";
+import type { ColumnWidths } from "@/components/grid/columnWidths";
+import { titleWhenTruncated } from "@/components/grid/truncatedTitle";
 import { useCellContextMenu } from "@/components/grid/useCellContextMenu";
 import { type GroupAxis, type GroupedRow } from "@/components/grid/rowGrouping";
 import { GroupByMenuButton, useRowGrouping } from "@/components/grid/useRowGrouping";
@@ -32,15 +36,36 @@ import {
   type RegisteredAdrGridColumn,
 } from "@/lib/extensionHost";
 import { dateColumnFilterDef } from "@/lib/dateColumnFilter";
-import { loadAdrGridPrefs, updateAdrGridPrefs } from "./adrGridPrefs";
+import { adrGroupByOf, loadAdrGridPrefs, updateAdrGridPrefs } from "./adrGridPrefs";
 import type { ArchitectureDecision, CardType } from "@/types";
 import { gridThemeDark, gridThemeLight } from "@/lib/agGridSetup";
 import { STATUS_COLORS } from "@/theme/tokens";
+import {
+  decisionRefLabel,
+  standingLabelKey,
+  statusChip,
+  statusLabelKey,
+} from "./decisionStanding";
+import { DecisionStandingChip, DecisionStatusChip } from "./DecisionStandingChip";
+import { fillMentionLabelsI18n } from "./mentions/mentionLabels";
+import {
+  EARLIER_REVISION_ROW_CLASS,
+  decisionMakerNames,
+  isEarlierRevisionRow,
+  standingGroupKey,
+  standingGroupVocab,
+  statusGroupKey,
+  statusGroupVocab,
+} from "./adrGridModel";
+import { isClosed } from "./reviewOutcome";
 
-/** Extract plain text from HTML using the browser's DOM parser */
+/**
+ * Extract plain text from HTML using the browser's DOM parser. A restricted
+ * or deleted mention (an empty span) reads as the reader's words.
+ */
 function stripHtml(html: string | null | undefined): string {
   if (!html) return "";
-  const doc = new DOMParser().parseFromString(html, "text/html");
+  const doc = new DOMParser().parseFromString(fillMentionLabelsI18n(html), "text/html");
   return (doc.body.textContent ?? "").trim();
 }
 
@@ -82,6 +107,17 @@ interface Props {
   onPreview: (adr: ArchitectureDecision) => void;
   onDuplicate: (adr: ArchitectureDecision) => void;
   onDelete: (adr: ArchitectureDecision) => void;
+  /**
+   * Reopen a closed (rejected or withdrawn) decision; when given, the row
+   * menu offers it on a closed row. Pass it to holders of `adr.manage` only.
+   */
+  onReopen?: (adr: ArchitectureDecision) => void;
+  /**
+   * Whether the reader holds `adr.delete`: a closed decision can only be
+   * deleted with it (the author alone no longer suffices), so without it the
+   * row menu offers no Delete on a closed row.
+   */
+  canDeleteClosed?: boolean;
   onExport: (adrs: ArchitectureDecision[]) => void;
   quickFilterText: string;
   onQuickFilterChange: (text: string) => void;
@@ -97,6 +133,12 @@ interface Props {
   onColumnOrderChange?: (next: string[]) => void;
   onFrozenColumnsChange?: (next: string[]) => void;
   /**
+   * colId → px for the columns the user sized; owned by the panel, like
+   * `frozenColumns`, so the sidebar's Reset widths can reach it.
+   */
+  columnWidths?: ColumnWidths;
+  onColumnWidthsChange?: (next: ColumnWidths) => void;
+  /**
    * When true, the grid sizes itself to its rows instead of filling a fixed
    * parent height, and the page scroll becomes the single scroll context.
    * Used by GRC > Governance > Decisions to avoid nested scrollbars.
@@ -104,16 +146,10 @@ interface Props {
   autoHeight?: boolean;
 }
 
-const STATUS_CHIP_PROPS: Record<string, { label_key: string; color: "default" | "warning" | "success" }> = {
-  draft: { label_key: "status.draft", color: "default" },
-  in_review: { label_key: "status.inReview", color: "warning" },
-  signed: { label_key: "status.signed", color: "success" },
-};
-
-const STATUS_DOT_COLOR: Record<string, string> = {
-  draft: STATUS_COLORS.neutral,
-  in_review: STATUS_COLORS.warning,
-  signed: STATUS_COLORS.success,
+/** An earlier revision's row is muted; it stays clickable. */
+const ROW_CLASS_RULES = {
+  [EARLIER_REVISION_ROW_CLASS]: (params: { data?: ArchitectureDecision }) =>
+    isEarlierRevisionRow(params.data),
 };
 
 export default function AdrGrid({
@@ -124,6 +160,8 @@ export default function AdrGrid({
   onPreview,
   onDuplicate,
   onDelete,
+  onReopen,
+  canDeleteClosed = false,
   onExport,
   quickFilterText,
   onQuickFilterChange,
@@ -132,9 +170,11 @@ export default function AdrGrid({
   columnOrder,
   onColumnOrderChange,
   onFrozenColumnsChange,
+  columnWidths,
+  onColumnWidthsChange,
   autoHeight = false,
 }: Props) {
-  const { t } = useTranslation("delivery");
+  const { t, i18n } = useTranslation("delivery");
   const navigate = useNavigate();
   const { mode } = useThemeMode();
   const isRtl = useIsRtl();
@@ -152,6 +192,13 @@ export default function AdrGrid({
   const columnFreeze = useColumnFreeze(gridRef, {
     frozen: frozenColumns ?? [],
     onFrozenChange: (next) => onFrozenColumnsChange?.(next),
+  });
+  // Widths the user set, stamped onto the colDefs so no rebuild (a column
+  // toggle, an extension column arriving, a metamodel change) resets them.
+  // Owned by the panel like the freeze; the snapshot below owns sort only.
+  const gridColumnWidths = useColumnWidths(gridRef, {
+    widths: columnWidths,
+    onWidthsChange: onColumnWidthsChange,
   });
 
   const [selectedAdrs, setSelectedAdrs] = useState<ArchitectureDecision[]>([]);
@@ -179,13 +226,13 @@ export default function AdrGrid({
     () => Object.keys(columnFilterModelRef.current).length > 0,
   );
 
-  // ── Group-by (collapsible status groups — shared hook, discussion #933) ──
-  const [groupBy, setGroupByState] = useState<string | null>(
-    () => initialPrefs?.groupBy ?? null,
+  // ── Group-by (collapsible status / standing groups — shared hook, #933) ──
+  const [groupBy, setGroupByState] = useState<string | null>(() =>
+    adrGroupByOf(initialPrefs?.groupBy),
   );
   const setGroupBy = useCallback((next: string | null) => {
     setGroupByState(next);
-    updateAdrGridPrefs({ groupBy: next });
+    updateAdrGridPrefs({ groupBy: adrGroupByOf(next) });
   }, []);
 
   const groupAxes = useMemo<GroupAxis<ArchitectureDecision>[]>(
@@ -193,12 +240,14 @@ export default function AdrGrid({
       {
         key: "status",
         label: t("adr.grid.status"),
-        groupKeyOf: (a) => a.status,
-        vocab: Object.entries(STATUS_CHIP_PROPS).map(([key, cfg]) => ({
-          key,
-          label: t(cfg.label_key),
-          color: STATUS_DOT_COLOR[key],
-        })),
+        groupKeyOf: statusGroupKey,
+        vocab: statusGroupVocab(t),
+      },
+      {
+        key: "standing",
+        label: t("adr.grid.standing"),
+        groupKeyOf: standingGroupKey,
+        vocab: standingGroupVocab(t),
       },
     ],
     [t],
@@ -249,14 +298,16 @@ export default function AdrGrid({
         headerName: t("adr.grid.reference"),
         colId: "reference",
         field: "reference_number",
-        width: 140,
+        width: 160,
         minWidth: 120,
+        // "ADR-012 · Rev 2": sorting, filters and the quick filter read what
+        // the cell shows.
+        valueGetter: (params: { data: ArchitectureDecision | undefined }) =>
+          params.data ? decisionRefLabel(params.data, t) : "",
         cellRenderer: (params: { data: ArchitectureDecision | undefined }) => {
           if (!params.data) return null;
-          const status = params.data.status;
-          const dotColor = STATUS_DOT_COLOR[status] || STATUS_COLORS.neutral;
-          const cfg = STATUS_CHIP_PROPS[status];
-          const label = cfg ? t(cfg.label_key) : status;
+          const dotColor = statusChip(params.data).dot;
+          const label = t(statusLabelKey(params.data));
           return (
             <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
               <Tooltip title={label} arrow>
@@ -270,7 +321,7 @@ export default function AdrGrid({
                   }}
                 />
               </Tooltip>
-              <span>{params.data.reference_number}</span>
+              <span>{decisionRefLabel(params.data, t)}</span>
             </Box>
           );
         },
@@ -283,25 +334,24 @@ export default function AdrGrid({
         hide: hiddenColumns.has("status"),
         // Translated label so sorting, the column filter, and the quick
         // filter all match what the user sees in the cell.
-        valueGetter: (params: { data: ArchitectureDecision | undefined }) => {
-          const status = params.data?.status;
-          if (!status) return "";
-          const cfg = STATUS_CHIP_PROPS[status];
-          return cfg ? t(cfg.label_key) : status;
-        },
-        cellRenderer: (params: { data: ArchitectureDecision | undefined }) => {
-          const status = params.data?.status;
-          if (!status) return null;
-          const cfg = STATUS_CHIP_PROPS[status];
-          return (
-            <Chip
-              label={cfg ? t(cfg.label_key) : status}
-              size="small"
-              color={cfg?.color ?? "default"}
-              sx={{ fontSize: 11, height: 20, fontWeight: 500 }}
-            />
-          );
-        },
+        valueGetter: (params: { data: ArchitectureDecision | undefined }) =>
+          params.data ? t(statusLabelKey(params.data)) : "",
+        cellRenderer: (params: { data: ArchitectureDecision | undefined }) =>
+          params.data ? <DecisionStatusChip adr={params.data} /> : null,
+      },
+      {
+        headerName: t("adr.grid.standing"),
+        colId: "standing",
+        width: 150,
+        minWidth: 120,
+        hide: hiddenColumns.has("standing"),
+        // Blank for a decision that is not signed: it has no standing yet.
+        valueGetter: (params: { data: ArchitectureDecision | undefined }) =>
+          params.data?.standing ? t(standingLabelKey(params.data.standing)) : "",
+        cellRenderer: (params: { data: ArchitectureDecision | undefined }) =>
+          params.data?.standing ? (
+            <DecisionStandingChip standing={params.data.standing} />
+          ) : null,
       },
       {
         headerName: t("adr.grid.title"),
@@ -396,7 +446,11 @@ export default function AdrGrid({
           if (!params.data) return null;
           return (
             <Box sx={{ display: "flex", alignItems: "center", gap: 0.5, height: "100%", minWidth: 0 }}>
-              <Box component="span" sx={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+              <Box
+                component="span"
+                sx={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                onMouseEnter={titleWhenTruncated(params.data.creator_name ?? "")}
+              >
                 {params.data.creator_name ?? ""}
               </Box>
               <OriginChip origin={params.data.created_via} />
@@ -491,6 +545,43 @@ export default function AdrGrid({
           );
         },
       },
+      {
+        headerName: t("adr.dates.decidedOn"),
+        colId: "decidedOn",
+        field: "decided_on",
+        width: 130,
+        hide: hiddenColumns.has("decidedOn"),
+        ...dateColumnFilterDef,
+        valueFormatter: (params: { value: string | null }) => formatDate(params.value),
+      },
+      {
+        headerName: t("adr.dates.effectiveFrom"),
+        colId: "effectiveFrom",
+        field: "effective_from",
+        width: 140,
+        hide: hiddenColumns.has("effectiveFrom"),
+        ...dateColumnFilterDef,
+        valueFormatter: (params: { value: string | null }) => formatDate(params.value),
+      },
+      {
+        headerName: t("adr.dates.validUntil"),
+        colId: "validUntil",
+        field: "valid_until",
+        width: 130,
+        hide: hiddenColumns.has("validUntil"),
+        ...dateColumnFilterDef,
+        valueFormatter: (params: { value: string | null }) => formatDate(params.value),
+      },
+      {
+        headerName: t("adr.people.decisionMakers"),
+        colId: "decisionMakers",
+        sortable: false,
+        minWidth: 160,
+        flex: 1,
+        hide: hiddenColumns.has("decisionMakers"),
+        valueGetter: (params: { data: ArchitectureDecision | undefined }) =>
+          params.data ? decisionMakerNames(params.data) : "",
+      },
       // Extension-contributed columns (UI SDK 1.10, plain data). Core builds
       // the ColDefs, so they share defaultColDef/theme/sorting/quick-filter
       // with the built-in columns; the guarded helpers keep a throwing
@@ -512,6 +603,9 @@ export default function AdrGrid({
             extColumnText(col, params.data),
           getQuickFilterText: (params: { data: ArchitectureDecision | undefined }) =>
             extColumnText(col, params.data),
+          // …and sort on that sort value: the extension declared it, so the
+          // column must not fall back to ordering by its text.
+          comparator: compareSortKeys,
         }),
       ),
     ],
@@ -519,8 +613,13 @@ export default function AdrGrid({
   );
 
   const frozenColumnDefs = useMemo(
-    () => gridColumnOrder.applyOrder(columnFreeze.applyFrozen(columnDefs)),
-    [columnDefs, columnFreeze, gridColumnOrder],
+    () =>
+      gridColumnOrder.applyOrder(
+        columnFreeze.applyFrozen(
+          gridColumnWidths.applyWidths(displayColumns(columnDefs, { locale: i18n.language })),
+        ),
+      ),
+    [columnDefs, columnFreeze, gridColumnOrder, gridColumnWidths, i18n.language],
   );
 
   // Reflect the grid's column-filter model into `hasColumnFilters` (drives
@@ -546,9 +645,10 @@ export default function AdrGrid({
     gridRef.current?.api?.setFilterModel(null);
   }, []);
 
-  // Capture order/width/pinning whenever the user drags or pins a column
+  // Capture the snapshot whenever the user drags or pins a column
   // (onDragStopped covers moves and resizes). A genuine user rearrange also
-  // ends the initial-restore window.
+  // ends the initial-restore window. Only its sort is ever restored; width is
+  // recorded by `useColumnWidths` from `onColumnResized`.
   const captureColumnState = useCallback(() => {
     if (applyingLayoutRef.current) return;
     const api = gridRef.current?.api;
@@ -576,17 +676,21 @@ export default function AdrGrid({
 
   // Restore the saved column layout. Keyed on `columnDefs` so it re-applies
   // when the column set changes — extension columns register after the grid
-  // is ready. `hide` and `pinned` are stripped and `applyOrder` is off:
-  // visibility keeps flowing from `hiddenColumns`, freezing from
-  // `frozenColumns` and order from `columnOrder`, all via colDefs. What is
-  // left for the snapshot to own is width and sort.
+  // is ready. `hide`, `pinned`, `width` and `flex` are stripped and
+  // `applyOrder` is off: visibility keeps flowing from `hiddenColumns`,
+  // freezing from `frozenColumns`, width from `columnWidths` and order from
+  // `columnOrder`, all via colDefs. What is left for the snapshot to own is
+  // sort. (A width restored from here lasted only until the first drag ended
+  // the restore window; the next rebuild reset it — #1514.)
   useEffect(() => {
     if (!gridReady || !restorePendingRef.current) return;
     const layout = columnStateRef.current;
     if (!layout || layout.length === 0) return;
     const api = gridRef.current?.api;
     if (!api) return;
-    const state = layout.map(({ hide: _hide, pinned: _pinned, ...rest }) => rest);
+    const state = layout.map(
+      ({ hide: _hide, pinned: _pinned, width: _width, flex: _flex, ...rest }) => rest,
+    );
     applyingLayoutRef.current = true;
     api.applyColumnState({ state, applyOrder: false });
     applyingLayoutRef.current = false;
@@ -639,9 +743,12 @@ export default function AdrGrid({
   // act on an arbitrary ADR the user never picked, so they are suppressed.
   const cellMenu = useCellContextMenu<GroupedRow<ArchitectureDecision>>(gridRef, {
     suppressForRow: grouping.isGroupRow,
-    // Linked cards and signatories render as ", "-joined chip lists.
+    // Linked cards, signatories and decision makers are ", "-joined lists.
     splitValues: (ctx) =>
-      (ctx.colId === "linkedCards" || ctx.colId === "signedBy") && ctx.displayValue
+      (ctx.colId === "linkedCards" ||
+        ctx.colId === "signedBy" ||
+        ctx.colId === "decisionMakers") &&
+      ctx.displayValue
         ? ctx.displayValue
             .split(", ")
             .filter(Boolean)
@@ -672,7 +779,18 @@ export default function AdrGrid({
           </ListItemIcon>
           <ListItemText>{t("adr.duplicate")}</ListItemText>
         </MenuItem>,
-        ...(adr.status === "draft"
+        ...(onReopen && isClosed(adr)
+          ? [
+              <MenuItem key="reopen" onClick={act(onReopen)}>
+                <ListItemIcon>
+                  <MaterialSymbol icon="replay" size={20} />
+                </ListItemIcon>
+                <ListItemText>{t("adr.grid.reopen")}</ListItemText>
+              </MenuItem>,
+            ]
+          : []),
+        // A draft can be deleted; a closed one only with `adr.delete`.
+        ...(adr.status === "draft" && (!isClosed(adr) || canDeleteClosed)
           ? [
               <MenuItem key="delete" onClick={act(onDelete)}>
                 <ListItemIcon>
@@ -773,6 +891,11 @@ export default function AdrGrid({
             "& .ag-row-hover": {
               backgroundColor: "var(--ag-row-hover-color)",
             },
+            // An earlier revision is history: muted, still openable.
+            [`& .${EARLIER_REVISION_ROW_CLASS} .ag-cell`]: {
+              color: "text.disabled",
+              fontStyle: "italic",
+            },
           }}
         >
           <AgGridReact<ArchitectureDecision>
@@ -797,6 +920,8 @@ export default function AdrGrid({
             onSortChanged={handleSortChanged}
             onDragStopped={captureColumnState}
             onColumnPinned={captureColumnState}
+            onColumnResized={gridColumnWidths.onColumnResized}
+            rowClassRules={ROW_CLASS_RULES}
             rowHeight={44}
             headerHeight={44}
             suppressCellFocus

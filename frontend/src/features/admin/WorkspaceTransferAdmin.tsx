@@ -22,10 +22,13 @@ import {
 } from "@mui/material";
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { Link as RouterLink } from "react-router";
 
 import { primeBootstrap, resetBootstrap } from "@/api/bootstrap";
 import { api } from "@/api/client";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import { useOptionalAuthUser } from "@/hooks/AuthContext";
+import { canAccessPath } from "@/lib/routePermissions";
 import { invalidateCalculatedFields } from "@/hooks/useCalculatedFields";
 import { invalidateCache as invalidateMetamodel } from "@/hooks/useMetamodel";
 
@@ -42,11 +45,19 @@ interface SectionResult {
   /** What translating the card / relation / tag ids inside this section's
    *  diagrams, reports, filters … did (remapped, relinked_by_name, …). */
   references?: Record<string, number>;
+  /** Things to act on that are neither a skip nor an error, e.g.
+   *  `users_deactivated`: users created without a password, who cannot sign
+   *  in until an admin activates them (#1435). */
+  notes?: Record<string, number>;
 }
 
 interface TransferReport {
   dry_run: boolean;
   sections: SectionResult[];
+  /** Extension keys the imported card types are stamped with that are not
+   *  installed on this instance (sorted). The bundle carries their fields and
+   *  values, never the install itself (#1515). Absent from older results. */
+  missing_extensions?: string[];
   totals: {
     created: number;
     updated: number;
@@ -211,7 +222,7 @@ export default function WorkspaceTransferAdmin() {
       <Typography variant="body2" color="text.secondary">
         {t(
           "workspaceTransfer.intro",
-          "Move an entire workspace — metamodel, configuration, settings, users, and inventory — between instances as a single bundle. Secrets (SMTP, SSO, and AI credentials) are never included and must be re-entered on the target.",
+          "Move an entire workspace — metamodel, configuration, settings, users, and inventory — between instances as a single bundle. Sign-in (SSO), AI provider and e-mail settings, and every password and key, are never part of a bundle: an import leaves them as they are on this instance.",
         )}
       </Typography>
 
@@ -391,8 +402,28 @@ function ReportTable({ report, t }: { report: TransferReport; t: Translate }) {
   const rows = report.sections.filter(
     (s) => s.created || s.updated || s.skipped || s.conflict || s.failed,
   );
+  const deactivated = report.sections.reduce(
+    (n, s) => n + (s.notes?.users_deactivated ?? 0),
+    0,
+  );
   return (
     <Box>
+      <MissingExtensionsAlert keys={report.missing_extensions ?? []} t={t} />
+      {deactivated > 0 && (
+        <Alert severity="info" sx={{ mb: 2 }}>
+          {report.dry_run
+            ? t(
+                "workspaceTransfer.report.usersDeactivatedPreview",
+                "{{count}} users will be created deactivated, because passwords are not transferred. Activate them under Admin → Users once the import is applied.",
+                { count: deactivated },
+              )
+            : t(
+                "workspaceTransfer.report.usersDeactivatedApplied",
+                "{{count}} users were created deactivated, because passwords are not transferred. Activate them under Admin → Users.",
+                { count: deactivated },
+              )}
+        </Alert>
+      )}
       <Typography variant="body2" sx={{ mb: 0.5 }}>
         {t("workspaceTransfer.report.heading", "Preview")} — {t("workspaceTransfer.report.created", "Created")}: {report.totals.created},{" "}
         {t("workspaceTransfer.report.updated", "Updated")}: {report.totals.updated},{" "}
@@ -434,6 +465,39 @@ function ReportTable({ report, t }: { report: TransferReport; t: Translate }) {
         </TableBody>
       </Table>
     </Box>
+  );
+}
+
+/**
+ * The extensions the imported workspace uses that this instance has not
+ * installed. Their fields, values and calculations arrive with the bundle, so
+ * cards look as if the extension were here — but its pages and automatic
+ * behaviour only come back once it is installed again (#1515). The way there
+ * is offered only to someone who may open the Extensions page, whose
+ * permission is the route's own (`ROUTE_PERMISSIONS`).
+ */
+function MissingExtensionsAlert({ keys, t }: { keys: string[]; t: Translate }) {
+  const user = useOptionalAuthUser();
+  if (keys.length === 0) return null;
+  const canManage = canAccessPath(user?.permissions, "/admin/extensions");
+  return (
+    <Alert
+      severity="warning"
+      sx={{ mb: 2 }}
+      action={
+        canManage ? (
+          <Button color="inherit" size="small" component={RouterLink} to="/admin/extensions">
+            {t("workspaceTransfer.report.missingExtensionsLink", "Open Extensions")}
+          </Button>
+        ) : undefined
+      }
+    >
+      {t(
+        "workspaceTransfer.report.missingExtensions",
+        "Extensions used by this workspace but not installed on this instance: {{keys}}. Their fields and values are imported, but their pages and automatic behaviour are unavailable until they are installed under Admin → Extensions.",
+        { keys: keys.join(", ") },
+      )}
+    </Alert>
   );
 }
 

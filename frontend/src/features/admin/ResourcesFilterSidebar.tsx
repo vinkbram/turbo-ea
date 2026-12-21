@@ -34,6 +34,9 @@ import Typography from "@mui/material/Typography";
 import { DateField } from "@/components/DateField";
 import CardPicker, { type CardOption } from "@/components/CardPicker";
 import MaterialSymbol from "@/components/MaterialSymbol";
+import { FilterSectionHeader } from "@/components/FilterSidebarSection";
+import { resetFilterKeys } from "@/lib/filterSections";
+import ColumnsResetMenu from "@/components/grid/ColumnsResetMenu";
 import ColumnFreezeToggle from "@/components/grid/ColumnFreezeToggle";
 import ColumnOrderSection, {
   type ColumnOrderItem,
@@ -41,6 +44,7 @@ import ColumnOrderSection, {
 import { ATTACHMENT_MIME_TYPES } from "@/lib/attachmentFormats";
 import { LAYER_COLORS, STATUS_COLORS } from "@/theme";
 import type { ResourceKind } from "@/types";
+import { useStateChipSx } from "@/components/filters/stateChipSx";
 
 // ──────────────────────────────────────────────────────────────────────────
 // Types
@@ -159,56 +163,15 @@ interface Props {
   cardTypeOptions: FilterOption[];
   categoryOptions: FilterOption[];
   creatorOptions: FilterOption[];
+  /** Whether any column width is customised (`useColumnWidths().hasCustomWidths`). */
+  hasCustomColumnWidths?: boolean;
+  /** Drops every stored column width (`useColumnWidths().resetWidths`). */
+  onResetColumnWidths?: () => void;
 }
 
 // ──────────────────────────────────────────────────────────────────────────
 // Helpers
 // ──────────────────────────────────────────────────────────────────────────
-
-/**
- * Section header — chevron, section glyph, bold label, and a primary count
- * chip when the section has active selections. Same shape as the inventory
- * sidebar's `SectionHeader` (see `frontend/UI_GUIDELINES.md` § 3.11).
- */
-function SectionHeader({
-  label,
-  icon,
-  expanded,
-  onToggle,
-  count,
-}: {
-  label: string;
-  icon: string;
-  expanded: boolean;
-  onToggle: () => void;
-  count?: number;
-}) {
-  return (
-    <Box
-      onClick={onToggle}
-      sx={{
-        display: "flex",
-        alignItems: "center",
-        gap: 0.75,
-        py: 0.5,
-        px: 0.5,
-        cursor: "pointer",
-        borderRadius: 1,
-        userSelect: "none",
-        "&:hover": { bgcolor: "action.hover" },
-      }}
-    >
-      <MaterialSymbol icon={expanded ? "expand_more" : "chevron_right"} size={16} />
-      <MaterialSymbol icon={icon} size={16} />
-      <Typography variant="body2" fontWeight={600} fontSize={13} sx={{ flex: 1 }}>
-        {label}
-      </Typography>
-      {count != null && count > 0 && (
-        <Chip label={count} size="small" color="primary" sx={{ height: 18, fontSize: 11 }} />
-      )}
-    </Box>
-  );
-}
 
 /** Checkbox row list with the option's own glyph, as the inventory card-type
  *  and column lists do. Options with no icon fall back to a coloured dot when
@@ -284,7 +247,10 @@ export default function ResourcesFilterSidebar({
   cardTypeOptions,
   categoryOptions,
   creatorOptions,
+  hasCustomColumnWidths = false,
+  onResetColumnWidths,
 }: Props) {
+  const chipSx = useStateChipSx();
   const { t } = useTranslation("admin");
   const [tab, setTab] = useState<0 | 1>(0);
   const [cardPickerOpen, setCardPickerOpen] = useState(false);
@@ -333,6 +299,9 @@ export default function ResourcesFilterSidebar({
   );
 
   const clearAll = () => onFiltersChange({ ...EMPTY_RESOURCE_FILTERS });
+  /** One section's clear button: resets exactly that section's keys. */
+  const clearKeys = (...keys: (keyof ResourceFilters)[]) =>
+    onFiltersChange(resetFilterKeys(filters, EMPTY_RESOURCE_FILTERS, keys));
 
   const activeCount = useMemo(
     () =>
@@ -497,11 +466,12 @@ export default function ResourcesFilterSidebar({
               )}
 
               {/* Search */}
-              <SectionHeader
+              <FilterSectionHeader
                 label={t("resources.filters.sectionSearch")}
                 icon="search"
                 expanded={expandedSections.search}
                 onToggle={() => toggleSection("search")}
+                onClear={() => clearKeys("search")}
                 count={filters.search.trim() ? 1 : 0}
               />
               <Collapse in={expandedSections.search}>
@@ -540,11 +510,12 @@ export default function ResourcesFilterSidebar({
               <Divider sx={{ my: 1 }} />
 
               {/* Kind */}
-              <SectionHeader
+              <FilterSectionHeader
                 label={t("resources.filters.sectionKind")}
                 icon="folder_open"
                 expanded={expandedSections.kind}
                 onToggle={() => toggleSection("kind")}
+                onClear={() => clearKeys("kinds")}
                 count={filters.kinds.length}
               />
               <Collapse in={expandedSections.kind}>
@@ -563,11 +534,12 @@ export default function ResourcesFilterSidebar({
               <Divider sx={{ my: 1 }} />
 
               {/* Card type */}
-              <SectionHeader
+              <FilterSectionHeader
                 label={t("resources.filters.sectionCardType")}
                 icon="category"
                 expanded={expandedSections.cardType}
                 onToggle={() => toggleSection("cardType")}
+                onClear={() => clearKeys("cardTypes")}
                 count={filters.cardTypes.length}
               />
               <Collapse in={expandedSections.cardType}>
@@ -581,11 +553,12 @@ export default function ResourcesFilterSidebar({
               <Divider sx={{ my: 1 }} />
 
               {/* Category / link type */}
-              <SectionHeader
+              <FilterSectionHeader
                 label={t("resources.filters.sectionCategory")}
                 icon="sell"
                 expanded={expandedSections.category}
                 onToggle={() => toggleSection("category")}
+                onClear={() => clearKeys("categories")}
                 count={filters.categories.length}
               />
               <Collapse in={expandedSections.category}>
@@ -599,11 +572,12 @@ export default function ResourcesFilterSidebar({
               <Divider sx={{ my: 1 }} />
 
               {/* File type */}
-              <SectionHeader
+              <FilterSectionHeader
                 label={t("resources.filters.sectionMime")}
                 icon="description"
                 expanded={expandedSections.mime}
                 onToggle={() => toggleSection("mime")}
+                onClear={() => clearKeys("mimeTypes")}
                 count={filters.mimeTypes.length}
               />
               <Collapse in={expandedSections.mime}>
@@ -622,11 +596,12 @@ export default function ResourcesFilterSidebar({
               <Divider sx={{ my: 1 }} />
 
               {/* Card */}
-              <SectionHeader
+              <FilterSectionHeader
                 label={t("resources.filters.sectionCard")}
                 icon="dashboard"
                 expanded={expandedSections.card}
                 onToggle={() => toggleSection("card")}
+                onClear={() => clearKeys("card")}
                 count={filters.card ? 1 : 0}
               />
               <Collapse in={expandedSections.card} onEntered={() => setCardPickerOpen(true)}>
@@ -645,11 +620,12 @@ export default function ResourcesFilterSidebar({
               <Divider sx={{ my: 1 }} />
 
               {/* Created by */}
-              <SectionHeader
+              <FilterSectionHeader
                 label={t("resources.filters.sectionCreator")}
                 icon="person"
                 expanded={expandedSections.creator}
                 onToggle={() => toggleSection("creator")}
+                onClear={() => clearKeys("createdBy")}
                 count={filters.createdBy ? 1 : 0}
               />
               <Collapse in={expandedSections.creator}>
@@ -675,11 +651,12 @@ export default function ResourcesFilterSidebar({
 
               {/* Archived — coloured selectable chips, like the inventory's
                   approval-status and lifecycle sections. */}
-              <SectionHeader
+              <FilterSectionHeader
                 label={t("resources.filters.sectionArchived")}
                 icon="inventory_2"
                 expanded={expandedSections.archived}
                 onToggle={() => toggleSection("archived")}
+                onClear={() => clearKeys("archived")}
                 count={filters.archived !== "any" ? 1 : 0}
               />
               <Collapse in={expandedSections.archived}>
@@ -693,11 +670,7 @@ export default function ResourcesFilterSidebar({
                         label={t(o.labelKey)}
                         variant={selected ? "filled" : "outlined"}
                         onClick={() => setField("archived", o.id)}
-                        sx={
-                          selected
-                            ? { bgcolor: o.color, color: "common.white", borderColor: o.color }
-                            : { borderColor: o.color, color: o.color }
-                        }
+                        sx={chipSx(o.color, selected)}
                       />
                     );
                   })}
@@ -707,11 +680,12 @@ export default function ResourcesFilterSidebar({
               <Divider sx={{ my: 1 }} />
 
               {/* Date range */}
-              <SectionHeader
+              <FilterSectionHeader
                 label={t("resources.filters.sectionDate")}
                 icon="schedule"
                 expanded={expandedSections.date}
                 onToggle={() => toggleSection("date")}
+                onClear={() => clearKeys("dateFrom", "dateTo")}
                 count={(filters.dateFrom ? 1 : 0) + (filters.dateTo ? 1 : 0)}
               />
               <Collapse in={expandedSections.date}>
@@ -754,18 +728,17 @@ export default function ResourcesFilterSidebar({
                 <Typography variant="caption" color="text.secondary">
                   {t("resources.filters.selectedCount", { count: visibleColumns.size })}
                 </Typography>
-                {columnsChanged && onResetColumns && (
-                  <Button
-                    size="small"
-                    onClick={onResetColumns}
-                    startIcon={<MaterialSymbol icon="restart_alt" size={14} />}
-                    sx={{ textTransform: "none", fontSize: 12, minWidth: 0, px: 1 }}
-                  >
-                    {t("resources.filters.reset")}
-                  </Button>
-                )}
+                <ColumnsResetMenu
+                  label={t("resources.filters.reset")}
+                  canResetColumns={columnsChanged}
+                  onResetColumns={onResetColumns}
+                  hasCustomWidths={hasCustomColumnWidths}
+                  onResetWidths={onResetColumnWidths}
+                  iconSize={14}
+                  sx={{ textTransform: "none", fontSize: 12, minWidth: 0, px: 1 }}
+                />
               </Box>
-              <SectionHeader
+              <FilterSectionHeader
                 label={t("resources.filters.columnsHint")}
                 icon="grid_view"
                 expanded

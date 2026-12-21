@@ -24,7 +24,7 @@ La subpestaña **Cambios** es el registro de lotes de mutación. Cada escritura 
 | **Herramienta de IA** | Un asistente de IA conectado a través del [servidor MCP](mcp.md) |
 | **Extensión** | Una [extensión](extensions.md) instalada, registrada como lote `ext:<key>` |
 
-Haga clic en un lote para abrir su panel: el diff por evento muestra el valor anterior y el nuevo de cada campo, y **Revertir** deshace las escrituras en fichas, relaciones, riesgos, roles de partes interesadas, etiquetas y borradores de decisión que realizó, y elimina un diagrama que creó (salvo que el diagrama se haya publicado desde entonces). Las ediciones y eliminaciones de diagramas también se listan, pero no se pueden revertir: no se conserva el lienzo anterior. Un evento de diagrama registra qué vínculos con fichas cambiaron y el tamaño del lienzo, nunca el dibujo en sí.
+Haga clic en un lote para abrir su panel: el diff por evento muestra el valor anterior y el nuevo de cada campo, y **Revertir** deshace las escrituras en fichas, relaciones, riesgos, roles de partes interesadas, etiquetas y borradores de decisión que realizó, y elimina un diagrama que creó (salvo que el diagrama se haya publicado desde entonces). Una relación que el lote eliminó se restablece con sus atributos, descripción y fechas; una eliminada antes de la versión 2.231.0, de forma masiva (importación de hoja de cálculo, asistente de IA) o por una encuesta se lista como no reversible. Las ediciones y eliminaciones de diagramas también se listan, pero no se pueden revertir desde aquí. En su lugar, una versión anterior de un diagrama se puede recuperar desde su [historial de versiones](../guide/diagrams.md#version-history); un diagrama eliminado no se puede reconstruir. Un evento de diagrama registra qué vínculos con fichas cambiaron y el tamaño del lienzo, nunca el dibujo en sí.
 
 Cada llamada que una herramienta de IA realiza a través del servidor MCP es un lote aquí, incluidas sus **ejecuciones en seco**: una vista previa aparece como un lote de *Ejecución en seco*, de modo que se ve lo que un agente propuso además de lo que confirmó.
 
@@ -43,7 +43,7 @@ La subpestaña **Seguridad y administración** muestra una entrada por cada acci
 - bloqueos de cuenta tras fallos repetidos;
 - registros de cuentas, y contraseñas establecidas, restablecidas o cambiadas;
 - suplantación de rol — un administrador que inicia y detiene **Ver como rol…**;
-- acciones administrativas — cambios en usuarios, roles, ajustes, el metamodelo, etiquetas, cálculos, extensiones, importaciones, integraciones, portales públicos y diagramas publicados, encuestas y el acceso de operador (consulte [Acciones administrativas](#administrative-actions));
+- acciones administrativas — cambios en usuarios, roles, ajustes, el metamodelo, etiquetas, cálculos, extensiones, importaciones, integraciones, portales públicos y diagramas publicados, encuestas, decisiones registradas como decididas y el acceso de operador (consulte [Acciones administrativas](#administrative-actions));
 - exportaciones de datos — las exportaciones CSV y JSON de fichas, las exportaciones del espacio de trabajo y las exportaciones para otra plataforma de EA (consulte [Exportaciones de datos](#data-exports)) — y las exportaciones de este mismo registro.
 
 ### Columnas
@@ -61,7 +61,7 @@ La subpestaña **Seguridad y administración** muestra una entrada por cada acci
 | **Origen** | De dónde vino la solicitud: web, API, herramienta de IA, extensión, ops o sistema |
 | **Rol suplantado** | Cuando un administrador estaba viendo la aplicación como otro rol, ese rol. El actor sigue siendo el administrador real |
 
-Las columnas se pueden mostrar, ocultar, reordenar y fijar como en cualquier otra tabla de datos; **Cuándo** y **Acción** se muestran siempre.
+Las columnas se pueden mostrar, ocultar, reordenar, fijar y redimensionar como en cualquier otra tabla de datos; **Cuándo** y **Acción** se muestran siempre. Una columna conserva el ancho que le da, **Restablecer** → **Restablecer anchos** en la pestaña **Columnas** de la barra lateral devuelve todas las columnas a su ancho predeterminado, y una celda cuyo texto está cortado muestra todo al pasar el cursor por encima.
 
 ### Filtros
 
@@ -106,6 +106,9 @@ El panel no ofrece acciones. Las entradas no se pueden editar ni eliminar.
 | `auth.password.changed` | un usuario con sesión iniciada cambia su propia contraseña |
 | `auth.impersonation.started` | un administrador inicia **Ver como rol…**. El destino es el rol elegido |
 | `auth.impersonation.stopped` | el administrador vuelve a su propio rol |
+| `auth.mcp.connected` | una persona inicia sesión en el servidor MCP desde una herramienta de IA y se abre una conexión. El destino es el nombre de la herramienta de IA |
+| `auth.mcp.revoked` | una conexión se termina desde la tabla [Conexiones activas](mcp.md#active-connections), por su propietario o un administrador. El sujeto es la persona a quien pertenecía la conexión |
+| `auth.mcp.replay_detected` | se presenta de nuevo un token de actualización que ya fue reemplazado, por lo que la conexión termina. Se registra como fallo: alguien puede tener una copia del token |
 
 **Códigos de motivo** de `auth.login.failed`:
 
@@ -148,7 +151,7 @@ Un guardado que no cambia nada no se registra, como tampoco un usuario que edita
 |------|---------|------------------|
 | **Usuarios y roles** | `admin.user.created`, `.updated`, `.deleted`, `.bulk_updated`, `.bulk_deleted`, `.unlocked`; `admin.user.invitation.resent`, `.deleted`; `admin.role.created`, `.updated`, `.archived`, `.restored`; `admin.stakeholder_role.created`, `.updated`, `.deleted`, `.archived`, `.restored` | Cuentas creadas, editadas, activadas o desactivadas, eliminadas (una a una o en bloque) y desbloqueadas, con los campos cambiados — rol, correo electrónico, nombre, estado activo; invitaciones reenviadas o revocadas; roles de aplicación y roles de partes interesadas por tipo, con los permisos concedidos o retirados |
 | **Ajustes** | `admin.settings.updated` | Una entrada por cada ajuste guardado — correo electrónico, autenticación y SSO, registro, IA, MCP, idiomas, activación de módulos, marca, logotipo y favicon, periodos de retención. El objetivo es el ajuste; los detalles son su valor antiguo y nuevo, con los secretos enmascarados |
-| **Metamodelo** | `admin.metamodel.type.*` (including `.references_generated`), `admin.metamodel.relation_type.*`, `admin.metamodel.resource_type.*`, `admin.metamodel.category.*` (including `.reordered`), `admin.principle.*` (including `.imported`), `admin.regulation.*` | Tipos de ficha, tipos de relación y tipos de recurso creados, cambiados, eliminados o restaurados, con las propiedades cambiadas; referencias de fichas generadas para un tipo; principios EA, incluidos los importados del catálogo; regulaciones de cumplimiento; categorías de tipos de ficha (capas de arquitectura) creadas, renombradas, recoloreadas, reordenadas o eliminadas |
+| **Metamodelo** | `admin.metamodel.type.*` (including `.references_generated`), `admin.metamodel.relation_type.*`, `admin.metamodel.resource_type.*`, `admin.metamodel.category.*` (including `.reordered`), `admin.principle.*` (including `.imported`), `admin.regulation.*` | Tipos de ficha, tipos de relación y tipos de recurso creados, cambiados, eliminados o restaurados, con las propiedades cambiadas; referencias de fichas generadas para un tipo; principios EA, incluidos los importados del catálogo o de una hoja de cálculo (una entrada por importación, con cuántos se crearon, actualizaron, omitieron y fallaron); regulaciones de cumplimiento; categorías de tipos de ficha (capas de arquitectura) creadas, renombradas, recoloreadas, reordenadas o eliminadas |
 | **Etiquetas y cálculos** | `admin.tag_group.*`, `admin.tag.*`, `admin.calculation.*` | Grupos de etiquetas y etiquetas; campos calculados creados, cambiados, eliminados, activados o desactivados, con la fórmula antigua y la nueva, y la ejecución de un cálculo sobre todas las fichas (`.recalculated`) |
 | **Extensiones** | `admin.extension.install.uploaded`, `.applied`, `.discarded`; `admin.extension.store.claimed`, `.refreshed`, `.installed`; `admin.extension.enabled`, `.disabled`, `.uninstalled`; `admin.extension.license.updated`, `.removed` | Paquetes subidos, instalados o descartados; licencias y descargas de la tienda de extensiones; extensiones habilitadas, deshabilitadas y desinstaladas; la licencia sustituida o eliminada — con la extensión y su versión, nunca el texto de la licencia |
 | **Transferencia de espacio de trabajo y migración** | `admin.workspace.import.uploaded`, `.applied`, `.completed`, `.discarded`; `admin.migration.uploaded`, `.field_mappings.updated`, `.applied`, `.deleted` | Un [paquete de espacio de trabajo](workspace-transfer.md) subido, su importación iniciada, completada o descartada; una [migración de plataforma](migration.md) subida, sus asignaciones de campos editadas, aplicada o eliminada |
@@ -156,6 +159,7 @@ Un guardado que no cambia nada no se registra, como tampoco un usuario que edita
 | **Exposición pública** | `admin.web_portal.created`, `.updated`, `.deleted`; `admin.diagram.published`, `.unpublished` | [Portales web](web-portals.md) y diagramas publicados — todo lo que hace que los datos sean accesibles sin una cuenta |
 | **Paneles de la página de inicio** | `admin.dashboard.created`, `.updated`, `.deleted`, `.duplicated`, `.reset` | [Paneles](../guide/dashboard.md#customizing-dashboards) creados, editados, eliminados, duplicados o restablecidos a los valores predeterminados, con el nombre, la descripción, el icono, la visibilidad, el orden y los roles de acceso modificados; cada widget añadido o eliminado se enumera por su nombre (mover o cambiar el tamaño de un widget no se registra) |
 | **Encuestas** | `admin.survey.sent`, `admin.survey.closed` | Una encuesta enviada a sus destinatarios, o cerrada |
+| **Decisiones de arquitectura** | `admin.adr.recorded` | Una decisión tomada fuera de Turbo EA y [registrada como decidida](../guide/grc.md#recording-a-past-decision) sin firmas, con sus fechas «Decidida el» y «Vigente desde» y sus responsables de la decisión |
 | **Acceso de operador** | `admin.ops.rescue_access.granted`, `.revoked` | Acceso de rescate concedido o revocado a través de la [API de operaciones](ops-api.md), registrado junto a los eventos `ops.*` existentes |
 
 ### Exportaciones de datos { #data-exports }
@@ -171,7 +175,7 @@ Cada vez que los datos salen de la instancia de forma masiva, una entrada `acces
 
 ## Qué no se registra
 
-- **La renovación del token.** La aplicación web renueva su sesión de forma periódica, así que cada pestaña abierta añadiría entradas y ninguna significaría nada.
+- **La renovación del token.** La aplicación web renueva su sesión de forma periódica, así que cada pestaña abierta añadiría entradas y ninguna significaría nada. Lo mismo ocurre cuando una herramienta de IA renueva su conexión MCP cada hora; solo se registra un token de actualización reutilizado (`auth.mcp.replay_detected`).
 - **Las solicitudes rechazadas por un token de sesión caducado o no válido.** Ocurren cada vez que una sesión termina de forma natural.
 - **Las lecturas de feeds OData.** Excel y Power BI consultan el feed OData de una vista guardada de forma programada, así que cada actualización añadiría una entrada.
 - **Hojas de cálculo y presentaciones generadas en el navegador.** Las descargas de Excel y PowerPoint del inventario y de los informes se construyen con datos que la página ya ha cargado, así que son lecturas, no exportaciones desde el servidor.

@@ -18,6 +18,7 @@ from sqlalchemy import select
 
 from app.config import settings
 from app.models.architecture_decision import ArchitectureDecision
+from app.models.architecture_decision_link import ArchitectureDecisionLink
 from app.models.event import Event
 from app.models.mutation_batch import MutationBatch
 from app.services.extensions import adr_bridge as bridge_mod
@@ -150,6 +151,16 @@ class TestCreateDraft:
         assert out.linked_card_ids == (str(env["active"].id),)
         assert out.attributes == {}
         assert isinstance(out.created_at, str)
+        # SDK 1.17: a filed draft has no standing and is its chain's current row.
+        assert (
+            out.standing,
+            out.is_current,
+            out.decided_on,
+            out.effective_from,
+            out.valid_until,
+            out.recorded,
+            out.outcome,
+        ) == (None, True, None, None, None, False, None)
         row = (
             await db.execute(
                 select(ArchitectureDecision).where(ArchitectureDecision.id == uuid.UUID(out.id))
@@ -157,6 +168,20 @@ class TestCreateDraft:
         ).scalar_one()
         assert row.created_by is None
         assert row.context == "Two billing systems"
+
+    async def test_a_mention_of_an_existing_card_is_kept(self, db, env):
+        """The bridge is a system writer: a mentioned card must exist, nothing more."""
+        load_registry(grants=["core.adr.write"])
+        card_id = env["active"].id
+        mention = f'<span data-type="mention" data-kind="card" data-id="{card_id}">@x</span>'
+        out = await ExtensionDecisions(KEY).create_draft(title="Mentions", decision=mention)
+        stored = await db.get(ArchitectureDecision, uuid.UUID(out.id))
+        assert stored.decision == (
+            f'<span data-type="mention" data-kind="card" data-id="{card_id}"></span>'
+        )
+        unknown = f'<span data-type="mention" data-kind="card" data-id="{uuid.uuid4()}"></span>'
+        with pytest.raises(ExtensionDataError, match="Card not found"):
+            await ExtensionDecisions(KEY).create_draft(title="Unknown", decision=unknown)
 
     async def test_status_is_never_a_parameter(self, db, env):
         load_registry(grants=["core.adr.write"])
@@ -247,17 +272,82 @@ class TestCreateDraft:
         assert events[0].card_id is None
         assert events[0].data["adr_id"] == out.id
 
-    async def test_related_decisions_passthrough(self, db, env):
+    async def test_related_decisions_become_relates_links_tolerantly(self, db, env):
+        """Resolvable strings become ``relates`` links; dicts and unknown ids are
+        dropped without failing the filing (SDK callers written before the
+        decision register keep working)."""
+        load_registry(grants=["core.adr.write"])
+        first = ArchitectureDecision(reference_number="ADR-001", title="First")
+        second = ArchitectureDecision(reference_number="ADR-002", title="Second")
+        db.add_all([first, second])
+        await db.flush()
+        out = await ExtensionDecisions(KEY).create_draft(
+            title="Related",
+            related_decisions=[
+                {"type": "scenario", "id": "s1"},
+                "adr-001",
+                str(second.id),
+                str(uuid.uuid4()),
+                "ADR-404",
+            ],
+        )
+        links = (
+            await db.execute(
+                select(ArchitectureDecisionLink.target_id, ArchitectureDecisionLink.kind).where(
+                    ArchitectureDecisionLink.source_id == uuid.UUID(out.id)
+                )
+            )
+        ).all()
+        assert sorted(links, key=lambda r: str(r[0])) == sorted(
+            [(first.id, "relates"), (second.id, "relates")], key=lambda r: str(r[0])
+        )
+
+    async def test_only_unresolvable_related_decisions_file_no_link(self, db, env):
         load_registry(grants=["core.adr.write"])
         out = await ExtensionDecisions(KEY).create_draft(
-            title="Related", related_decisions=[{"type": "scenario", "id": "s1"}]
+            title="Related", related_decisions=[{"type": "scenario", "id": "s1"}, "ADR-404"]
         )
-        row = (
+        links = (
             await db.execute(
-                select(ArchitectureDecision).where(ArchitectureDecision.id == uuid.UUID(out.id))
+                select(ArchitectureDecisionLink).where(
+                    ArchitectureDecisionLink.source_id == uuid.UUID(out.id)
+                )
             )
-        ).scalar_one()
-        assert row.related_decisions == [{"type": "scenario", "id": "s1"}]
+        ).all()
+        assert links == []
+
+
+async def _inbound(db) -> MutationBatch:
+    """A stored batch, as an MCP call into an extension route opens one."""
+    from app.services import mutation_batch_service
+
+    row = await mutation_batch_service.create_batch(
+        db, tool_name="call_extension_write", actor=None, origin="mcp", dry_run=False
+    )
+    await db.flush()
+    return row
+
+
+async def _ext_batch(db) -> MutationBatch:
+    return (
+        await db.execute(select(MutationBatch).where(MutationBatch.tool_name == f"ext:{KEY}"))
+    ).scalar_one()
+
+
+class TestInboundBatch:
+    async def test_single_op_write_records_the_inbound_batch(self, db, env):
+        from app.services.event_bus import request_batch_id
+
+        load_registry(grants=["core.adr.write"])
+        inbound = await _inbound(db)
+        token = request_batch_id.set(inbound.id)
+        try:
+            out = await ExtensionDecisions(KEY).create_draft(title="Via MCP")
+        finally:
+            request_batch_id.reset(token)
+        summary = (await _ext_batch(db)).summary
+        assert summary["via_batch_id"] == str(inbound.id)
+        assert summary["decision_id"] == out.id
 
 
 class TestGet:
@@ -286,9 +376,148 @@ class TestGet:
         got = await ExtensionDecisions(KEY).get(str(row.id))
         assert got is not None and got.reference_number == "ADR-009"
 
+    async def test_standing_dates_and_recorded_come_from_the_register(self, db, env):
+        """SDK 1.17: ``get`` carries the register's standing for each revision."""
+        load_registry(grants=["core.adr.read"])
+        signed_on = datetime(2026, 1, 5, tzinfo=timezone.utc)
+        first = ArchitectureDecision(
+            reference_number="ADR-010",
+            title="Chain",
+            status="signed",
+            signed_at=signed_on,
+            decided_on=signed_on.date(),
+            effective_from=signed_on.date(),
+            valid_until=(NOW + timedelta(days=365)).date(),
+        )
+        db.add(first)
+        await db.flush()
+        second = ArchitectureDecision(
+            reference_number="ADR-010",
+            title="Chain",
+            status="signed",
+            revision_number=2,
+            parent_id=first.id,
+            decided_on=signed_on.date(),
+            effective_from=signed_on.date(),
+            recorded_at=signed_on,
+        )
+        draft = ArchitectureDecision(
+            reference_number="ADR-010",
+            title="Chain",
+            revision_number=3,
+            parent_id=None,
+        )
+        db.add(second)
+        await db.flush()
+        draft.parent_id = second.id
+        db.add(draft)
+        await db.flush()
+        bridge = ExtensionDecisions(KEY)
+
+        earlier = await bridge.get(str(first.id))
+        current = await bridge.get(str(second.id))
+        open_draft = await bridge.get(str(draft.id))
+
+        assert (earlier.standing, earlier.is_current, earlier.recorded) == (
+            "superseded",
+            False,
+            False,
+        )
+        assert (earlier.decided_on, earlier.effective_from, earlier.valid_until) == (
+            "2026-01-05",
+            "2026-01-05",
+            (NOW + timedelta(days=365)).date().isoformat(),
+        )
+        assert (current.standing, current.is_current, current.recorded) == (
+            "in_force",
+            True,
+            True,
+        )
+        assert current.valid_until is None
+        assert (open_draft.standing, open_draft.is_current) == (None, False)
+
+    async def test_the_review_outcome_is_carried(self, db, env):
+        """SDK 1.21: ``outcome`` names how a review ended; ``status`` stays draft."""
+        load_registry(grants=["core.adr.read"])
+        rows = {
+            kind: ArchitectureDecision(
+                reference_number=f"ADR-0{20 + n}", title=kind, status="draft", outcome=kind
+            )
+            for n, kind in enumerate(("changes_requested", "rejected", "withdrawn"))
+        }
+        db.add_all(rows.values())
+        await db.flush()
+        bridge = ExtensionDecisions(KEY)
+        for kind, row in rows.items():
+            got = await bridge.get(str(row.id))
+            assert (got.status, got.outcome) == ("draft", kind)
+
 
 class TestSessionDiscipline:
     def test_every_public_method_opens_its_own_short_session(self):
         src = Path(bridge_mod.__file__).read_text(encoding="utf-8")
         assert "async with async_session() as db" in src
         assert "Depends(" not in src
+
+
+class TestTimeline:
+    async def test_a_filed_draft_opens_its_timeline(self, db, env):
+        from app.models.document_history import DocumentHistoryEntry
+
+        load_registry(grants=["core.adr.write"])
+        out = await ExtensionDecisions(KEY).create_draft(title="Timeline")
+        rows = (
+            (
+                await db.execute(
+                    select(DocumentHistoryEntry).where(
+                        DocumentHistoryEntry.architecture_decision_id == uuid.UUID(out.id)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert [(r.kind, r.actor_id, r.actor_name, r.via) for r in rows] == [
+            ("created", None, None, "ext")
+        ]
+        # The ``created`` row carries the filed draft's content.
+        assert rows[0].content == {
+            "title": "Timeline",
+            "context": None,
+            "decision": None,
+            "consequences": None,
+            "alternatives_considered": None,
+            "decided_on": None,
+            "effective_from": None,
+            "valid_until": None,
+            "change_summary": None,
+            "decision_makers": [],
+            "participants": [],
+        }
+
+
+async def test_a_write_without_a_summary_commits_only_the_inbound_link(db):
+    """``summary`` is optional: a write that names none commits its batch with
+    just the inbound batch it was serving."""
+    from app.services import mutation_batch_service
+    from app.services.event_bus import request_batch_id
+
+    load_registry(grants=["core.adr.write"])
+    inbound = await mutation_batch_service.create_batch(
+        db, tool_name="call_extension_write", actor=None, origin="mcp", dry_run=False
+    )
+    await db.flush()
+
+    async def op(session):
+        return "done"
+
+    token = request_batch_id.set(inbound.id)
+    try:
+        assert await ExtensionDecisions(KEY)._write(op) == "done"
+    finally:
+        request_batch_id.reset(token)
+    batch = (
+        await db.execute(select(MutationBatch).where(MutationBatch.tool_name == f"ext:{KEY}"))
+    ).scalar_one()
+    assert batch.committed_at is not None
+    assert batch.summary == {"via_batch_id": str(inbound.id)}

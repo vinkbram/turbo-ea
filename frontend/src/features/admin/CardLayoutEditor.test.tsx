@@ -25,8 +25,8 @@ vi.mock("@/api/client", () => import("@/test/apiMock").then((m) => m.apiClientMo
 import { mockApi } from "@/test/apiMock";
 import { renderWithProviders } from "@/test/render";
 import { makeCardType, makeField, makeSection } from "@/test/fixtures/metamodel";
-import type { CardType, FieldDef, SectionConfig, SectionDef } from "@/types";
-import CardLayoutEditor from "./CardLayoutEditor";
+import type { CardType, FieldDef, RequiredBuiltin, SectionConfig, SectionDef } from "@/types";
+import CardLayoutEditor, { sectionDeleteBlock } from "./CardLayoutEditor";
 import { createTheme, hexToRgb } from "@mui/material/styles";
 import { brand } from "@/theme";
 import { FIELD_TYPE_COLORS } from "@/theme/tokens";
@@ -67,12 +67,14 @@ const EXTRA_SECTION = makeSection({
 
 // A saved order that predates `custom:1`, `tags` and `successors`, so the
 // editor has to append / inject them; `eol` hidden; `Extra` configured under
-// the legacy label key; a data-quality weight on Description.
+// the legacy label key; a data-quality weight on Description; two mandatory
+// built-in attributes (#1527), which no layout save may drop.
 const SAVED_CONFIG = {
   __order: ["description", "eol", "lifecycle", "custom:0", "hierarchy", "relations"],
   eol: { hidden: true },
   Extra: { defaultExpanded: false },
   __dataQuality: { description: 2 },
+  __required: ["description", "subtype"],
 } as unknown as Record<string, SectionConfig>;
 
 const TYPE: CardType = makeCardType({
@@ -110,10 +112,16 @@ interface Callbacks {
   openEditField: Mock<(si: number, fi: number) => void>;
   promptDeleteField: Mock<(si: number, fi: number) => void>;
   promptDeleteSection: Mock<(si: number) => void> | undefined;
+  openEditBuiltin: Mock<(attribute: RequiredBuiltin) => void> | undefined;
 }
 
 function setup(
-  overrides: { cardType?: CardType; calculatedFieldKeys?: string[]; promptDeleteSection?: false } = {},
+  overrides: {
+    cardType?: CardType;
+    calculatedFieldKeys?: string[];
+    promptDeleteSection?: false;
+    openEditBuiltin?: false;
+  } = {},
 ) {
   const cardType = overrides.cardType ?? TYPE;
   const cb: Callbacks = {
@@ -122,6 +130,8 @@ function setup(
     openEditField: vi.fn<(si: number, fi: number) => void>(),
     promptDeleteField: vi.fn<(si: number, fi: number) => void>(),
     promptDeleteSection: overrides.promptDeleteSection === false ? undefined : vi.fn<(si: number) => void>(),
+    openEditBuiltin:
+      overrides.openEditBuiltin === false ? undefined : vi.fn<(attribute: RequiredBuiltin) => void>(),
   };
   const element = (type: CardType) => (
     <CardLayoutEditor
@@ -131,6 +141,7 @@ function setup(
       openEditField={cb.openEditField}
       promptDeleteField={cb.promptDeleteField}
       promptDeleteSection={cb.promptDeleteSection}
+      openEditBuiltin={cb.openEditBuiltin}
       calculatedFieldKeys={overrides.calculatedFieldKeys ?? []}
     />
   );
@@ -294,7 +305,8 @@ describe("CardLayoutEditor — rendering", () => {
       } as unknown as Record<string, SectionConfig>,
     });
     setup({ cardType: stale });
-    expect(sectionHeaders()).toEqual(["Lifecycle", "Only", "Description", "Tags", "Relations"]);
+    // End of Life, absent from the stored order, is spliced in before Lifecycle.
+    expect(sectionHeaders()).toEqual(["End of Life", "Lifecycle", "Only", "Description", "Tags", "Relations"]);
   });
 
   it("appends lineage and tags when a saved order has no relations entry to anchor them on", () => {
@@ -305,7 +317,7 @@ describe("CardLayoutEditor — rendering", () => {
       section_config: { __order: ["custom:0", "description"] } as unknown as Record<string, SectionConfig>,
     });
     setup({ cardType: anchorless });
-    expect(sectionHeaders()).toEqual(["Only", "Description", "Lineage", "Tags"]);
+    expect(sectionHeaders()).toEqual(["Only", "Description", "End of Life", "Lineage", "Tags"]);
   });
 
   it("renders the Description section's protected built-ins plus its own fields", () => {
@@ -315,10 +327,13 @@ describe("CardLayoutEditor — rendering", () => {
     expect(within(description).getAllByText("Description", { selector: "p" }).length).toBeGreaterThan(1);
     expect(within(description).getByText("Alias")).toBeInTheDocument();
     expect(within(description).getByText("Code")).toBeInTheDocument();
-    // The built-ins carry no edit / delete affordance; the custom fields do.
+    // Name carries no edit / delete affordance; the custom fields do, and the
+    // built-in Description only its own edit (#1527).
     expect(within(fieldRoot("Alias")).getByRole("button", { name: "edit" })).toBeInTheDocument();
     const nameCard = within(description).getByText("Name").closest("div") as HTMLElement;
-    expect(within(nameCard).queryByRole("button", { name: "edit" })).not.toBeInTheDocument();
+    expect(within(nameCard).queryByRole("button")).not.toBeInTheDocument();
+    const descRow = within(description).getByTestId("builtin-attribute-description");
+    expect(within(descRow).getAllByRole("button")).toHaveLength(1);
   });
 
   it("lays a custom section out as columns and groups, with the empty group inviting a drop", () => {
@@ -436,6 +451,9 @@ describe("CardLayoutEditor — section switches", () => {
     await user.click(within(sectionRoot("Lifecycle")).getByRole("checkbox", { name: "Hidden from card detail" }));
     await waitFor(() => expect(onRefresh).toHaveBeenCalled());
     expect(lastPatch().section_config?.lifecycle).toEqual({ hidden: true });
+    // The type's other settings travel with it (#1527).
+    expect(lastPatch().section_config?.__required).toEqual(["description", "subtype"]);
+    expect(lastPatch().section_config?.__dataQuality).toEqual({ description: 2 });
   });
 
   it("a hidden section disables its collapse switch and can be shown again", async () => {
@@ -447,6 +465,162 @@ describe("CardLayoutEditor — section switches", () => {
     await user.click(hidden);
     await waitFor(() => expect(onRefresh).toHaveBeenCalled());
     expect(lastPatch().section_config?.eol).toEqual({ hidden: false });
+  });
+});
+
+describe("CardLayoutEditor — Hidden from filters (#1425)", () => {
+  const filtersSwitch = (label: string) =>
+    within(sectionRoot(label)).queryByRole("checkbox", { name: "Hidden from filters" });
+
+  it("writes hideInFilters onto the section in fields_schema, never into section_config", async () => {
+    const { user, onRefresh } = setup();
+    const sw = filtersSwitch("Details")!;
+    expect(sw).not.toBeChecked();
+    await user.click(sw);
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    const body = lastPatch();
+    expect(body.section_config).toBeUndefined();
+    expect(body.fields_schema).toEqual([
+      DESCRIPTION_SECTION,
+      { ...DETAILS_SECTION, hideInFilters: true },
+      EXTRA_SECTION,
+    ]);
+  });
+
+  it("removes the key when the section is shown in filters again", async () => {
+    const type = { ...TYPE, fields_schema: [DESCRIPTION_SECTION, DETAILS_SECTION, { ...EXTRA_SECTION, hideInFilters: true }] };
+    const { user, onRefresh } = setup({ cardType: type });
+    expect(filtersSwitch("Details")).not.toBeChecked();
+    const sw = filtersSwitch("Extra")!;
+    expect(sw).toBeChecked();
+    await user.click(sw);
+    await waitFor(() => expect(onRefresh).toHaveBeenCalled());
+    const schema = lastPatch().fields_schema!;
+    expect(schema[2]).toEqual(EXTRA_SECTION);
+    expect("hideInFilters" in schema[2]).toBe(false);
+    expect(lastPatch().section_config).toBeUndefined();
+  });
+
+  it("offers the switch on Description only once it holds fields, and on no built-in section", async () => {
+    const { user, onRefresh } = setup();
+    expect(filtersSwitch("Lifecycle")).not.toBeInTheDocument();
+    await user.click(filtersSwitch("Description")!);
+    await waitFor(() => expect(onRefresh).toHaveBeenCalled());
+    expect(lastPatch().fields_schema?.[0]).toEqual({ ...DESCRIPTION_SECTION, hideInFilters: true });
+  });
+
+  it("has no Description switch while the Description section holds no fields", () => {
+    setup({ cardType: { ...TYPE, fields_schema: [{ ...DESCRIPTION_SECTION, fields: [] }, DETAILS_SECTION, EXTRA_SECTION] } });
+    expect(filtersSwitch("Description")).not.toBeInTheDocument();
+    expect(filtersSwitch("Details")).toBeInTheDocument();
+  });
+
+  it("has no Description switch while the Description section holds no fields, even with a leftover flag", () => {
+    setup({
+      cardType: {
+        ...TYPE,
+        fields_schema: [{ ...DESCRIPTION_SECTION, fields: [], hideInFilters: true }, DETAILS_SECTION, EXTRA_SECTION],
+      },
+    });
+    expect(filtersSwitch("Description")).not.toBeInTheDocument();
+    expect(filtersSwitch("Details")).toBeInTheDocument();
+  });
+
+  it("has no Description switch when the type has no Description section", () => {
+    setup({ cardType: { ...TYPE, fields_schema: [DETAILS_SECTION, EXTRA_SECTION] } });
+    expect(filtersSwitch("Description")).not.toBeInTheDocument();
+    // The first entry of fields_schema is a custom section like any other.
+    expect(filtersSwitch("Details")).toBeInTheDocument();
+  });
+
+  it("shows the flag of a custom section that is the first entry of fields_schema, and clears it", async () => {
+    const { user, onRefresh } = setup({
+      cardType: { ...TYPE, fields_schema: [{ ...DETAILS_SECTION, hideInFilters: true }, EXTRA_SECTION] },
+    });
+    const sw = filtersSwitch("Details")!;
+    expect(sw).toBeChecked();
+    expect(filtersSwitch("Extra")).not.toBeChecked();
+    await user.click(sw);
+    await waitFor(() => expect(onRefresh).toHaveBeenCalled());
+    expect(lastPatch().fields_schema).toEqual([DETAILS_SECTION, EXTRA_SECTION]);
+  });
+
+  it("offers no switch on a section with nothing to filter on", () => {
+    const rating = makeField({ key: "rating", label: "Rating", type: "ext.plus.rating" });
+    setup({
+      cardType: {
+        ...TYPE,
+        fields_schema: [
+          { ...DESCRIPTION_SECTION, fields: [rating] },
+          DETAILS_SECTION,
+          { ...EXTRA_SECTION, fields: [makeField({ key: "stars", label: "Stars", type: "ext.plus.rating" })] },
+        ],
+      },
+    });
+    expect(filtersSwitch("Description")).not.toBeInTheDocument();
+    expect(filtersSwitch("Extra")).not.toBeInTheDocument();
+    expect(filtersSwitch("Details")).toBeInTheDocument();
+  });
+
+  it("offers no switch on a custom section without fields", () => {
+    setup({ cardType: { ...TYPE, fields_schema: [DESCRIPTION_SECTION, DETAILS_SECTION, { ...EXTRA_SECTION, fields: [] }] } });
+    expect(filtersSwitch("Extra")).not.toBeInTheDocument();
+    expect(filtersSwitch("Details")).toBeInTheDocument();
+  });
+
+  it("keeps the switch on a section with nothing to filter while its flag is set, so it can be cleared", async () => {
+    const stars = makeField({ key: "stars", label: "Stars", type: "ext.plus.rating" });
+    const extra = { ...EXTRA_SECTION, fields: [stars], hideInFilters: true };
+    const { user, onRefresh } = setup({ cardType: { ...TYPE, fields_schema: [DESCRIPTION_SECTION, DETAILS_SECTION, extra] } });
+    const sw = filtersSwitch("Extra")!;
+    expect(sw).toBeChecked();
+    await user.click(sw);
+    await waitFor(() => expect(onRefresh).toHaveBeenCalled());
+    expect("hideInFilters" in lastPatch().fields_schema![2]).toBe(false);
+  });
+});
+
+describe("CardLayoutEditor — End of Life follows the type's real state", () => {
+  const typeWith = (key: string, section_config: Record<string, unknown> = {}) =>
+    makeCardType({
+      key,
+      label: key,
+      fields_schema: [DESCRIPTION_SECTION],
+      section_config: section_config as Record<string, SectionConfig>,
+    });
+
+  it("reads hidden on a custom type that never stored a value, and shows it on request", async () => {
+    const custom = typeWith("Gadget");
+    mockApi.on("patch", "/metamodel/types/Gadget", (_p, body) => ({ ...custom, ...(body as object) }));
+    const { user, onRefresh } = setup({ cardType: custom });
+    const eol = sectionRoot("End of Life");
+    const hidden = within(eol).getByRole("checkbox", { name: "Hidden from card detail" });
+    expect(hidden).toBeChecked();
+    expect(within(eol).getByText(/also brings the type into End of Life reporting/)).toBeInTheDocument();
+    await user.click(hidden);
+    await waitFor(() => expect(onRefresh).toHaveBeenCalled());
+    expect(lastPatch().section_config?.eol).toEqual({ hidden: false });
+  });
+
+  it("reads visible on IT Component by default, and hides it explicitly", async () => {
+    const itc = typeWith("ITComponent", { eol: { defaultExpanded: false } });
+    mockApi.on("patch", "/metamodel/types/ITComponent", (_p, body) => ({ ...itc, ...(body as object) }));
+    const { user, onRefresh } = setup({ cardType: itc });
+    const hidden = within(sectionRoot("End of Life")).getByRole("checkbox", {
+      name: "Hidden from card detail",
+    });
+    expect(hidden).not.toBeChecked();
+    await user.click(hidden);
+    await waitFor(() => expect(onRefresh).toHaveBeenCalled());
+    expect(lastPatch().section_config?.eol).toEqual({ defaultExpanded: false, hidden: true });
+  });
+
+  it("puts the reporting note on the End of Life row only", () => {
+    setup({ cardType: typeWith("Gadget") });
+    expect(screen.getAllByText(/also brings the type into End of Life reporting/)).toHaveLength(1);
+    expect(
+      within(sectionRoot("Lifecycle")).queryByText(/End of Life reporting/),
+    ).not.toBeInTheDocument();
   });
 });
 
@@ -462,9 +636,14 @@ describe("CardLayoutEditor — expand and collapse", () => {
     expect(within(details).getByRole("button", { name: "expand_less" })).toBeInTheDocument();
   });
 
-  it("built-in sections other than Description cannot expand, and a hidden one loses its body", () => {
-    const { rerenderWith } = setup();
-    expect(within(sectionRoot("Lifecycle")).queryByRole("button", { name: /expand_/ })).not.toBeInTheDocument();
+  it("built-in sections other than Description and Lifecycle cannot expand, and a hidden one loses its body", async () => {
+    const { user, rerenderWith } = setup();
+    expect(within(sectionRoot("Tags")).queryByRole("button", { name: /expand_/ })).not.toBeInTheDocument();
+    // Lifecycle starts expanded on its built-in attribute row and folds away.
+    const lifecycle = sectionRoot("Lifecycle");
+    expect(within(lifecycle).getByTestId("builtin-attribute-lifecycle")).toBeInTheDocument();
+    await user.click(within(lifecycle).getByRole("button", { name: "expand_less" }));
+    expect(within(lifecycle).queryByTestId("builtin-attribute-lifecycle")).not.toBeInTheDocument();
     rerenderWith({
       ...TYPE,
       section_config: { ...SAVED_CONFIG, "custom:0": { hidden: true } },
@@ -506,8 +685,8 @@ describe("CardLayoutEditor — add and delete sections", () => {
       "custom:2",
     ]);
     expect(body.section_config?.eol).toEqual({ hidden: true });
-    // The input closes after the save.
-    expect(screen.queryByPlaceholderText("Section name")).not.toBeInTheDocument();
+    // The input closes once the save has answered, after the request.
+    await waitFor(() => expect(screen.queryByPlaceholderText("Section name")).not.toBeInTheDocument());
   });
 
   it("adds a section with the Add button, which stays disabled while the name is empty", async () => {
@@ -1164,5 +1343,211 @@ describe("CardLayoutEditor — one save at a time", () => {
     release();
     await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+});
+
+describe("CardLayoutEditor — what an active extension contributed cannot be deleted here", () => {
+  const OWNED = "Provided by an extension — disable the extension to remove it";
+  const HOLDS = "Holds a field an extension provides — move that field to another section first";
+  const CONTRIBUTED = makeSection({
+    section: "Contributed",
+    ext: "sample-ext",
+    ext_protected: true,
+    fields: [
+      makeField({ key: "rating", label: "Rating", type: "number", ext: "sample-ext", ext_protected: true }),
+    ],
+  });
+  // An admin section an active extension's field was moved into.
+  const HOLDER = makeSection({
+    section: "Holder",
+    fields: [
+      makeField({ key: "moved", label: "Moved", type: "text", ext: "sample-ext", ext_protected: true }),
+      makeField({ key: "own", label: "Own", type: "text" }),
+    ],
+  });
+  // What an uninstalled extension left behind: stamped, not protected.
+  const LEFTOVER = makeSection({
+    section: "Leftover",
+    ext: "gone-ext",
+    fields: [makeField({ key: "kept", label: "Kept", type: "text", ext: "gone-ext" })],
+  });
+  const EXT_TYPE: CardType = {
+    ...TYPE,
+    fields_schema: [DESCRIPTION_SECTION, DETAILS_SECTION, EXTRA_SECTION, CONTRIBUTED, HOLDER, LEFTOVER],
+    section_config: {} as Record<string, SectionConfig>,
+  };
+
+  it("locks the delete of a contributed section and says why", async () => {
+    setup({ cardType: EXT_TYPE });
+    const section = within(sectionRoot("Contributed"));
+    // The section's own delete and the one on its contributed field.
+    const locked = section.getAllByRole("button", { name: OWNED });
+    expect(locked).toHaveLength(2);
+    for (const button of locked) expect(button).toBeDisabled();
+    expect(section.queryByRole("button", { name: "Delete section" })).not.toBeInTheDocument();
+    expect(section.queryByRole("button", { name: HOLDS })).not.toBeInTheDocument();
+  });
+
+  it("asks to move the field out of an admin section that holds one", async () => {
+    setup({ cardType: EXT_TYPE });
+    const section = within(sectionRoot("Holder"));
+    expect(section.getByRole("button", { name: HOLDS })).toBeDisabled();
+    expect(section.getByRole("button", { name: OWNED })).toBeDisabled(); // the moved field
+    expect(section.queryByRole("button", { name: "Delete section" })).not.toBeInTheDocument();
+  });
+
+  it("keeps delete on an inactive extension's leftover and on admin sections", async () => {
+    const { user, promptDeleteSection, promptDeleteField } = setup({ cardType: EXT_TYPE });
+    await user.click(within(sectionRoot("Leftover")).getByRole("button", { name: "Delete section" }));
+    expect(promptDeleteSection).toHaveBeenCalledWith(5);
+    await user.click(within(fieldRoot("Kept")).getByRole("button", { name: "delete" }));
+    expect(promptDeleteField).toHaveBeenCalledWith(5, 0);
+    await user.click(within(sectionRoot("Extra")).getByRole("button", { name: "Delete section" }));
+    expect(promptDeleteSection).toHaveBeenLastCalledWith(2);
+    expect(promptDeleteSection).toHaveBeenCalledTimes(2);
+  });
+
+  it("locks the delete of a contributed field and keeps it on the admin's own", async () => {
+    const { user, promptDeleteField } = setup({ cardType: EXT_TYPE });
+    const moved = fieldRoot("Moved");
+    expect(within(moved).getByRole("button", { name: OWNED })).toBeDisabled();
+    expect(within(moved).queryByRole("button", { name: "delete" })).not.toBeInTheDocument();
+    await user.click(within(fieldRoot("Own")).getByRole("button", { name: "delete" }));
+    expect(promptDeleteField).toHaveBeenCalledTimes(1);
+    expect(promptDeleteField).toHaveBeenCalledWith(4, 1);
+  });
+
+  it("sectionDeleteBlock reads the transient flag, never the raw stamp", () => {
+    expect(sectionDeleteBlock(CONTRIBUTED)).toBe("owned");
+    expect(sectionDeleteBlock(HOLDER)).toBe("holds");
+    expect(sectionDeleteBlock({ ...CONTRIBUTED, fields: [] })).toBe("owned");
+    expect(sectionDeleteBlock(LEFTOVER)).toBeNull();
+    expect(sectionDeleteBlock(EXTRA_SECTION)).toBeNull();
+    expect(sectionDeleteBlock({ section: "No fields" } as SectionDef)).toBeNull();
+    expect(sectionDeleteBlock(null)).toBeNull();
+    expect(sectionDeleteBlock(undefined)).toBeNull();
+  });
+});
+
+/* ------------------------------------------------------------------------- */
+/*  Built-in attribute rows (#1527)                                           */
+/* ------------------------------------------------------------------------- */
+
+describe("CardLayoutEditor — built-in attribute rows", () => {
+  const row = (attribute: string) => screen.getByTestId(`builtin-attribute-${attribute}`);
+  /** The required dot is the only element before a row's label. */
+  const dotOf = (el: HTMLElement, label: string) =>
+    within(el).getByText(label, { selector: "p" }).previousElementSibling;
+  const withRequired = (required: string[], extra: Record<string, unknown> = {}): CardType => ({
+    ...TYPE,
+    section_config: { ...SAVED_CONFIG, __required: required, ...extra } as unknown as CardType["section_config"],
+  });
+
+  it("puts Description in the Description section, after Name, with the required dot and a text chip", () => {
+    setup();
+    const description = sectionRoot("Description");
+    const descRow = within(description).getByTestId("builtin-attribute-description");
+    expect(dotOf(descRow, "Description")).toHaveStyle({ backgroundColor: brand.primary });
+    expect(within(descRow).getByText("text")).toBeInTheDocument();
+    // Name, then Description, then the section's own fields.
+    const follows = (a: Element, b: Element) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(follows(within(description).getByText("Name"), descRow)).toBe(true);
+    expect(follows(descRow, within(description).getByText("Alias"))).toBe(true);
+  });
+
+  it("puts Lifecycle in the Lifecycle section with a date chip, dotted only when the type requires it", () => {
+    const { rerenderWith } = setup();
+    const lifeRow = within(sectionRoot("Lifecycle")).getByTestId("builtin-attribute-lifecycle");
+    expect(within(lifeRow).getByText("date")).toBeInTheDocument();
+    expect(dotOf(lifeRow, "Lifecycle")).toBeNull();
+    rerenderWith(withRequired(["lifecycle"]));
+    expect(dotOf(row("lifecycle"), "Lifecycle")).toHaveStyle({ backgroundColor: brand.primary });
+    expect(dotOf(row("description"), "Description")).toBeNull();
+  });
+
+  it("opens the drawer's dialog from each row's named edit button", async () => {
+    const { user, openEditBuiltin } = setup();
+    await user.click(screen.getByRole("button", { name: "Edit built-in attribute Description" }));
+    expect(openEditBuiltin).toHaveBeenLastCalledWith("description");
+    await user.click(screen.getByRole("button", { name: "Edit built-in attribute Lifecycle" }));
+    expect(openEditBuiltin).toHaveBeenLastCalledWith("lifecycle");
+    expect(openEditBuiltin).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows the edit button when it has keyboard focus, not only on hover", () => {
+    setup();
+    const edit = screen.getByRole("button", { name: "Edit built-in attribute Lifecycle" });
+    const actions = edit.closest(".field-actions") as HTMLElement;
+    expect(actions).toHaveStyle({ opacity: "0" });
+    // The row reveals its actions on hover and while focus is inside it.
+    const rule = Array.from(document.styleSheets)
+      .flatMap((sheet) => Array.from(sheet.cssRules))
+      .map((r) => r.cssText)
+      .find((text) => text.includes(":focus-within .field-actions"));
+    expect(rule).toMatch(/opacity:\s*1/);
+  });
+
+  it("keeps a hidden section's attribute row reachable, without the section's other fields", async () => {
+    const { user, openEditBuiltin } = setup({
+      cardType: withRequired(["description", "lifecycle"], {
+        description: { hidden: true },
+        lifecycle: { hidden: true },
+      }),
+    });
+    const description = sectionRoot("Description");
+    expect(within(description).getByTestId("builtin-attribute-description")).toBeInTheDocument();
+    expect(within(description).queryByText("Alias")).not.toBeInTheDocument();
+    expect(within(description).queryByText("Name")).not.toBeInTheDocument();
+    expect(within(sectionRoot("Lifecycle")).getByTestId("builtin-attribute-lifecycle")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Edit built-in attribute Lifecycle" }));
+    expect(openEditBuiltin).toHaveBeenCalledWith("lifecycle");
+  });
+
+  it("shows Name as a required text row, first in the Description section", () => {
+    setup();
+    const description = sectionRoot("Description");
+    const name = within(description).getByText("Name", { selector: "p" });
+    expect(name.previousElementSibling).toHaveStyle({ backgroundColor: brand.primary });
+    const nameRow = name.parentElement as HTMLElement;
+    expect(within(nameRow).getByText("text")).toBeInTheDocument();
+  });
+
+  it("folds the Description section away through its own chevron, like Lifecycle", async () => {
+    const { user } = setup();
+    const description = sectionRoot("Description");
+    expect(within(description).getByTestId("builtin-attribute-description")).toBeInTheDocument();
+    await user.click(within(description).getByRole("button", { name: "expand_less" }));
+    expect(within(description).queryByTestId("builtin-attribute-description")).not.toBeInTheDocument();
+    expect(within(description).queryByText("Name")).not.toBeInTheDocument();
+    await user.click(within(description).getByRole("button", { name: "expand_more" }));
+    expect(within(description).getByTestId("builtin-attribute-description")).toBeInTheDocument();
+  });
+
+  it("puts only the Lifecycle row in a hidden Lifecycle section, never the Description row", () => {
+    setup({ cardType: withRequired(["description", "lifecycle"], { lifecycle: { hidden: true } }) });
+    const lifecycle = sectionRoot("Lifecycle");
+    expect(within(lifecycle).getByTestId("builtin-attribute-lifecycle")).toBeInTheDocument();
+    expect(within(lifecycle).queryByTestId("builtin-attribute-description")).not.toBeInTheDocument();
+    expect(screen.getAllByTestId("builtin-attribute-description")).toHaveLength(1);
+  });
+
+  it("offers no edit button when the drawer passes no handler", () => {
+    setup({ openEditBuiltin: false });
+    expect(within(row("description")).queryByRole("button")).not.toBeInTheDocument();
+    expect(within(row("lifecycle")).queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("locks the edit buttons while a layout save is in flight", async () => {
+    let release: (v: unknown) => void = () => {};
+    mockApi.on("patch", PATCH_PATH, () => new Promise((resolve) => (release = resolve)));
+    const { user, onRefresh } = setup();
+    const edit = () => screen.getByRole("button", { name: "Edit built-in attribute Description" });
+    expect(edit()).toBeEnabled();
+    await user.click(within(sectionRoot("Tags")).getByRole("checkbox", { name: "Hidden from card detail" }));
+    await waitFor(() => expect(edit()).toBeDisabled());
+    expect(screen.getByRole("button", { name: "Edit built-in attribute Lifecycle" })).toBeDisabled();
+    release(TYPE);
+    await waitFor(() => expect(onRefresh).toHaveBeenCalled());
+    await waitFor(() => expect(edit()).toBeEnabled());
   });
 });

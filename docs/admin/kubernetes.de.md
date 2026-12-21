@@ -96,6 +96,7 @@ Die vollständige, kommentierte Liste steht in der [`values.yaml`](https://githu
 | `backend.persistence.*` | Das Volume `/app/data`: `size`, `storageClass` oder `existingClaim` für ein eigenes Volume. Bleibt bei `helm uninstall` erhalten. |
 | `backend.extraEnv` / `extraEnvFrom` | Jede Backend-Variable aus dem Compose-Setup — `SMTP_*`, `TURBO_EA_PROXY_AUTH_*`, `NVD_API_KEY`, `EXTENSION_*`. |
 | `ai.providerUrl` / `ai.model` | Externer LLM-Endpunkt für KI-Vorschläge. |
+| `customLanguages.catalogueUrl` | Die unter [Benutzerdefinierte Sprachen](custom-languages.md#installing-a-language-from-the-community-library) aufgeführte Community-Sprachbibliothek. `""` schaltet sie aus, etwa in einem Cluster ohne Internetzugang. |
 | `mcp.enabled` | Den MCP-Server unter `<publicUrl>/mcp` bereitstellen. |
 | `ingress.*` | Klasse, Annotationen, TLS. Hosts standardmäßig der Host von `publicUrl`, Pfad `/`. |
 | `frontend.replicaCount` / `nginx.replicaCount`, `autoscaling`, `pdb` | Skalierung der zustandslosen Schichten. |
@@ -141,6 +142,8 @@ Zwei Limits sind am Edge-nginx gesetzt, müssen aber **zusätzlich** am davorlie
 
 2 GB ist, was der Edge-nginx akzeptiert; ein Load Balancer oder eine WAF davor kann eine Anfrage niedriger begrenzen, und das Backend benötigt etwa das Doppelte der Bundle-Größe an Zwischenspeicher (der Upload wird nach `/tmp` geschrieben, dann nach `data/workspace_transfers/`). Testen Sie einen Import mit Ihrer tatsächlichen Bundle-Größe, bevor Sie sich darauf verlassen.
 
+Anfrage-Header sind ein drittes Limit. Turbo EA sendet Listen von Karten-IDs in der URL, sodass die längste Anfragezeile knapp unter 8 KB liegt, und ein Anmelde-Proxy fügt Cookies und Token-Header hinzu. Der Edge-nginx akzeptiert beides zusammen. Der Standard von ingress-nginx genügt, solange kein solcher Proxy beteiligt ist; setzen Sie dann `large-client-header-buffers: "4 16k"` in der ConfigMap des Controllers — es ist eine controllerweite Einstellung, keine Ingress-Annotation.
+
 Für TLS entweder ein cert-manager-`tls:`-Block am Ingress oder das verwaltete Zertifikat der Cloud (ACM, GKE ManagedCertificate) mit TLS am Load Balancer. Im Cluster ist der Verkehr zu nginx reines HTTP; ein `publicUrl` mit `https://` macht das Cookie `secure`.
 
 **Halten Sie den Ingress privat.** Turbo EA muss aus dem Internet nicht erreichbar sein (siehe [Erreichbarkeit im Netzwerk](../getting-started/setup.md)). Setzen Sie auf **EKS** `alb.ingress.kubernetes.io/scheme: internal`, wie es das AWS-Beispiel unten tut; der Controller platziert den ALB dann in den Subnetzen mit dem Tag `kubernetes.io/role/internal-elb`. Verwenden Sie auf **GKE** die Ingress-Klasse `gce-internal`, die einen internen Application Load Balancer aufbaut und ein Proxy-only-Subnetz in der Region benötigt. Legen Sie mit **AKS Application Routing** einen `NginxIngressController` an, dessen `loadBalancerAnnotations` `service.beta.kubernetes.io/azure-load-balancer-internal: "true"` setzen, und verweisen Sie den Ingress auf dessen Klasse. Die Benutzer erreichen den Hostnamen dann über Ihr VPN oder Ihr Zero-Trust-Zugangsgateway.
@@ -156,7 +159,7 @@ Migrationen laufen beim Start des neuen Backend-Pods, genau wie in Compose: *Rec
 
 ## Härtung
 
-Jeder Container läuft als uid 1000 mit schreibgeschütztem Root-Dateisystem, ohne Capabilities, ohne Privilegien-Eskalation und mit dem seccomp-Profil `RuntimeDefault`; das ServiceAccount-Token wird nicht eingehängt. Das erfüllt den Pod-Security-Standard *restricted* ohne weiteres Zutun. `networkPolicy.enabled: true` ergänzt Default-Deny-Richtlinien zwischen den Schichten (setzen Sie `networkPolicy.ingressController` auf das Namespace-Label Ihres Controllers); Egress-Regeln sind Opt-in, weil das Backend auch mit dem Extension Store, endoflife.date, der NVD, Ihrem SMTP-Server und Ihrem LLM-Endpunkt spricht. Admission-Controller, die Signaturen prüfen, können Images und Chart an die obige cosign-Identität binden.
+Jeder Container läuft als uid 1000 mit schreibgeschütztem Root-Dateisystem, ohne Capabilities, ohne Privilegien-Eskalation und mit dem seccomp-Profil `RuntimeDefault`; das ServiceAccount-Token wird nicht eingehängt. Das erfüllt den Pod-Security-Standard *restricted* ohne weiteres Zutun. `networkPolicy.enabled: true` ergänzt Default-Deny-Richtlinien zwischen den Schichten (setzen Sie `networkPolicy.ingressController` auf das Namespace-Label Ihres Controllers); Egress-Regeln sind Opt-in, weil das Backend auch mit dem Extension Store, endoflife.date, der NVD, der Community-Sprachbibliothek (raw.githubusercontent.com), Ihrem SMTP-Server und Ihrem LLM-Endpunkt spricht. Admission-Controller, die Signaturen prüfen, können Images und Chart an die obige cosign-Identität binden.
 
 ## AWS (EKS)
 
@@ -284,3 +287,4 @@ Azure Container Apps, Google Cloud Run und AWS ECS Fargate führen dieselben Ima
 | Workspace-Import scheitert bei wenigen Megabyte | Das Body-Limit des Ingress-Controllers, nicht das von nginx — siehe Tabelle unter *Ingress und TLS*. |
 | Echtzeit-Updates stoppen nach einem festen Intervall | Das Idle- oder Request-Timeout des Load Balancers schließt den Event-Stream; erhöhen Sie es laut derselben Tabelle. Der Browser verbindet sich neu, es geht nichts verloren, aber das Reconnect-Intervall wirkt wie eine Verzögerung. |
 | Erweiterungen verschwinden nach einem Neustart | `backend.persistence.enabled` ist `false` oder der PVC wurde gelöscht. |
+| Ein Inventar-Export schlägt mit *Bad Request* / *HTTP 400* fehl, oder der Netzwerk-Tab des Browsers zeigt `400 Request Header Or Cookie Too Large` oder `414` | Ein Proxy hat die Anfrage-Header abgelehnt: eine lange Liste von Karten-IDs in der URL plus die Cookies und Token-Header eines Anmelde-Proxys. Aktualisieren Sie auf 2.217.1 oder neuer, dessen Edge-nginx beides akzeptiert; kommt die Antwort vom Ingress-Controller, erhöhen Sie dessen Header-Puffer — siehe *Ingress und TLS*. |

@@ -41,6 +41,11 @@ services:
       DB_POOL_TIMEOUT: ${DB_POOL_TIMEOUT:-30}
       SECRET_KEY: ${SECRET_KEY:?SECRET_KEY must be set in .env}
       ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-1440}
+      # An AI tool's MCP connection renews itself while it is used at least once
+      # every MCP_SESSION_IDLE_DAYS, and ends MCP_SESSION_MAX_DAYS after its
+      # sign-in whatever the use (0 = no such end).
+      MCP_SESSION_IDLE_DAYS: ${MCP_SESSION_IDLE_DAYS:-30}
+      MCP_SESSION_MAX_DAYS: ${MCP_SESSION_MAX_DAYS:-180}
       ENVIRONMENT: ${ENVIRONMENT:-production}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:8920}
       RESET_DB: ${RESET_DB:-false}
@@ -58,7 +63,14 @@ services:
       AI_SEARCH_PROVIDER: ${AI_SEARCH_PROVIDER:-duckduckgo}
       AI_SEARCH_URL: ${AI_SEARCH_URL:-}
       AI_AUTO_CONFIGURE: ${AI_AUTO_CONFIGURE:-false}
+      # Community language library (Custom Languages); empty switches it off.
+      LANGUAGE_CATALOGUE_URL: ${LANGUAGE_CATALOGUE_URL-https://raw.githubusercontent.com/vincentmakes/turbo-ea-translations/main/index.json}
       NVD_API_KEY: ${NVD_API_KEY:-}
+      # Operator public keys (from `teax keygen`) trusted to sign self-built
+      # `local-*` extension bundles; empty means vendor-signed bundles only.
+      EXTENSION_LOCAL_PUBLIC_KEYS: ${EXTENSION_LOCAL_PUBLIC_KEYS:-}
+      # Community extension catalogue; empty switches it off.
+      EXTENSION_COMMUNITY_URL: ${EXTENSION_COMMUNITY_URL-https://raw.githubusercontent.com/vincentmakes/turbo-ea-community-extensions/dist/index.json}
       # Read the client address from the X-Real-IP header the edge nginx sets
       # (the security audit log and the sign-in rate limit key on it). Only
       # turn it off if something other than that nginx can reach the backend.
@@ -131,10 +143,12 @@ services:
     deploy:
       resources:
         limits:
-          memory: ${MCP_MEMORY_LIMIT:-256M}
+          memory: ${MCP_MEMORY_LIMIT:-768M}
     environment:
       TURBO_EA_URL: ${TURBO_EA_URL:-http://backend:8000}
-      TURBO_EA_PUBLIC_URL: ${TURBO_EA_PUBLIC_URL:-http://localhost:8920}
+      # Empty when unset, never a localhost default: the MCP server then builds
+      # the links it returns on the origin of MCP_PUBLIC_URL instead.
+      TURBO_EA_PUBLIC_URL: ${TURBO_EA_PUBLIC_URL:-}
       MCP_PORT: ${MCP_PORT:-8001}
       MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-http://localhost:8920/mcp}
       # Signs the OAuth client ids the MCP server registers, so a client that
@@ -145,6 +159,22 @@ services:
       # allowlist of public icon CDNs.
       MCP_LOGO_FETCH_ENABLED: ${MCP_LOGO_FETCH_ENABLED:-true}
       MCP_LOGO_FETCH_HOSTS: ${MCP_LOGO_FETCH_HOSTS:-}
+      # Opt-ins for the two removals the MCP server refuses by default:
+      # relation deletes through upsert_relations_bulk, and the operations an
+      # installed extension marks destructive (call_extension_write).
+      MCP_ALLOW_RELATION_DELETE: ${MCP_ALLOW_RELATION_DELETE:-false}
+      MCP_ALLOW_EXTENSION_DESTRUCTIVE: ${MCP_ALLOW_EXTENSION_DESTRUCTIVE:-false}
+      # Reading uploaded files (read_card_file, read_adr_file,
+      # get_document_image): the switch, the text one call may return, and
+      # the largest picture returned as an image.
+      MCP_FILE_CONTENT_ENABLED: ${MCP_FILE_CONTENT_ENABLED:-true}
+      MCP_MAX_FILE_CHARS_PER_CALL: ${MCP_MAX_FILE_CHARS_PER_CALL:-50000}
+      MCP_MAX_FILE_IMAGE_BYTES: ${MCP_MAX_FILE_IMAGE_BYTES:-3145728}
+      # Strings submit_translations may send to a custom language in one call.
+      MCP_MAX_TRANSLATIONS_PER_CALL: ${MCP_MAX_TRANSLATIONS_PER_CALL:-2000}
+      # Rows one PPM write tool (work packages, tasks, status reports, project
+      # risks, dependency links) may write in one call.
+      MCP_MAX_PPM_ROWS_PER_CALL: ${MCP_MAX_PPM_ROWS_PER_CALL:-200}
       # Extra Host names / browser origins the MCP endpoint accepts beyond the
       # two public URLs, and static OAuth redirect URIs. Empty = none.
       MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}

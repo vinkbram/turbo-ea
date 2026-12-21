@@ -71,6 +71,7 @@ def test_the_inverse_table():
         "card.updated": rs._plan_card_updated,
         "relation.created": rs._plan_relation_created,
         "relation.upserted": rs._plan_relation_created,
+        "relation.deleted": rs._plan_relation_deleted,
         "risk.added": rs._plan_risk_added,
         "risk.updated": rs._plan_risk_updated,
         "stakeholder.added": rs._plan_stakeholder_added,
@@ -92,11 +93,15 @@ def test_the_declined_and_dedupe_tables():
         "risk.removed": "A deleted risk cannot be rebuilt — no snapshot is recorded.",
         "diagram.updated": "The previous canvas is not snapshotted.",
         "diagram.deleted": "A deleted diagram cannot be rebuilt — no snapshot is recorded.",
+        "adr.comment_": "A posted comment has been read; delete it from the discussion.",
+        "soaw.comment_": "A posted comment has been read; delete it from the discussion.",
     }
+    assert rs._FAMILY_PREFIX_ENDINGS == (".", "_")
     assert rs._DEDUPE_KEYS == {
         "delete_risk": ("risk_id",),
         "restore_risk_fields": ("risk_id",),
         "delete_relation": ("relation_id",),
+        "recreate_relation": ("relation_id",),
         "delete_adr": ("adr_id",),
         "delete_diagram": ("diagram_id",),
         "delete_card": ("card_id",),
@@ -112,6 +117,7 @@ def test_the_applier_table_covers_every_planned_op():
         "archive_card",
         "restore_card_fields",
         "delete_relation",
+        "recreate_relation",
         "delete_risk",
         "unlink_risk_card",
         "restore_risk_fields",
@@ -130,6 +136,7 @@ def test_the_applier_table_covers_every_planned_op():
     assert rs._APPLIERS["archive_card"] is rs._apply_archive_card
     assert rs._APPLIERS["restore_card_fields"] is rs._apply_restore_card_fields
     assert rs._APPLIERS["delete_relation"] is rs._apply_delete_relation
+    assert rs._APPLIERS["recreate_relation"] is rs._apply_recreate_relation
     assert rs._APPLIERS["delete_risk"] is rs._apply_delete_risk
     assert rs._APPLIERS["unlink_risk_card"] is rs._apply_unlink_risk_card
     assert rs._APPLIERS["restore_risk_fields"] is rs._apply_restore_risk_fields
@@ -198,6 +205,45 @@ def test_card_updated_restores_every_old_value():
     }
     assert plan("card.updated", {"changes": None})["fields"] == {}
     assert plan("card.updated", None)["fields"] == {}
+
+
+PPM_ROLLUP_DECLINED = (
+    "card.updated is not reversed: the change was calculated from the project's "
+    "PPM work packages, tasks, budgets and costs, which a rollback leaves in "
+    "place; the card keeps following them."
+)
+
+
+def test_the_derived_card_update_sources():
+    assert rs._DERIVED_CARD_UPDATE_SOURCES == frozenset({"ppm_rollup", "ppm_cost_rollup"})
+    assert rs._DERIVED_CARD_UPDATE_REASON == PPM_ROLLUP_DECLINED
+
+
+@pytest.mark.parametrize("source", ["ppm_rollup", "ppm_cost_rollup"])
+def test_card_updated_by_a_ppm_rollup_is_declined(source):
+    # A rollback must not reset an Initiative's calculated fields while the
+    # PPM rows they were calculated from stay.
+    data = {
+        "id": "c-9",
+        "source": source,
+        "changes": {"attributes": {"old": {"costBudget": 1}, "new": {"costBudget": 2}}},
+    }
+    assert plan("card.updated", data) == unsupported("card.updated", PPM_ROLLUP_DECLINED)
+
+
+@pytest.mark.parametrize("source", ["survey", "ppm", "PPM_ROLLUP", "", None])
+def test_card_updated_from_any_other_source_is_still_reversed(source):
+    data = {
+        "id": "c-9",
+        "source": source,
+        "changes": {"attributes": {"old": {"costBudget": 1}, "new": {"costBudget": 2}}},
+    }
+    assert plan("card.updated", data) == {
+        "event_id": str(EID),
+        "op": "restore_card_fields",
+        "card_id": "c-9",
+        "fields": {"attributes": {"costBudget": 1}},
+    }
 
 
 @pytest.mark.parametrize("event_type", ["relation.created", "relation.upserted"])
@@ -339,6 +385,11 @@ def test_adr_created():
     }
     assert plan("adr.created", {"id": "a-2"})["adr_id"] == "a-2"
     assert plan("adr.created", {"id": "a-2"})["detail"] == ""
+    # A revision is named from Rev 2 on, but never without its reference.
+    assert plan("adr.created", {"id": "a-3", "reference_number": "ADR-7", "revision_number": 2})[
+        "detail"
+    ] == ("ADR-7 · Rev 2")
+    assert plan("adr.created", {"id": "a-3", "revision_number": 2})["detail"] == ""
     assert plan("adr.created", {}) == unsupported(
         "adr.created", "adr.created carries no decision id"
     )
@@ -398,6 +449,9 @@ def test_todos_that_are_not_the_extensions_to_take_back():
     )
 
 
+COMMENT_READ = "A posted comment has been read; delete it from the discussion."
+
+
 @pytest.mark.parametrize(
     "event_type, reason",
     [
@@ -409,6 +463,10 @@ def test_todos_that_are_not_the_extensions_to_take_back():
             "diagram.deleted",
             "A deleted diagram cannot be rebuilt — no snapshot is recorded.",
         ),
+        ("adr.comment_added", COMMENT_READ),
+        ("adr.comment_edited", COMMENT_READ),
+        ("soaw.comment_added", COMMENT_READ),
+        ("soaw.comment_deleted", COMMENT_READ),
     ],
 )
 def test_declined_families(event_type, reason):
@@ -418,11 +476,22 @@ def test_declined_families(event_type, reason):
 
 
 @pytest.mark.parametrize(
-    "event_type", ["risk.removed_later", "todo", "notification", "comment.added"]
+    "event_type",
+    [
+        "risk.removed_later",
+        "todo",
+        "notification",
+        "comment.added",
+        "adr.comment",
+        "adr.commented",
+        "soaw.comment",
+        "adr.signed",
+        "soaw.rejected",
+    ],
 )
 def test_anything_else_is_unsupported_generically(event_type):
-    """A decline without a trailing dot matches its own name only; a family
-    prefix needs the dot."""
+    """A decline without a trailing dot or underscore matches its own name
+    only; a family prefix needs one."""
     assert plan(event_type, {}) == unsupported(event_type, f"{event_type} {GENERIC}")
 
 
@@ -500,6 +569,8 @@ def test_each_dedupe_key(event_type, data, key):
         ("adr.created", {"adr_id": "a", "id": "x"}, CID, ("adr", "a")),
         ("adr.signed", {"id": "x"}, CID, ("adr", "x")),
         ("adr.signed", {}, CID, None),
+        ("adr.linked", {"adr_id": "a", "title": "T"}, CID, ("adr", "a")),
+        ("soaw.signed", {"id": "s"}, None, None),
         ("diagram.created", {"id": "d-1", "card_ids": ["c"]}, None, ("diagram", "d-1")),
         ("diagram.updated", {"id": "d-1"}, None, ("diagram", "d-1")),
         ("diagram.deleted", {}, None, None),

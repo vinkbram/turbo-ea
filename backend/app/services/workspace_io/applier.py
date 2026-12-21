@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import functools
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import timezone
 from typing import Any
 
 from sqlalchemy import exists, or_, select
@@ -34,8 +36,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.permissions import (
     migrate_legacy_app_permissions,
     strip_legacy_card_permissions,
+    with_legacy_cost_grant,
 )
 from app.models.app_settings import AppSettings
+from app.models.architecture_decision import ArchitectureDecision
+from app.models.architecture_decision_link import ArchitectureDecisionLink
 from app.models.bookmark import Bookmark, bookmark_shares
 from app.models.card import Card
 from app.models.card_type import CardType
@@ -48,19 +53,26 @@ from app.models.role import Role
 from app.models.stakeholder_role_definition import StakeholderRoleDefinition
 from app.models.tag import CardTag, Tag, TagGroup
 from app.models.user import User
-from app.services import card_reference, card_type_categories
+from app.services import (
+    approval_gate,
+    archimate,
+    card_reference,
+    card_type_categories,
+    decision_links_legacy,
+)
 from app.services.card_resolver import CardResolver
-from app.services.email_backends.runtime import apply_email_settings_to_runtime
+from app.services.lifecycle import normalize_relation_lifecycle
+from app.services.principle_service import ensure_principle_references
 from app.services.relation_orientation import oriented
+from app.services.workspace_io import append_only as ao
 from app.services.workspace_io import exporter as exp
 from app.services.workspace_io import remap as rm
 from app.services.workspace_io import schema
 from app.services.workspace_io.bundle import WorkspaceBundle, from_cell
-from app.services.workspace_io.entities import apply_entity_section
+from app.services.workspace_io.entities import _nullable, apply_entity_section
 from app.services.workspace_io.secrets import (
-    EMAIL_SECRET_PATHS,
     GENERAL_SECRET_PATHS,
-    strip_secrets,
+    portable_general_settings,
 )
 from app.services.workspace_io.sections import (
     ENTITY_SECTIONS,
@@ -73,6 +85,23 @@ from app.services.workspace_io.sections import (
 # ``member`` so an export from a customised role set can't grant elevated
 # access on the target.
 _SAFE_SYNTHETIC_ROLE = "member"
+
+
+@dataclass(frozen=True)
+class PendingCardEvent:
+    """A ``card.created`` event the Cards pass holds until the run stands."""
+
+    event_type: str
+    data: dict[str, Any]
+    card_id: uuid.UUID
+    user_id: uuid.UUID
+
+    async def publish(self, db: AsyncSession) -> None:
+        from app.services.event_bus import event_bus
+
+        await event_bus.publish(
+            self.event_type, self.data, db=db, card_id=self.card_id, user_id=self.user_id
+        )
 
 
 @dataclass
@@ -94,6 +123,12 @@ class SectionResult:
     # How many of ``errors`` are reference notes (a diagram card the name
     # fallback could not place). Capped so they cannot crowd out a row failure.
     reference_notes: int = field(default=0, repr=False)
+    # Things the admin should act on that are neither a skip nor an error,
+    # keyed like ``skip_reasons`` (e.g. {"users_deactivated": 3}, #1435).
+    notes: dict[str, int] = field(default_factory=dict)
+
+    def note(self, key: str, n: int = 1) -> None:
+        self.notes[key] = self.notes.get(key, 0) + n
 
     def skip(self, reason: str = "already_present") -> None:
         self.skipped += 1
@@ -125,6 +160,7 @@ class SectionResult:
             "errors_total": len(self.errors),
             "skip_reasons": dict(self.skip_reasons),
             "references": dict(self.references),
+            "notes": dict(self.notes),
         }
 
 
@@ -132,6 +168,17 @@ class SectionResult:
 class ApplyResult:
     dry_run: bool
     sections: list[SectionResult] = field(default_factory=list)
+    # Extensions the imported workspace uses (an ``ext`` stamp on a card
+    # type's section, field or subtype) that are not installed here, sorted.
+    # A workspace bundle carries what an extension added — fields, values,
+    # calculations — but never the install itself, so the admin is told what
+    # to install again (#1515). Filled for a whole-workspace import only.
+    missing_extensions: list[str] = field(default_factory=list)
+    # Rows an append-only run (a community content pack) may not create: each
+    # would attach to something the run did not create, or sits on a sheet
+    # the rule refuses. Filled only under ``append_only``; the caller's
+    # ``check`` refuses the run when it is not empty.
+    append_only_problems: list[str] = field(default_factory=list)
 
     @property
     def total_failed(self) -> int:
@@ -142,9 +189,10 @@ class ApplyResult:
         return sum(s.conflict for s in self.sections)
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "dry_run": self.dry_run,
             "sections": [s.as_dict() for s in self.sections],
+            "missing_extensions": list(self.missing_extensions),
             "totals": {
                 "created": sum(s.created for s in self.sections),
                 "updated": sum(s.updated for s in self.sections),
@@ -153,6 +201,9 @@ class ApplyResult:
                 "failed": self.total_failed,
             },
         }
+        if self.append_only_problems:
+            out["append_only_problems"] = list(self.append_only_problems[:50])
+        return out
 
 
 def _coerce(row: dict[str, Any], columns: tuple[str, ...], json_cols: frozenset[str]) -> dict:
@@ -195,11 +246,47 @@ def _update_if_changed(current: Any, data: dict[str, Any], cols, sr: SectionResu
 
 
 async def apply_bundle(db: AsyncSession, bundle: WorkspaceBundle, user: User) -> ApplyResult:
-    return await _run(db, bundle, user, dry_run=False)
+    missing = await missing_extensions(db, bundle)
+    result = await _run(db, bundle, user, dry_run=False)
+    result.missing_extensions = missing
+    return result
 
 
 async def diff_bundle(db: AsyncSession, bundle: WorkspaceBundle, user: User) -> ApplyResult:
-    return await _run(db, bundle, user, dry_run=True)
+    missing = await missing_extensions(db, bundle)
+    result = await _run(db, bundle, user, dry_run=True)
+    result.missing_extensions = missing
+    return result
+
+
+async def missing_extensions(db: AsyncSession, bundle: WorkspaceBundle) -> list[str]:
+    """The extension keys the bundle's card types are stamped with that have
+    no install on this instance (no ``extensions`` row other than
+    ``removed``; a disabled or failed install still counts), sorted.
+
+    Only the whole-workspace import asks: a content pack's own stamps name the
+    extension being installed, so :func:`apply_selected` never reports them.
+    A cell that does not parse names nothing here — the card-types pass
+    reports it.
+    """
+    from app.models.extension import Extension
+    from app.services.extensions.contribution_guard import stamps_in
+
+    used: set[str] = set()
+    for row in bundle.rows(schema.SHEET_CARD_TYPES):
+        try:
+            data = _coerce(row, ("fields_schema", "subtypes"), exp.CARD_TYPE_JSON)
+        except ValueError:
+            continue
+        used |= stamps_in(data.get("fields_schema"), data.get("subtypes"))
+    if not used:
+        return []
+    # Every live install, not only the used keys: the table holds a handful of
+    # rows, and the set difference below is what keeps the answer to ``used``.
+    installed = set(
+        (await db.execute(select(Extension.key).where(Extension.status != "removed"))).scalars()
+    )
+    return sorted(used - installed)
 
 
 async def apply_selected(
@@ -209,6 +296,8 @@ async def apply_selected(
     *,
     sheets: set[str],
     dry_run: bool,
+    check: Callable[[ApplyResult], None] | None = None,
+    append_only: bool = False,
 ) -> ApplyResult:
     """Run the apply engine over a subset of sheets.
 
@@ -216,8 +305,24 @@ async def apply_selected(
     Store's content packs) that reuse the idempotent upsert engine —
     built-in protection, topo-sorted cards, dry-run via savepoint — over an in-memory
     :class:`WorkspaceBundle` carrying only the listed sheets.
+
+    ``check`` sees the result once every section has run and before anything
+    commits; raising from it aborts the run. In a dry run the savepoint is
+    rolled back as always; in a real apply nothing is committed and the
+    caller rolls the transaction back (a community content pack's append-only
+    rule uses this, so it holds at the real apply too).
+
+    ``append_only`` holds every row the run creates to what the same run
+    created (:mod:`workspace_io.append_only`), refuses every sheet that does
+    not report what it attaches to, and clamps the columns whose effect
+    reaches beyond the row. What breaks the rule lands in
+    ``result.append_only_problems`` for ``check`` to refuse, so it needs one.
     """
-    return await _run(db, bundle, user, dry_run=dry_run, sheets=sheets)
+    if append_only and check is None:
+        raise ValueError("an append-only run needs a check that refuses its problems")
+    return await _run(
+        db, bundle, user, dry_run=dry_run, sheets=sheets, check=check, append_only=append_only
+    )
 
 
 async def _run(
@@ -227,6 +332,24 @@ async def _run(
     *,
     dry_run: bool,
     sheets: set[str] | None = None,
+    check: Callable[[ApplyResult], None] | None = None,
+    append_only: bool = False,
+) -> ApplyResult:
+    with ao.append_only_run(append_only) as ledger:
+        return await _run_sections(
+            db, bundle, user, dry_run=dry_run, sheets=sheets, check=check, ledger=ledger
+        )
+
+
+async def _run_sections(
+    db: AsyncSession,
+    bundle: WorkspaceBundle,
+    user: User,
+    *,
+    dry_run: bool,
+    sheets: set[str] | None,
+    check: Callable[[ApplyResult], None] | None,
+    ledger: ao.AppendOnlyLedger | None,
 ) -> ApplyResult:
     result = ApplyResult(dry_run=dry_run)
 
@@ -239,12 +362,26 @@ async def _run(
     root = await db.begin_nested() if dry_run else None
 
     def _wanted(sheet: str) -> bool:
-        return sheets is None or sheet in sheets
+        if not (sheets is None or sheet in sheets):
+            return False
+        if ledger is not None and sheet not in ao.APPEND_ONLY_SECTIONS:
+            # Refused by default: a sheet whose applier does not report what
+            # its rows attach to never runs append-only. One with no rows is
+            # simply skipped.
+            if bundle.rows(sheet):
+                ledger.refuse_sheet(sheet)
+            return False
+        return True
 
     # Source-instance id → target id for every card, relation and tag the core
     # passes create or match, so the entity sections can translate the ids
     # their blobs hold (#1246).
     id_map = rm.IdMap()
+    # Card events wait until every section has run and ``check`` passed: the
+    # event bus hands a message to its live subscribers (browsers, extension
+    # handlers) at publish time, so an event published mid-run would announce
+    # a card that a refused apply then rolls back.
+    pending_events: list[PendingCardEvent] = []
 
     sections = [
         # Categories first: the card types name them, and a built-in one on the
@@ -259,9 +396,9 @@ async def _run(
         ),
         (schema.SHEET_TAG_GROUPS, _apply_tag_groups),
         (schema.SHEET_TAGS, functools.partial(_apply_tags, id_map=id_map)),
-        (schema.SHEET_USERS, _apply_users),
+        (schema.SHEET_USERS, functools.partial(_apply_users, id_map=id_map)),
         (schema.SHEET_SETTINGS, _apply_settings),
-        (schema.SHEET_CARDS, _make_cards_applier(user, id_map)),
+        (schema.SHEET_CARDS, _make_cards_applier(user, id_map, pending_events)),
         (schema.SHEET_CARD_TAGS, functools.partial(_apply_card_tags, id_map=id_map)),
         (schema.SHEET_RELATIONS, functools.partial(_apply_relations, id_map=id_map)),
     ]
@@ -273,6 +410,9 @@ async def _run(
             sr = SectionResult(sheet=sheet)
             result.sections.append(sr)
             await applier(db, bundle, sr, dry_run)
+        # The Principles sheet does not carry the source's references (each
+        # instance numbers its own), so number whatever that section created.
+        await ensure_principle_references(db)
 
         # --- Generic entity sections (module + card-context tables) -----
         # Built after the cards pass so every card FK resolves. Cards never
@@ -288,10 +428,21 @@ async def _run(
             remap_ctx = await _load_remap_context(
                 db, bundle, id_map, ent_resolver, wanted_entity_sections
             )
+        # An older bundle's decisions carry ``related_decisions``: note which
+        # decisions exist before the entity pass, so only the ones it creates
+        # are given their links and dates afterwards.
+        adr_ids_before = await _legacy_adr_baseline(db, bundle) if _wanted(SHEET_ADRS) else None
+        # Rows matched by natural key (and refused rows), by sheet, for the
+        # sections below them.
+        matched: dict[str, dict] = {}
         for ent in wanted_entity_sections:
             sr = SectionResult(sheet=ent.sheet)
             result.sections.append(sr)
-            await apply_entity_section(db, ent, bundle, sr, ent_resolver, email_to_id, remap_ctx)
+            await apply_entity_section(
+                db, ent, bundle, sr, ent_resolver, email_to_id, remap_ctx, matched
+            )
+        if adr_ids_before is not None:
+            await _apply_legacy_decisions(db, bundle, result, adr_ids_before)
 
         if _wanted(SHEET_DIAGRAM_CARDS):
             sr = SectionResult(sheet=SHEET_DIAGRAM_CARDS)
@@ -325,6 +476,13 @@ async def _run(
             schema.SHEET_CALCULATIONS,
         }:
             await _finalize_cards(db)
+        if ledger is not None:
+            result.append_only_problems = list(ledger.problems)
+        if check is not None:
+            check(result)
+        if not dry_run:
+            for event in pending_events:
+                await event.publish(db)
     finally:
         if root is not None:
             await root.rollback()
@@ -340,6 +498,85 @@ async def _run(
         PermissionService.invalidate_srd_cache()
         PermissionService.invalidate_type_permission_cache()
     return result
+
+
+SHEET_ADRS = "Adrs"
+SHEET_ADR_LINKS = "AdrLinks"
+
+
+async def _legacy_adr_baseline(db: AsyncSession, bundle: WorkspaceBundle) -> set[uuid.UUID] | None:
+    """The decision ids already on this instance, when ``bundle`` is an older
+    one whose ``Adrs`` sheet still carries ``related_decisions``; else ``None``."""
+    rows = bundle.rows(SHEET_ADRS)
+    if not any(decision_links_legacy.LEGACY_COLUMN in row for row in rows):
+        return None
+    return set((await db.execute(select(ArchitectureDecision.id))).scalars().all())
+
+
+async def _apply_legacy_decisions(
+    db: AsyncSession,
+    bundle: WorkspaceBundle,
+    result: ApplyResult,
+    ids_before: set[uuid.UUID],
+) -> None:
+    """Bring the decisions an older bundle just created up to the register.
+
+    Each ``related_decisions`` entry that names a decision of the bundle
+    becomes a ``relates`` link (``decision_links_legacy.plan_bundle_links``:
+    self links, missing targets and pairs already linked are skipped), counted
+    as created on the ``AdrLinks`` section; and a signed decision's empty
+    ``decided_on`` / ``effective_from`` take the UTC date of ``signed_at``, as
+    migration 167 did for the decisions already stored (not counted: those
+    rows are counted as created by the ``Adrs`` section). Only decisions this
+    import created are touched, so a re-import changes nothing. Runs in the
+    dry run too: the preview's savepoint rolls it back.
+    """
+    present = set((await db.execute(select(ArchitectureDecision.id))).scalars().all())
+    created = present - ids_before
+    if not created:
+        return
+    existing = (
+        await db.execute(
+            select(ArchitectureDecisionLink.source_id, ArchitectureDecisionLink.target_id).where(
+                ArchitectureDecisionLink.source_id.in_(created)
+            )
+        )
+    ).all()
+    pairs = decision_links_legacy.plan_bundle_links(
+        bundle.rows(SHEET_ADRS),
+        created_ids=created,
+        present_ids=present,
+        existing_pairs=[(row[0], row[1]) for row in existing],
+    )
+    if pairs:
+        sr = next((s for s in result.sections if s.sheet == SHEET_ADR_LINKS), None)
+        if sr is None:
+            sr = SectionResult(sheet=SHEET_ADR_LINKS)
+            result.sections.append(sr)
+        for source, target in pairs:
+            db.add(ArchitectureDecisionLink(source_id=source, target_id=target, kind="relates"))
+            sr.created += 1
+
+    signed = (
+        (
+            await db.execute(
+                select(ArchitectureDecision).where(
+                    ArchitectureDecision.id.in_(created),
+                    ArchitectureDecision.status == "signed",
+                    ArchitectureDecision.signed_at.is_not(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for adr in signed:
+        signed_on = adr.signed_at.astimezone(timezone.utc).date()
+        if adr.decided_on is None:
+            adr.decided_on = signed_on
+        if adr.effective_from is None:
+            adr.effective_from = signed_on
+    await db.flush()
 
 
 async def _load_entity_context(db) -> tuple[CardResolver, dict[str, uuid.UUID]]:
@@ -438,6 +675,20 @@ async def _load_remap_context(
             rm.TAGS,
             lambda row: tag_index.get((row.get("group_name"), row.get("name"))),
         )
+
+    # A selective run that did not apply the Users sheet still maps the users
+    # the target already has, by e-mail.
+    user_ids = {
+        email.lower(): uid
+        for email, uid in (await db.execute(select(User.email, User.id))).all()
+        if email
+    }
+    rm.backfill(
+        bundle.rows(schema.SHEET_USERS),
+        id_map,
+        rm.USERS,
+        lambda row: user_ids.get(str(row.get("email") or "").strip().lower()),
+    )
 
     ctx.legacy = not rm.bundle_carries_source_ids(card_rows)
     if ctx.legacy and "ProcessElements" in sheets:
@@ -588,6 +839,15 @@ async def _apply_bookmark_shares(
 
 async def _apply_card_types(db, bundle: WorkspaceBundle, sr: SectionResult, dry_run: bool) -> None:
     existing = {ct.key: ct for ct in (await db.execute(select(CardType))).scalars().all()}
+    # A row replaces fields_schema / subtypes / section_config whole. What an
+    # active extension contributed to a type on THIS instance is kept, by the
+    # same guard a metamodel save runs — before the comparison, so a re-import
+    # is a no-op and the preview shows exactly what the apply writes.
+    from app.services.extensions import contribution_guard
+    from app.services.extensions.registry import extension_registry
+
+    await extension_registry.refresh_from_db(db)
+    active_keys = contribution_guard.active_extension_keys()
     for row in bundle.rows(schema.SHEET_CARD_TYPES):
         data = _coerce(row, exp.CARD_TYPE_COLUMNS, exp.CARD_TYPE_JSON)
         # NOT NULL JSONB columns: a hand-authored content pack may declare the
@@ -602,11 +862,61 @@ async def _apply_card_types(db, bundle: WorkspaceBundle, sr: SectionResult, dry_
             sr.failed += 1
             continue
         current = existing.get(key)
+        # A bundle without the ``archimate_element`` column predates the
+        # ArchiMate mapping: it has nothing to say about a subtype's element
+        # either, so keep what the stored subtypes carry (matched by key)
+        # rather than letting the whole-list replace drop it.
+        if (
+            "archimate_element" not in data
+            and current is not None
+            and isinstance(data.get("subtypes"), list)
+        ):
+            stored_elements = {
+                st.get("key"): st.get("archimate_element")
+                for st in current.subtypes or []
+                if isinstance(st, dict) and st.get("archimate_element")
+            }
+            data["subtypes"] = [
+                {**st, "archimate_element": stored_elements[st.get("key")]}
+                if isinstance(st, dict)
+                and "archimate_element" not in st
+                and st.get("key") in stored_elements
+                else st
+                for st in data["subtypes"]
+            ]
+        # An element id outside the vocabulary (a hand-built sheet) would fail
+        # the flush on the String(60) column: leave the stored value alone.
+        element = data.get("archimate_element")
+        if element and element not in archimate.ARCHIMATE_ELEMENTS:
+            data.pop("archimate_element")
+            sr.errors.append(f"card type {key!r}: unknown ArchiMate element {element!r} ignored")
+        # The approval requirements (#1494) come from a spreadsheet: a whole
+        # number may read back as 70.0, a blank switch must not write NULL into
+        # the NOT NULL column, and a value the columns cannot hold is dropped
+        # with a line in the report (the stored value stays).
+        sr.errors.extend(
+            f"card type {key!r}: {message}" for message in approval_gate.clean_policy_row(data)
+        )
+        # A type new here is guarded too, against nothing stored: the same
+        # stamp rule as for a type this instance has (no forged stamps of an
+        # extension installed here), and no transient read flags written.
+        contribution_guard.guard_card_type_row(
+            data,
+            stored_schema=None if current is None else current.fields_schema,
+            stored_subtypes=None if current is None else current.subtypes,
+            stored_config=None if current is None else current.section_config,
+            active_keys=active_keys,
+            mode="import",
+            installed=contribution_guard.installed_contributions(str(key)),
+        )
+        ao.clamp(schema.SHEET_CARD_TYPES, data, created=current is None)
         if current is None:
             ct = CardType(**{k: v for k, v in data.items()})
             db.add(ct)
             existing[key] = ct
             sr.created += 1
+            if (ledger := ao.ledger()) is not None:
+                ledger.record(ao.CARD_TYPE, key)
         else:
             # Never flip a built-in type's identity; merge mutable schema only.
             # (The row was matched by key, so the key itself never differs.)
@@ -617,6 +927,13 @@ async def _apply_card_types(db, bundle: WorkspaceBundle, sr: SectionResult, dry_
     # no CardTypeCategories sheet) still names its layers: adopt any the
     # registry lacks, so the type editor never refuses to save such a type.
     await card_type_categories.ensure_categories(db, (ct.category for ct in existing.values()))
+    if not dry_run:
+        # Fallback only: the guard above already kept every active
+        # contribution of the types this instance had, so this finds nothing
+        # to do unless a contribution was missing before the import.
+        from app.services.extensions.field_contributions import heal_contributions
+
+        await heal_contributions(db)
 
 
 # The one column of a built-in category a bundle may change: its place in the
@@ -654,6 +971,7 @@ async def _apply_card_type_categories(
         if data.get("translations") is None and "translations" in data:
             data["translations"] = {}
         current = existing.get(key)
+        ao.clamp(schema.SHEET_CARD_TYPE_CATEGORIES, data, created=current is None)
         if current is None:
             fresh = {k: v for k, v in data.items() if v is not None}
             fresh.setdefault("label", key)
@@ -695,11 +1013,27 @@ async def _apply_relation_types(
     # what the API (metamodel.py) and the platform-migration importer accept.
     for row in bundle.rows(schema.SHEET_RELATION_TYPES):
         data = _coerce(row, exp.RELATION_TYPE_COLUMNS, exp.RELATION_TYPE_JSON)
+        # An empty ``lifecycle_enabled`` cell (a hand-built sheet) says nothing
+        # about the switch: it must not write NULL into a NOT NULL column.
+        if data.get("lifecycle_enabled") is None:
+            data.pop("lifecycle_enabled", None)
+        # The same for the NOT NULL ``archimate_inverse`` switch.
+        if data.get("archimate_inverse") is None:
+            data.pop("archimate_inverse", None)
         key = data.get("key")
         if not key:
             sr.failed += 1
             continue
+        # A relationship id outside the vocabulary (a hand-built sheet) would
+        # fail the flush on the String(30) column: leave the stored value alone.
+        relationship = data.get("archimate_relationship")
+        if relationship and relationship not in archimate.ARCHIMATE_RELATIONSHIPS:
+            data.pop("archimate_relationship")
+            sr.errors.append(
+                f"relation type {key!r}: unknown ArchiMate relationship {relationship!r} ignored"
+            )
         current = existing.get(key)
+        ao.clamp(schema.SHEET_RELATION_TYPES, data, created=current is None)
         if current is None:
             rt = RelationType(**{k: v for k, v in data.items()})
             db.add(rt)
@@ -717,14 +1051,32 @@ async def _apply_relation_types(
 # ---------------------------------------------------------------------------
 
 
+# The first release whose stakeholder role maps carry ``card.view_costs``.
+VIEW_COSTS_SINCE = (2, 206, 0)
+
+
+def _predates_view_costs(bundle: WorkspaceBundle) -> bool:
+    """True for a bundle exported by a release older than ``VIEW_COSTS_SINCE``."""
+    version = bundle.app_version
+    return version is not None and version < VIEW_COSTS_SINCE
+
+
 def _make_config_applier(sec: schema.ConfigSection):
     async def _apply(db, bundle: WorkspaceBundle, sr: SectionResult, dry_run: bool) -> None:
         existing_rows = (await db.execute(select(sec.model))).scalars().all()
         index: dict[tuple, Any] = {
             tuple(getattr(r, k) for k in sec.natural_key): r for r in existing_rows
         }
-        for row in bundle.rows(sec.sheet):
+        ledger = ao.ledger()
+        references = ao.CONFIG_REFERENCES.get(sec.sheet, {})
+        for row_no, row in enumerate(bundle.rows(sec.sheet)):
             data = _coerce(row, sec.columns, sec.json_columns)
+            # An empty cell cannot clear a NOT NULL column (a calculation's
+            # ``blanks_as_zero`` / ``recalculate_daily`` switches in a
+            # hand-written content pack): it says nothing, like a column the
+            # sheet does not carry, so the row keeps its value — or takes the
+            # column's default when it is created.
+            data = {k: v for k, v in data.items() if v is not None or _nullable(sec.model, k)}
             # A bundle exported from an install that predates the permission
             # renames carries keys the validators would reject. This path writes
             # straight onto the model, bypassing Pydantic entirely, so without
@@ -736,9 +1088,18 @@ def _make_config_applier(sec: schema.ConfigSection):
             # card-level keys are dropped (they grant nothing), while app-level
             # keys are renamed onto the permissions they still mean, so an
             # import never silently revokes access a role actually had.
+            #
+            # ``card.view_costs`` is the same promise the other way round: a
+            # bundle exported before the key existed describes roles that all
+            # showed costs, so they keep doing so (Observer excepted) — the rule
+            # migration 175 applied to an upgraded install. A bundle that names
+            # no older version is taken at its word: no key, no cost access.
             if "permissions" in data:
                 if sec.model is StakeholderRoleDefinition:
-                    data["permissions"] = strip_legacy_card_permissions(data["permissions"])
+                    perms = strip_legacy_card_permissions(data["permissions"])
+                    if _predates_view_costs(bundle):
+                        perms = with_legacy_cost_grant(str(data.get("key")), perms)
+                    data["permissions"] = perms
                 elif sec.model is Role:
                     data["permissions"] = migrate_legacy_app_permissions(data["permissions"])
             nk = tuple(data.get(k) for k in sec.natural_key)
@@ -746,7 +1107,18 @@ def _make_config_applier(sec: schema.ConfigSection):
                 sr.failed += 1
                 continue
             current = index.get(nk)
+            ao.clamp(sec.sheet, data, created=current is None)
             if current is None:
+                if ledger is not None and not all(
+                    ledger.require(
+                        kind,
+                        data.get(col),
+                        row=ao.row_label(sec.sheet, row_no),
+                        label=data.get(col),
+                    )
+                    for col, kind in references.items()
+                ):
+                    continue
                 obj = sec.model(**{k: v for k, v in data.items()})
                 db.add(obj)
                 index[nk] = obj
@@ -766,6 +1138,7 @@ def _make_config_applier(sec: schema.ConfigSection):
 
 async def _apply_tag_groups(db, bundle: WorkspaceBundle, sr: SectionResult, dry_run: bool) -> None:
     existing = {g.name: g for g in (await db.execute(select(TagGroup))).scalars().all()}
+    created: list[TagGroup] = []
     for row in bundle.rows(schema.SHEET_TAG_GROUPS):
         data = _coerce(row, exp.TAG_GROUP_COLUMNS, exp.TAG_GROUP_JSON)
         name = data.get("name")
@@ -773,15 +1146,20 @@ async def _apply_tag_groups(db, bundle: WorkspaceBundle, sr: SectionResult, dry_
             sr.failed += 1
             continue
         current = existing.get(name)
+        ao.clamp(schema.SHEET_TAG_GROUPS, data, created=current is None)
         if current is None:
             g = TagGroup(**{k: v for k, v in data.items()})
             db.add(g)
             existing[name] = g
             sr.created += 1
+            created.append(g)
         else:
             # Matched by name, so the name itself never differs.
             _update_if_changed(current, data, exp.TAG_GROUP_COLUMNS, sr)
     await db.flush()
+    if (ledger := ao.ledger()) is not None:
+        for g in created:
+            ledger.record(ao.TAG_GROUP, g.id)
 
 
 async def _apply_tags(
@@ -797,7 +1175,8 @@ async def _apply_tags(
     existing = {
         (t.tag_group_id, t.name): t for t in (await db.execute(select(Tag))).scalars().all()
     }
-    for row in bundle.rows(schema.SHEET_TAGS):
+    ledger = ao.ledger()
+    for index, row in enumerate(bundle.rows(schema.SHEET_TAGS)):
         group_name = row.get("group_name")
         name = row.get("name")
         group = groups.get(group_name)
@@ -809,6 +1188,13 @@ async def _apply_tags(
         current = existing.get(nk)
         source_id = row.get(schema.SOURCE_ID_COLUMN)
         if current is None:
+            if ledger is not None and not ledger.require(
+                ao.TAG_GROUP,
+                group.id,
+                row=ao.row_label(schema.SHEET_TAGS, index),
+                label=group.name,
+            ):
+                continue
             tag = Tag(
                 id=uuid.uuid4(),
                 tag_group_id=group.id,
@@ -821,6 +1207,8 @@ async def _apply_tags(
             existing[nk] = tag
             ids.record(rm.TAGS, source_id, tag.id)
             sr.created += 1
+            if ledger is not None:
+                ledger.record(ao.TAG, tag.id)
         else:
             ids.record(rm.TAGS, source_id, current.id)
             new_desc = row.get("description")
@@ -845,21 +1233,35 @@ async def _apply_tags(
 # ---------------------------------------------------------------------------
 
 
-async def _apply_users(db, bundle: WorkspaceBundle, sr: SectionResult, dry_run: bool) -> None:
+async def _apply_users(
+    db,
+    bundle: WorkspaceBundle,
+    sr: SectionResult,
+    dry_run: bool,
+    *,
+    id_map: rm.IdMap | None = None,
+) -> None:
+    """Create the users the target lacks (matched by e-mail) and record where
+    every bundle user's id landed — created or matched, in a dry run too — so
+    the user ids inside rich text and signatory lists can follow (2.200.0).
+    A bundle without ``source_id`` records nothing."""
+    ids = id_map if id_map is not None else rm.IdMap()
     valid_roles = {r for (r,) in (await db.execute(select(Role.key))).all()}
-    existing = {u.email.lower() for u in (await db.execute(select(User))).scalars().all()}
+    existing = {u.email.lower(): u.id for u in (await db.execute(select(User))).scalars().all()}
     for row in bundle.rows(schema.SHEET_USERS):
         email = (row.get("email") or "").strip()
         if not email:
             sr.failed += 1
             continue
         if email.lower() in existing:
+            ids.record(rm.USERS, row.get(schema.SOURCE_ID_COLUMN), existing[email.lower()])
             sr.skip("user_exists")
             continue
         role = row.get("role")
         if role not in valid_roles:
             role = _SAFE_SYNTHETIC_ROLE
         user = User(
+            id=uuid.uuid4(),
             email=email,
             display_name=row.get("display_name") or email,
             role=role,
@@ -868,13 +1270,17 @@ async def _apply_users(db, bundle: WorkspaceBundle, sr: SectionResult, dry_run: 
             locale=row.get("locale") or "en",
         )
         db.add(user)
-        existing.add(email.lower())
+        existing[email.lower()] = user.id
+        ids.record(rm.USERS, row.get(schema.SOURCE_ID_COLUMN), user.id)
         sr.created += 1
+        # No password travels, so a created user cannot sign in until an admin
+        # activates them: the preview and the result say how many (#1435).
+        sr.note("users_deactivated")
     await db.flush()
 
 
 # ---------------------------------------------------------------------------
-# Settings (secrets never written; target's existing secrets preserved)
+# Settings (only what travels is written; the target keeps the rest)
 # ---------------------------------------------------------------------------
 
 
@@ -886,37 +1292,32 @@ async def _apply_settings(db, bundle: WorkspaceBundle, sr: SectionResult, dry_ru
         row_obj = AppSettings()  # the singleton: its id and both blobs take their defaults
         db.add(row_obj)
 
-    # The exporter serialises every Settings ``value`` cell as JSON (dicts for
-    # general/email, plain strings for the MIME types), so parse them all the
-    # same way.
+    # The exporter serialises every Settings ``value`` cell as JSON (a dict for
+    # the general settings, plain strings for the MIME types), so parse them all
+    # the same way.
     incoming: dict[str, Any] = {}
     for row in bundle.rows(schema.SHEET_SETTINGS):
         key = row.get("key")
         if key:
             incoming[key] = from_cell(row.get("value"), is_json=True)
 
-    # Every secret goes before the merge — the exporter's own definition, so a
-    # hand-edited bundle cannot plant a credential in plain text or another
-    # instance's undecryptable ``enc:`` token. The target keeps its own.
+    # The incoming blob is cut down to what travels before the merge: the
+    # exporter's own definition, so a bundle written before the SSO, AI and
+    # access settings stayed behind, or edited by hand, cannot change them here
+    # or plant a credential. The merge only adds and replaces keys, so the
+    # target keeps its own.
+    #
+    # An ``email_settings`` row (older bundles carry one) is not read at all:
+    # how this instance sends mail, and the public address in the links it
+    # sends, is never the source's (#1507). Applying it also switched the
+    # running mail transport during the preview, which no rollback undid.
     if "general_settings" in incoming and isinstance(incoming["general_settings"], dict):
         general = dict(row_obj.general_settings or {})
-        clean_general, _ = strip_secrets(incoming["general_settings"], None)
+        clean_general = portable_general_settings(incoming["general_settings"])
         merged = _merge_settings(general, clean_general, GENERAL_SECRET_PATHS)
         if merged != (row_obj.general_settings or {}):
             row_obj.general_settings = merged
             sr.updated += 1
-        else:
-            sr.skip("identical")
-    if "email_settings" in incoming and isinstance(incoming["email_settings"], dict):
-        email = dict(row_obj.email_settings or {})
-        _, clean_email = strip_secrets(None, incoming["email_settings"])
-        merged_email = _merge_settings(email, clean_email, EMAIL_SECRET_PATHS)
-        if merged_email != (row_obj.email_settings or {}):
-            row_obj.email_settings = merged_email
-            sr.updated += 1
-            # Mirror the imported settings into the runtime singleton so the
-            # new method/transport takes effect without a restart.
-            apply_email_settings_to_runtime(merged_email)
         else:
             sr.skip("identical")
     if incoming.get("custom_logo_mime"):
@@ -1007,7 +1408,14 @@ async def _finalize_cards(db) -> None:
         await db.flush()
 
 
-def _make_cards_applier(user: User, id_map: rm.IdMap | None = None):
+def _make_cards_applier(
+    user: User,
+    id_map: rm.IdMap | None = None,
+    pending_events: list[PendingCardEvent] | None = None,
+):
+    """The Cards pass. ``pending_events`` collects the ``card.created`` events
+    for the caller to publish once the run is known to stand; without it each
+    is published as its card lands."""
     ids = id_map if id_map is not None else rm.IdMap()
 
     async def _apply(db, bundle: WorkspaceBundle, sr: SectionResult, dry_run: bool) -> None:
@@ -1016,7 +1424,6 @@ def _make_cards_applier(user: User, id_map: rm.IdMap | None = None):
             _sync_hierarchy_levels,
             _validate_url_attributes,
         )
-        from app.services.event_bus import event_bus
 
         rows = bundle.rows(schema.SHEET_CARDS)
         type_keys: set[str] = {str(r["type"]) for r in rows if r.get("type")}
@@ -1039,7 +1446,8 @@ def _make_cards_applier(user: User, id_map: rm.IdMap | None = None):
             str(cid): ctype for cid, ctype in (await db.execute(select(Card.id, Card.type))).all()
         }
 
-        for row in sorted(rows, key=depth):
+        ledger = ao.ledger()
+        for index, row in sorted(enumerate(rows), key=lambda pair: depth(pair[1])):
             data = _coerce(row, exp.CARD_COLUMNS, exp.CARD_JSON)
             type_key = data.get("type")
             name = data.get("name")
@@ -1088,11 +1496,21 @@ def _make_cards_applier(user: User, id_map: rm.IdMap | None = None):
                 sr.skip("ambiguous_match")
                 continue
 
+            ao.clamp(schema.SHEET_CARDS, data, created=True)
             # Resolve parent.
             resolved_parent = None
             if parent_path.strip():
                 if (type_key, parent_path) in created_refs:
                     resolved_parent = created_refs[(type_key, parent_path)]
+                elif ledger is not None:
+                    # Append-only: a parent is a card this run created, never
+                    # one resolved among the cards already here.
+                    ledger.problems.append(
+                        f"{ao.row_label(schema.SHEET_CARDS, index)}: would attach to the "
+                        f"existing card {parent_path!r} as its parent, which this pack "
+                        "did not create"
+                    )
+                    continue
                 else:
                     pres = resolver.resolve(type_key, parent_path)
                     if pres.status == "resolved":
@@ -1168,13 +1586,16 @@ def _make_cards_applier(user: User, id_map: rm.IdMap | None = None):
                 # running them here would evaluate relation-dependent formulas
                 # against an empty landscape and clobber the exported values.
                 if not dry_run:
-                    await event_bus.publish(
-                        "card.created",
-                        {"id": str(card.id), "type": card.type, "name": card.name},
-                        db=db,
+                    event = PendingCardEvent(
+                        event_type="card.created",
+                        data={"id": str(card.id), "type": card.type, "name": card.name},
                         card_id=card.id,
                         user_id=user.id,
                     )
+                    if pending_events is None:
+                        await event.publish(db)
+                    else:
+                        pending_events.append(event)
             except Exception as exc:  # noqa: BLE001
                 await row_sp.rollback()
                 sr.failed += 1
@@ -1184,6 +1605,8 @@ def _make_cards_applier(user: User, id_map: rm.IdMap | None = None):
                 created_refs[(type_key, own_ref)] = card.id
                 ids.record(rm.CARDS, source_id, card.id)
                 sr.created += 1
+                if ledger is not None:
+                    ledger.record(ao.CARD, card.id)
         await db.flush()
 
     return _apply
@@ -1278,7 +1701,8 @@ async def _apply_card_tags(
     existing_links = {
         (ct.card_id, ct.tag_id) for ct in (await db.execute(select(CardTag))).scalars().all()
     }
-    for row in rows:
+    ledger = ao.ledger()
+    for index, row in enumerate(rows):
         ctype = row.get("card_type")
         cref = row.get("card_ref")
         group = groups.get(row.get("group_name"))
@@ -1301,10 +1725,39 @@ async def _apply_card_tags(
         if link in existing_links:
             sr.skip("already_present")
             continue
+        if ledger is not None:
+            where = ao.row_label(schema.SHEET_CARD_TAGS, index)
+            card_ok = ledger.require(ao.CARD, card_id, row=where, label=cref)
+            tag_ok = ledger.require(ao.TAG, tag.id, row=where, label=tag.name)
+            if not (card_ok and tag_ok):
+                continue
         db.add(CardTag(card_id=card_id, tag_id=tag.id))
         existing_links.add(link)
         sr.created += 1
     await db.flush()
+
+
+def _bundle_relation_lifecycle(data: dict[str, Any], sr: SectionResult) -> dict[str, str]:
+    """The lifecycle a bundle's relation row carries, validated as every other
+    relation write is (``normalize_relation_lifecycle``: an object of the five
+    phases, each a zero-padded ``YYYY-MM-DD``, which is what keeps the Python
+    and SQL "in effect" twins agreeing).
+
+    A bundle written before relations carried dates has no lifecycle column:
+    always in effect, as the row was there. A value the validator refuses — a
+    hand-edited bundle or a content pack that got it wrong — is dropped and
+    named in the section's errors, without failing the relation: the dates are
+    an addition to the link, not the link (the platform migration's
+    ``_staged_relation_lifecycle`` makes the same call).
+    """
+    try:
+        return normalize_relation_lifecycle(data.get("lifecycle") or None)
+    except ValueError as exc:
+        sr.errors.append(
+            f"relation {data.get('type')!r} ({data.get('source_ref')!r} -> "
+            f"{data.get('target_ref')!r}): lifecycle dropped — {exc}"
+        )
+        return {}
 
 
 async def _apply_relations(
@@ -1330,7 +1783,8 @@ async def _apply_relations(
         for rel in (await db.execute(select(Relation))).scalars().all()
     }
 
-    for row in rows:
+    ledger = ao.ledger()
+    for index, row in enumerate(rows):
         data = _coerce(row, exp.RELATION_COLUMNS, exp.RELATION_JSON)
         resolved = _relation_key({**row, **data}, ids, resolver, rt_by_key)
         if resolved is None:
@@ -1346,6 +1800,12 @@ async def _apply_relations(
             ids.record(rm.RELATIONS, row.get(schema.SOURCE_ID_COLUMN), existing[key])
             sr.skip("already_present")
             continue
+        if ledger is not None:
+            where = ao.row_label(schema.SHEET_RELATIONS, index)
+            source_ok = ledger.require(ao.CARD, source_id, row=where, label=data.get("source_ref"))
+            target_ok = ledger.require(ao.CARD, target_id, row=where, label=data.get("target_ref"))
+            if not (source_ok and target_ok):
+                continue
         relation = Relation(
             id=uuid.uuid4(),
             type=rtype,
@@ -1353,6 +1813,7 @@ async def _apply_relations(
             target_id=target_id,
             description=data.get("description"),
             attributes=data.get("attributes") or {},
+            lifecycle=_bundle_relation_lifecycle(data, sr),
         )
         db.add(relation)
         existing[key] = relation.id

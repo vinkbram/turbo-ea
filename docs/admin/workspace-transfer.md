@@ -10,27 +10,35 @@ The export captures the full workspace as a `.zip` bundle containing one Excel w
 
 - **Metamodel** — card types and relation types, including all custom fields, subtypes, sections, and translations.
 - **Configuration** — roles, per-type stakeholder roles, tag groups and tags, calculated fields, EA principles, and compliance regulations.
-- **Settings** — currency, date format, feature flags, login branding, enabled locales, and the rest of the general application settings.
+- **Settings** — currency, date format, feature flags, login branding, enabled locales, retention periods, which card types offer AI suggestions, and the other workspace preferences. Not the settings that connect an instance to the outside: see [What's never included](#whats-never-included).
 - **Users** — email, display name, role, and active flag (used to re-link ownership and assignments on the target). No passwords or SSO identities.
 - **Inventory** — every card (with its hierarchy, lifecycle, and attributes), card tags, and relations.
 - **Card context** — stakeholders, document links, comments, todos, and file attachments.
-- **Module data** — BPM (process diagrams, elements, flow versions, assessments), PPM (status reports, costs, budgets, risks, tasks, WBS, dependencies), the GRC risk register (risks, mitigation tasks and occurrences, card links), GRC compliance findings (with the analysis runs they reference), architecture decisions and Statements of Architecture Work, free-draw diagrams, saved reports, bookmarks (saved inventory views, including their shares), web portals, and surveys.
-- **Assets** — binary file attachments, diagram and BPMN XML, and the logo/favicon travel as separate files inside the bundle's `assets/` folder.
+- **Module data** — BPM (process diagrams, elements, flow versions, assessments), PPM (status reports, costs, budgets, risks, tasks, WBS, dependencies), the GRC risk register (risks, mitigation tasks and occurrences, card links), GRC compliance findings (with the analysis runs they reference), architecture decisions (with their links to free-draw diagrams) and Statements of Architecture Work (with the pictures in their text), free-draw diagrams, saved reports, bookmarks (saved inventory views, including their shares), web portals, and surveys.
+- **Assets** — binary file attachments, pictures in decision and SoAW text, diagram and BPMN XML, and the logo/favicon travel as separate files inside the bundle's `assets/` folder.
 
 ## What's never included
 
-For security, **secrets are never exported**:
+**How an instance signs people in, reaches its AI provider and sends mail belongs to that instance.** None of it is written into a bundle, and an import never changes it on the target:
 
-- SMTP password
-- SSO client secret
-- AI provider API key
-- ServiceNow credentials
+- **Single sign-on** — the whole configuration: provider, client ID, tenant or domain, the OIDC endpoints, whether SSO is on, and the directory role mapping.
+- **AI provider** — whether AI is on, the provider, its URL, the model and the API version. (Which card types offer suggestions, and the portfolio insights switch, are workspace preferences and do travel.)
+- **E-mail** — the whole configuration: delivery method, SMTP host, port, user and sender, the OAuth tenant and client, and the **public base URL** used in the links Turbo EA sends.
+- **Access switches** — self-registration and the MCP integration switch.
+- **Every password and key** — the SMTP password, the SSO client secret, the AI provider API key, mail OAuth secrets and extension secrets.
+- **ServiceNow** — connections, credentials and mappings.
 
-You must re-enter these on the target instance after importing. This is unavoidable by design: encrypted values are tied to the source instance's `SECRET_KEY` and cannot be decrypted anywhere else.
+So a production instance keeps signing in against its own identity provider and sending mail through its own server after you import a bundle from a test instance, and a bundle says nothing about where the source signs in. A new target is configured by hand under **Admin → Settings**; passwords and keys could not be carried in any case, because encrypted values are tied to the source instance's `SECRET_KEY`.
+
+!!! note "Bundles from 2.239.0 or earlier"
+    A bundle exported before 2.239.1 still contains the source's SSO, AI and e-mail settings (without passwords and keys). Importing it on 2.239.1 or later ignores them. To keep them out of the file itself, export again from an upgraded source.
 
 A few other things stay behind by design:
 
+- **Notice state** — what the instance last checked and announced for updates and new extensions.
 - **TurboLens analysis results** (vendor analysis, duplicate clusters, modernization assessments, saved architecture assessments) and the dashboard's KPI history are instance-local — re-run the analyses on the target. Compliance findings are the exception and do transfer.
+- **Diagram version history.** Each diagram travels as it is now; its earlier versions stay on the source, since they would make the bundle up to twenty times larger per diagram. On the target the history starts with the diagram's next save.
+- **Installed extensions and the extension license.** What an extension added to your workspace does travel — its fields and sections on card types, the values on cards and its calculations — but the installed extension itself does not. Install it again on the target from **Admin → Extensions**, and for a paid extension paste the license again; the instance ID travels with the bundle, so the license stays valid. The import preview and its result list every extension the workspace uses that is not installed on the target, with a link to **Admin → Extensions**.
 - **Browser-local state** never transfers: the inventory grid's ad-hoc column ordering lives in your browser's local storage, not in the database. Column layout that you saved **inside a Saved View** does transfer with the view.
 
 ## Exporting
@@ -58,8 +66,8 @@ Import is **idempotent**: metamodel and configuration are matched by key, cards 
 
 ## After importing
 
-- Re-enter any SMTP, SSO, and AI credentials under their respective settings tabs.
-- Synthetic users referenced by the bundle are created **deactivated**; activate them under **Admin → Users** as needed.
+- On a **new** target, set up single sign-on, the AI provider and e-mail under their settings tabs, and decide whether self-registration and MCP are on. A target that already had them keeps them; there is nothing to re-enter.
+- Users the target does not have yet are created **deactivated**, because passwords are never transferred. The preview and the import result say how many; activate them under **Admin → Users** as needed.
 - **User-owned data follows the user, matched by email.** Todos, saved views, favorites, and other personal data belong to the account whose email matches the one in the bundle. If you log into the target with a different email than you used on the source, your personal items will appear to be missing — they are attached to the (possibly deactivated) matching account. Log in with the same email, or activate the matched account under **Admin → Users**.
 - Private saved views are visible only to their owner; shared and public views follow their visibility settings.
 

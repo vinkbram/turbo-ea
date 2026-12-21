@@ -14,7 +14,7 @@ Die Benutzerliste ist ein **AG Grid** (dasselbe Quartz-Layout wie auf der [Inven
 | **E-Mail** | E-Mail-Adresse (wird für die Anmeldung verwendet) |
 | **Rolle** | Zugewiesene Rolle (inline per Dropdown auswählbar) |
 | **Authentifizierung** | Authentifizierungsmethode: «Lokal», «SSO», «SSO + Passwort» oder «Einrichtung ausstehend» |
-| **Letzte Anmeldung** | Datum und Uhrzeit der letzten Anmeldung des Benutzers. Zeigt «—» an, wenn sich der Benutzer noch nie angemeldet hat |
+| **Letzte Anmeldung** | Datum und Uhrzeit der letzten Anmeldung oder der letzten Nutzung einer angemeldeten Sitzung durch den Benutzer (eine im Browser geöffnet gelassene Sitzung erneuert sich alle paar Minuten selbst). Zeigt «—» an, wenn sich der Benutzer noch nie angemeldet hat. |
 | **Status** | Aktiv oder Deaktiviert |
 | **Aktionen** | Bearbeiten, Aktivieren/Deaktivieren oder Benutzer löschen |
 
@@ -29,7 +29,7 @@ Eine Seitenleiste mit zwei Reitern (**Filter** und **Spalten**) sitzt links nebe
 - **Nur ausstehende Passwort-Einrichtung** — schneller Schalter, um eingeladene Nutzer zu finden, die das Onboarding noch nicht abgeschlossen haben.
 - Reiter **Spalten** — einzelne Spalten ein-/ausblenden.
 
-Filterzustand, sichtbare Spalten, die Sidebar-Breite und ihr Eingeklappt-Zustand werden **pro Benutzer** im `localStorage` unter dem Schlüssel `turboea_usersAdmin` persistiert — sie überleben Abmeldungen und Seiten-Reloads.
+Filterzustand, sichtbare Spalten, Spaltenbreiten, die Sidebar-Breite und ihr Eingeklappt-Zustand werden **pro Benutzer** im `localStorage` unter dem Schlüssel `turboea_usersAdmin` persistiert — sie überleben Abmeldungen und Seiten-Reloads. **Zurücksetzen** → **Breiten zurücksetzen** auf dem Reiter **Spalten** setzt jede Spalte auf ihre Standardbreite zurück, und eine Zelle mit abgeschnittenem Text zeigt beim Darüberfahren den vollständigen Text.
 
 #### Einen Benutzer erstellen
 
@@ -38,7 +38,7 @@ Filterzustand, sichtbare Spalten, die Sidebar-Breite und ihr Eingeklappt-Zustand
    - **Anzeigename** (erforderlich): Der vollständige Name des Benutzers
    - **E-Mail** (erforderlich): Die E-Mail-Adresse, mit der sich der Benutzer anmelden wird
    - **Passwort** (optional): Leer lassen, damit der Benutzer beim ersten Anmelden sein eigenes Passwort wählt. Wenn SSO aktiviert ist, kann sich ein Benutzer ohne Passwort stattdessen über seinen SSO-Anbieter anmelden
-   - **Rolle**: Wählen Sie die zuzuweisende Rolle (Admin, Mitglied, Betrachter oder eine benutzerdefinierte Rolle)
+   - **Rolle**: Wählen Sie die zuzuweisende Rolle (Admin, Mitglied, Betrachter oder eine benutzerdefinierte Rolle). Die auf dem Tab **Rollen** als **Standard** markierte Rolle ist vorausgewählt.
    - **Einladungs-E-Mail senden**: Aktivieren Sie dies, um dem Benutzer eine E-Mail-Benachrichtigung mit Anmeldeinstruktionen zu senden
 3. Klicken Sie auf **Benutzer erstellen**, um das Konto zu erstellen.
 
@@ -78,6 +78,8 @@ Verwenden Sie die Zeilen-Kontrollkästchen in der Benutzertabelle, um mehrere Be
 - **Löschen** — ausgewählte Benutzer endgültig entfernen (nur deaktivierte Benutzer werden gelöscht; aktive Benutzer in der Auswahl werden mit einer Erklärung übersprungen)
 
 Die «Letzter Administrator»-Sicherung gilt: Massen-Rollenänderungen, die keinen aktiven Administrator übrig lassen würden, werden abgelehnt. Das Gleiche gilt für das Deaktivieren oder Löschen des letzten Administrators. Ihr eigenes Konto wird aus demselben Grund bei Massen-Rollenänderungen und Massen-Deaktivierungen übersprungen.
+
+Das Löschen eines Benutzers, einzeln oder in der Masse, entfernt ihn außerdem von jeder Karte, auf der er eine Stakeholder-Rolle innehat. Jede Entfernung wird auf dem Tab **Historie** der jeweiligen Karte festgehalten, und der Datenqualitätswert der Karte wird sofort neu berechnet — einer Karte, deren einziger Inhaber einer [erforderlichen Stakeholder-Rolle](metamodel.md#required-stakeholder-roles) gelöscht wurde, fehlt diese Rolle dann.
 
 #### Benutzer aus einer Tabelle importieren
 
@@ -121,6 +123,10 @@ Der **Rollen**-Tab ermöglicht die Verwaltung anwendungsweiter Rollen. Jede Roll
 | **Betrachter** | Schreibgeschützter Zugriff über alle Bereiche |
 
 Benutzerdefinierte Rollen können mit granularer Berechtigungssteuerung über Inventar, Beziehungen, Stakeholder, Kommentare, Dokumente, Diagramme, BPM, Berichte und mehr erstellt werden.
+
+Eine Rolle kann als **Standardrolle** markiert werden. Jedes neue Konto startet mit ihr: Benutzer, die sich per SSO registrieren oder erstmals anmelden, Benutzer, die über den Tab **Stakeholder** einer Karte eingeladen werden, sowie die vorausgewählte Rolle im Dialog **Benutzer erstellen**. Eine Rolle mit vollem Administratorzugriff kann nicht die Standardrolle sein.
+
+**Architekturentscheidungen kommentieren** (`adr.comment`) und **SoAW-Dokumente kommentieren** (`soaw.comment`) erlauben einer Rolle, in der Diskussion einer Entscheidung oder eines Statement of Architecture Work Diskussionsstränge zu beginnen, zu beantworten, zu erledigen und wieder zu öffnen. Beide sind für die Rollen Admin, BPM Admin und Member aktiviert und für Viewer deaktiviert; bei einer aktualisierten Installation hat jede bestehende Rolle, die diese Dokumente bereits bearbeiten oder unterzeichnen konnte, sie erhalten. Die Unterzeichner eines Dokuments können es unabhängig von ihrer Rolle immer kommentieren. Siehe [Diskussion](../guide/grc.md#decision-discussion).
 
 Die Berechtigung **Dashboards der Startseite verwalten** (`admin.dashboards`, standardmäßig der Admin-Rolle erteilt) erlaubt einer Rolle, die Startseite anzupassen: die Widgets und das Layout jedes Dashboards bearbeiten, Dashboards erstellen, duplizieren, ausblenden, anordnen, zurücksetzen und löschen und festlegen, welche Rollen jedes davon sehen. Zum Ansehen eines Dashboards ist keine besondere Berechtigung nötig — jedes Widget darauf verlangt weiterhin seine eigene (zum Beispiel `reports.ea_dashboard` für die Diagramme der Übersicht). Siehe [Dashboards anpassen](../guide/dashboard.md#customizing-dashboards).
 

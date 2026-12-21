@@ -1,4 +1,4 @@
-import { useState, useEffect, type KeyboardEvent } from "react";
+import { useState, useEffect, useRef, type KeyboardEvent } from "react";
 import { useNavigate } from "react-router";
 import Box from "@mui/material/Box";
 import Drawer from "@mui/material/Drawer";
@@ -9,6 +9,7 @@ import Chip from "@mui/material/Chip";
 import LinearProgress from "@mui/material/LinearProgress";
 import Alert from "@mui/material/Alert";
 import Tooltip from "@mui/material/Tooltip";
+import type { SxProps, Theme } from "@mui/material/styles";
 import { useTranslation } from "react-i18next";
 import MaterialSymbol from "@/components/MaterialSymbol";
 import CardLogoAvatar from "@/components/CardLogoAvatar";
@@ -19,16 +20,27 @@ import { useMetamodel } from "@/hooks/useMetamodel";
 import { useTypeLabel } from "@/hooks/useResolveLabel";
 import { useCardSubtypeLabel } from "@/hooks/useCardSubtypeLabel";
 import { useAiStatus, aiSuggestEnabledFor } from "@/hooks/useAiStatus";
+import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 import { api } from "@/api/client";
+import { applyAiSuggestion } from "@/features/cards/applyAiSuggestion";
+import { hiddenFieldKeys } from "@/features/cards/sectionConfig";
 import { DataQualityPill } from "@/features/cards/sections";
 import { GainFlight } from "@/features/cards/gamification/GainFlight";
-import { useSaveOrigin, useScoreGain } from "@/features/cards/gamification/useScoreGain";
+import {
+  isLiveCardUpdate,
+  useSaveOrigin,
+  useScoreGain,
+} from "@/features/cards/gamification/useScoreGain";
 import { useGamificationEnabled } from "@/hooks/useGamificationEnabled";
 import CardDetailContent from "@/features/cards/CardDetailContent";
+import { cardFocusKey, resolveCardFocus } from "@/features/cards/cardFocus";
+import type { DataQualityJumpTarget } from "@/features/cards/dataQualityJump";
 import type {
   Card,
   CardEffectivePermissions,
+  CardPanelFocus,
   AiSuggestResponse,
+  LiveCardUpdates,
 } from "@/types";
 
 const DEFAULT_PERMISSIONS: CardEffectivePermissions["effective"] = {
@@ -50,6 +62,12 @@ const DEFAULT_PERMISSIONS: CardEffectivePermissions["effective"] = {
   can_view_costs: true,
 };
 
+// Stryker disable all: static layout styles, jsdom has no layout
+const SX = {
+  skippedAlert: { mb: 2 },
+} satisfies Record<string, SxProps<Theme>>;
+// Stryker restore all
+
 interface Props {
   cardId: string | null;
   open: boolean;
@@ -64,16 +82,45 @@ interface Props {
    * keeps the modal drawer.
    */
   nonModal?: boolean;
+  /**
+   * Called when the parent asked for another card (or for the panel to close)
+   * while a section held unsaved edits and the user chose to keep them: the
+   * panel stays on `cardId` and hands it back so the parent can put its own
+   * state back (#1397). The Inventory passes its preview setter; a modal
+   * caller cannot switch cards behind the backdrop and needs nothing.
+   */
+  onKeepCard?: (cardId: string) => void;
+  /**
+   * Open the card on a place: a field, a built-in section or a relation group
+   * (UI SDK 1.37). Once the card has loaded the panel jumps there exactly as
+   * the data-quality breakdown does on the card page — the section expands
+   * and scrolls into view, and opens for editing for a user who may edit it.
+   * Compared by value: a fresh but equal object on a re-render does nothing;
+   * another place, another card or re-opening the panel jumps again. A focus
+   * that does not resolve on the card's type opens the card as usual. A
+   * relation without `side` lands on the end the card's type is on.
+   */
+  focus?: CardPanelFocus | null;
 }
 
-export default function CardDetailSidePanel({ cardId, open, onClose, nonModal = false }: Props) {
+export default function CardDetailSidePanel({
+  cardId,
+  open,
+  onClose,
+  nonModal = false,
+  onKeepCard,
+  focus,
+}: Props) {
   const navigate = useNavigate();
   const { t } = useTranslation("common");
-  const { getType } = useMetamodel();
+  const { i18n } = useTranslation();
+  const { getType, relationTypes } = useMetamodel();
   const typeLabel = useTypeLabel();
   const resolveSubtypeLabel = useCardSubtypeLabel();
 
   const [card, setCard] = useState<Card | null>(null);
+  // The content's live-update handle, for this panel's own write (AI apply).
+  const liveRef = useRef<LiveCardUpdates | null>(null);
   const [error, setError] = useState("");
   const [perms, setPerms] =
     useState<CardEffectivePermissions["effective"]>(DEFAULT_PERMISSIONS);
@@ -82,7 +129,14 @@ export default function CardDetailSidePanel({ cardId, open, onClose, nonModal = 
   // separate score bar is needed.
   const gamification = useGamificationEnabled();
   const [saveOrigin, reportSaveOrigin] = useSaveOrigin();
-  const scoreGain = useScoreGain(card?.id, card?.data_quality, gamification, saveOrigin);
+  // A live re-read (somebody else changed the card) moves the baseline silently.
+  const scoreGain = useScoreGain(
+    card?.id,
+    card?.data_quality,
+    gamification,
+    saveOrigin,
+    isLiveCardUpdate(card),
+  );
   const [pillEl, setPillEl] = useState<HTMLElement | null>(null);
   const [impactNonce, setImpactNonce] = useState<number | null>(null);
 
@@ -90,62 +144,201 @@ export default function CardDetailSidePanel({ cardId, open, onClose, nonModal = 
   const [aiResponse, setAiResponse] = useState<AiSuggestResponse | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState("");
+  // The description of an applied suggestion was saved but the card type
+  // refused the other suggested values: the server's reason, shown once.
+  const [aiSkippedReason, setAiSkippedReason] = useState("");
 
-  // Reset state and fetch when cardId changes
+  // Unsaved edits (#1397). The sections report "any section dirty" through
+  // CardDetailContent, exactly as on the full card page (#843), and report
+  // clean again when they unmount.
+  const [dirty, setDirty] = useState(false);
+  const leaveMessage = t("cards:detail.unsavedLeaveConfirm");
+  // Reload, tab close, the "open full page" button and any other route
+  // change. `pathOnly`: the page beside a non-modal panel keeps working, and
+  // a same-path query-string write of its own is no reason to ask.
+  useUnsavedChangesGuard(dirty, leaveMessage, { pathOnly: true });
+
+  // The card the panel shows. It follows the parent's request (`open ?
+  // cardId : null`) unless that would throw away unsaved edits and the user
+  // says no — then the panel keeps its card, whatever the props say.
+  const [shownId, setShownId] = useState<string | null>(open && cardId ? cardId : null);
+  const shownIdRef = useRef(shownId);
+  const dirtyRef = useRef(dirty);
+  const leaveMessageRef = useRef(leaveMessage);
+  const onKeepCardRef = useRef(onKeepCard);
+  shownIdRef.current = shownId;
+  dirtyRef.current = dirty;
+  leaveMessageRef.current = leaveMessage;
+  onKeepCardRef.current = onKeepCard;
+  // A target the user already answered for, so one request is asked once:
+  // `approved` — the panel's own close was confirmed, so the parent's
+  // resulting `open=false` must not ask again; `declined` — the effect can
+  // run again for the same request (StrictMode, a parent that re-renders
+  // before restoring its state) and must not ask twice.
+  // `undefined` = no answer recorded; `null` is a real target (closed).
+  const approvedRef = useRef<string | null | undefined>(undefined);
+  const declinedRef = useRef<string | null | undefined>(undefined);
+
   useEffect(() => {
-    if (!cardId || !open) return;
+    const target = open && cardId ? cardId : null;
+    const current = shownIdRef.current;
+    if (target === current) {
+      // The parent caught up with the panel (or restored its state after a
+      // decline): nothing to ask, and a later request is a fresh question.
+      approvedRef.current = undefined;
+      declinedRef.current = undefined;
+      return;
+    }
+    if (dirtyRef.current && approvedRef.current !== target) {
+      if (declinedRef.current === target) return;
+      if (!window.confirm(leaveMessageRef.current)) {
+        declinedRef.current = target;
+        if (current) onKeepCardRef.current?.(current);
+        return;
+      }
+    }
+    approvedRef.current = undefined;
+    declinedRef.current = undefined;
+    setShownId(target);
+  }, [cardId, open]);
+
+  // The panel's own ways out — close button, Escape, the modal backdrop.
+  const requestClose = () => {
+    if (dirtyRef.current && !window.confirm(leaveMessageRef.current)) return;
+    approvedRef.current = null;
+    onClose();
+    // A parent already at `open=false` (it closed while the user kept the
+    // edits) re-renders nothing on onClose, so close from here.
+    if (!(open && cardId)) {
+      approvedRef.current = undefined;
+      setShownId(null);
+    }
+  };
+
+  // Reset state and fetch when the shown card changes
+  useEffect(() => {
+    // Whatever was unsaved belonged to the card the user just agreed to leave.
+    dirtyRef.current = false;
+    setDirty(false);
+    if (!shownId) return;
+    let live = true;
     setCard(null);
     setError("");
     setPerms(DEFAULT_PERMISSIONS);
     setAiResponse(null);
     setAiError("");
+    setAiSkippedReason("");
     setAiLoading(false);
+    // A switch can land before the previous card's responses do; those must
+    // not paint the old card over the new one.
     api
-      .get<Card>(`/cards/${cardId}`)
-      .then(setCard)
-      .catch((e) => setError(e.message));
+      .get<Card>(`/cards/${shownId}`)
+      .then((c) => {
+        if (live) setCard(c);
+      })
+      .catch((e) => {
+        if (live) setError(e.message);
+      });
     api
-      .get<CardEffectivePermissions>(`/cards/${cardId}/my-permissions`)
-      .then((res) => setPerms(res.effective))
+      .get<CardEffectivePermissions>(`/cards/${shownId}/my-permissions`)
+      .then((res) => {
+        if (live) setPerms(res.effective);
+      })
       .catch(() => {});
-  }, [cardId, open]);
+    return () => {
+      live = false;
+    };
+  }, [shownId]);
 
   const typeConfig = card ? getType(card.type) : null;
+
+  // The caller's focus, as a jump for CardDetailContent: one nonce per place
+  // asked for on a loaded card. `firedRef` holds the last (card, focus) jumped
+  // to, so an equal focus on a re-render — or the one a parent puts back after
+  // the user kept unsaved edits — does not jump (and open edit mode) again.
+  // Both clear while no card is loaded (and the jump when there is no focus),
+  // so re-opening the panel jumps again and never replays a stale place.
+  const loadedId = card?.id ?? null;
+  const focusKey = cardFocusKey(focus);
+  const focusResolved = card ? resolveCardFocus(focus, typeConfig, relationTypes) : null;
+  const resolvedKey = focusResolved ? JSON.stringify(focusResolved) : null;
+  const focusTargetRef = useRef(focusResolved);
+  focusTargetRef.current = focusResolved;
+  const firedRef = useRef<string | null>(null);
+  const jumpNonceRef = useRef(0);
+  const [focusJump, setFocusJump] = useState<{
+    cardId: string;
+    target: DataQualityJumpTarget;
+    nonce: number;
+  } | null>(null);
+  useEffect(() => {
+    if (!loadedId || !focusKey) {
+      firedRef.current = null;
+      setFocusJump(null);
+      return;
+    }
+    // Closed: nothing to replay on the stale card a re-open shows first.
+    if (!shownId) {
+      setFocusJump(null);
+      return;
+    }
+    // A focus meant for a card the panel is not showing — the user kept
+    // unsaved edits on this one — is not this card's to act on.
+    if (cardId !== loadedId || shownId !== loadedId) return;
+    const target = focusTargetRef.current;
+    if (!target) {
+      // The card asked for, on a place it does not have: forget the last
+      // jump, so asking for that place again jumps again.
+      firedRef.current = null;
+      return;
+    }
+    const signature = JSON.stringify([loadedId, focusKey]);
+    if (firedRef.current === signature) return;
+    firedRef.current = signature;
+    jumpNonceRef.current += 1;
+    setFocusJump({ cardId: loadedId, target, nonce: jumpNonceRef.current });
+  }, [loadedId, cardId, shownId, focusKey, resolvedKey]);
   // Resolve the subtype key (e.g. "aiModel") to its translated metamodel label
   // (e.g. "AI Model"), mirroring CardDetail.tsx's header.
   const subtypeLabel = card ? resolveSubtypeLabel(card.type, card.subtype) : "";
   const isArchived = card?.status === "ARCHIVED";
   const aiEnabled = aiSuggestEnabledFor(aiStatus, card?.type);
 
+  // As with the card fetch above, a switch can land before an AI request
+  // settles: its answer belongs to the card it was made for, not the one shown.
   const handleAiSuggest = async () => {
     if (!card) return;
+    const cardId = card.id;
     setAiError("");
     setAiResponse(null);
+    setAiSkippedReason("");
     setAiLoading(true);
     try {
       const res = await api.post<AiSuggestResponse>("/ai/suggest", {
         type_key: card.type,
         subtype: card.subtype || undefined,
         name: card.name,
+        locale: i18n.language,
       });
-      setAiResponse(res);
+      if (shownIdRef.current === cardId) setAiResponse(res);
     } catch (e: unknown) {
-      setAiError(e instanceof Error ? e.message : String(e));
+      if (shownIdRef.current === cardId) setAiError(e instanceof Error ? e.message : String(e));
     } finally {
-      setAiLoading(false);
+      if (shownIdRef.current === cardId) setAiLoading(false);
     }
   };
 
+  // A rejection propagates to the panel, which shows it and stays open.
   const handleAiApply = async (payload: AiApplyPayload) => {
     if (!card) return;
-    const patch: Record<string, unknown> = {};
-    if (payload.description) patch.description = payload.description;
-    if (payload.fields) {
-      patch.attributes = { ...(card.attributes ?? {}), ...payload.fields };
-    }
-    const updated = await api.patch<Card>(`/cards/${card.id}`, patch);
-    setCard(updated);
+    // Through the content's live-update handle, so a live re-read in flight
+    // cannot land after this save with the card as it was before.
+    const apply = () => applyAiSuggestion(card, payload);
+    const result = await (liveRef.current ? liveRef.current.ownWrite(apply) : apply());
+    if (shownIdRef.current !== card.id) return;
+    setCard(result.card);
     setAiResponse(null);
+    setAiSkippedReason(result.skippedFields ? result.reason : "");
   };
 
   const content = (
@@ -173,7 +366,7 @@ export default function CardDetailSidePanel({ cardId, open, onClose, nonModal = 
             mb: 1,
           }}
         >
-          <IconButton size="small" onClick={onClose}>
+          <IconButton size="small" onClick={requestClose}>
             <MaterialSymbol icon="close" size={20} />
           </IconButton>
           {card && typeConfig && (
@@ -240,7 +433,7 @@ export default function CardDetailSidePanel({ cardId, open, onClose, nonModal = 
             <IconButton
               size="small"
               onClick={() => {
-                if (cardId) navigate(`/cards/${cardId}`);
+                if (shownId) navigate(`/cards/${shownId}`);
               }}
             >
               <MaterialSymbol icon="open_in_new" size={20} />
@@ -271,7 +464,10 @@ export default function CardDetailSidePanel({ cardId, open, onClose, nonModal = 
             card={card}
             perms={perms}
             onCardUpdate={setCard}
+            liveUpdatesRef={liveRef}
+            onDirtyChange={setDirty}
             onSaveOrigin={reportSaveOrigin}
+            focusTarget={focusJump?.cardId === card.id ? focusJump : null}
             showBpmTabs={false}
             onAiSuggest={
               aiEnabled && perms.can_edit && !isArchived && !aiResponse
@@ -280,19 +476,27 @@ export default function CardDetailSidePanel({ cardId, open, onClose, nonModal = 
             }
             aiBusy={aiLoading}
             beforeTabs={
-              (aiLoading || aiError || aiResponse) && (
-                <AiSuggestPanel
-                  response={aiResponse}
-                  loading={aiLoading}
-                  error={aiError}
-                  onApply={handleAiApply}
-                  onDismiss={() => {
-                    setAiResponse(null);
-                    setAiError("");
-                  }}
-                  fieldsSchema={typeConfig?.fields_schema}
-                />
-              )
+              <>
+                {aiSkippedReason && (
+                  <Alert severity="warning" sx={SX.skippedAlert} onClose={() => setAiSkippedReason("")}>
+                    {t("ai.fieldsSkipped", { reason: aiSkippedReason })}
+                  </Alert>
+                )}
+                {(aiLoading || aiError || aiResponse) && (
+                  <AiSuggestPanel
+                    response={aiResponse}
+                    loading={aiLoading}
+                    error={aiError}
+                    onApply={handleAiApply}
+                    onDismiss={() => {
+                      setAiResponse(null);
+                      setAiError("");
+                    }}
+                    fieldsSchema={typeConfig?.fields_schema}
+                    hiddenFields={hiddenFieldKeys(typeConfig?.subtypes, card.subtype, {}, [])}
+                  />
+                )}
+              </>
             }
           />
         )}
@@ -325,14 +529,14 @@ export default function CardDetailSidePanel({ cardId, open, onClose, nonModal = 
         <Drawer
           anchor="right"
           variant="persistent"
-          open={open}
+          open={shownId !== null}
           slotProps={{ transition: { unmountOnExit: true } }}
           PaperProps={{
             // No Modal ⇒ no built-in Escape handling. Only a keydown that
             // started inside the panel reaches here, and a nested dialog, menu
             // or autocomplete that consumed its own Escape stops it first.
             onKeyDown: (e: KeyboardEvent) => {
-              if (e.key === "Escape" && !e.defaultPrevented) onClose();
+              if (e.key === "Escape" && !e.defaultPrevented) requestClose();
             },
             // The persistent variant is flat; give it the modal drawer's lift.
             sx: { ...paperSx, boxShadow: 16 },
@@ -345,7 +549,12 @@ export default function CardDetailSidePanel({ cardId, open, onClose, nonModal = 
   }
 
   return (
-    <Drawer anchor="right" open={open} onClose={onClose} PaperProps={{ sx: paperSx }}>
+    <Drawer
+      anchor="right"
+      open={shownId !== null}
+      onClose={requestClose}
+      PaperProps={{ sx: paperSx }}
+    >
       {content}
     </Drawer>
   );

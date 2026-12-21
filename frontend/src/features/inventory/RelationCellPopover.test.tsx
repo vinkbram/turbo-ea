@@ -8,7 +8,7 @@
  * cell impossible to unlink from the grid. It now opens one section per relation
  * type.
  */
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -123,7 +123,7 @@ const RELATIONS = [
   },
 ];
 
-function mount(relationTypes: RelationType[]) {
+function mount(relationTypes: RelationType[], isSource?: boolean) {
   const onRelationsChanged = vi.fn();
   render(
     <RelationCellPopover
@@ -132,6 +132,7 @@ function mount(relationTypes: RelationType[]) {
       cardId={ORG_ID}
       cardName="Finance"
       relationTypes={relationTypes}
+      isSource={isSource}
       selectedType="Organization"
       onRelationsChanged={onRelationsChanged}
     />,
@@ -289,6 +290,38 @@ describe("RelationCellPopover — self-referencing relation type", () => {
     expect(text.indexOf("is site of")).toBeLessThan(text.indexOf("Palfinger Group"));
   });
 
+  it("opens only the incoming section from the incoming column, titled by its verb", async () => {
+    mount([HAS_SITE], false);
+    expect(await screen.findByText("Palfinger Group")).toBeInTheDocument();
+    // The outgoing row belongs to the other column.
+    expect(screen.queryByText("INCHN")).not.toBeInTheDocument();
+    expect(screen.getAllByTestId("card-picker")).toHaveLength(1);
+    // One section, so the verb moves into the title and no section heading repeats it.
+    const title = screen.getByRole("heading", { name: /Finance/ });
+    expect(title).toHaveTextContent("is site of →");
+    expect(title).not.toHaveTextContent("has site");
+    expect(document.body.textContent?.match(/is site of/g)).toHaveLength(1);
+
+    await userEvent.click(screen.getByTestId("card-picker"));
+    await userEvent.click(screen.getByRole("button", { name: /^Add$/ }));
+    await waitFor(() => expect(api.post).toHaveBeenCalled());
+    expect(api.post).toHaveBeenCalledWith("/relations", {
+      type: "orgToOrg",
+      source_id: "app-new",
+      target_id: ORG_ID,
+    });
+  });
+
+  it("opens only the outgoing section from the outgoing column", async () => {
+    mount([HAS_SITE], true);
+    expect(await screen.findByText("INCHN")).toBeInTheDocument();
+    expect(screen.queryByText("Palfinger Group")).not.toBeInTheDocument();
+    expect(screen.getAllByTestId("card-picker")).toHaveLength(1);
+    const title = screen.getByRole("heading", { name: /Finance/ });
+    expect(title).toHaveTextContent("has site →");
+    expect(title).not.toHaveTextContent("is site of");
+  });
+
   it("creates an INCOMING relation from the second section", async () => {
     mount([HAS_SITE]);
     await screen.findByText("INCHN");
@@ -303,5 +336,121 @@ describe("RelationCellPopover — self-referencing relation type", () => {
       source_id: "app-new",
       target_id: ORG_ID,
     });
+  });
+});
+
+describe("RelationCellPopover — relation dates", () => {
+  // The grid cell shows only the relations in effect today; this dialog is
+  // where relations are managed, so it lists every row with its phase — an
+  // ended relation hidden here would be re-added by someone who thought it
+  // was missing.
+  const DATED = [
+    { ...RELATIONS[0], id: "rel-now", target_id: "app-now", target: { id: "app-now", name: "Now App", type: "Application" } },
+    {
+      ...RELATIONS[0],
+      id: "rel-ended",
+      target_id: "app-old",
+      target: { id: "app-old", name: "Old App", type: "Application" },
+      lifecycle: { active: "2001-01-01", endOfLife: "2002-03-04" },
+    },
+    {
+      ...RELATIONS[0],
+      id: "rel-planned",
+      target_id: "app-new",
+      target: { id: "app-new", name: "New App", type: "Application" },
+      lifecycle: { plan: "2001-01-01", active: "2999-05-06" },
+    },
+  ];
+
+  it("lists ended and planned relations with their phase chip, and an undated one without", async () => {
+    vi.mocked(api.get).mockResolvedValue(DATED);
+    mount([USES]);
+    const ended = within(await screen.findByTestId("relation-row-rel-ended"));
+    expect(ended.getByText("Old App")).toBeInTheDocument();
+    expect(ended.getByText(/^Ended /)).toBeInTheDocument();
+    const planned = within(screen.getByTestId("relation-row-rel-planned"));
+    expect(planned.getByText("New App")).toBeInTheDocument();
+    expect(planned.getByText(/^Planned · from /)).toBeInTheDocument();
+    const now = within(screen.getByTestId("relation-row-rel-now"));
+    expect(now.getByText("Now App")).toBeInTheDocument();
+    expect(now.queryByText(/^(Ended|Planned|Until) /)).not.toBeInTheDocument();
+  });
+
+  it("still deletes an ended relation from its row", async () => {
+    vi.mocked(api.get).mockResolvedValue(DATED);
+    mount([USES]);
+    const row = await screen.findByTestId("relation-row-rel-ended");
+    await userEvent.click(within(row).getByTestId("CancelIcon"));
+    await waitFor(() => expect(api.delete).toHaveBeenCalledWith("/relations/rel-ended"));
+  });
+});
+
+describe("RelationCellPopover — the relation dates clock", () => {
+  // The same clock card detail offers, on a type that tracks lifecycle.
+  const TRACKED = { ...(USES as object), lifecycle_enabled: true } as unknown as RelationType;
+  const ROWS = [
+    { ...RELATIONS[0], id: "rel-plain" },
+    {
+      ...RELATIONS[0],
+      id: "rel-dated",
+      target_id: "app-old",
+      target: { id: "app-old", name: "Old App", type: "Application" },
+      lifecycle: { active: "2001-01-01", endOfLife: "2002-03-04" },
+    },
+  ];
+
+  it("is offered on every row of a tracked type, named by whether dates are set", async () => {
+    vi.mocked(api.get).mockResolvedValue(ROWS);
+    mount([TRACKED]);
+    const plain = within(await screen.findByTestId("relation-row-rel-plain"));
+    const dated = within(screen.getByTestId("relation-row-rel-dated"));
+    const set = plain.getByRole("button", { name: "Set relation dates" });
+    const edit = dated.getByRole("button", { name: "Edit relation dates" });
+    expect(getComputedStyle(set).color).not.toBe(getComputedStyle(edit).color);
+    await userEvent.hover(set);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Set relation dates");
+  });
+
+  it("is not offered on a type that does not track lifecycle", async () => {
+    vi.mocked(api.get).mockResolvedValue(ROWS);
+    mount([USES]);
+    await screen.findByTestId("relation-row-rel-dated");
+    expect(screen.queryByRole("button", { name: /relation dates/ })).toBeNull();
+  });
+
+  it("saves the row's dates, then reloads it and the grid", async () => {
+    vi.mocked(api.get).mockResolvedValue(ROWS);
+    vi.mocked(api.patch).mockResolvedValue({ ...ROWS[0], lifecycle: { active: "2999-01-01" } });
+    const { onRelationsChanged } = mount([TRACKED]);
+    const plain = within(await screen.findByTestId("relation-row-rel-plain"));
+    await userEvent.click(plain.getByRole("button", { name: "Set relation dates" }));
+    const popover = (await screen.findByText("Relation lifecycle")).closest(
+      ".MuiPopover-paper",
+    ) as HTMLElement;
+    fireEvent.change(within(popover).getByLabelText("Active"), { target: { value: "2999-01-01" } });
+    await userEvent.click(within(popover).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(api.patch).toHaveBeenCalledWith("/relations/rel-plain", {
+        lifecycle: { active: "2999-01-01" },
+      }),
+    );
+    await waitFor(() => expect(onRelationsChanged).toHaveBeenCalledTimes(1));
+    // One load on open, one after the save.
+    expect(api.get).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(screen.queryByText("Relation lifecycle")).toBeNull());
+  });
+
+  it("closes without saving on cancel", async () => {
+    vi.mocked(api.get).mockResolvedValue(ROWS);
+    const { onRelationsChanged } = mount([TRACKED]);
+    const dated = within(await screen.findByTestId("relation-row-rel-dated"));
+    const clock = dated.getByRole("button", { name: "Edit relation dates" });
+    await userEvent.click(clock);
+    await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByText("Relation lifecycle")).toBeNull());
+    // Nested in the dialog, it does not hand focus back to the clock.
+    expect(document.activeElement).not.toBe(clock);
+    expect(api.patch).not.toHaveBeenCalled();
+    expect(onRelationsChanged).not.toHaveBeenCalled();
   });
 });
