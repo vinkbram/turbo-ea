@@ -2,8 +2,8 @@ name: Deploy to Azure Container Apps
 
 # Fork-only. Rolls the four sidecar images of the turbo-ea Container App
 # (backend, frontend, nginx, mcp-server) to the commit "Publish Docker images
-# to GHCR" just built, in ONE revision, then waits until the app reports that
-# commit's version. Infra changes (env, secrets, probes, volumes) are made with
+# to GHCR" just built, in ONE revision, then waits until that revision is
+# ready, healthy, takes all traffic and /api/health answers with VERSION. Infra changes (env, secrets, probes, volumes) are made with
 # deploy/azure-container-apps/fork/apply.sh, never here.
 
 on:
@@ -69,24 +69,51 @@ jobs:
           az rest --method patch --url "$url" --body @patch.json -o none
           echo "Requested $tag"
 
-      - name: Wait for the new version to answer
+      - name: Wait for this commit's revision to serve
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
+          tag="sha-${HEAD_SHA:0:7}"
           want=$(tr -d '[:space:]' < VERSION)
-          fqdn=$(az containerapp show -g "$RESOURCE_GROUP" -n "$APP_NAME" \
-            --query properties.configuration.ingress.fqdn -o tsv)
-          # Migrations run before /api/health answers; allow 15 minutes.
+          id=$(az containerapp show -g "$RESOURCE_GROUP" -n "$APP_NAME" --query id -o tsv)
+          api="api-version=2025-01-01"
+          # The version alone cannot tell two commits with the same VERSION
+          # apart, so wait until the revision running this commit's four images
+          # is ready, healthy and takes all traffic, and only then ask
+          # /api/health. Migrations run before the revision turns ready; allow
+          # 15 minutes.
           for _ in $(seq 1 90); do
-            got=$(curl -fsS "https://$fqdn/api/health" | jq -r .version 2>/dev/null || true)
-            if [ "$got" = "$want" ]; then
-              revision=$(az containerapp show -g "$RESOURCE_GROUP" -n "$APP_NAME" \
-                --query properties.latestRevisionName -o tsv)
-              state=$(az containerapp revision show -g "$RESOURCE_GROUP" -n "$APP_NAME" \
-                --revision "$revision" --query properties.runningState -o tsv)
-              echo "Serving $got from $revision ($state)"
-              exit 0
+            az rest --method get --url "https://management.azure.com${id}?${api}" > app.json
+            rev=$(jq -r .properties.latestRevisionName app.json)
+            ready=$(jq -r '.properties.latestReadyRevisionName // ""' app.json)
+            images=$(jq --arg tag "$tag" '[.properties.template.containers[]
+              | select(.name | IN("backend", "frontend", "nginx", "mcp-server"))
+              | select(.image | endswith(":" + $tag))] | length' app.json)
+            if [ "$images" != 4 ]; then
+              echo "::error::The app's template no longer carries $tag (a newer deploy?); stopping."
+              exit 1
             fi
+            az rest --method get \
+              --url "https://management.azure.com${id}/revisions/${rev}?${api}" > rev.json
+            prov=$(jq -r .properties.provisioningState rev.json)
+            run=$(jq -r '.properties.runningState // ""' rev.json)
+            health=$(jq -r '.properties.healthState // ""' rev.json)
+            traffic=$(jq -r '.properties.trafficWeight // 0' rev.json)
+            if [ "$prov" = Failed ] || [ "$run" = Failed ] || [ "$run" = Degraded ]; then
+              echo "::error::Revision $rev failed: provisioning $prov, running $run, health $health"
+              exit 1
+            fi
+            if [ "$ready" = "$rev" ] && [ "$health" = Healthy ] && [ "$traffic" = 100 ]; then
+              fqdn=$(jq -r .properties.configuration.ingress.fqdn app.json)
+              got=$(curl -fsS "https://$fqdn/api/health" | jq -r .version 2>/dev/null || true)
+              if [ "$got" = "$want" ]; then
+                echo "Serving $got ($tag) from $rev ($run)"
+                exit 0
+              fi
+            fi
+            echo "Waiting: $rev provisioning $prov, running ${run:-?}, health ${health:-?}, traffic $traffic%"
             sleep 10
           done
-          echo "::error::https://$fqdn/api/health did not report $want within 15 minutes (last: ${got:-no answer})"
+          echo "::error::$tag was not serving within 15 minutes (revision $rev: provisioning $prov, running ${run:-?}, health ${health:-?}, traffic $traffic%)"
           exit 1
