@@ -83,8 +83,16 @@ jobs:
           # is ready, healthy and takes all traffic, and only then ask
           # /api/health. Migrations run before the revision turns ready; allow
           # 15 minutes.
+          rev="" prov="" run="" health="" traffic=0
           for _ in $(seq 1 90); do
-            az rest --method get --url "https://management.azure.com${id}?${api}" > app.json
+            # A GET can fail while Azure is still creating the revision (it is
+            # named latest before it can be read): that is "not ready yet".
+            if ! az rest --method get --url "https://management.azure.com${id}?${api}" \
+              > app.json 2> az.err; then
+              echo "Waiting: app not readable yet ($(head -c 200 az.err))"
+              sleep 10
+              continue
+            fi
             rev=$(jq -r .properties.latestRevisionName app.json)
             ready=$(jq -r '.properties.latestReadyRevisionName // ""' app.json)
             images=$(jq --arg tag "$tag" '[.properties.template.containers[]
@@ -94,13 +102,20 @@ jobs:
               echo "::error::The app's template no longer carries $tag (a newer deploy?); stopping."
               exit 1
             fi
-            az rest --method get \
-              --url "https://management.azure.com${id}/revisions/${rev}?${api}" > rev.json
+            if ! az rest --method get \
+              --url "https://management.azure.com${id}/revisions/${rev}?${api}" \
+              > rev.json 2> az.err; then
+              echo "Waiting: revision $rev not readable yet ($(head -c 200 az.err))"
+              sleep 10
+              continue
+            fi
             prov=$(jq -r .properties.provisioningState rev.json)
             run=$(jq -r '.properties.runningState // ""' rev.json)
             health=$(jq -r '.properties.healthState // ""' rev.json)
             traffic=$(jq -r '.properties.trafficWeight // 0' rev.json)
-            if [ "$prov" = Failed ] || [ "$run" = Failed ] || [ "$run" = Degraded ]; then
+            # Degraded and Activating are passed through while replicas start;
+            # only Failed ends the wait early.
+            if [ "$prov" = Failed ] || [ "$run" = Failed ]; then
               echo "::error::Revision $rev failed: provisioning $prov, running $run, health $health"
               exit 1
             fi
