@@ -98,14 +98,27 @@ jobs:
             images=$(jq --arg tag "$tag" '[.properties.template.containers[]
               | select(.name | IN("backend", "frontend", "nginx", "mcp-server"))
               | select(.image | endswith(":" + $tag))] | length' app.json)
+            # Azure applies the PATCH asynchronously: for a while after it, the
+            # app still shows the old images and the old revision as latest.
             if [ "$images" != 4 ]; then
-              echo "::error::The app's template no longer carries $tag (a newer deploy?); stopping."
-              exit 1
+              echo "Waiting: the app does not show $tag yet"
+              sleep 10
+              continue
             fi
             if ! az rest --method get \
               --url "https://management.azure.com${id}/revisions/${rev}?${api}" \
               > rev.json 2> az.err; then
               echo "Waiting: revision $rev not readable yet ($(head -c 200 az.err))"
+              sleep 10
+              continue
+            fi
+            # Until Azure has created the new revision, latest may still name
+            # the old one, healthy and serving: it must run this commit too.
+            rev_images=$(jq --arg tag "$tag" '[.properties.template.containers[]
+              | select(.name | IN("backend", "frontend", "nginx", "mcp-server"))
+              | select(.image | endswith(":" + $tag))] | length' rev.json)
+            if [ "$rev_images" != 4 ]; then
+              echo "Waiting: latest revision $rev does not run $tag yet"
               sleep 10
               continue
             fi
